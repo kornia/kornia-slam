@@ -41,7 +41,7 @@ pub(crate) mod sealed {
         fn accumulate_cost(
             &self,
             residual: &[f32; RESIDUAL_DIM],
-            cost: &mut f32,
+            cost: &mut f64,
         ) -> Result<(), SparsePgoError>;
     }
 }
@@ -89,10 +89,17 @@ impl sealed::EdgeTerm for PgoEdge {
     fn accumulate_cost(
         &self,
         residual: &[f32; RESIDUAL_DIM],
-        cost: &mut f32,
+        cost: &mut f64,
     ) -> Result<(), SparsePgoError> {
-        for value in residual {
-            *cost += value * value;
+        for &value in residual {
+            let squared_f32 = value * value;
+            if !squared_f32.is_finite() {
+                return Err(SparsePgoError::InvalidInput(
+                    "pose-graph cost must be finite".into(),
+                ));
+            }
+            let v = f64::from(value);
+            *cost += v * v;
             if !cost.is_finite() {
                 return Err(SparsePgoError::InvalidInput(
                     "pose-graph cost must be finite".into(),
@@ -161,19 +168,24 @@ impl sealed::EdgeTerm for InformationEdge {
     fn accumulate_cost(
         &self,
         residual: &[f32; RESIDUAL_DIM],
-        cost: &mut f32,
+        cost: &mut f64,
     ) -> Result<(), SparsePgoError> {
         match self.cauchy_scale {
-            // Per component, as PgoEdge sums: LM stops on a relative cost change near f32's
-            // summation noise, so a different order stops it elsewhere in a flat valley.
             None => {
-                for value in residual {
-                    *cost += value * value;
+                for &value in residual {
+                    let squared_f32 = value * value;
+                    if !squared_f32.is_finite() {
+                        return Err(SparsePgoError::InvalidInput(
+                            "pose-graph cost must be finite".into(),
+                        ));
+                    }
+                    let v = f64::from(value);
+                    *cost += v * v;
                 }
             }
             Some(scale) => {
-                let squared = residual.iter().map(|v| v * v).sum::<f32>();
-                *cost += CauchyKernel.rho(f64::from(squared), cauchy_c_sq(scale)) as f32;
+                let squared: f64 = residual.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+                *cost += CauchyKernel.rho(squared, cauchy_c_sq(scale));
             }
         }
         if !cost.is_finite() {

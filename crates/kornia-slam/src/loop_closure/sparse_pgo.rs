@@ -354,6 +354,20 @@ fn sparse_pose_graph_optimize_impl<const DOF: usize, E: PoseGraphEdge>(
     // One iteration is one evaluated trial. Retrying a failed linear solve
     // changes damping but does not consume the nonlinear iteration budget.
     let mut iterations = 0usize;
+    // Each residual component is computed in f32 and carries machine-epsilon
+    // rounding error (~1.19e-7). When summing M squared residuals, the expected
+    // relative rounding uncertainty in the accumulated cost is on the order of
+    // M * eps. If an unaccepted trial's cost increase is within this f32
+    // precision floor, the solver has reached the noise limit of single-precision
+    // residuals and cannot resolve further descent.
+    let active_edges = edges
+        .iter()
+        .filter(|edge| {
+            pose_to_block[edge.pose_a()].is_some() || pose_to_block[edge.pose_b()].is_some()
+        })
+        .count();
+    let residual_components = active_edges * RESIDUAL_DIM;
+    let noise_floor_threshold = residual_components as f64 * f64::from(f32::EPSILON);
     let mut solve_cache = None;
 
     loop {
@@ -437,7 +451,7 @@ fn sparse_pose_graph_optimize_impl<const DOF: usize, E: PoseGraphEdge>(
                         accepted: true,
                         numerical_failure: false,
                     });
-                    if relative_cost_change < params.cost_tolerance {
+                    if relative_cost_change < f64::from(params.cost_tolerance) {
                         return Ok(SparsePgoResult {
                             poses: accepted_poses,
                             iterations,
@@ -446,14 +460,49 @@ fn sparse_pose_graph_optimize_impl<const DOF: usize, E: PoseGraphEdge>(
                     }
                     break;
                 }
-                _rejection @ (TrialOutcome::CostRejected | TrialOutcome::NumericalFailure) => {
+                TrialOutcome::CostRejected { cost } => {
+                    iterations += 1;
+                    let relative_cost_increase = if current_cost > 0.0 {
+                        (cost - current_cost) / current_cost
+                    } else {
+                        cost - current_cost
+                    };
+                    if relative_cost_increase <= noise_floor_threshold {
+                        #[cfg(test)]
+                        test_hooks.iterations.push(SparsePgoTestIteration {
+                            damping,
+                            accepted: false,
+                            numerical_failure: false,
+                        });
+                        return Ok(SparsePgoResult {
+                            poses: accepted_poses,
+                            iterations,
+                            converged: true,
+                        });
+                    }
+                    damping = increased_damping(damping);
+                    #[cfg(test)]
+                    test_hooks.iterations.push(SparsePgoTestIteration {
+                        damping,
+                        accepted: false,
+                        numerical_failure: false,
+                    });
+                    if damping > LAMBDA_MAX || iterations >= params.max_iterations {
+                        return Ok(SparsePgoResult {
+                            poses: accepted_poses,
+                            iterations,
+                            converged: false,
+                        });
+                    }
+                }
+                TrialOutcome::NumericalFailure => {
                     iterations += 1;
                     damping = increased_damping(damping);
                     #[cfg(test)]
                     test_hooks.iterations.push(SparsePgoTestIteration {
                         damping,
                         accepted: false,
-                        numerical_failure: matches!(_rejection, TrialOutcome::NumericalFailure),
+                        numerical_failure: true,
                     });
                     if damping > LAMBDA_MAX || iterations >= params.max_iterations {
                         return Ok(SparsePgoResult {
@@ -469,8 +518,8 @@ fn sparse_pose_graph_optimize_impl<const DOF: usize, E: PoseGraphEdge>(
 }
 
 enum TrialOutcome {
-    Accepted { poses: Vec<Pose3d>, cost: f32 },
-    CostRejected,
+    Accepted { poses: Vec<Pose3d>, cost: f64 },
+    CostRejected { cost: f64 },
     NumericalFailure,
 }
 
@@ -480,7 +529,7 @@ fn evaluate_trial<const DOF: usize, E: PoseGraphEdge>(
     pose_to_block: &[Option<usize>],
     manifold: &impl PoseManifold<DOF>,
     step: &[f32],
-    current_cost: f32,
+    current_cost: f64,
 ) -> Result<TrialOutcome, SparsePgoError> {
     if pose_to_block.len() != poses.len() {
         return Err(SparsePgoError::InvalidInput(
@@ -524,7 +573,7 @@ fn evaluate_trial<const DOF: usize, E: PoseGraphEdge>(
             cost: trial_cost,
         })
     } else {
-        Ok(TrialOutcome::CostRejected)
+        Ok(TrialOutcome::CostRejected { cost: trial_cost })
     }
 }
 
@@ -635,13 +684,13 @@ fn active_total_squared_residual_cost<E: PoseGraphEdge>(
     poses: &[Pose3d],
     edges: &[E],
     pose_to_block: &[Option<usize>],
-) -> Result<f32, SparsePgoError> {
+) -> Result<f64, SparsePgoError> {
     if pose_to_block.len() != poses.len() {
         return Err(SparsePgoError::InvalidInput(
             "pose-to-block map has an invalid dimension".into(),
         ));
     }
-    let mut cost = 0.0f32;
+    let mut cost = 0.0f64;
     for edge in edges {
         if pose_to_block[edge.pose_a()].is_some() || pose_to_block[edge.pose_b()].is_some() {
             accumulate_edge_squared_cost(poses, edge, &mut cost)?;
@@ -653,7 +702,7 @@ fn active_total_squared_residual_cost<E: PoseGraphEdge>(
 fn accumulate_edge_squared_cost<E: PoseGraphEdge>(
     poses: &[Pose3d],
     edge: &E,
-    cost: &mut f32,
+    cost: &mut f64,
 ) -> Result<(), SparsePgoError> {
     let residual = edge.residual(&poses[edge.pose_a()], &poses[edge.pose_b()])?;
     edge.accumulate_cost(&residual, cost)
@@ -1986,7 +2035,7 @@ mod information_tests {
                 let mut cost = 0.0;
                 loop_edge.accumulate_cost(&residual, &mut cost).unwrap();
                 let old_cost = c2 * (squared / c2).ln_1p();
-                assert!(ulps(cost, old_cost) <= 4, "{scale} {squared}");
+                assert!(ulps(cost as f32, old_cost) <= 4, "{scale} {squared}");
             }
         }
     }
