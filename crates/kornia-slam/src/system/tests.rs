@@ -1456,12 +1456,22 @@ mod pose_gate {
         };
         let before = estimators(&system);
         system.process_imu(&frame_samples(6));
+        system.set_debug(true);
         system.frontend.fail_next_extraction();
         assert!(
             system
                 .process_stereo(stamp(6), &textured(6), &textured(14))
                 .is_err()
         );
+        // The gate ran and refused before the extraction failed.
+        let messages = system.drain_debug_messages();
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.starts_with("[nis] frame=6 ") && m.ends_with("verdict=reject")),
+            "{messages:?}"
+        );
+        system.set_debug(false);
         assert_eq!(estimators(&system), before);
 
         system
