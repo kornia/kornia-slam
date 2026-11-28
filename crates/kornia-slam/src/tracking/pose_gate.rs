@@ -108,11 +108,10 @@ impl ConsistencyScale {
     }
 }
 
-/// What a tracked pose is checked against; poses are world-to-camera.
+/// A frame the gate judges, against the inertial prediction from the last
+/// keyframe; poses are world-to-camera.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct GateReference {
-    /// The inertial prediction of this frame.
-    pub prediction: Pose3d,
     /// While lost: the last tracked pose and the seconds since it.
     pub lost: Option<(Pose3d, f64)>,
 }

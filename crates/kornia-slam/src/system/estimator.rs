@@ -16,6 +16,7 @@ use crate::inertial::trust::{ImuTrust, ImuTrustMode};
 use crate::mapping::Keyframe;
 use crate::mapping::ba::schur::RigObservationCamera;
 use crate::mapping::map::ImuFactor;
+use crate::tracking::motion::{InertialPrediction, predict_pose};
 use crate::tracking::pose_estimation::Estimate;
 use crate::tracking::pose_estimation::map_projection::MapProjectionRejectReason;
 use crate::tracking::pose_estimation::pose_inertial::{
@@ -277,6 +278,32 @@ impl SlamSystem {
             )?;
         }
         Some(covariance)
+    }
+
+    /// This frame's pose predicted from the last keyframe's pose and velocity
+    /// over `[t_kf, timestamp_sec]`: the mean [`Self::predicted_covariance`]
+    /// describes, not the previous frame's prediction, which already holds
+    /// the visual poses since the keyframe.
+    pub(super) fn keyframe_prediction(&self, timestamp_sec: f64) -> Option<Pose3d> {
+        let last_kf_sec = self.inertial.last_keyframe_timestamp_sec?;
+        let keyframe = {
+            let map = self.map.lock().ok()?;
+            KeyframeNav::of(map.get_keyframe(self.state.last_keyframe_idx?)?)
+        };
+        let (preintegrated, _) =
+            self.inertial
+                .preintegrate_window(self.rig.imu_noise(), last_kf_sec, timestamp_sec);
+        let (pose, _) = predict_pose(
+            keyframe.pose_cw,
+            None,
+            keyframe.velocity,
+            Some(InertialPrediction {
+                preintegrated: &preintegrated,
+                camera_to_body: self.rig.camera_to_body(),
+                gravity_world: self.inertial.gravity_world,
+            }),
+        );
+        Some(pose)
     }
 
     /// [`pixel_sigma_px`] at `predicted_pose` and the reference keyframe's

@@ -1376,7 +1376,6 @@ impl SlamSystem {
             .map_or(0.0, |t0| timestamp_sec - t0);
         let trusted_prediction = self.imu_confident(timestamp_sec);
         let gate = self.pose_gate_reference(
-            candidate_pose,
             predicted_velocity.filter(|_| trusted_prediction),
             timestamp_sec - prev_timestamp,
             currently_lost_for,
@@ -1643,18 +1642,16 @@ impl SlamSystem {
         Ok(estimate)
     }
 
-    /// What this frame's tracked pose is checked against: the inertial
-    /// `prediction`, only when the IMU produced one (`velocity`) and is
+    /// Whether this frame's tracked pose is checked against the inertial
+    /// prediction: only when the IMU produced one (`velocity`) and is
     /// trusted, and only when the gate judges it.
     fn pose_gate_reference(
         &self,
-        prediction: Pose3d,
         velocity: Option<Vec3F64>,
         dt_sec: f64,
         lost_for_sec: f64,
     ) -> Option<GateReference> {
         (velocity.is_some() && self.pose_gate.innovation().is_some()).then(|| GateReference {
-            prediction,
             lost: self
                 .state
                 .pose_before_loss

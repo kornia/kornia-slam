@@ -152,8 +152,7 @@ impl SlamSystem {
         else {
             return Ok(None);
         };
-        let (measured, inliers) =
-            self.measure_innovation(frame, estimate, &reference.prediction, timestamp_sec);
+        let (measured, inliers) = self.measure_innovation(frame, estimate, timestamp_sec);
         let scale = self.estimator.innovation_scale.scale();
         let verdict = Verdict::of(measured, scale);
         let refused = verdict.refused_under(mode);
@@ -191,13 +190,14 @@ impl SlamSystem {
         }
     }
 
-    /// The innovation of `estimate` and its visual inlier count; `None`
-    /// before IMU initialization or without a propagated covariance.
+    /// The innovation of `estimate` against the prediction from the last
+    /// keyframe, the mean its propagated covariance describes, and its visual
+    /// inlier count; `None` before IMU initialization or without a
+    /// propagated covariance.
     fn measure_innovation(
         &self,
         frame: &Frame,
         estimate: &Estimate,
-        prediction: &Pose3d,
         timestamp_sec: f64,
     ) -> (Option<Innovation>, usize) {
         let observations = self.pose_inertial_observations(frame, &estimate.matches);
@@ -217,10 +217,11 @@ impl SlamSystem {
             return (None, inliers);
         }
         let measured = self
-            .predicted_covariance(timestamp_sec, prediction)
-            .and_then(|covariance| {
+            .keyframe_prediction(timestamp_sec)
+            .and_then(|prediction| {
+                let covariance = self.predicted_covariance(timestamp_sec, &prediction)?;
                 let p_pred: SMatF64<6, 6> = covariance.fixed_view::<6, 6>(0, 0).into_owned();
-                innovation(prediction, &estimate.pose, &p_pred, &information)
+                innovation(&prediction, &estimate.pose, &p_pred, &information)
             });
         (measured, inliers)
     }

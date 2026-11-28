@@ -1512,6 +1512,44 @@ mod pose_gate {
         assert_eq!(system.predicted_covariance(0.5, &pose), Some(chained));
     }
 
+    /// `P_pred` is propagated from the last keyframe, so the mean is too: a
+    /// tracking pose moved 1 cm before frame 6, which the tracker still
+    /// tracks to the same visual pose, leaves the judged NIS where it was.
+    #[test]
+    fn the_gate_judges_against_the_keyframe_not_the_previous_frame() {
+        let nis6 = |moved_m: f64| {
+            let mut system = sliding_stereo_inertial(15);
+            system.pose_gate = PoseGate::Innovation(InnovationGate {
+                mode: InnovationMode::Observe,
+            });
+            for idx in 0..6 {
+                process(&mut system, idx);
+            }
+            trust_a_tiny_covariance(&mut system);
+            system.state.pose_world_to_cam.translation.x += moved_m;
+            system.set_debug(true);
+            process(&mut system, 6);
+            let line = system
+                .drain_debug_messages()
+                .into_iter()
+                .find(|m| m.starts_with("[nis]"))
+                .unwrap();
+            let value = line
+                .split("nis6=")
+                .nth(1)
+                .unwrap()
+                .split(' ')
+                .next()
+                .unwrap();
+            value.parse::<f64>().unwrap()
+        };
+        let (still, moved) = (nis6(0.0), nis6(0.01));
+        assert!(
+            (moved - still).abs() <= 0.01 * still,
+            "{still} against {moved}"
+        );
+    }
+
     /// Frame 6 of A fails in the tracker (its with-prediction inlier bar is
     /// out of reach); frame 6 of B is tracked, then refused by the gate. B
     /// must leave what A leaves: the refused frame is a coasted frame.

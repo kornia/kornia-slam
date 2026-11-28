@@ -12,7 +12,8 @@ written for users of the `kornia-slam` and `kornia-sensors` crates and the
 
 **Tracking judges each pose against the IMU, and a refused frame changes nothing it should not.**
 With an IMU, a tracked pose is now tested against the inertial prediction before it becomes the
-state: `δ = Log(T_pred⁻¹ T)` against the prediction's covariance (the local VI-BA's newest
+state: `δ = Log(T_pred⁻¹ T)`, with `T_pred` predicted from the last keyframe's state over this
+frame's window, against that prediction's covariance (the local VI-BA's newest
 keyframe marginal, propagated along the keyframe IMU edges and this frame's window) plus the
 pose's own visual covariance, at χ²₆ 99.9 % times a consistency scale read from the last 200
 accepted frames (after OpenVINS). A refused pose coasts as a tracker reject does. A frame's
