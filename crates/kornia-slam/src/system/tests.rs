@@ -2018,17 +2018,46 @@ mod recovery_after_loss {
     }
 
     /// An unbridged re-seed is placed to within the coast speed over the time
-    /// since the last keyframe.
+    /// since the last keyframe, and turned to within the gyro noise and the
+    /// largest kept gyro bias over it.
     #[test]
     fn an_unbridged_reseed_gap_grows_with_the_time_since_the_last_keyframe() {
         let system = kept(7.0);
-        assert_eq!(
-            system.unbridged_reseed_gap(12.5),
-            KeyframeGap::Reseeded {
-                sigma_m: recovery::MAX_COAST_SPEED_MPS * 2.5,
-                sigma_rad: 0.0
-            }
+        let gyro_noise = system.rig.imu_noise().gyro_noise;
+        assert_eq!(gyro_noise, 1.6968e-4);
+        let KeyframeGap::Reseeded { sigma_m, sigma_rad } = system.unbridged_reseed_gap(12.5);
+        assert_eq!(sigma_m, recovery::MAX_COAST_SPEED_MPS * 2.5);
+        let expected = gyro_noise * 2.5f64.sqrt() + recovery::MAX_GYRO_BIAS * 2.5;
+        assert!(
+            (sigma_rad - expected).abs() < 1e-12,
+            "{sigma_rad} {expected}"
         );
+        assert!((sigma_rad - 0.750268).abs() < 1e-6, "{sigma_rad}");
+    }
+
+    /// A levelled seed was turned by the levelling angle: the gap covers it
+    /// even when the time since the last keyframe is short.
+    #[test]
+    fn a_levelled_reseed_gap_covers_the_levelling_angle() {
+        let mut system = kept(7.0);
+        let samples: Vec<ImuMeasurement> = (0..=200)
+            .map(|i| ImuMeasurement {
+                timestamp: 13.0 + i as f64 * 0.01,
+                gyro: Vec3F64::ZERO,
+                accel: -system.inertial.gravity_world,
+            })
+            .collect();
+        let stats = crate::inertial::ImuWindowStats::from_samples(&samples).unwrap();
+        let tilted = kornia_algebra::SO3F64::exp(Vec3F64::new(20f64.to_radians(), 0.0, 0.0));
+        system
+            .tilt
+            .record(15.0, &stats, Vec3F64::ZERO, &tilted.matrix());
+        assert!(system.give_up(&stereo_frame(140), 5.0));
+        system.inertial.last_keyframe_timestamp_sec = Some(14.99);
+
+        let KeyframeGap::Reseeded { sigma_rad, .. } = system.unbridged_reseed_gap(15.0);
+
+        assert!(sigma_rad >= 20f64.to_radians() - 1e-6, "{sigma_rad}");
     }
 
     /// A kept give-up's next map starts with the bridge edge from the last
