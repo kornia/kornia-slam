@@ -102,6 +102,11 @@ impl InertialState {
         self.pending_samples.len()
     }
 
+    #[cfg(test)]
+    pub(crate) fn first_sample_sec(&self) -> Option<f64> {
+        self.pending_samples.front().map(|m| m.timestamp)
+    }
+
     /// Integrates the inclusive window `[t0, t1]` without consuming the
     /// measurements: frame prediction and keyframe edges need overlapping
     /// windows. The returned sample copy is what the published `ImuFactor` keeps

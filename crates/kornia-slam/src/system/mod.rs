@@ -927,10 +927,13 @@ impl SlamSystem {
         // Stereo frames carry metric per-keypoint depth, so we can build a
         // metric map from a single keyframe (ORB-SLAM3's StereoInitialization)
         // instead of waiting for two-view parallax.
+        // A re-seed starts only from stereo; a frame without keypoints (no
+        // depth, so not metric) must still coast and keep the bridge's samples.
+        if self.state.reseeding() {
+            self.coast_while_reseeding(curr_frame.idx, timestamp_sec);
+            return self.bootstrap_stereo(curr_frame, timestamp_sec);
+        }
         if curr_frame.is_metric() {
-            if self.state.reseeding() {
-                self.coast_while_reseeding(curr_frame.idx, timestamp_sec);
-            }
             return self.bootstrap_stereo(curr_frame, timestamp_sec);
         }
         self.bootstrap_mono(curr_frame, timestamp_sec)

@@ -2104,6 +2104,24 @@ mod recovery_after_loss {
         assert!(system.state.bridge_anchor.is_some());
     }
 
+    /// A frame without keypoints has no depth, so it is not metric; while
+    /// re-seeding it still coasts and prunes no sample the bridge needs.
+    #[test]
+    fn a_frame_without_keypoints_while_reseeding_coasts_and_keeps_the_bridge_samples() {
+        let mut system = reseeding_system();
+        let empty = frame_seeing_points(141, Pose3d::IDENTITY, &[]);
+        assert!(!empty.is_metric());
+
+        let result = system.bootstrap_step(empty, 15.05);
+
+        assert_eq!(result.status, TrackingStatus::Skipped);
+        assert_eq!(system.state.last_frame_timestamp_sec, 15.05);
+        let centre = system.state.pose_world_to_cam.camera_centre();
+        assert!((centre.x - (7.0 + 1.2 * 0.05)).abs() < 1e-6, "{centre:?}");
+        assert_eq!(system.inertial.first_sample_sec(), Some(15.0));
+        assert!(system.state.bridge_anchor.is_some());
+    }
+
     #[test]
     fn a_runaway_while_reseeding_holds_the_pose_at_rest_and_drops_the_bridge() {
         let mut system = reseeding_system();
