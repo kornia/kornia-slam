@@ -2409,14 +2409,18 @@ mod recovery_after_loss {
         }
     }
 
-    /// Once VIBA1 and VIBA2 ran (rejected on the empty map, but spent), a kept
-    /// re-seed leaves no refinement due to re-align the world under it.
+    /// Once VIBA1 and VIBA2 ran (VIBA2 taken as accepted), a kept re-seed
+    /// leaves no refinement due to re-align the world under it.
     #[test]
     fn a_kept_reseed_after_viba2_leaves_no_refinement_due() {
         let mut system = kept(7.0);
         system.inertial.schedule.start(0, 9.0);
         system.refine_inertial_init(14.5);
         system.refine_inertial_init(24.5);
+        system
+            .inertial
+            .schedule
+            .accept(crate::inertial::Refinement::Viba2);
         assert!(!system.inertial.schedule.recently_initialized());
 
         assert!(system.give_up(&stereo_frame(140), 5.0));
@@ -2427,6 +2431,21 @@ mod recovery_after_loss {
                 "t={t}"
             );
         }
+    }
+
+    /// VIBA1 and VIBA2 are spent but rejected on the empty map: gravity was
+    /// never refined, so the give-up still starts cold.
+    #[test]
+    fn a_rejected_viba2_leaves_the_keep_gate_closed() {
+        let mut system = kept(7.0);
+        system.inertial.schedule.start(0, 9.0);
+        system.refine_inertial_init(14.5);
+        system.refine_inertial_init(24.5);
+        assert!(system.inertial.schedule.due_refinement(30.0).is_none());
+
+        assert!(!system.give_up(&stereo_frame(140), 5.0));
+
+        assert!(!system.state.imu_initialized);
     }
 
     /// Under `Held` a plausible coast is no seed; the attitude is the coasted

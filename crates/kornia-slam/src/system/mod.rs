@@ -2851,10 +2851,13 @@ impl SlamSystem {
                         scale,
                         gyro_bias: bg,
                         ..
-                    }) => self.dbg(format!(
-                        "[imu_init] {stage} accepted: scale_correction={scale:.4} gyro_bias=({:.4},{:.4},{:.4})",
-                        bg.x, bg.y, bg.z
-                    )),
+                    }) => {
+                        self.inertial.schedule.accept(refinement);
+                        self.dbg(format!(
+                            "[imu_init] {stage} accepted: scale_correction={scale:.4} gyro_bias=({:.4},{:.4},{:.4})",
+                            bg.x, bg.y, bg.z
+                        ));
+                    }
                     Err(error) => {
                         self.dbg(format!("[imu_init] {stage} alignment refused: {error}"));
                     }

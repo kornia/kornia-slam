@@ -12,6 +12,8 @@ pub use initialization::{
     AlignedTrackingState, ImuInitConfig, ImuInitResult, ImuInitializer, ImuWindowStats,
     StationaryInitError,
 };
+#[cfg(test)]
+pub(crate) use schedule::Refinement;
 pub(crate) use schedule::{InertialInitSchedule, viba0_accel_bias_prior};
 
 use std::collections::VecDeque;
