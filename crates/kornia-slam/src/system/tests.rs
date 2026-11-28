@@ -2753,7 +2753,7 @@ mod stillness {
     fn a_still_rig_keeps_one_keyframe_per_heartbeat_under_gate() {
         let mut gated = system(Stillness::Gate);
         let gate = keyframes(&mut gated, 1..200, &mut 0);
-        assert!((1..=6).contains(&gate.len()), "{gate:?}");
+        assert_eq!(gate, vec![60, 120, 180]);
         let mut off = system(Stillness::Off);
         assert_eq!(keyframes(&mut off, 1..200, &mut 0).len(), 24);
         let c = gated.run_counters().stillness;
