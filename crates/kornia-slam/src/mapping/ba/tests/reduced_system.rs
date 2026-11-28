@@ -261,3 +261,14 @@ fn a_marginal_outside_the_system_is_none() {
     assert!(newest_marginal_covariance(&information, usize::MAX).is_none());
     assert!(newest_marginal_covariance(&Mat::<f64>::identity(30, 29), 0).is_none());
 }
+
+/// A tiny but well-conditioned block (det 1e-21) is one `invert_point_block`
+/// refuses: left out with the depth-free one, not added without elimination.
+#[test]
+fn a_singular_or_depth_free_point_is_left_out_of_the_marginal() {
+    let diagonal =
+        |a: f64, b: f64, c: f64| SMatF64::<3, 3>::from_diagonal(&SVecF64::<3>::new(a, b, c));
+    assert!(left_out_of_marginal(&diagonal(1e-7, 1e-7, 1e-7)));
+    assert!(left_out_of_marginal(&diagonal(1.0, 1.0, 1e-10)));
+    assert!(!left_out_of_marginal(&diagonal(1.0, 1.0, 1e-3)));
+}

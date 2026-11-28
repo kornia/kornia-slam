@@ -1925,19 +1925,20 @@ pub fn visual_inertial_bundle_adjust(
 fn undamped_information(inputs: &SystemInputs<'_>, state: &SystemState<'_>) -> Mat<f64> {
     let mut inliers = vec![false; inputs.observations.len()];
     let system = build_reduced_system(inputs, state, 0.0, &mut inliers, false, &[]);
-    let rank_deficient: Vec<bool> = system
-        .vis
-        .c
-        .iter()
-        .map(|c| {
-            let eigenvalues = c.symmetric_eigenvalues();
-            eigenvalues.min() <= UNDAMPED_POINT_CONDITION * eigenvalues.max()
-        })
-        .collect();
+    let rank_deficient: Vec<bool> = system.vis.c.iter().map(left_out_of_marginal).collect();
     if !rank_deficient.contains(&true) {
         return system.m_mat;
     }
     build_reduced_system(inputs, state, 0.0, &mut inliers, false, &rank_deficient).m_mat
+}
+
+/// Whether a free point's undamped block is rank-deficient: a free depth
+/// (`λ_min ≤ 1e-9 λ_max`), or a block [`invert_point_block`] refuses, whose
+/// rows would reach the poses with the point never eliminated.
+fn left_out_of_marginal(c: &SMatF64<3, 3>) -> bool {
+    let eigenvalues = c.symmetric_eigenvalues();
+    eigenvalues.min() <= UNDAMPED_POINT_CONDITION * eigenvalues.max()
+        || invert_point_block(c).is_none()
 }
 
 /// The 15×15 block of `information⁻¹` at `base`: the marginal covariance of
