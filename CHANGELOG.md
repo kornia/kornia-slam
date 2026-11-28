@@ -63,23 +63,24 @@ Opt-in (defaults unchanged, not scored on a dataset):
   only on a pose the gate accepts. An accepted solve keeps only its inlier matches, as ORB-SLAM3 drops
   the solve's outliers.
 - `tracking_loss.reseed: (keep_inertial: true)` keeps gravity, the biases and the metric scale
-  across a give-up of a metric, inertially initialized map, so the next map tracks inertially
-  at once. It starts at the coasted pose, with its velocity and an IMU edge bridging from the
-  last keyframe at 100x covariance, when the coast averaged under 4 m/s over the gap and over the
-  last 10 s (a world correction restarts both windows); otherwise at the last tracked camera centre with the gyro attitude, at rest,
-  unbridged. A seed tilted more than 10 deg from the measured specific force is levelled about
-  its centre when that force is within 0.151 m/s² of g (a sustained acceleration is not a tilt), and a bias outside 0.5 m/s² or 0.3 rad/s is zeroed and holds the seed unbridged.
-  A give-up before VIBA2 starts cold, as ORB-SLAM3 resets before it. `seed: Held` always holds
-  the seed. `min_seed_points` and
-  `min_cold_start_points` (both 50 by default) set the stereo points a re-seed and a cold
-  start need. With the default `keep_inertial: false` a give-up resets as before.
-- After a kept re-seed, the pose-graph odometry edge into the new map's first keyframe takes
-  the larger of its drift sigmas and the gap's: the bridge edge's preintegrated position and
+  across a give-up of a metric, inertially initialized map, so the next map tracks inertially at
+  once. It starts at the coasted pose, with its velocity and an IMU edge bridging from the last
+  keyframe at 100x covariance, when the coast averaged under 4 m/s over the gap and over the
+  last 10 s (a world correction restarts both windows); otherwise at the last tracked camera
+  centre with the gyro attitude, at rest, unbridged. A seed tilted more than 10 deg from the
+  measured specific force is levelled about its centre when that force is within 0.151 m/s² of g
+  (a sustained acceleration is not a tilt), and a bias outside 0.5 m/s² or 0.3 rad/s is zeroed
+  and holds the seed unbridged. A give-up before VIBA2 starts cold, as ORB-SLAM3 resets before
+  it. `seed: Held` always holds the seed. `min_seed_points` and `min_cold_start_points` (both 50
+  by default) set the stereo points a re-seed and a cold start need. With the default
+  `keep_inertial: false` a give-up resets as before.
+- After a kept re-seed, the pose-graph odometry edge into the new map's first keyframe takes the
+  larger of its drift sigmas and the gap's: the bridge edge's preintegrated position and
   rotation sigmas, the position plus `0.1 m/s · t + ½ · 0.2 m/s² · t²` for the anchor velocity
-  and accel bias errors over the bridge's `t`, or when unbridged 4 m/s times the time `t` since the last keyframe and a
-  rotation sigma of `σ_g √t + 0.3 rad/s · t` (at least the levelling angle of a levelled seed).
-  A culled re-seed keyframe's gap moves to the next live keyframe, keeping the larger sigmas.
-  Without a re-seed the graph is unchanged.
+  and accel bias errors over the bridge's `t`, or when unbridged 4 m/s times the time `t` since
+  the last keyframe and a rotation sigma of `σ_g √t + 0.3 rad/s · t` (at least the levelling
+  angle of a levelled seed). A culled re-seed keyframe's gap moves to the next live keyframe,
+  keeping the larger sigmas. Without a re-seed the graph is unchanged.
 - `SlamSystem::run_counters()` reports the estimators' decisions; the CLI prints a
   `[summary] tracking` line when any is non-zero, which with the default gate is every
   inertial run.
