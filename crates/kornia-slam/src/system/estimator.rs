@@ -23,7 +23,7 @@ use crate::tracking::pose_estimation::pose_inertial::{
 };
 use crate::tracking::pose_gate::ConsistencyScale;
 
-use super::{PoseInertial, PoseInertialMinInliers, SlamSystem};
+use super::{PoseInertial, PoseInertialMinInliers, RunCounters, SlamSystem};
 
 /// ORB-SLAM3 stays visual for `mMaxFrames` frames after a relocalization
 /// (`Tracking.cc:2973`): one second at the camera rate.
@@ -64,6 +64,18 @@ pub(super) struct PoseInertialCommit {
     keyframe_anchored: bool,
 }
 
+/// What a frame writes before its deferred extraction can still fail: the
+/// propagated velocity and bias, the estimators' tallies and the covariance
+/// trust. Restored on that failure, so the retry counts once.
+pub(super) struct FrameRollback {
+    velocity_world: Vec3F64,
+    bias: ImuBias,
+    counters: RunCounters,
+    trust: Option<(f64, ImuTrust)>,
+    trusted_before: bool,
+    search_scale_override: Option<f32>,
+}
+
 /// What the pose-inertial solve of a frame starts from.
 enum SolveAnchor {
     /// The last keyframe, held fixed, from its timestamp.
@@ -99,6 +111,27 @@ impl KeyframeNav {
 }
 
 impl SlamSystem {
+    pub(super) fn rollback_point(&self) -> FrameRollback {
+        FrameRollback {
+            velocity_world: self.state.velocity_world,
+            bias: self.inertial.bias,
+            counters: self.counters,
+            trust: self.estimator.trust,
+            trusted_before: self.estimator.trusted_before,
+            search_scale_override: self.tracker.search_scale_override(),
+        }
+    }
+
+    pub(super) fn roll_back(&mut self, point: FrameRollback) {
+        self.state.velocity_world = point.velocity_world;
+        self.inertial.bias = point.bias;
+        self.counters = point.counters;
+        self.estimator.trust = point.trust;
+        self.estimator.trusted_before = point.trusted_before;
+        self.tracker
+            .set_search_scale_override(point.search_scale_override);
+    }
+
     /// Under [`ImuTrustMode::Covariance`], decides this frame's trust from its
     /// predicted pose and caches it; the search scale goes to the tracker.
     pub(super) fn update_imu_trust(

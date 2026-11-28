@@ -1341,6 +1341,58 @@ mod pose_gate {
         assert!(system.run_counters().pose_innovation_rejects > rejects_before);
     }
 
+    /// Frame 6 is flow-tracked, refused by the gate, and its ORB extraction
+    /// for the coast fails: the call changes none of the estimators' tallies
+    /// or trust, and the retry counts as in a twin that never failed.
+    #[test]
+    fn a_failed_extraction_after_a_refusal_counts_the_retry_once() {
+        use crate::inertial::trust::ImuTrustMode;
+        use crate::system::config::KltFirst;
+        let build = || {
+            let mut config = config(CameraSelection::Stereo, true, LoopClosingMode::Disabled);
+            let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
+            orb.frontend = FrontendConfig::Orb(OrbFrontendConfig {
+                klt_first: KltFirst::Enabled { min_tracks: 30 },
+                ..OrbFrontendConfig::default()
+            });
+            orb.tracking.imu_trust = ImuTrustMode::Covariance { search_sigmas: 3.0 };
+            orb.tracking_loss.grace.min_keyframes_for_grace = 0;
+            SlamSystem::build(config, stereo_imu_rig()).unwrap()
+        };
+        let (mut system, mut twin) = (build(), build());
+        for idx in 0..6 {
+            process(&mut system, idx);
+            process(&mut twin, idx);
+        }
+        trust_a_tiny_covariance(&mut system);
+        trust_a_tiny_covariance(&mut twin);
+        let estimators = |system: &SlamSystem| {
+            format!(
+                "{:?} {:?} {} {:?}",
+                system.run_counters(),
+                system.estimator.trust,
+                system.estimator.trusted_before,
+                system.tracker.search_scale_override(),
+            )
+        };
+        let before = estimators(&system);
+        system.process_imu(&frame_samples(6));
+        system.frontend.fail_next_extraction();
+        assert!(
+            system
+                .process_stereo(stamp(6), &textured(6), &textured(14))
+                .is_err()
+        );
+        assert_eq!(estimators(&system), before);
+
+        system
+            .process_stereo(stamp(6), &textured(6), &textured(14))
+            .unwrap();
+        process(&mut twin, 6);
+        assert_eq!(twin.run_counters().pose_innovation_rejects, 1);
+        assert_eq!(estimators(&system), estimators(&twin));
+    }
+
     /// Frame 6 of A fails in the tracker (its with-prediction inlier bar is
     /// out of reach); frame 6 of B is tracked, then refused by the gate. B
     /// must leave what A leaves: the refused frame is a coasted frame.

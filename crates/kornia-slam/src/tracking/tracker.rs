@@ -472,6 +472,10 @@ impl Tracker {
         self.search_scale_override = search_scale;
     }
 
+    pub(crate) fn search_scale_override(&self) -> Option<f32> {
+        self.search_scale_override
+    }
+
     fn search_scale(&self, input: &FrameInput<'_>) -> f32 {
         self.search_scale_override.unwrap_or_else(|| {
             self.estimator

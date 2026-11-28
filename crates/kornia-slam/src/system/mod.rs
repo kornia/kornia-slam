@@ -1331,7 +1331,7 @@ impl SlamSystem {
         let prev_timestamp = self.state.last_frame_timestamp_sec;
         // Restored when a deferred extraction fails, with the rest of the
         // frame's state (see `track_frame`).
-        let (velocity_world_before, bias_before) = (self.state.velocity_world, self.inertial.bias);
+        let rollback = self.rollback_point();
 
         // Local BA updates keyframe state asynchronously, so refresh cached IMU state.
         if let Some(kf_idx) = self.state.current_keyframe_idx
@@ -1412,8 +1412,7 @@ impl SlamSystem {
                 let frame = match self.resolve(source) {
                     Ok(frame) => frame,
                     Err(error) => {
-                        self.state.velocity_world = velocity_world_before;
-                        self.inertial.bias = bias_before;
+                        self.roll_back(rollback);
                         return Err(error);
                     }
                 };
@@ -1465,8 +1464,7 @@ impl SlamSystem {
             (TrackedFrame::Flow(source), Err(_)) => match self.resolve(source) {
                 Ok(frame) => TrackedFrame::Orb(frame),
                 Err(error) => {
-                    self.state.velocity_world = velocity_world_before;
-                    self.inertial.bias = bias_before;
+                    self.roll_back(rollback);
                     return Err(error);
                 }
             },

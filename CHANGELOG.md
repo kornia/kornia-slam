@@ -28,7 +28,10 @@ Behaviour changes on the default path:
   the scale warms up. A lock-free flow frame (`klt_first`, `WindowedU8`, `AnalyticGn`) is not
   judged: its matches index the flow seeds, not an ORB frame's keypoints.
   A flow frame the gate refuses counts as `FlowCounters::flow_refused`, so the flow buckets still
-  sum to the deferred frames. Local BA then also computes the newest keyframe's marginal: one more
+  sum to the deferred frames.
+  When the ORB extraction a refused flow frame needs fails, the frame's innovation and
+  pose-inertial tallies and the covariance trust are restored with its velocity and bias, so
+  the retry counts once. Local BA then also computes the newest keyframe's marginal: one more
   undamped system build and dense Cholesky per VI-BA (about +5 ms at 5 keyframes on the unit
   fixture). **Not scored on a dataset**: the expected refusal rate is about 1 in 1000 judged frames
   on a consistent sequence; `Observe` and `Disabled` remain selectable.
