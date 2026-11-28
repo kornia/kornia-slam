@@ -134,9 +134,13 @@ impl StillnessState {
             .map(StillRun::end_sec)
     }
 
-    /// Where the next IMU chunk starts, once one is due at `newest_sec`.
+    /// Where the next IMU chunk starts, once one is due at `newest_sec`; none
+    /// for a run the image closed, which no chunk can reopen.
     fn imu_chunk_from(&self, newest_sec: f64) -> Option<f64> {
-        let run = self.run.as_ref().filter(|r| r.is_open())?;
+        let run = self
+            .run
+            .as_ref()
+            .filter(|r| r.is_open() && self.closed_by.is_none())?;
         (newest_sec >= run.end_sec() + crate::inertial::still::RUN_CHUNK_SEC).then(|| run.end_sec())
     }
 
@@ -496,6 +500,14 @@ mod tests {
         assert_eq!(state.unjudged_from(), None);
         assert_eq!(state.sync(Some((5, 1.05))), RunStart::Started);
         assert_eq!(state.counters.runs_carried, 0);
+    }
+
+    #[test]
+    fn a_run_the_image_closed_judges_no_chunk() {
+        let mut state = state_on_keyframe();
+        assert_eq!(state.imu_chunk_from(2.0), Some(1.0));
+        state.close(Voter::Image);
+        assert_eq!(state.imu_chunk_from(2.0), None);
     }
 
     #[test]
