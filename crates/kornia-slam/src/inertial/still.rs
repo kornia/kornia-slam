@@ -224,12 +224,13 @@ impl StillRun {
         self.closing
     }
 
-    /// Whether the IMU vouches for rest at `t`: every chunk quiet and `t`
-    /// within one chunk of the judged end, plus the sample lag a hole
-    /// allows, since a frame can be stamped ahead of the newest sample.
+    /// Whether the IMU vouches for rest at `t`: every chunk quiet and `t` no
+    /// later than the judged end plus the gap a hole allows. Samples past
+    /// the end are untested; within a hole's gap a frame can be stamped
+    /// ahead of the newest sample the run already tolerates inside a chunk.
     pub(crate) fn quiet_at(&self, t: f64) -> bool {
         let lag = HOLE_PERIODS * self.sample_period_sec;
-        self.vote == ImuVote::Quiet && t <= self.end_sec + RUN_CHUNK_SEC + lag
+        self.vote == ImuVote::Quiet && t <= self.end_sec + lag
     }
 
     /// Judges the samples after the judged end once a chunk's worth has
@@ -386,7 +387,7 @@ mod tests {
         let run = run_over(&imu(10.0, Vec3F64::ZERO, rest), None);
         assert_eq!(run.vote(), ImuVote::Quiet);
         assert!(run.end_sec() > 9.4, "{}", run.end_sec());
-        assert!(run.quiet_at(10.0));
+        assert!(run.quiet_at(run.end_sec()));
     }
 
     #[test]
@@ -491,10 +492,7 @@ mod tests {
         run.carry_to(7);
         assert_eq!(run.kf_idx, 7);
         assert_eq!(run.end_sec(), end, "the judged end stays");
-        assert!(
-            run.quiet_at(samples[549].timestamp),
-            "right after the carry"
-        );
+        assert!(run.quiet_at(end), "right after the carry");
         feed(&mut run, &samples, 550);
         assert_eq!(run.vote(), ImuVote::Quiet);
         assert!(run.end_sec() > 5.4, "{}", run.end_sec());
@@ -575,13 +573,15 @@ mod tests {
         assert_eq!(run.vote(), ImuVote::Quiet, "the newest chunk is quiet");
     }
 
+    /// Past the judged end the samples are untested: the IMU vouches no
+    /// further than the lag a hole allows.
     #[test]
-    fn a_frame_ahead_of_the_samples_by_less_than_a_hole_is_vouched() {
+    fn the_imu_vouches_no_further_than_a_hole_past_the_judged_end() {
         let run = run_over(&imu(10.0, Vec3F64::ZERO, rest), None);
-        let edge = run.end_sec() + RUN_CHUNK_SEC;
         let hole = HOLE_PERIODS / RATE;
-        assert!(run.quiet_at(edge + 0.9 * hole));
-        assert!(!run.quiet_at(edge + 1.1 * hole));
+        assert!(run.quiet_at(run.end_sec() + 0.9 * hole));
+        assert!(!run.quiet_at(run.end_sec() + 1.1 * hole));
+        assert!(!run.quiet_at(run.end_sec() + RUN_CHUNK_SEC));
     }
 
     #[test]

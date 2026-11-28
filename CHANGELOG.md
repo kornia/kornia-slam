@@ -19,7 +19,9 @@ image observed forward). The image vote is the median of `d² / 2` over at least
 matches against the last keyframe, `d` the pixel displacement, assuming 1 px of keypoint noise per
 view; it is still under `ln 4 + 3.09 · 2 / √n` (2.0 px of shift at 100 matches, 2.35 px at 20).
 The IMU judges the run since the last keyframe in 0.5 s chunks by constancy tests at 99.9 %, and
-once the gyro bias is known, by the rotation integrated since the keyframe. Any "moving" vote
+once the gyro bias is known, by the rotation integrated since the keyframe; it vouches for a frame
+only up to the judged end plus the gap of a sample hole (5 sample periods), as later samples are
+untested. Any "moving" vote
 closes the run until the next keyframe. `Observe` only counts; `Gate` withholds bound asks (the
 frame and time bounds, and keyframes while lost) on still frames until a heartbeat: 3 s after the
 last keyframe once the inertial schedule settled, 0.5 s before. Quality asks (reference ratio,

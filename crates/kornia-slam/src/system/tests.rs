@@ -2740,13 +2740,21 @@ mod stillness {
 
     /// Runs `frames` on the lost path's keyframe decision, with insertion
     /// emulated as in [`keyframes`] and the buffer pruned as after every
-    /// frame; returns the frames a lost keyframe was inserted on.
-    fn lost_keyframes(system: &mut SlamSystem, frames: std::ops::Range<usize>) -> Vec<usize> {
+    /// frame; returns the frames a lost keyframe was inserted on. Only every
+    /// `every`-th frame arrives; the samples of every 50 ms do.
+    fn lost_keyframes(
+        system: &mut SlamSystem,
+        frames: std::ops::Range<usize>,
+        every: usize,
+    ) -> Vec<usize> {
         let mut lost = Vec::new();
         for idx in frames {
+            system.process_imu(&rest_samples(idx));
+            if idx % every != 0 {
+                continue;
+            }
             let t = stamp(idx);
             system.inertial.latest_image_timestamp_sec = Some(t);
-            system.process_imu(&rest_samples(idx));
             system.advance_stillness();
             let due = system.keyframe_due_while_lost(t);
             if due && !system.withhold_lost_keyframe(idx, t, due) {
@@ -2758,18 +2766,36 @@ mod stillness {
         lost
     }
 
-    /// A still rig that lost tracking at frame 21.
+    /// A still rig that lost tracking at frame 21, with frames at 2 Hz on
+    /// the 0.5 s chunk ends, so the IMU judged up to each frame.
     #[test]
     fn a_lost_still_rig_keeps_one_lost_keyframe_per_heartbeat() {
         let mut system = system(Stillness::Gate);
         assert!(keyframes(&mut system, 1..21, &mut 0).is_empty());
-        let lost = lost_keyframes(&mut system, 21..141);
+        let lost = lost_keyframes(&mut system, 21..141, 10);
         assert_eq!(lost, vec![60, 120]);
         let c = system.run_counters().stillness;
-        assert!(c.vouched_imu >= 110, "{c:?}");
-        assert!(c.lost_keyframes_withheld >= 100, "{c:?}");
+        assert_eq!(c.vouched_imu, 12, "{c:?}");
+        assert_eq!(c.lost_keyframes_withheld, 10, "{c:?}");
         assert_eq!(c.runs_closed_imu, 0, "{c:?}");
         assert_eq!(c.runs_carried, 2, "{c:?}");
+    }
+
+    /// At 20 Hz most lost frames lie past the judged end, where the IMU does
+    /// not vouch: the first lost keyframe is inserted and its run, not
+    /// opened by the image, is never still.
+    #[test]
+    fn lost_frames_past_the_judged_end_are_not_vouched() {
+        let mut gated = system(Stillness::Gate);
+        let mut off = system(Stillness::Off);
+        assert!(keyframes(&mut gated, 1..21, &mut 0).is_empty());
+        keyframes(&mut off, 1..21, &mut 0);
+        off.inertial.last_keyframe_timestamp_sec = Some(stamp(0));
+        let lost = lost_keyframes(&mut gated, 21..141, 1);
+        assert_eq!(lost.first(), Some(&21));
+        assert_eq!(lost, lost_keyframes(&mut off, 21..141, 1));
+        let c = gated.run_counters().stillness;
+        assert_eq!((c.vouched_imu, c.lost_keyframes_withheld), (0, 0), "{c:?}");
     }
 
     /// At-rest samples are also those of a constant velocity: with no image
@@ -2791,8 +2817,8 @@ mod stillness {
         assert!(keyframes_voting(&mut gated, 1..21, &mut 0, false).is_empty());
         assert!(keyframes_voting(&mut off, 1..21, &mut 0, false).is_empty());
         assert_eq!(
-            lost_keyframes(&mut gated, 21..141),
-            lost_keyframes(&mut off, 21..141)
+            lost_keyframes(&mut gated, 21..141, 10),
+            lost_keyframes(&mut off, 21..141, 10)
         );
         let c = gated.run_counters().stillness;
         assert_eq!((c.vouched_imu, c.lost_keyframes_withheld), (0, 0), "{c:?}");
@@ -2806,7 +2832,7 @@ mod stillness {
         system.state.imu_initialized = false;
         keyframes(&mut system, 1..21, &mut 0);
         assert!(system.run_counters().stillness.vouched_image > 0);
-        lost_keyframes(&mut system, 21..60);
+        lost_keyframes(&mut system, 21..60, 10);
         let c = system.run_counters().stillness;
         assert_eq!((c.vouched_imu, c.lost_keyframes_withheld), (0, 0), "{c:?}");
     }
