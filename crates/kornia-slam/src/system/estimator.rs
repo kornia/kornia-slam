@@ -17,6 +17,7 @@ use crate::mapping::Keyframe;
 use crate::mapping::ba::schur::RigObservationCamera;
 use crate::mapping::map::ImuFactor;
 use crate::tracking::pose_estimation::Estimate;
+use crate::tracking::pose_estimation::map_projection::MapProjectionRejectReason;
 use crate::tracking::pose_estimation::pose_inertial::{
     Anchor, FrameNavState, NavPrior, PoseInertialObservation, solve_pose_inertial,
 };
@@ -51,6 +52,16 @@ pub(super) struct EstimatorState {
     /// A local-BA write-back changed the map since the last solve
     /// (ORB-SLAM3's `mbMapUpdated`).
     pub(super) map_changed: bool,
+}
+
+/// What an accepted pose-inertial solve writes into the state; applied only
+/// once the frame's pose is accepted.
+pub(super) struct PoseInertialCommit {
+    velocity: Vec3F64,
+    bias: ImuBias,
+    /// The frame index, world epoch and marginal prior for the next frame.
+    prior: Option<(usize, u64, NavPrior)>,
+    keyframe_anchored: bool,
 }
 
 /// What the pose-inertial solve of a frame starts from.
@@ -244,8 +255,9 @@ impl SlamSystem {
     }
 
     /// Under `tracking.pose_inertial`, refines a tracked `estimate` with the
-    /// pose-inertial solve and takes the frame's velocity and bias from it.
-    /// Returns `false` when the solve keeps fewer inliers than the
+    /// pose-inertial solve, and returns the frame's velocity, bias and next
+    /// prior as a commit for [`Self::apply_pose_inertial`]; the state is not
+    /// written. Fails when the solve keeps fewer inliers than the
     /// `tracking.pose_inertial_min_inliers` bar: the frame is rejected, as
     /// ORB-SLAM3 fails it. Without a solve the visual estimate stays.
     pub(super) fn refine_pose_inertial(
@@ -254,18 +266,16 @@ impl SlamSystem {
         estimate: &mut Estimate,
         prev_timestamp: f64,
         timestamp_sec: f64,
-    ) -> bool {
+    ) -> Result<Option<PoseInertialCommit>, MapProjectionRejectReason> {
         let mode = self.tracking_config.pose_inertial;
-        if mode == PoseInertial::Off || !self.state.imu_initialized {
-            return true;
-        }
-        if self.recently_relocalized(timestamp_sec) {
-            self.estimator.frame_prior = None;
-            return true;
+        if mode == PoseInertial::Off
+            || !self.state.imu_initialized
+            || self.recently_relocalized(timestamp_sec)
+        {
+            return Ok(None);
         }
         let Some(anchor) = self.solve_anchor(mode, frame.idx) else {
-            self.estimator.frame_prior = None;
-            return true;
+            return Ok(None);
         };
         let (start_sec, keyframe_anchored) = match &anchor {
             SolveAnchor::Keyframe(_, kf_sec) => (*kf_sec, true),
@@ -276,8 +286,7 @@ impl SlamSystem {
                 .preintegrate_window(self.rig.imu_noise(), start_sec, timestamp_sec);
         if preintegrated.dt <= 0.0 || (keyframe_anchored && preintegrated.dt > MAX_FIXED_WINDOW_SEC)
         {
-            self.estimator.frame_prior = None;
-            return true;
+            return Ok(None);
         }
         let observations = self.pose_inertial_observations(frame, &estimate.matches);
         let initial = FrameNavState {
@@ -310,29 +319,37 @@ impl SlamSystem {
             ));
         }
         if inliers < min_inliers {
-            self.estimator.frame_prior = None;
             self.counters.pose_inertial_rejects += 1;
-            return false;
-        }
-
-        self.counters.pose_inertial_solves += 1;
-        if keyframe_anchored {
-            self.counters.pose_inertial_keyframe_anchored += 1;
-        }
-        if solution.prior.is_none() {
-            self.counters.pose_inertial_prior_dropped += 1;
+            return Err(MapProjectionRejectReason::LowPnpInliers);
         }
         estimate.pose = solution.state.pose_cw;
         estimate.inliers = inliers;
-        self.state.velocity_world = solution.state.velocity;
-        self.inertial.bias = solution.state.bias;
         let epoch = self.map.lock().ok().map(|map| map.world_epoch());
-        self.estimator.frame_prior = solution
-            .prior
-            .zip(epoch)
-            .map(|(prior, epoch)| (frame.idx, epoch, prior));
+        Ok(Some(PoseInertialCommit {
+            velocity: solution.state.velocity,
+            bias: solution.state.bias,
+            prior: solution
+                .prior
+                .zip(epoch)
+                .map(|(prior, epoch)| (frame.idx, epoch, prior)),
+            keyframe_anchored,
+        }))
+    }
+
+    /// Writes an accepted frame's pose-inertial solve into the state; without
+    /// one, the next frame has no prior to chain from.
+    pub(super) fn apply_pose_inertial(&mut self, commit: Option<PoseInertialCommit>) {
+        let Some(commit) = commit else {
+            self.estimator.frame_prior = None;
+            return;
+        };
+        self.counters.pose_inertial_solves += 1;
+        self.counters.pose_inertial_keyframe_anchored += u64::from(commit.keyframe_anchored);
+        self.counters.pose_inertial_prior_dropped += u64::from(commit.prior.is_none());
+        self.state.velocity_world = commit.velocity;
+        self.inertial.bias = commit.bias;
+        self.estimator.frame_prior = commit.prior;
         self.estimator.map_changed = false;
-        true
     }
 
     /// The inliers a pose-inertial solve must keep.

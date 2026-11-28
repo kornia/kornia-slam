@@ -134,8 +134,28 @@ enum FlowOnly {
     /// The flow-only pose was accepted, but the frame is due as a keyframe,
     /// which needs ORB; the pose seeds the full estimate.
     KeyframeDue(Pose3d),
-    /// Tracked without ORB, on the tracker's flow stand-in frame.
-    Tracked(Estimate),
+    /// Tracked without ORB, on the tracker's flow stand-in frame; the tracks
+    /// advance once the pose is accepted.
+    Tracked(Estimate, FlowFrame),
+}
+
+/// What a flow-tracked frame records once its pose is accepted.
+#[derive(Debug, Clone, Copy)]
+struct FlowFrame {
+    n_seeded: usize,
+    secondary: usize,
+    analytic: bool,
+    /// The frontend observes the seeds' pixels, not the stand-in frame's
+    /// (`WindowedU8` with the analytic pose).
+    seed_pixels: bool,
+}
+
+/// The tracks a frame's estimate has not settled yet.
+enum Unsettled {
+    /// An ORB estimate, with the flow survivors the tracker handed back.
+    Orb(Option<Vec<FlowSurvivor>>),
+    /// A flow-tracked frame.
+    Flow(FlowFrame),
 }
 
 /// Top-level ORB-SLAM system: orchestrates tracking, mapping, and state transitions.
@@ -1371,11 +1391,12 @@ impl SlamSystem {
             FlowOnly::Unavailable
         };
         let flow_due = matches!(flow_only, FlowOnly::KeyframeDue(_));
-        let (tracked, result) = match flow_only {
-            FlowOnly::Tracked(estimate) => {
-                self.tracker.recycle_survivors(survivors.take());
-                (TrackedFrame::Flow(source), Ok(estimate))
-            }
+        let (tracked, result, unsettled) = match flow_only {
+            FlowOnly::Tracked(estimate, flow_frame) => (
+                TrackedFrame::Flow(source),
+                Ok(estimate),
+                Unsettled::Flow(flow_frame),
+            ),
             outcome => {
                 let frame = match self.resolve(source) {
                     Ok(frame) => frame,
@@ -1392,7 +1413,7 @@ impl SlamSystem {
                     FlowOnly::KeyframeDue(pose) => pose,
                     _ => candidate_pose,
                 };
-                let result = {
+                let (result, handed_back) = {
                     let map = self.map.lock().unwrap();
                     self.tracker.estimate(
                         FrameInput {
@@ -1408,10 +1429,13 @@ impl SlamSystem {
                         &self.camera,
                     )
                 };
-                (TrackedFrame::Orb(frame), result)
+                (
+                    TrackedFrame::Orb(frame),
+                    result,
+                    Unsettled::Orb(handed_back),
+                )
             }
         };
-        self.tracker.spawn_refills();
         let result = result.and_then(|estimate| {
             self.check_tracked_frame(
                 &tracked,
@@ -1421,6 +1445,21 @@ impl SlamSystem {
                 timestamp_sec,
             )
         });
+        // A refused flow frame coasts, which needs its ORB frame: extracted
+        // before the tracks move, so a failed extraction changes nothing.
+        let tracked = match (tracked, &result) {
+            (TrackedFrame::Flow(source), Err(_)) => match self.resolve(source) {
+                Ok(frame) => TrackedFrame::Orb(frame),
+                Err(error) => {
+                    self.state.velocity_world = velocity_world_before;
+                    self.inertial.bias = bias_before;
+                    return Err(error);
+                }
+            },
+            (tracked, _) => tracked,
+        };
+        self.settle_tracks(frame_idx, &tracked, &result, unsettled, survivors.take());
+        self.tracker.spawn_refills();
         self.flow_counters.flow_due_orb_rejected += u64::from(flow_due && result.is_err());
 
         let (mut status, matches, tracked_inliers, reject_reason) = match result {
@@ -1512,9 +1551,52 @@ impl SlamSystem {
         Ok(self.frame_result(status))
     }
 
+    /// Settles the tracks once the frame's pose is accepted or refused: an ORB
+    /// frame reconciles them with its matches or carries the flow survivors;
+    /// a flow-tracked frame advances them onto its estimate, or carries the
+    /// survivors as a rejected ORB frame does.
+    fn settle_tracks(
+        &mut self,
+        frame_idx: usize,
+        tracked: &TrackedFrame<'_>,
+        result: &Result<Estimate, MapProjectionRejectReason>,
+        unsettled: Unsettled,
+        survivors: Option<Vec<FlowSurvivor>>,
+    ) {
+        match (unsettled, tracked) {
+            (Unsettled::Orb(handed_back), TrackedFrame::Orb(frame)) => {
+                let map = self.map.lock().unwrap();
+                self.tracker.settle(result, handed_back, frame, &map);
+            }
+            (Unsettled::Flow(flow_frame), _) => match result {
+                Ok(estimate) => {
+                    self.tracker
+                        .accept_flow_only(estimate, survivors.as_deref().unwrap_or_default());
+                    let pixels = if flow_frame.seed_pixels {
+                        &self.tracker.flow_seeds().pixels
+                    } else {
+                        &self.tracker.flow_stand_in().features.keypoints_xy
+                    };
+                    self.frontend.observe_flow(pixels);
+                    self.count_flow_frame(
+                        frame_idx,
+                        flow_frame.n_seeded,
+                        estimate,
+                        flow_frame.secondary,
+                        flow_frame.analytic,
+                    );
+                    self.tracker.recycle_survivors(survivors);
+                }
+                Err(_) => self.tracker.settle_refused_flow(survivors),
+            },
+            (Unsettled::Orb(_), TrackedFrame::Flow(_)) => {}
+        }
+    }
+
     /// [`Self::refine_pose_inertial`] then [`Self::judge_pose_innovation`] on
     /// the frame `tracked` holds: its ORB frame, or the tracker's stand-in for
-    /// a flow-tracked one.
+    /// a flow-tracked one. The solve's state is written only for a pose both
+    /// accept.
     fn check_tracked_frame(
         &mut self,
         tracked: &TrackedFrame<'_>,
@@ -1535,11 +1617,11 @@ impl SlamSystem {
                 &stand_in
             }
         };
-        if !self.refine_pose_inertial(frame, &mut estimate, prev_timestamp, timestamp_sec) {
-            return Err(MapProjectionRejectReason::LowPnpInliers);
-        }
-        self.judge_pose_innovation(frame, &estimate, gate, timestamp_sec)
-            .map(|()| estimate)
+        let commit =
+            self.refine_pose_inertial(frame, &mut estimate, prev_timestamp, timestamp_sec)?;
+        self.judge_pose_innovation(frame, &estimate, gate, timestamp_sec)?;
+        self.apply_pose_inertial(commit);
+        Ok(estimate)
     }
 
     /// What this frame's tracked pose is checked against: the inertial
@@ -1728,11 +1810,15 @@ impl SlamSystem {
             }
             return FlowOnly::KeyframeDue(estimate.pose);
         }
-        self.tracker.accept_flow_only(&estimate, survivors);
-        self.frontend
-            .observe_flow(&self.tracker.flow_stand_in().features.keypoints_xy);
-        self.count_flow_frame(idx, n_seeded, &estimate, secondary, false);
-        FlowOnly::Tracked(estimate)
+        FlowOnly::Tracked(
+            estimate,
+            FlowFrame {
+                n_seeded,
+                secondary,
+                analytic: false,
+                seed_pixels: false,
+            },
+        )
     }
 
     /// [`Self::track_flow_only`] by the analytic flow pose
@@ -1820,15 +1906,13 @@ impl SlamSystem {
             }
             return Some(FlowOnly::KeyframeDue(estimate.pose));
         }
-        self.tracker.accept_flow_only(&estimate, survivors);
-        let pixels = if windowed {
-            &self.tracker.flow_seeds().pixels
-        } else {
-            &self.tracker.flow_stand_in().features.keypoints_xy
+        let flow_frame = FlowFrame {
+            n_seeded,
+            secondary,
+            analytic: true,
+            seed_pixels: windowed,
         };
-        self.frontend.observe_flow(pixels);
-        self.count_flow_frame(idx, n_seeded, &estimate, secondary, true);
-        Some(FlowOnly::Tracked(estimate))
+        Some(FlowOnly::Tracked(estimate, flow_frame))
     }
 
     /// Counts a frame tracked from flow alone.
@@ -1859,7 +1943,7 @@ impl SlamSystem {
             FlowOnly::Unavailable => &mut self.flow_counters.flow_unavailable,
             FlowOnly::Refused => &mut self.flow_counters.flow_refused,
             FlowOnly::KeyframeDue(_) => &mut self.flow_counters.flow_keyframe_due,
-            FlowOnly::Tracked(_) => return,
+            FlowOnly::Tracked(..) => return,
         };
         *counter += 1;
     }

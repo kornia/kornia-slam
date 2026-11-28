@@ -1039,7 +1039,13 @@ mod pose_inertial_guards {
             inliers: points.len(),
         };
         system.drain_debug_messages();
-        let kept = system.refine_pose_inertial(&frame, &mut estimate, t - 0.05, t);
+        let kept = match system.refine_pose_inertial(&frame, &mut estimate, t - 0.05, t) {
+            Ok(commit) => {
+                system.apply_pose_inertial(commit);
+                true
+            }
+            Err(_) => false,
+        };
         let line = system
             .drain_debug_messages()
             .into_iter()
@@ -1110,5 +1116,95 @@ mod pose_inertial_guards {
         );
         system.estimator.last_relocalization_sec = Some(-0.6);
         assert!(solved(&mut system, 41, 0.5), "past a second");
+    }
+}
+
+mod pose_gate {
+    use super::*;
+    use crate::tracking::pose_gate::{InnovationGate, InnovationMode, PoseGate};
+    use kornia_algebra::Mat15F64;
+
+    /// 10 samples at 200 Hz at rest, ending at frame `idx`'s stamp.
+    fn frame_samples(idx: usize) -> Vec<ImuMeasurement> {
+        (0..10)
+            .map(|k| ImuMeasurement {
+                timestamp: stamp(idx) - 0.045 + k as f64 * 0.005,
+                gyro: Vec3F64::ZERO,
+                accel: Vec3F64::new(0.0, 0.0, 9.81),
+            })
+            .collect()
+    }
+
+    /// A synchronous stereo-inertial system under a rejecting innovation
+    /// gate, over frames of a camera sliding sideways one pixel a frame.
+    fn sliding_stereo_inertial(min_inliers_with_prediction: usize) -> SlamSystem {
+        let mut config = config(CameraSelection::Stereo, true, LoopClosingMode::Disabled);
+        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
+        orb.tracking_loss.pose_gate = PoseGate::Innovation(InnovationGate {
+            mode: InnovationMode::Reject,
+        });
+        orb.tuning.map_projection.min_inliers_with_prediction = min_inliers_with_prediction;
+        // A young map coasts instead of resetting at the first reject.
+        orb.tracking_loss.grace.min_keyframes_for_grace = 0;
+        SlamSystem::build(config, stereo_imu_rig()).unwrap()
+    }
+
+    fn process(system: &mut SlamSystem, idx: usize) -> TrackingResult {
+        system.process_imu(&frame_samples(idx));
+        system
+            .process_stereo(stamp(idx), &textured(idx), &textured(idx + 8))
+            .unwrap()
+    }
+
+    /// The IMU initialized and trusted, a marginal of 1e-12 at the last
+    /// keyframe so any visual step is far past the bound, and a consistency
+    /// scale already read from 50 frames.
+    fn trust_a_tiny_covariance(system: &mut SlamSystem) {
+        system.state.imu_initialized = true;
+        system.state.imu_init_timestamp_sec = Some(-10.0);
+        let last_kf = system.state.last_keyframe_idx.unwrap();
+        system.estimator.newest_marginal = Some((last_kf, Mat15F64::identity() * 1e-12));
+        for _ in 0..50 {
+            system.estimator.innovation_scale.push(5.348);
+        }
+    }
+
+    /// What a frame leaves for the next one to start from.
+    fn carried_state(system: &SlamSystem) -> String {
+        format!(
+            "{:?} {:?} {:?} {:?} {:?} {}",
+            system.state.pose_world_to_cam,
+            system.state.velocity_world,
+            system.inertial.bias,
+            system.estimator.frame_prior,
+            system.tracker.tracks(),
+            system.tracker.followed_baseline(),
+        )
+    }
+
+    /// Frame 6 of A fails in the tracker (its with-prediction inlier bar is
+    /// out of reach); frame 6 of B is tracked, then refused by the gate. B
+    /// must leave what A leaves: the refused frame is a coasted frame.
+    #[test]
+    fn a_frame_the_gate_refuses_leaves_the_state_a_coasted_frame_leaves() {
+        let mut coasted = sliding_stereo_inertial(usize::MAX);
+        let mut refused = sliding_stereo_inertial(15);
+        for idx in 0..6 {
+            let (a, b) = (process(&mut coasted, idx), process(&mut refused, idx));
+            assert_eq!(a.status, b.status, "frame {idx}");
+            assert_eq!(carried_state(&coasted), carried_state(&refused));
+        }
+        trust_a_tiny_covariance(&mut coasted);
+        trust_a_tiny_covariance(&mut refused);
+        let rejects = refused.run_counters().pose_innovation_rejects;
+
+        // A coasted frame may still be a keyframe extending the map while lost.
+        let a = process(&mut coasted, 6);
+        let b = process(&mut refused, 6);
+        assert_eq!(a.status, b.status);
+        assert!(coasted.state.lost_since_sec.is_some() && refused.state.lost_since_sec.is_some());
+        assert_eq!(refused.run_counters().pose_innovation_rejects, rejects + 1);
+        assert_eq!(coasted.run_counters().pose_innovation_rejects, 0);
+        assert_eq!(carried_state(&coasted), carried_state(&refused));
     }
 }

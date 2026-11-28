@@ -429,18 +429,19 @@ impl Tracker {
     }
 
     /// Estimates this frame's pose against the map, seeding the projection
-    /// search from the flow `klt_survivors` of [`Self::flow`].
-    ///
-    /// The track set is left consistent either way: reconciled against the
-    /// accepted matches on success, advanced onto the flow survivors on
-    /// rejection, and cleared when neither can be applied.
+    /// search from the flow `klt_survivors` of [`Self::flow`], which are
+    /// handed back with the result. The track set is not touched: the caller
+    /// settles it with [`Self::settle`] once the pose is accepted or refused.
     pub(crate) fn estimate(
         &mut self,
         input: FrameInput<'_>,
         klt_survivors: Option<Vec<FlowSurvivor>>,
         map: &Map,
         camera: &PinholeCamera,
-    ) -> Result<Estimate, MapProjectionRejectReason> {
+    ) -> (
+        Result<Estimate, MapProjectionRejectReason>,
+        Option<Vec<FlowSurvivor>>,
+    ) {
         let search_scale = self.search_scale(&input);
         let pre_seeded = klt_survivors
             .as_deref()
@@ -457,10 +458,7 @@ impl Tracker {
             pre_seeded,
         );
         let result = result.and_then(|estimate| self.accept(input.trusted_prediction, estimate));
-        let settled = self.settle(result, klt_survivors, input.frame);
-        // Reconciliation can associate new map points.
-        self.refresh_positions(map);
-        settled
+        (result, klt_survivors)
     }
 
     /// The map-projection settings tracking searches with.
@@ -552,14 +550,16 @@ impl Tracker {
     /// onto the flow survivors of a rejected one; then records how many
     /// tracks follow a landmark. On `WindowedU8` the refill tracks that
     /// survived flow outlive the reconcile, as on a flow-only frame, since no
-    /// match can carry them.
-    fn settle(
+    /// match can carry them. The track set is left consistent either way, and
+    /// cleared when neither can be applied.
+    pub(crate) fn settle(
         &mut self,
-        result: Result<Estimate, MapProjectionRejectReason>,
+        result: &Result<Estimate, MapProjectionRejectReason>,
         klt_survivors: Option<Vec<FlowSurvivor>>,
         frame: &Frame,
-    ) -> Result<Estimate, MapProjectionRejectReason> {
-        match &result {
+        map: &Map,
+    ) {
+        match result {
             Ok(estimate) => {
                 let carried = match &klt_survivors {
                     Some(survivors) if self.windowed() => {
@@ -580,7 +580,16 @@ impl Tracker {
             Err(_) => carry_klt_survivors(&mut self.track_set, klt_survivors),
         }
         self.followed_baseline = self.followed_tracks();
-        result
+        // Reconciliation can associate new map points.
+        self.refresh_positions(map);
+    }
+
+    /// Advances the tracks onto the flow `survivors` of a flow-tracked frame
+    /// whose pose was refused after the tracker accepted it, as a rejected
+    /// ORB frame's are.
+    pub(crate) fn settle_refused_flow(&mut self, survivors: Option<Vec<FlowSurvivor>>) {
+        carry_klt_survivors(&mut self.track_set, survivors);
+        self.followed_baseline = self.followed_tracks();
     }
 
     fn followed_tracks(&self) -> usize {
@@ -1077,16 +1086,17 @@ mod tests {
     /// flow, as a flow-only frame does.
     #[test]
     fn an_orb_frame_keeps_the_refill_survivors_on_windowed_flow() {
-        let (tracker, _map) = tracked_map(5);
+        let (tracker, map) = tracked_map(5);
         let mut tracker = tracker.with_lk_kernel(LkKernel::WindowedU8);
         let refill = *tracker.tracks().last().unwrap();
         let survivors = survivors_of(&tracker);
         let frame = test_frame(1, vec![[0; 32]; 5]);
 
-        assert!(
-            tracker
-                .settle(Ok(estimate_at(Pose3d::IDENTITY)), Some(survivors), &frame)
-                .is_ok()
+        tracker.settle(
+            &Ok(estimate_at(Pose3d::IDENTITY)),
+            Some(survivors),
+            &frame,
+            &map,
         );
 
         let kept = tracker
@@ -1102,15 +1112,16 @@ mod tests {
     /// The full-pyramid kernels keep only the reconciled tracks, as before.
     #[test]
     fn an_orb_frame_drops_the_unassociated_tracks_on_the_default_kernel() {
-        let (mut tracker, _map) = tracked_map(5);
+        let (mut tracker, map) = tracked_map(5);
         let refill = *tracker.tracks().last().unwrap();
         let survivors = survivors_of(&tracker);
         let frame = test_frame(1, vec![[0; 32]; 5]);
 
-        assert!(
-            tracker
-                .settle(Ok(estimate_at(Pose3d::IDENTITY)), Some(survivors), &frame)
-                .is_ok()
+        tracker.settle(
+            &Ok(estimate_at(Pose3d::IDENTITY)),
+            Some(survivors),
+            &frame,
+            &map,
         );
 
         assert!(tracker.tracks().iter().all(|t| t.id() != refill.id()));
@@ -1132,7 +1143,7 @@ mod tests {
     /// the refill budget and spacing bound them.
     #[test]
     fn an_orb_frame_keeps_the_tracks_within_the_refill_budget() {
-        let (tracker, _map) = tracked_map(5);
+        let (tracker, map) = tracked_map(5);
         let mut tracker = capped(tracker);
         let survivors = survivors_of(&tracker);
         let mut frame = test_frame(1, vec![[0; 32]; 5]);
@@ -1149,11 +1160,7 @@ mod tests {
             [80.0, 40.0],
         ];
 
-        assert!(
-            tracker
-                .settle(Ok(estimate), Some(survivors), &frame)
-                .is_ok()
-        );
+        tracker.settle(&Ok(estimate), Some(survivors), &frame, &map);
 
         let pixels: Vec<[f32; 2]> = tracker.tracks().iter().map(|t| t.pixel()).collect();
         assert!(pixels.len() <= 3, "{pixels:?}");
