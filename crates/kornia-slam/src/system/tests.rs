@@ -2139,6 +2139,27 @@ mod recovery_after_loss {
         assert!((sigma_rad - 0.750268).abs() < 1e-6, "{sigma_rad}");
     }
 
+    /// A held seed sits where the camera was last tracked (9.95 s), so its gap
+    /// spans from there, not from a coast keyframe inserted at 14 s.
+    #[test]
+    fn a_held_reseed_gap_spans_from_the_last_tracked_pose() {
+        let mut system = held(3.1);
+        assert!(system.give_up(&stereo_frame(140), 5.0));
+        system.inertial.last_keyframe_timestamp_sec = Some(14.0);
+
+        let KeyframeGap::Reseeded { sigma_m, sigma_rad } = system.unbridged_reseed_gap(15.0);
+
+        let gap_sec = 15.0 - 9.95;
+        assert!(
+            (sigma_m - recovery::MAX_COAST_SPEED_MPS * gap_sec).abs() < 1e-9,
+            "{sigma_m}"
+        );
+        assert!((sigma_m - 20.2).abs() < 1e-9);
+        let gyro_noise = system.rig.imu_noise().gyro_noise;
+        let rotation = gyro_noise * gap_sec.sqrt() + recovery::MAX_GYRO_BIAS * gap_sec;
+        assert!((sigma_rad - rotation).abs() < 1e-12, "{sigma_rad}");
+    }
+
     /// A levelled seed was turned by the levelling angle: the gap covers it
     /// even when the time since the last keyframe is short.
     #[test]

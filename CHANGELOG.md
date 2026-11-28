@@ -78,10 +78,10 @@ Opt-in (defaults unchanged, not scored on a dataset):
   larger of its drift sigmas and the gap's: the bridge edge's preintegrated position and
   rotation sigmas, the position plus `0.1 m/s · t + ½ · 0.2 m/s² · t²` for the anchor velocity
   and accel bias errors over the bridge's `t` and the rotation plus `0.08 rad/s · t`, or when
-  unbridged 4 m/s times the time `t` since the last keyframe and a rotation sigma of `σ_g √t +
-  0.3 rad/s · t` (at least the levelling angle of a levelled seed). A culled re-seed keyframe's
-  gap moves to the next live keyframe, keeping the larger sigmas. Without a re-seed the graph is
-  unchanged.
+  unbridged 4 m/s times the time `t` since the last keyframe (for a held seed, since its pose
+  was last tracked) and a rotation sigma of `σ_g √t + 0.3 rad/s · t` (at least the levelling
+  angle of a levelled seed). A culled re-seed keyframe's gap moves to the next live keyframe,
+  keeping the larger sigmas. Without a re-seed the graph is unchanged.
 - `SlamSystem::run_counters()` reports the estimators' decisions; the CLI prints a
   `[summary] tracking` line when any is non-zero, which with the default gate is every
   inertial run.

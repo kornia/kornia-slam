@@ -187,6 +187,8 @@ pub struct SlamSystem {
     reseed_coast_from_sec: f64,
     /// Angle, radians, the current re-seed was levelled by; 0 when it was not.
     reseed_level_rad: f64,
+    /// When the pose a held re-seed sits at was last tracked.
+    reseed_tracked_sec: f64,
     tracking_config: TrackingConfig,
     pose_gate: PoseGate,
     estimator: estimator::EstimatorState,
@@ -311,6 +313,7 @@ impl SlamSystem {
             reseed_held: false,
             reseed_coast_from_sec: 0.0,
             reseed_level_rad: 0.0,
+            reseed_tracked_sec: 0.0,
             tracking_config: settings.tracking,
             pose_gate: settings.pose_gate,
             estimator: estimator::EstimatorState::default(),
@@ -1930,6 +1933,7 @@ impl SlamSystem {
             if relevel { " levelled" } else { "" },
         ));
         self.reseed_held = !plausible;
+        self.reseed_tracked_sec = give_up_sec - coast_sec;
         self.reseed_level_rad = if relevel { tilt.to_radians() } else { 0.0 };
         self.reseed_coast_from_sec = anchor.map_or(give_up_sec, |anchor| anchor.timestamp_sec);
         // No refinement re-aligns the world after a re-seed.
@@ -2049,14 +2053,17 @@ impl SlamSystem {
     }
 
     /// A re-seed without a bridge (held, levelled or starved) is placed only to
-    /// within the coast speed over the time since the last tracked keyframe,
+    /// within the coast speed over the time since the last keyframe, or for a
+    /// held one since its pose was last tracked (a coast keyframe is later),
     /// and turned to within the gyro's white noise and largest kept bias over
     /// it, or the levelling angle when larger.
     fn unbridged_reseed_gap(&self, timestamp_sec: f64) -> KeyframeGap {
-        let gap_sec = self
-            .inertial
-            .last_keyframe_timestamp_sec
-            .map_or(0.0, |t| (timestamp_sec - t).max(0.0));
+        let since_sec = if self.reseed_held {
+            Some(self.reseed_tracked_sec)
+        } else {
+            self.inertial.last_keyframe_timestamp_sec
+        };
+        let gap_sec = since_sec.map_or(0.0, |t| (timestamp_sec - t).max(0.0));
         let gyro_noise = self.rig.imu_noise().gyro_noise;
         KeyframeGap::Reseeded {
             sigma_m: recovery::MAX_COAST_SPEED_MPS * gap_sec,
