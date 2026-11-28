@@ -577,6 +577,8 @@ impl fmt::Display for SystemConfig {
             write!(f, ", parallax {px} px")?;
         }
         match k.max_interval_sec {
+            // A still frame defers it to the heartbeat.
+            Some(secs) if k.stillness.gates() => writeln!(f, ", a time ask after {secs} s")?,
             Some(secs) => writeln!(f, ", at most {secs} s apart")?,
             None => writeln!(f)?,
         }

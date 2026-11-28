@@ -700,6 +700,19 @@ fn keyframes_stillness_defaults_to_off() {
     assert_eq!(observe.to_string().replacen(line, "", 1), header);
 }
 
+/// Under `Gate` a still frame defers the time bound to the heartbeat, so
+/// the header calls it an ask rather than a ceiling.
+#[test]
+fn the_time_bound_under_gate_is_printed_as_an_ask() {
+    let mut config = SystemConfig::default();
+    orb_mut(&mut config).keyframes.max_interval_sec = Some(0.5);
+    assert!(config.to_string().contains(", at most 0.5 s apart\n"));
+    orb_mut(&mut config).keyframes.stillness = Stillness::Gate;
+    let header = config.to_string();
+    assert!(header.contains(", a time ask after 0.5 s\n"), "{header}");
+    assert!(!header.contains("at most"), "{header}");
+}
+
 #[test]
 fn the_reseed_defaults_start_cold_and_print_nothing() {
     use crate::system::{RecoveryConfig, SeedPlacement};
@@ -1445,7 +1458,9 @@ mod ron_files {
         let config =
             parse("(version: 1, pipeline: OrbSlam((keyframes: (stillness: Gate))))").unwrap();
         assert_eq!(orb(&config).keyframes.stillness, Stillness::Gate);
-        assert_eq!(ron(&parse(&ron(&config)).unwrap()), ron(&config));
+        let reloaded = parse(&ron(&config)).unwrap();
+        assert_eq!(orb(&reloaded).keyframes.stillness, Stillness::Gate);
+        assert_eq!(ron(&reloaded), ron(&config));
     }
 
     /// Tuning is not part of the file format, so a file cannot set it.
