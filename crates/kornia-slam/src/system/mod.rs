@@ -1825,14 +1825,15 @@ impl SlamSystem {
     /// runaway window) and no bias was reset, with an IMU bridge from the
     /// last keyframe; otherwise at the last tracked position, at rest. Either
     /// way the seed takes the gyro's attitude, levelled when the measured
-    /// specific force is tilted past [`recovery::MAX_TILT_DEG`]. Under [`SeedPlacement::Held`] the seed
-    /// is always held, and only after VIBA2. Returns whether the inertial
-    /// state was kept.
+    /// specific force is tilted past [`recovery::MAX_TILT_DEG`]. Under
+    /// [`SeedPlacement::Held`] the seed is always held. A give-up before VIBA2
+    /// starts cold. Returns whether the inertial state was kept.
     fn give_up(&mut self, frame: &Frame, lost_for_sec: f64) -> bool {
         let held = self.recovery.seed == SeedPlacement::Held;
         let keep = self.recovery.keep_inertial && self.state.imu_initialized && frame.is_metric();
-        // Under `Held`, gravity is kept only once VIBA2 has refined it.
-        let refused = keep && held && self.inertial.schedule.recently_initialized();
+        // Gravity is kept only once VIBA2 has refined it (ORB-SLAM3
+        // `Tracking.cc:2149` resets before it): a kept seed spends VIBA2.
+        let refused = keep && self.inertial.schedule.recently_initialized();
         if !keep || refused {
             self.runaway.clear();
             self.state.reset();

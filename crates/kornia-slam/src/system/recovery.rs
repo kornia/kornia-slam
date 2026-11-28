@@ -23,7 +23,8 @@ use crate::pose_conversion::rigid;
 #[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
 pub struct RecoveryConfig {
     /// Keep the inertial state across a give-up when the map is metric and
-    /// inertially initialized; otherwise the next map starts from scratch.
+    /// inertially initialized and VIBA2 has run (ORB-SLAM3 `Tracking.cc:2149`
+    /// resets before it); otherwise the next map starts from scratch.
     pub keep_inertial: bool,
     /// Fewest stereo points that start a map while the inertial state is
     /// kept; at least 1.
@@ -54,9 +55,7 @@ pub enum SeedPlacement {
     #[default]
     CoastedIfPlausible,
     /// Always held: the gyro's attitude at the last tracked position, at
-    /// rest, with no bridge. The inertial state is kept only once VIBA2 has
-    /// run (ORB-SLAM3 `Tracking.cc:2149` resets before it); earlier give-ups
-    /// start cold.
+    /// rest, with no bridge.
     Held,
 }
 

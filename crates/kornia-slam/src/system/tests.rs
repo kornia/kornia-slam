@@ -2277,13 +2277,17 @@ mod recovery_after_loss {
         }
     }
 
+    /// Once VIBA1 and VIBA2 ran (rejected on the empty map, but spent), a kept
+    /// re-seed leaves no refinement due to re-align the world under it.
     #[test]
-    fn a_kept_reseed_spends_the_refinements_of_the_first_map() {
+    fn a_kept_reseed_after_viba2_leaves_no_refinement_due() {
         let mut system = kept(7.0);
         system.inertial.schedule.start(0, 9.0);
-        assert!(system.inertial.schedule.due_refinement(14.5).is_some());
+        system.refine_inertial_init(14.5);
+        system.refine_inertial_init(24.5);
+        assert!(!system.inertial.schedule.recently_initialized());
 
-        system.give_up(&stereo_frame(140), 5.0);
+        assert!(system.give_up(&stereo_frame(140), 5.0));
 
         for t in [15.0, 25.0, 40.0] {
             assert!(
@@ -2328,6 +2332,19 @@ mod recovery_after_loss {
         assert!(!system.give_up(&stereo_frame(140), 0.5));
 
         assert!(!system.state.imu_initialized);
+    }
+
+    /// A coasted seed before VIBA2 would keep the unrefined gravity for good:
+    /// it starts cold too, the coasted pose kept as the default keeps it.
+    #[test]
+    fn a_coasted_give_up_before_viba2_starts_cold() {
+        let mut system = kept(3.1);
+        system.inertial.schedule.start(40, 2.0);
+
+        assert!(!system.give_up(&stereo_frame(140), 0.5));
+
+        assert!(!system.state.imu_initialized);
+        assert_eq!(system.state.pose_world_to_cam, centred_at(3.1));
     }
 
     /// A held re-seed keeps gravity: the next map tracks at once and no
