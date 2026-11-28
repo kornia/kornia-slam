@@ -6,6 +6,7 @@
 //! in flight and loops accepted meanwhile wait for the next job, which takes
 //! them all; an in-flight solve is never aborted.
 
+use std::collections::HashMap;
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -13,7 +14,7 @@ use std::time::{Duration, Instant};
 use kornia_3d::pose::Pose3d;
 
 use crate::features::Descriptor;
-use crate::loop_closure::closer::{LoopGraphSettings, solve_in_graph};
+use crate::loop_closure::closer::{KeyframeGap, LoopGraphSettings, solve_in_graph};
 use crate::loop_closure::fusion_plan::{FusionOp, FusionSnapshot};
 use crate::loop_closure::{InertialPgoContext, PgoConfig, PgoError, PgoResult, VerifiedLoopEdge};
 
@@ -22,6 +23,8 @@ pub(crate) struct LoopSolveJob<D: Descriptor> {
     pub world_epoch: u64,
     /// Map order, world-to-camera.
     pub keyframe_poses: Vec<(usize, Pose3d)>,
+    /// How keyframes join across gaps in tracked odometry.
+    pub gaps: HashMap<usize, KeyframeGap>,
     /// Every verified loop; the last is the newest.
     pub loops: Vec<VerifiedLoopEdge>,
     pub optimizer: PgoConfig,
@@ -48,6 +51,7 @@ impl<D: Descriptor> LoopSolveJob<D> {
         let started = Instant::now();
         let solved = solve_in_graph(
             &self.keyframe_poses,
+            &self.gaps,
             &self.loops,
             &self.optimizer,
             self.settings,
@@ -255,6 +259,7 @@ mod tests {
         LoopSolveJob {
             world_epoch: 7,
             keyframe_poses: Vec::new(),
+            gaps: Default::default(),
             loops: Vec::new(),
             optimizer: PgoConfig::default(),
             settings: LoopGraphSettings::default(),

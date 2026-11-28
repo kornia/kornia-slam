@@ -67,7 +67,7 @@ use crate::initialization::bootstrap::{
 };
 use crate::initialization::two_view::TwoViewInitConfig;
 use crate::loop_closure::{
-    LoopCloser, LoopClosingContext, LoopClosingOutcome, LoopClosureEvent, LoopTiming,
+    KeyframeGap, LoopCloser, LoopClosingContext, LoopClosingOutcome, LoopClosureEvent, LoopTiming,
 };
 use crate::mapping::keyframe_mapping::{self, KeyframeGrowthResult, KeyframeInsertion};
 use crate::mapping::map::{
@@ -77,7 +77,7 @@ use crate::mapping::{KeyframeJob, LocalMapping};
 use build::{FlowSettings, SystemSettings};
 use kornia_3d::camera::PinholeCamera;
 use kornia_3d::pose::Pose3d;
-use kornia_algebra::{Mat3F64, Vec3F64};
+use kornia_algebra::{Mat3F64, Mat9F64, Vec3F64};
 use kornia_image::Image;
 use kornia_sensors::SensorRig;
 use kornia_sensors::imu::ImuMeasurement;
@@ -986,8 +986,11 @@ impl SlamSystem {
         self.dbg(format!(
             "[bootstrap_stereo] frame={curr_idx} metric map created with {added} points",
         ));
-        if let Some(anchor) = bridge_anchor {
-            self.publish_bridge(anchor, curr_idx, timestamp_sec);
+        let bridged =
+            bridge_anchor.and_then(|anchor| self.publish_bridge(anchor, curr_idx, timestamp_sec));
+        if self.state.reseeding() {
+            let gap = bridged.unwrap_or_else(|| self.unbridged_reseed_gap(timestamp_sec));
+            self.note_graph_gap(curr_idx, gap);
         }
         self.state.bridge_anchor = None;
 
@@ -1966,20 +1969,24 @@ impl SlamSystem {
     }
 
     /// Publishes the IMU edge from the last keyframe before a give-up to the
-    /// next map's first, with the covariance inflated for the coast; returns
-    /// whether it was published.
-    fn publish_bridge(&mut self, anchor: BridgeAnchor, kf_idx: usize, timestamp_sec: f64) -> bool {
+    /// next map's first, with the covariance inflated for the coast, and
+    /// returns the pose-graph gap at its position and rotation sigmas.
+    fn publish_bridge(
+        &mut self,
+        anchor: BridgeAnchor,
+        kf_idx: usize,
+        timestamp_sec: f64,
+    ) -> Option<KeyframeGap> {
         let noise =
             recovery::inflated_noise(self.rig.imu_noise(), recovery::BRIDGE_COVARIANCE_SCALE);
-        let Some(edge) = self.inertial.keyframe_edge(
+        let edge = self.inertial.keyframe_edge(
             noise,
             anchor.kf_idx,
             kf_idx,
             anchor.timestamp_sec,
             timestamp_sec,
-        ) else {
-            return false;
-        };
+        )?;
+        let gap = bridge_gap(&edge.preintegrated.covariance);
         let published = self.map.lock().unwrap().apply_insertion(MapInsertion {
             imu_factors: vec![edge],
             ..Default::default()
@@ -1993,7 +2000,26 @@ impl SlamSystem {
             Err(error) => format!("[recover] frame={kf_idx} bridge rejected: {error}"),
         };
         self.dbg(message);
-        published.is_ok()
+        published.ok().map(|_| gap)
+    }
+
+    /// A re-seed without a bridge (held, levelled or starved) is placed only to
+    /// within the coast speed over the time since the last tracked keyframe.
+    fn unbridged_reseed_gap(&self, timestamp_sec: f64) -> KeyframeGap {
+        let gap_sec = self
+            .inertial
+            .last_keyframe_timestamp_sec
+            .map_or(0.0, |t| (timestamp_sec - t).max(0.0));
+        KeyframeGap::Reseeded {
+            sigma_m: recovery::MAX_COAST_SPEED_MPS * gap_sec,
+            sigma_rad: 0.0,
+        }
+    }
+
+    fn note_graph_gap(&mut self, kf_idx: usize, gap: KeyframeGap) {
+        if let Some(loop_closer) = self.loop_closer.as_mut() {
+            loop_closer.note_keyframe_gap(kf_idx, gap);
+        }
     }
 
     /// Visibility bookkeeping over the local map only (mirrors ORB-SLAM3,
@@ -2896,6 +2922,24 @@ impl SlamSystem {
 }
 
 /// The `[loop-time]` and `[loop-apply]` fields of one loop-closure outcome.
+/// A bridged re-seed's gap: the one-sigma bounds of the preintegrated position
+/// and rotation blocks (navigation order rot, vel, pos), largest axis.
+fn bridge_gap(covariance: &Mat9F64) -> KeyframeGap {
+    let sigma = |base: usize| {
+        covariance
+            .fixed_view::<3, 3>(base, base)
+            .into_owned()
+            .symmetric_eigenvalues()
+            .max()
+            .max(0.0)
+            .sqrt()
+    };
+    KeyframeGap::Reseeded {
+        sigma_m: sigma(6),
+        sigma_rad: sigma(0),
+    }
+}
+
 fn format_loop_timing(outcome: &LoopClosingOutcome) -> String {
     let t: &LoopTiming = &outcome.timing;
     let ms = |d: Duration| d.as_secs_f64() * 1000.0;

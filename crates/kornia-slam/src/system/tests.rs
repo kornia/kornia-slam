@@ -1978,7 +1978,7 @@ mod recovery_after_loss {
             timestamp_sec: 10.0,
         };
 
-        assert!(system.publish_bridge(anchor, 141, 15.0));
+        let gap = system.publish_bridge(anchor, 141, 15.0);
 
         let plain = system
             .inertial
@@ -1996,6 +1996,39 @@ mod recovery_after_loss {
         );
         let replayed = bridge.repreintegrate(bridge.preintegrated.bias);
         assert_eq!(replayed.covariance, bridge.preintegrated.covariance);
+        // The graph gap is the largest one-sigma axis of the position and rotation blocks,
+        // between the largest variance and the trace.
+        let covariance = &bridge.preintegrated.covariance;
+        let bounds = |base: usize| {
+            let diagonal = (base..base + 3).map(|i| covariance[(i, i)]);
+            (
+                diagonal.clone().fold(0.0, f64::max).sqrt(),
+                diagonal.sum::<f64>().sqrt(),
+            )
+        };
+        let Some(KeyframeGap::Reseeded { sigma_m, sigma_rad }) = gap else {
+            panic!("a published bridge gives a re-seed gap, got {gap:?}");
+        };
+        for (sigma, (low, high)) in [(sigma_m, bounds(6)), (sigma_rad, bounds(0))] {
+            assert!(
+                low - 1e-12 <= sigma && sigma <= high + 1e-12,
+                "{sigma} outside [{low}, {high}]"
+            );
+        }
+    }
+
+    /// An unbridged re-seed is placed to within the coast speed over the time
+    /// since the last keyframe.
+    #[test]
+    fn an_unbridged_reseed_gap_grows_with_the_time_since_the_last_keyframe() {
+        let system = kept(7.0);
+        assert_eq!(
+            system.unbridged_reseed_gap(12.5),
+            KeyframeGap::Reseeded {
+                sigma_m: recovery::MAX_COAST_SPEED_MPS * 2.5,
+                sigma_rad: 0.0
+            }
+        );
     }
 
     /// A kept give-up's next map starts with the bridge edge from the last

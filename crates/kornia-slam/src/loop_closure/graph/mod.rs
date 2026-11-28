@@ -54,6 +54,14 @@ pub(crate) struct LoopMeasurement {
     pub(crate) sigma_rad: f64,
 }
 
+/// How [`PoseGraph::add_linked_keyframe`] joins a keyframe across a gap in tracked odometry.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum KeyframeLink {
+    /// An odometry edge from the keyframe before at no less than these sigmas: a pose carried
+    /// across the gap, such as a coast on the IMU.
+    Bridged { sigma_m: f64, sigma_rad: f64 },
+}
+
 /// Odometry noise and solver settings.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PoseGraphConfig {
@@ -177,6 +185,27 @@ impl PoseGraph {
         keyframe: usize,
         pose: Pose3d,
     ) -> Result<NodeId, PoseGraphError> {
+        self.add_linked_keyframe(
+            keyframe,
+            pose,
+            KeyframeLink::Bridged {
+                sigma_m: 0.0,
+                sigma_rad: 0.0,
+            },
+        )
+    }
+
+    /// Appends the next keyframe as [`Self::add_keyframe`] does, joined by `link` instead of the
+    /// plain odometry edge. The first keyframe ignores `link`.
+    ///
+    /// # Errors
+    /// The keyframe already has a node.
+    pub(crate) fn add_linked_keyframe(
+        &mut self,
+        keyframe: usize,
+        pose: Pose3d,
+        link: KeyframeLink,
+    ) -> Result<NodeId, PoseGraphError> {
         if self.by_keyframe.contains_key(&keyframe) {
             return Err(PoseGraphError::DuplicateKeyframe(keyframe));
         }
@@ -184,16 +213,22 @@ impl PoseGraph {
         if let Some(previous) = self.nodes.last() {
             let step_m = (pose.camera_centre() - previous.snapshot.camera_centre()).length();
             let config = &self.config;
+            let KeyframeLink::Bridged {
+                sigma_m: gap_sigma_m,
+                sigma_rad: gap_sigma_rad,
+            } = link;
             self.odometry.push(Edge {
                 from: NodeId(to.0 - 1),
                 to,
                 measurement: Pose3d::between(&previous.snapshot, &pose),
                 sigma_m: (config.walk_m2_per_m * step_m)
                     .sqrt()
-                    .max(config.min_sigma_m),
+                    .max(config.min_sigma_m)
+                    .max(gap_sigma_m),
                 sigma_rad: (config.walk_rad2_per_m * step_m)
                     .sqrt()
-                    .max(config.min_sigma_rad),
+                    .max(config.min_sigma_rad)
+                    .max(gap_sigma_rad),
                 kind: EdgeKind::Odometry,
             });
         }
