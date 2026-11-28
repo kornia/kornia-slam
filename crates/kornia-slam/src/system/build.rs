@@ -15,6 +15,8 @@ use crate::tracking::flow_pool::FlowPoolError;
 use crate::tracking::optical_flow::LkKernel;
 use crate::tracking::pose_estimation::map_projection::MapProjectionConfig;
 use crate::tracking::pose_gate::PoseGate;
+
+use super::recovery::RecoveryConfig;
 use crate::tracking::{KeyframePolicy, TrackingLossRecoveryPolicy};
 
 /// A [`SlamSystem`](crate::SlamSystem) that cannot be built from its
@@ -38,6 +40,7 @@ pub(crate) struct SystemSettings {
     pub map_projection: MapProjectionConfig,
     pub keyframe_policy: KeyframePolicy,
     pub tracking_loss_grace: TrackingLossRecoveryPolicy,
+    pub recovery: RecoveryConfig,
     pub tracking: TrackingConfig,
     pub pose_gate: PoseGate,
     pub local_mapping: LocalMappingMode,
@@ -140,6 +143,7 @@ impl SystemConfig {
             map_projection: tuning.map_projection.clone(),
             keyframe_policy: orb.keyframes,
             tracking_loss_grace: orb.tracking_loss.grace,
+            recovery: orb.tracking_loss.reseed,
             tracking: orb.tracking,
             pose_gate: orb.tracking_loss.pose_gate,
             local_mapping: orb.mapping.execution,

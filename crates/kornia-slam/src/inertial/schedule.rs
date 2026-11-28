@@ -86,6 +86,17 @@ impl InertialInitSchedule {
         }
     }
 
+    /// Whether the window is open and VIBA2 has not refined it yet.
+    pub(crate) fn recently_initialized(&self) -> bool {
+        self.start_kf_idx.is_some() && !self.viba2_done
+    }
+
+    /// Spends both refinements: nothing re-aligns the world any more.
+    pub(crate) fn close(&mut self) {
+        self.viba1_done = true;
+        self.viba2_done = true;
+    }
+
     /// Marks a refinement as spent, whether or not its solve was accepted.
     pub(crate) fn complete(&mut self, refinement: Refinement) {
         match refinement {
@@ -180,6 +191,23 @@ mod tests {
     }
 
     /// A new window re-arms both refinements but keeps the retry throttle.
+    #[test]
+    fn recently_initialized_lasts_until_viba2() {
+        let mut schedule = InertialInitSchedule::default();
+        assert!(!schedule.recently_initialized(), "no window yet");
+        schedule.start(7, 100.0);
+        assert!(schedule.recently_initialized());
+        schedule.complete(Refinement::Viba1);
+        assert!(schedule.recently_initialized());
+        schedule.complete(Refinement::Viba2);
+        assert!(!schedule.recently_initialized());
+        schedule.start(40, 200.0);
+        assert!(schedule.recently_initialized(), "a new window re-arms it");
+        schedule.close();
+        assert!(!schedule.recently_initialized());
+        assert!(schedule.due_refinement(260.0).is_none());
+    }
+
     #[test]
     fn starting_a_window_rearms_refinements_but_not_the_retry_throttle() {
         let mut schedule = InertialInitSchedule::default();

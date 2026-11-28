@@ -1686,7 +1686,7 @@ mod corrections_while_lost {
         *system.map.lock().unwrap() = map_with_keyframe_at(Pose3d::IDENTITY);
         system.state.current_keyframe_idx = Some(0);
         system.state.mode = SystemMode::Tracking;
-        system.state.mark_lost(1.0, last_tracked);
+        system.state.mark_lost(1.0, last_tracked, 0.95);
         system.state.pose_world_to_cam = coasted;
         system
     }
@@ -1806,7 +1806,7 @@ mod recovery_after_loss {
         system.state.last_keyframe_idx = Some(40);
         system.state.current_keyframe_idx = Some(40);
         system.inertial.last_keyframe_timestamp_sec = Some(10.0);
-        system.state.mark_lost(10.0, centred_at(1.0));
+        system.state.mark_lost(10.0, centred_at(1.0), 9.95);
         system.state.pose_world_to_cam = centred_at(coast_x);
         system.state.velocity_world = Vec3F64::new(1.2, 0.0, 0.0);
         system
@@ -1843,5 +1843,432 @@ mod recovery_after_loss {
         );
         assert_eq!(system.inertial.gravity_world, gravity);
         assert!(!system.state.imu_initialized);
+    }
+
+    /// The lost system with the inertial state kept across a give-up.
+    fn kept(coast_x: f64) -> SlamSystem {
+        lost_metric_system(coast_x, |orb| {
+            orb.tracking_loss.reseed.keep_inertial = true;
+            orb.tracking_loss.reseed.min_seed_points = 10;
+        })
+    }
+
+    fn held(coast_x: f64) -> SlamSystem {
+        lost_metric_system(coast_x, |orb| {
+            orb.tracking_loss.reseed.keep_inertial = true;
+            orb.tracking_loss.reseed.seed = SeedPlacement::Held;
+        })
+    }
+
+    /// `n` samples at 200 Hz from `t0`, turning at `gyro` and reading level.
+    fn level_samples(t0: f64, n: usize, gyro: Vec3F64) -> Vec<ImuMeasurement> {
+        (0..=n)
+            .map(|i| ImuMeasurement {
+                timestamp: t0 + i as f64 * 0.005,
+                gyro,
+                accel: Vec3F64::new(0.0, 0.0, 9.81),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_plausible_coast_seeds_the_next_map_there_and_keeps_the_inertial_state() {
+        let mut system = kept(7.0);
+
+        assert!(system.give_up(&stereo_frame(140), 5.0));
+
+        let state = &system.state;
+        assert!(state.reseeding(), "the IMU stays initialized");
+        assert_eq!(state.imu_init_timestamp_sec, Some(2.0));
+        assert_eq!(state.pose_world_to_cam, centred_at(7.0));
+        assert_eq!(state.velocity_world, Vec3F64::new(1.2, 0.0, 0.0));
+        assert_eq!(
+            state.bridge_anchor,
+            Some(BridgeAnchor {
+                kf_idx: 40,
+                timestamp_sec: 10.0
+            })
+        );
+    }
+
+    /// The last tracked pose is one frame (50 ms) before the loss, so a 2.1 m
+    /// coast given up 0.5 s into the loss spans 0.55 s: 3.8 m/s, under the
+    /// 4 m/s limit, not the 4.2 m/s of the loss time alone.
+    #[test]
+    fn the_coast_speed_spans_the_gap_from_the_last_tracked_frame() {
+        let mut system = kept(3.1);
+        system.give_up(&stereo_frame(140), 0.5);
+        assert_eq!(system.state.pose_world_to_cam, centred_at(3.1), "plausible");
+        assert!(system.state.bridge_anchor.is_some());
+    }
+
+    #[test]
+    fn a_runaway_coast_seeds_at_the_last_tracked_pose_at_rest_without_a_bridge() {
+        let mut system = kept(-8.1e57);
+
+        system.give_up(&stereo_frame(140), 5.0);
+
+        let state = &system.state;
+        assert!(state.reseeding());
+        assert_eq!(state.pose_world_to_cam, centred_at(1.0));
+        assert_eq!(state.velocity_world, Vec3F64::ZERO);
+        assert_eq!(state.bridge_anchor, None);
+    }
+
+    /// A coast whose average over the gap looks like walking but whose last
+    /// 10 s ran away is no seed either.
+    #[test]
+    fn a_runaway_over_the_window_overrides_a_plausible_gap_average() {
+        let mut system = kept(7.0);
+        system.runaway.record(3.0, Vec3F64::ZERO);
+        system.runaway.record(13.0, Vec3F64::new(60.0, 0.0, 0.0));
+
+        system.give_up(&stereo_frame(140), 5.0);
+
+        assert_eq!(system.state.pose_world_to_cam, centred_at(1.0));
+        assert_eq!(system.state.bridge_anchor, None);
+        assert!(!system.runaway.runaway(), "the runaway history is dropped");
+    }
+
+    /// A monocular frame starts over as the default does: the coasted pose
+    /// kept, the inertial state reset.
+    #[test]
+    fn a_monocular_frame_starts_over_as_the_default_does() {
+        let mut system = kept(7.0);
+        assert!(!system.give_up(&frame_seeing_points(140, Pose3d::IDENTITY, &[]), 5.0));
+        assert!(!system.state.imu_initialized);
+        assert_eq!(system.state.pose_world_to_cam, centred_at(7.0));
+    }
+
+    #[test]
+    fn only_a_kept_inertial_state_feeds_the_runaway_check() {
+        let mut default = lost_metric_system(7.0, |_| {});
+        default.record_frame_pose(9.95, 10.0);
+        default.state.pose_world_to_cam = centred_at(f64::NAN);
+        default.record_frame_pose(10.0, 10.05);
+        assert_eq!(default.runaway.speed_mps(), None);
+
+        let mut kept = kept(7.0);
+        kept.record_frame_pose(9.95, 10.0);
+        kept.state.pose_world_to_cam = centred_at(f64::NAN);
+        kept.record_frame_pose(10.0, 10.05);
+        assert!(kept.runaway.runaway(), "a non-finite coast");
+    }
+
+    /// The bridge is the IMU edge from the anchor to the new keyframe with
+    /// its covariance scaled by `BRIDGE_COVARIANCE_SCALE`.
+    #[test]
+    fn the_bridge_edge_spans_the_gap_with_an_inflated_covariance() {
+        let mut system = kept(7.0);
+        system.inertial.latest_image_timestamp_sec = Some(15.0);
+        system.process_imu(&level_samples(10.0, 1000, Vec3F64::new(0.0, 0.01, 0.0)));
+        {
+            let mut map = system.map.lock().unwrap();
+            for (idx, x) in [(40, 1.0), (141, 7.0)] {
+                map.insert_keyframe(Keyframe::from_frame(frame_seeing_points(
+                    idx,
+                    centred_at(x),
+                    &[],
+                )))
+                .unwrap();
+            }
+        }
+        let anchor = BridgeAnchor {
+            kf_idx: 40,
+            timestamp_sec: 10.0,
+        };
+
+        assert!(system.publish_bridge(anchor, 141, 15.0));
+
+        let plain = system
+            .inertial
+            .keyframe_edge(system.rig.imu_noise(), 40, 141, 10.0, 15.0)
+            .unwrap();
+        let map = system.map.lock().unwrap();
+        let [bridge] = map.imu_factors() else {
+            panic!("one bridge edge, got {}", map.imu_factors().len());
+        };
+        assert_eq!((bridge.prev_kf_idx, bridge.curr_kf_idx), (40, 141));
+        recovery::tests::assert_scaled(
+            plain.preintegrated.covariance.as_slice(),
+            bridge.preintegrated.covariance.as_slice(),
+            recovery::BRIDGE_COVARIANCE_SCALE,
+        );
+        let replayed = bridge.repreintegrate(bridge.preintegrated.bias);
+        assert_eq!(replayed.covariance, bridge.preintegrated.covariance);
+    }
+
+    /// A kept give-up's next map starts with the bridge edge from the last
+    /// keyframe and tracks inertially at once.
+    #[test]
+    fn a_bridged_reseed_starts_tracking_with_the_bridge_edge() {
+        let mut system = kept(7.0);
+        system.inertial.latest_image_timestamp_sec = Some(15.0);
+        system.process_imu(&level_samples(10.0, 1000, Vec3F64::ZERO));
+        system
+            .map
+            .lock()
+            .unwrap()
+            .insert_keyframe(Keyframe::from_frame(frame_seeing_points(
+                40,
+                centred_at(1.0),
+                &[],
+            )))
+            .unwrap();
+        system.give_up(&stereo_frame(140), 5.0);
+        assert!(system.state.bridge_anchor.is_some());
+
+        let pose = system.state.pose_world_to_cam;
+        let points: Vec<Vec3F64> = (0..12)
+            .map(|i| {
+                pose.untransform_point(&Vec3F64::new(
+                    (i % 4) as f64 * 0.3 - 0.45,
+                    (i / 4) as f64 * 0.3 - 0.3,
+                    2.0,
+                ))
+            })
+            .collect();
+        let mut seed = frame_seeing_points(141, pose, &points);
+        seed.depth = vec![2.0; points.len()];
+        let result = system.bootstrap_stereo(seed, 15.0);
+
+        assert_eq!(result.status, TrackingStatus::KeyframeAccepted);
+        assert_eq!(system.state.mode, SystemMode::Tracking);
+        assert!(system.state.bridge_anchor.is_none());
+        let map = system.map.lock().unwrap();
+        assert_eq!(
+            map.get_keyframe(141).unwrap().velocity_world,
+            Vec3F64::new(1.2, 0.0, 0.0)
+        );
+        assert!(
+            map.imu_factors()
+                .iter()
+                .any(|f| (f.prev_kf_idx, f.curr_kf_idx) == (40, 141)),
+            "the bridge edge"
+        );
+    }
+
+    /// A system re-seeding after a plausible give-up at t = 15 s, with level
+    /// static IMU samples buffered to t = 16 s.
+    fn reseeding_system() -> SlamSystem {
+        let mut system = kept(7.0);
+        system.give_up(&stereo_frame(140), 5.0);
+        system.state.last_frame_timestamp_sec = 15.0;
+        system.inertial.latest_image_timestamp_sec = Some(15.0);
+        system.process_imu(&level_samples(15.0, 200, Vec3F64::ZERO));
+        system
+    }
+
+    #[test]
+    fn a_stalled_reseed_coasts_on_the_kept_inertial_state() {
+        let mut system = reseeding_system();
+
+        assert!(system.coast_while_reseeding(141, 15.05));
+
+        let centre = system.state.pose_world_to_cam.camera_centre();
+        assert!((centre.x - (7.0 + 1.2 * 0.05)).abs() < 1e-6, "{centre:?}");
+        assert_eq!(system.state.last_frame_timestamp_sec, 15.05);
+        assert!(system.state.bridge_anchor.is_some());
+    }
+
+    #[test]
+    fn a_runaway_while_reseeding_holds_the_pose_at_rest_and_drops_the_bridge() {
+        let mut system = reseeding_system();
+        system.runaway.record(14.0, Vec3F64::new(-100.0, 0.0, 0.0));
+
+        assert!(!system.coast_while_reseeding(141, 15.05));
+        assert!(!system.coast_while_reseeding(142, 15.1), "still held");
+
+        assert_eq!(system.state.pose_world_to_cam, centred_at(7.0));
+        assert_eq!(system.state.velocity_world, Vec3F64::ZERO);
+        assert_eq!(system.state.bridge_anchor, None);
+    }
+
+    #[test]
+    fn a_bridge_older_than_max_bridge_sec_is_dropped() {
+        let mut system = kept(7.0);
+        system.give_up(&stereo_frame(140), 5.0);
+        assert!(system.live_bridge_anchor(19.9).is_some());
+        assert!(system.live_bridge_anchor(20.1).is_none());
+        assert!(system.state.bridge_anchor.is_none());
+    }
+
+    /// World-to-camera pose with camera-to-world rotation `exp(axis_angle)`
+    /// and centre `centre`.
+    fn turned_at(axis_angle: Vec3F64, centre: Vec3F64) -> Pose3d {
+        let cam_to_world = kornia_algebra::SO3F64::exp(axis_angle).matrix();
+        Pose3d::new(
+            cam_to_world.transpose(),
+            -(cam_to_world.transpose() * centre),
+        )
+    }
+
+    #[test]
+    fn an_implausible_coast_seeds_the_last_tracked_position_with_the_propagated_attitude() {
+        let mut system = kept(1.0);
+        let coasted = turned_at(Vec3F64::new(0.0, 0.7, 0.1), Vec3F64::new(300.0, 0.0, 0.0));
+        system.state.pose_world_to_cam = coasted;
+
+        assert!(system.give_up(&stereo_frame(140), 5.0));
+
+        let seed = system.state.pose_world_to_cam;
+        assert!((seed.camera_centre() - Vec3F64::new(1.0, 0.0, 0.0)).length() < 1e-9);
+        assert!(seed.rotation_defect() < 1e-9);
+        let turn = (seed.rotation - coasted.rotation).to_cols_array();
+        assert!(turn.iter().all(|d| d.abs() < 1e-12), "{turn:?}");
+        assert_eq!(system.state.velocity_world, Vec3F64::ZERO);
+        assert_eq!(system.state.bridge_anchor, None);
+        assert!(system.reseed_held);
+    }
+
+    #[test]
+    fn a_held_reseed_keeps_integrating_the_attitude() {
+        let mut system = kept(7.0);
+        system.give_up(&stereo_frame(140), 5.0);
+        system.state.last_frame_timestamp_sec = 15.0;
+        system.inertial.latest_image_timestamp_sec = Some(15.0);
+        system.process_imu(&level_samples(15.0, 400, Vec3F64::new(0.0, 0.5, 0.0)));
+        system.runaway.record(14.0, Vec3F64::new(-100.0, 0.0, 0.0));
+
+        system.coast_while_reseeding(141, 15.1);
+        system.coast_while_reseeding(142, 15.5);
+
+        let pose = system.state.pose_world_to_cam;
+        let centre = pose.camera_centre();
+        assert!(
+            (centre - Vec3F64::new(7.0, 0.0, 0.0)).length() < 1e-9,
+            "{centre:?}"
+        );
+        assert_eq!(system.state.velocity_world, Vec3F64::ZERO);
+        // 0.5 rad/s over 0.5 s about the body (and camera) y axis.
+        let turned = kornia_algebra::SO3F64::from_matrix(&pose.rotation.transpose())
+            .log()
+            .length();
+        assert!((turned - 0.25).abs() < 1e-3, "{turned}");
+    }
+
+    #[test]
+    fn a_reseed_starved_past_the_bridge_holds_its_translation() {
+        let mut system = reseeding_system();
+        system.coast_while_reseeding(141, 15.05);
+        assert!(!system.reseed_held);
+        system.state.last_frame_timestamp_sec = 20.05;
+        system.inertial.latest_image_timestamp_sec = Some(20.1);
+        system.coast_while_reseeding(242, 20.1);
+        assert!(system.reseed_held, "the bridge from t = 10 s outgrew 10 s");
+        assert_eq!(system.state.bridge_anchor, None);
+        assert_eq!(system.state.velocity_world, Vec3F64::ZERO);
+    }
+
+    #[test]
+    fn a_tilted_seed_is_levelled_about_its_centre_at_rest_without_a_bridge() {
+        let mut system = kept(7.0);
+        let gravity = system.inertial.gravity_world;
+        let samples: Vec<ImuMeasurement> = (0..=200)
+            .map(|i| ImuMeasurement {
+                timestamp: 13.0 + i as f64 * 0.01,
+                gyro: Vec3F64::ZERO,
+                accel: -gravity,
+            })
+            .collect();
+        let stats = crate::inertial::ImuWindowStats::from_samples(&samples).unwrap();
+        // The body reads level, but the kept attitude is 20 deg off.
+        let tilted = kornia_algebra::SO3F64::exp(Vec3F64::new(20f64.to_radians(), 0.0, 0.0));
+        system
+            .tilt
+            .record(15.0, &stats, Vec3F64::ZERO, &tilted.matrix());
+
+        assert!(system.give_up(&stereo_frame(140), 5.0));
+
+        let seed = system.state.pose_world_to_cam;
+        assert!((seed.camera_centre() - Vec3F64::new(7.0, 0.0, 0.0)).length() < 1e-9);
+        let turned = kornia_algebra::SO3F64::from_matrix(&seed.rotation)
+            .log()
+            .length();
+        assert!((turned - 20f64.to_radians()).abs() < 1e-6, "{turned}");
+        assert_eq!(system.state.velocity_world, Vec3F64::ZERO);
+        assert_eq!(system.state.bridge_anchor, None);
+    }
+
+    #[test]
+    fn a_bias_outside_the_envelope_is_zeroed_at_a_reseed() {
+        let mut system = kept(7.0);
+        system.inertial.bias.accel = Vec3F64::new(0.8, 0.0, 0.0);
+        system.inertial.bias.gyro = Vec3F64::new(0.01, 0.0, 0.0);
+
+        system.give_up(&stereo_frame(140), 5.0);
+
+        assert_eq!(system.inertial.bias.accel, Vec3F64::ZERO);
+        assert_eq!(system.inertial.bias.gyro, Vec3F64::new(0.01, 0.0, 0.0));
+    }
+
+    #[test]
+    fn a_kept_reseed_spends_the_refinements_of_the_first_map() {
+        let mut system = kept(7.0);
+        system.inertial.schedule.start(0, 9.0);
+        assert!(system.inertial.schedule.due_refinement(14.5).is_some());
+
+        system.give_up(&stereo_frame(140), 5.0);
+
+        for t in [15.0, 25.0, 40.0] {
+            assert!(
+                system.inertial.schedule.due_refinement(t).is_none(),
+                "t={t}"
+            );
+        }
+    }
+
+    /// Under `Held` a plausible coast is no seed; the attitude is the coasted
+    /// (gyro) one at the last tracked centre, at rest, unbridged.
+    #[test]
+    fn a_held_reseed_takes_the_gyro_attitude_at_the_last_tracked_centre() {
+        let mut system = held(3.1);
+        let turned = kornia_algebra::Mat3F64::from_cols(
+            Vec3F64::new(0.0, 0.0, -1.0),
+            Vec3F64::new(0.0, 1.0, 0.0),
+            Vec3F64::new(1.0, 0.0, 0.0),
+        );
+        system.state.pose_world_to_cam =
+            Pose3d::new(turned, -(turned * centred_at(3.1).camera_centre()));
+
+        assert!(system.give_up(&stereo_frame(140), 0.5));
+
+        let state = &system.state;
+        assert!(state.reseeding());
+        let centre = state.pose_world_to_cam.camera_centre();
+        assert!(
+            (centre - Vec3F64::new(1.0, 0.0, 0.0)).length() < 1e-9,
+            "{centre:?}"
+        );
+        assert_eq!(state.pose_world_to_cam.rotation, turned);
+        assert_eq!(state.velocity_world, Vec3F64::ZERO);
+        assert_eq!(state.bridge_anchor, None);
+    }
+
+    #[test]
+    fn a_held_give_up_before_viba2_starts_cold() {
+        let mut system = held(3.1);
+        system.inertial.schedule.start(40, 2.0);
+
+        assert!(!system.give_up(&stereo_frame(140), 0.5));
+
+        assert!(!system.state.imu_initialized);
+    }
+
+    /// A held re-seed keeps gravity: the next map tracks at once and no
+    /// refinement re-aligns the world under its first keyframes.
+    #[test]
+    fn a_held_reseed_leaves_the_world_epoch_alone_through_the_new_map() {
+        let mut system = held(3.1);
+        system.give_up(&stereo_frame(140), 0.5);
+        let epoch = system.map.lock().unwrap().world_epoch();
+
+        system.finish_bootstrap(141, 15.0);
+        for t in [20.5, 30.5, 45.0] {
+            system.refine_inertial_init(t);
+        }
+
+        assert_eq!(system.state.mode, SystemMode::Tracking);
+        assert_eq!(system.map.lock().unwrap().world_epoch(), epoch);
     }
 }

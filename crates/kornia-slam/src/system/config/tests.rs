@@ -687,6 +687,60 @@ fn tracking_loss_defaults_reproduce_the_base() {
 }
 
 #[test]
+fn the_reseed_defaults_start_cold_and_print_nothing() {
+    use crate::system::{RecoveryConfig, SeedPlacement};
+    let reseed = RecoveryConfig::default();
+    assert!(!reseed.keep_inertial);
+    assert_eq!(reseed.seed, SeedPlacement::CoastedIfPlausible);
+    assert_eq!(reseed.min_seed_points, 50);
+    assert_eq!(reseed.min_cold_start_points, 50);
+    assert!(!SystemConfig::default().to_string().contains("re-seed"));
+}
+
+#[test]
+fn a_kept_inertial_state_needs_the_imu_and_a_held_seed_needs_it_kept() {
+    use crate::system::SeedPlacement;
+    let with = |imu: bool, keep: bool, seed: SeedPlacement| {
+        let mut config = SystemConfig::default();
+        config.sensors.cameras = CameraSelection::Stereo;
+        config.sensors.imu = imu;
+        let reseed = &mut orb_mut(&mut config).tracking_loss.reseed;
+        reseed.keep_inertial = keep;
+        reseed.seed = seed;
+        config.validate()
+    };
+    assert_eq!(with(true, true, SeedPlacement::Held), Ok(()));
+    assert_eq!(
+        with(false, true, SeedPlacement::CoastedIfPlausible),
+        Err(ConfigError::InertialKnobWithoutImu(
+            "tracking_loss.reseed.keep_inertial"
+        ))
+    );
+    assert_eq!(
+        with(false, true, SeedPlacement::Held),
+        Err(ConfigError::InertialKnobWithoutImu(
+            "tracking_loss.reseed.seed"
+        ))
+    );
+    assert_eq!(
+        with(true, false, SeedPlacement::Held),
+        Err(ConfigError::HeldSeedWithoutKeptInertialState)
+    );
+    for name in ["min_seed_points", "min_cold_start_points"] {
+        let mut config = SystemConfig::default();
+        let reseed = &mut orb_mut(&mut config).tracking_loss.reseed;
+        match name {
+            "min_seed_points" => reseed.min_seed_points = 0,
+            _ => reseed.min_cold_start_points = 0,
+        }
+        assert_eq!(
+            invalid_setting(&config),
+            Some(format!("tracking_loss.reseed.{name}"))
+        );
+    }
+}
+
+#[test]
 fn negative_or_nan_grace_settings_are_refused_by_name() {
     type Field = fn(&mut TrackingLossRecoveryPolicy) -> &mut f64;
     let fields: [(&str, Field); 4] = [
@@ -1442,6 +1496,17 @@ mod ron_files {
             "(version: 1, pipeline: OrbSlam((tracking_loss: (grace: (timeout_sec: 1.0)))))",
             "timeout_sec"
         ));
+        let reseed = parse(
+            "(version: 1, sensors: (cameras: Stereo, imu: true), pipeline: OrbSlam((tracking_loss: (reseed: (keep_inertial: true, seed: Held, min_seed_points: 10)))))",
+        )
+        .unwrap();
+        let kept = orb(&reseed).tracking_loss.reseed;
+        assert!(kept.keep_inertial && kept.min_seed_points == 10);
+        assert_eq!(kept.seed, crate::system::SeedPlacement::Held);
+        assert_eq!(
+            orb(&parse(&ron(&reseed)).unwrap()).tracking_loss.reseed,
+            kept
+        );
         assert!(matches!(
             parse("(version: 1, pipeline: OrbSlam((tracking_loss: (grace: (timeout_imu_sec: -1.0)))))"),
             Err(LoadError::Invalid(ConfigError::InvalidSetting { setting, .. }))

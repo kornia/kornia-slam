@@ -8,6 +8,7 @@ use super::config::{
     SensorSelection, StereoCloseDepth, SystemConfig, TrackRefill, TrackingConfig,
     TrackingLossConfig,
 };
+use super::recovery::{RecoveryConfig, SeedPlacement};
 use crate::inertial::trust::ImuTrustMode;
 use crate::initialization::two_view::TwoViewInitConfig;
 use crate::loop_closure::{
@@ -54,6 +55,11 @@ pub enum ConfigError {
     MissingSensor(&'static str),
     #[error("{0} needs the IMU: select sensors.imu")]
     InertialKnobWithoutImu(&'static str),
+    #[error(
+        "tracking_loss.reseed.seed Held places a re-seed that keeps the inertial state: \
+         set tracking_loss.reseed.keep_inertial"
+    )]
+    HeldSeedWithoutKeptInertialState,
     #[error(
         "tracking.pose_inertial_min_inliers WithPrediction has no effect with tracking.pose_inertial \
          Off: it is the bar after the pose-inertial solve"
@@ -109,6 +115,7 @@ impl OrbSlamPipeline {
         validate_keyframes(&self.keyframes, sensors.imu)?;
         validate_loop_closing(&self.loop_closing, sensors)?;
         validate_tracking_loss(&self.tracking_loss)?;
+        validate_recovery(&self.tracking_loss.reseed, sensors.imu)?;
         validate_estimator(&self.tracking, sensors.imu)?;
         match &self.frontend {
             FrontendConfig::Orb(orb) => validate_lock_free_flow(orb, &self.tracking)?,
@@ -442,6 +449,35 @@ fn validate_tracking_loss(config: &TrackingLossConfig) -> Result<(), ConfigError
         at("keyframe_interval_while_lost_sec"),
         recovery.keyframe_interval_while_lost_sec,
         POSITIVE,
+    )
+}
+
+/// A kept inertial state needs the IMU.
+fn validate_recovery(recovery: &RecoveryConfig, imu: bool) -> Result<(), ConfigError> {
+    let held = recovery.seed == SeedPlacement::Held;
+    if held && !imu {
+        return Err(ConfigError::InertialKnobWithoutImu(
+            "tracking_loss.reseed.seed",
+        ));
+    }
+    if held && !recovery.keep_inertial {
+        return Err(ConfigError::HeldSeedWithoutKeptInertialState);
+    }
+    if recovery.keep_inertial && !imu {
+        return Err(ConfigError::InertialKnobWithoutImu(
+            "tracking_loss.reseed.keep_inertial",
+        ));
+    }
+    let at = |field| format!("tracking_loss.reseed.{field}");
+    check(
+        at("min_seed_points"),
+        recovery.min_seed_points as f64,
+        AT_LEAST_ONE,
+    )?;
+    check(
+        at("min_cold_start_points"),
+        recovery.min_cold_start_points as f64,
+        AT_LEAST_ONE,
     )
 }
 
