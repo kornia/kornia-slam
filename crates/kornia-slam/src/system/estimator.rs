@@ -226,11 +226,16 @@ impl SlamSystem {
             if map.world_epoch() != marginal_epoch {
                 return None;
             }
-            let edges: HashMap<(usize, usize), &ImuFactor> = map
-                .imu_factors()
-                .iter()
-                .map(|edge| ((edge.prev_kf_idx, edge.curr_kf_idx), edge))
-                .collect();
+            // A marginal at the last keyframe, the usual case, needs no edge
+            // and so no per-frame table.
+            let edges: HashMap<(usize, usize), &ImuFactor> = if marginal_kf == last_kf {
+                HashMap::new()
+            } else {
+                map.imu_factors()
+                    .iter()
+                    .map(|edge| ((edge.prev_kf_idx, edge.curr_kf_idx), edge))
+                    .collect()
+            };
             // Live keyframes in map order: each step takes the edge to the
             // next one, not whichever edge from this keyframe is listed first.
             let keyframes = map.keyframes();
