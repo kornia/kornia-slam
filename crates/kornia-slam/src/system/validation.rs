@@ -409,9 +409,18 @@ fn validate_lock_free_flow(
     Ok(())
 }
 
+/// A map is young for a few dozen keyframes (the default is 10); a count past
+/// this would never grant the grace period.
+const MAX_KEYFRAMES_FOR_GRACE: usize = 1000;
+
 fn validate_tracking_loss(config: &TrackingLossConfig) -> Result<(), ConfigError> {
     let recovery = &config.grace;
     let at = |field| format!("tracking_loss.grace.{field}");
+    check(
+        at("min_keyframes_for_grace"),
+        recovery.min_keyframes_for_grace as f64,
+        Requirement("in 0..=1000", |v| v <= MAX_KEYFRAMES_FOR_GRACE as f64),
+    )?;
     check(
         at("timeout_imu_sec"),
         recovery.timeout_imu_sec,

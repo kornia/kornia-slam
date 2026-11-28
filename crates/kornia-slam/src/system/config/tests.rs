@@ -719,6 +719,24 @@ fn negative_or_nan_grace_settings_are_refused_by_name() {
     );
 }
 
+/// A map is young below a few dozen keyframes; a count past 1000 never
+/// grants the grace period on any run (`usize::MAX` reads as "always reset").
+#[test]
+fn a_keyframe_count_for_grace_past_1000_is_refused() {
+    for (value, refused) in [(0, false), (1000, false), (1001, true), (usize::MAX, true)] {
+        let mut config = SystemConfig::default();
+        orb_mut(&mut config)
+            .tracking_loss
+            .grace
+            .min_keyframes_for_grace = value;
+        assert_eq!(
+            invalid_setting(&config).as_deref(),
+            refused.then_some("tracking_loss.grace.min_keyframes_for_grace"),
+            "{value}"
+        );
+    }
+}
+
 #[test]
 fn the_covariance_imu_trust_needs_the_imu_and_a_positive_sigma_count() {
     use crate::inertial::trust::ImuTrustMode;

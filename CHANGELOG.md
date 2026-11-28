@@ -51,7 +51,8 @@ Opt-in (defaults unchanged, not scored on a dataset):
   inertial run.
 
 Breaking: `OrbTuning::loss_recovery` is removed; its five settings are
-`OrbSlamPipeline::tracking_loss.grace` (RON `tracking_loss: (grace: (...))`), range-checked, and the
+`OrbSlamPipeline::tracking_loss.grace` (RON `tracking_loss: (grace: (...))`), range-checked
+(`min_keyframes_for_grace` at most 1000), and the
 run header prints them only when they differ from the defaults. New configuration sections
 `tracking_loss` and `tracking`. New variants `ProcessError::NonMonotonicTimestamp`,
 `ConfigError::{InertialKnobWithoutImu, PoseInertialMinInliersWithoutSolve,
