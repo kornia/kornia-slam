@@ -1423,7 +1423,7 @@ impl SlamSystem {
             self.state.velocity_world = kf.velocity_world;
             self.inertial.bias = kf.imu_bias;
         }
-        self.advance_stillness();
+        self.advance_stillness(timestamp_sec);
 
         let (candidate_pose, predicted_velocity) =
             self.predict_frame_pose(pose_before, prev_timestamp, timestamp_sec);

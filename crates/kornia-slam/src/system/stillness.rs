@@ -283,8 +283,9 @@ fn gyro_view_max_rad(fx: f64) -> f64 {
 
 impl SlamSystem {
     /// Keeps the run on the last keyframe and judges the IMU samples that
-    /// arrived; once per frame, before the keyframe decision.
-    pub(super) fn advance_stillness(&mut self) {
+    /// arrived; once per frame stamped `timestamp_sec`, before the keyframe
+    /// decision.
+    pub(super) fn advance_stillness(&mut self, timestamp_sec: f64) {
         if !self.keyframe_policy.stillness.observes() {
             return;
         }
@@ -313,14 +314,17 @@ impl SlamSystem {
         let Some(imu) = self.rig.imu.as_ref().map(|imu| imu.noise) else {
             return;
         };
+        // Samples past the frame stay for later frames: the decision on this
+        // one must not see motion that came after it.
         let Some(from) = self
             .inertial
             .newest_sample_sec()
-            .and_then(|newest| self.stillness.imu_chunk_from(newest))
+            .and_then(|newest| self.stillness.imu_chunk_from(newest.min(timestamp_sec)))
         else {
             return;
         };
-        let samples = self.inertial.samples_from(from);
+        let mut samples = self.inertial.samples_from(from);
+        samples.truncate(samples.partition_point(|m| m.timestamp <= timestamp_sec));
         let view = self.state.imu_initialized.then(|| GyroView {
             bias: self.inertial.bias.gyro,
             max_rad: gyro_view_max_rad(self.camera.fx),

@@ -2735,7 +2735,7 @@ mod stillness {
             let t = stamp(idx);
             system.inertial.latest_image_timestamp_sec = Some(t);
             system.process_imu(&rest_samples(idx));
-            system.advance_stillness();
+            system.advance_stillness(t);
             let frame = frame_seeing_points(idx, Pose3d::IDENTITY, &grid());
             let image = image_votes
                 .then(|| system.image_still_vote(&frame, &matches))
@@ -2773,7 +2773,7 @@ mod stillness {
         );
         // Frame 40's samples too: a missing 50 ms is a hole, which closes the run.
         system.process_imu(&rest_samples(40));
-        system.advance_stillness();
+        system.advance_stillness(stamp(40));
         let frame = frame_seeing_points(40, Pose3d::IDENTITY, &grid());
         let image = system.image_still_vote(&frame, &grid_matches());
         let empty_reference = KeyframeEvidence::new(40, Some(0), 80, 0);
@@ -2800,7 +2800,7 @@ mod stillness {
             }
             let t = stamp(idx);
             system.inertial.latest_image_timestamp_sec = Some(t);
-            system.advance_stillness();
+            system.advance_stillness(t);
             let due = system.keyframe_due_while_lost(t);
             if due && !system.withhold_lost_keyframe(idx, t, due) {
                 lost.push(idx);
@@ -2841,6 +2841,31 @@ mod stillness {
         assert_eq!(lost, lost_keyframes(&mut off, 21..141, 1));
         let c = gated.run_counters().stillness;
         assert_eq!((c.vouched_imu, c.lost_keyframes_withheld), (0, 0), "{c:?}");
+    }
+
+    /// Samples buffered past a frame's stamp do not judge its run: a shove
+    /// 0.1 s after frame 20 closes the run only once a frame reaches it.
+    #[test]
+    fn samples_after_the_frame_do_not_judge_its_run() {
+        let mut system = system(Stillness::Gate);
+        assert!(keyframes(&mut system, 1..20, &mut 0).is_empty());
+        system.process_imu(&rest_samples(20));
+        for idx in 21..33 {
+            let shove = (idx > 22).then_some(0.5).unwrap_or(0.0);
+            let samples: Vec<_> = rest_samples(idx)
+                .into_iter()
+                .map(|m| ImuMeasurement {
+                    accel: m.accel + Vec3F64::new(shove, 0.0, 0.0),
+                    ..m
+                })
+                .collect();
+            system.process_imu(&samples);
+        }
+        system.advance_stillness(stamp(20));
+        assert_eq!(system.run_counters().stillness.runs_closed_imu, 0);
+        assert!(system.stillness.unjudged_from().is_some());
+        system.advance_stillness(stamp(32));
+        assert_eq!(system.run_counters().stillness.runs_closed_imu, 1);
     }
 
     /// At-rest samples are also those of a constant velocity: with no image
