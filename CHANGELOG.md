@@ -10,6 +10,56 @@ written for users of the `kornia-slam` and `kornia-sensors` crates and the
 
 ## [Unreleased]
 
+**Tracking judges each pose against the IMU, and a refused frame changes nothing it should not.**
+With an IMU, a tracked pose is now tested against the inertial prediction before it becomes the
+state: `δ = Log(T_pred⁻¹ T)` against the prediction's covariance (the local VI-BA's newest
+keyframe marginal, propagated along the keyframe IMU edges and this frame's window) plus the
+pose's own visual covariance, at χ²₆ 99.9 % times a consistency scale read from the last 200
+accepted frames (after OpenVINS). A refused pose coasts as a tracker reject does. A frame's
+optical-flow tracks, velocity, bias and pose-inertial prior are now written only once its pose is
+accepted. The rest of the tracking-loss policy moves into the run file, and the tracking
+estimators gain opt-in modes.
+
+Behaviour changes on the default path:
+- `tracking_loss.pose_gate` defaults to `Innovation(mode: Reject)`. A pose is judged only when the
+  IMU is initialized and trusted and predicted this frame, a VI-BA marginal chains to the last
+  keyframe, and 50 accepted frames fed the scale; runs without an IMU are not judged and are
+  unchanged bit for bit. Local BA then also computes the newest keyframe's marginal: one more
+  undamped system build and dense Cholesky per VI-BA (about +5 ms at 5 keyframes on the unit
+  fixture). **Not scored on a dataset**: the expected refusal rate is about 1 in 1000 judged frames
+  on a consistent sequence; `Observe` and `Disabled` remain selectable.
+- A frame stamped at or before the previous processed frame is refused with
+  `ProcessError::NonMonotonicTimestamp`, before any state changes. The CLI skips such frames,
+  reports the first, and prints `[summary] input frames_skipped_stamp_not_advancing=N`; EuRoC and
+  TUM-VI stamps strictly increase, so their runs are unaffected.
+- Stored poses stay rigid: a rotation whose defect `max |RᵀR − I|` exceeds 1e-6 is projected onto
+  SO(3) (`Pose3d::orthonormalized`) at the BA and pose-graph writebacks, the reference
+  correction, both motion models and the rig PnP start. One f32 round trip leaves about 1e-7 and
+  100 trips do not compound it, so only a genuinely scaled rotation changes.
+- With `frontend.klt_prediction` enabled, a lost frame searches the full optical-flow pyramid
+  instead of the shallow predicted one.
+
+Opt-in (defaults unchanged, not scored on a dataset):
+- `tracking.imu_trust: Covariance(search_sigmas)` trusts the IMU prediction while that many
+  propagated pixel sigmas fit inside the widest projection search, instead of after a fixed time
+  since initialization.
+- `tracking.pose_inertial: LastKeyframe | OrbSlam3` refines each tracked pose with ORB-SLAM3's
+  pose-inertial solve (the idea of PR #195, credit Astik), with
+  `tracking.pose_inertial_min_inliers: Visual | WithPrediction`.
+- `SlamSystem::run_counters()` reports the estimators' decisions; the CLI prints a
+  `[summary] tracking` line when any is non-zero, which with the default gate is every
+  inertial run.
+
+Breaking: `OrbTuning::loss_recovery` is removed; its five settings are
+`OrbSlamPipeline::tracking_loss.grace` (RON `tracking_loss: (grace: (...))`), range-checked, and the
+run header prints them only when they differ from the defaults. New configuration sections
+`tracking_loss` and `tracking`. New variants `ProcessError::NonMonotonicTimestamp`,
+`ConfigError::{InertialKnobWithoutImu, PoseInertialMinInliersWithoutSolve,
+PoseInertialWithLockFreeFlow}` and `MapProjectionRejectReason::{RotationGap, TranslationGap}`.
+`kornia-factors` gains `preintegration::propagate_state_covariance` and
+`reprojection::residual_and_pose_jacobian`; `ViBaParams::newest_marginal` and
+`ViBaResult::newest_marginal` are new.
+
 **Loop closing solves through a pose graph and can run in the background.**
 Accepted loops are solved on a pose graph of the map's keyframes, built at each
 solve. With the default `graph: (information: ScalarWeights)` the solve is
