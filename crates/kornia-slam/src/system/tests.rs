@@ -2049,6 +2049,35 @@ mod recovery_after_loss {
         assert!(kept.tilt.measured_up().is_none());
     }
 
+    /// A relocalization moves the pose without moving the world, and a loop
+    /// tracking correction need not arrive with a new epoch: either restarts
+    /// the runaway window instead of reading the jump as speed.
+    #[test]
+    fn a_relocalized_or_loop_corrected_pose_restarts_the_runaway_window() {
+        let corrections: [fn(&mut SlamSystem); 2] = [
+            |system| system.adopt_relocalized_pose(centred_at(61.0), 40),
+            |system| {
+                system.adopt_loop_outcome(LoopClosingOutcome {
+                    tracking_correction: Some((centred_at(61.0), Vec3F64::ZERO)),
+                    ..Default::default()
+                })
+            },
+        ];
+        for correct in corrections {
+            let mut system = kept(7.0);
+            system.record_frame_pose(5.05, 5.1);
+            system.state.pose_world_to_cam = centred_at(60.0);
+            system.record_frame_pose(14.95, 15.0);
+            assert!(system.runaway.runaway());
+
+            correct(&mut system);
+            system.record_frame_pose(15.0, 15.05);
+
+            assert!(!system.runaway.runaway());
+            assert_eq!(system.runaway.speed_mps(), None);
+        }
+    }
+
     /// The bridge is the IMU edge from the anchor to the new keyframe with
     /// its covariance scaled by `BRIDGE_COVARIANCE_SCALE`.
     #[test]

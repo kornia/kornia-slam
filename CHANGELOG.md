@@ -66,14 +66,15 @@ Opt-in (defaults unchanged, not scored on a dataset):
   across a give-up of an inertially initialized map from a stereo or rig capture, so the next
   map tracks inertially at once. It starts at the coasted pose, with its velocity and an IMU
   edge bridging from the last keyframe at 100x covariance, when the coast averaged under 4 m/s
-  over the gap and over the last 10 s (a world correction restarts both windows); otherwise at
-  the last tracked camera centre with the gyro attitude, at rest, unbridged. A seed tilted more
-  than 10 deg from the measured specific force is levelled about its centre when that force is
-  within 0.151 m/s² of g (a sustained acceleration is not a tilt), and a bias outside 0.5 m/s²
-  or 0.3 rad/s is zeroed and holds the seed unbridged. A give-up before an accepted VIBA2 starts
-  cold, as ORB-SLAM3 resets before it. `seed: Held` always holds the seed. `min_seed_points` and
-  `min_cold_start_points` (both 50 by default) set the stereo points a re-seed and a cold start
-  need. With the default `keep_inertial: false` a give-up resets as before.
+  over the gap and over the last 10 s (a world or loop correction restarts both windows, a
+  relocalization the runaway one); otherwise at the last tracked camera centre with the gyro
+  attitude, at rest, unbridged. A seed tilted more than 10 deg from the measured specific force
+  is levelled about its centre when that force is within 0.151 m/s² of g (a sustained
+  acceleration is not a tilt), and a bias outside 0.5 m/s² or 0.3 rad/s is zeroed and holds the
+  seed unbridged. A give-up before an accepted VIBA2 starts cold, as ORB-SLAM3 resets before it.
+  `seed: Held` always holds the seed. `min_seed_points` and `min_cold_start_points` (both 50 by
+  default) set the stereo points a re-seed and a cold start need. With the default
+  `keep_inertial: false` a give-up resets as before.
 - After a kept re-seed, the pose-graph odometry edge into the new map's first keyframe takes the
   larger of its drift sigmas and the gap's: the bridge edge's preintegrated position and
   rotation sigmas, the position plus `0.1 m/s · t + ½ · 0.2 m/s² · t²` for the anchor velocity

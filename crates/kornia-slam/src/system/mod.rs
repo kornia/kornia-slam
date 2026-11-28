@@ -2646,8 +2646,10 @@ impl SlamSystem {
         true
     }
 
-    /// Resumes tracking at `pose`, relocalized against `keyframe_idx`.
+    /// Resumes tracking at `pose`, relocalized against `keyframe_idx`. The
+    /// world did not move, but the jump to `pose` is no speed.
     fn adopt_relocalized_pose(&mut self, pose: Pose3d, keyframe_idx: usize) {
+        self.runaway.clear();
         self.state.pose_world_to_cam = pose;
         self.state.current_keyframe_idx = Some(keyframe_idx);
         self.state.velocity = None;
@@ -2963,6 +2965,8 @@ impl SlamSystem {
             self.state.correct_pose_before_loss(before, after, 1.0);
         }
         if let Some((corrected_tracking_pose, corrected_velocity)) = outcome.tracking_correction {
+            // The corrected centre is no speed, whether or not the epoch moved with it.
+            self.runaway.clear();
             self.state.pose_world_to_cam = corrected_tracking_pose;
             self.state.velocity_world = corrected_velocity;
             self.refresh_track_positions();
