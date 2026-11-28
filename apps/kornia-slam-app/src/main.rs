@@ -365,12 +365,19 @@ fn print_loop_closure_events(events: Vec<LoopClosureEvent>) {
 fn tracking_summary(c: &kornia_slam::system::RunCounters) -> String {
     format!(
         "[summary] tracking pose_inertial_solves={} pose_inertial_keyframe_anchored={} \
-         pose_inertial_prior_dropped={} pose_inertial_rejects={} imu_trust_lost={}",
+         pose_inertial_prior_dropped={} pose_inertial_rejects={} imu_trust_lost={} \
+         pose_innovation_judged={} pose_innovation_over={} pose_innovation_rejects={} \
+         pose_innovation_unavailable={} pose_innovation_scale_milli_max={}",
         c.pose_inertial_solves,
         c.pose_inertial_keyframe_anchored,
         c.pose_inertial_prior_dropped,
         c.pose_inertial_rejects,
         c.imu_trust_lost,
+        c.pose_innovation_judged,
+        c.pose_innovation_over,
+        c.pose_innovation_rejects,
+        c.pose_innovation_unavailable,
+        c.pose_innovation_scale_milli_max,
     )
 }
 

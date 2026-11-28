@@ -54,6 +54,9 @@ pub(crate) struct SystemState {
     /// failures, or `None` while tracking is healthy. Drives the
     /// recently-lost grace period (mirrors ORB-SLAM3's `mTimeStampLost`).
     pub lost_since_sec: Option<f64>,
+    /// Pose at the end of the last frame tracked before `lost_since_sec`: the
+    /// last one with visual support.
+    pub pose_before_loss: Option<Pose3d>,
     /// Consecutive descriptor-starved two-view attempts against the stored
     /// bootstrap reference.
     pub bootstrap_low_match_rejections: usize,
@@ -81,6 +84,7 @@ impl SystemState {
             current_keyframe_idx: None,
             last_keyframe_idx: None,
             lost_since_sec: None,
+            pose_before_loss: None,
             bootstrap_low_match_rejections: 0,
             bootstrap_frame: None,
             imu_initialized: false,
@@ -96,6 +100,7 @@ impl SystemState {
         self.last_keyframe_idx = None;
         self.velocity = None;
         self.lost_since_sec = None;
+        self.pose_before_loss = None;
         self.bootstrap_low_match_rejections = 0;
         self.bootstrap_frame = None;
         // The new map starts at an unknown monocular scale, so the metric
@@ -103,6 +108,21 @@ impl SystemState {
         self.imu_initialized = false;
         self.imu_init_timestamp_sec = None;
         self.velocity_world = Vec3F64::ZERO;
+    }
+
+    /// Starts the lost clock at the first failed frame of a run, remembering
+    /// `pose_before` (that frame's starting pose, the last tracked one);
+    /// returns when the run began.
+    pub(crate) fn mark_lost(&mut self, timestamp_sec: f64, pose_before: Pose3d) -> f64 {
+        if self.lost_since_sec.is_none() {
+            self.pose_before_loss = Some(pose_before);
+        }
+        *self.lost_since_sec.get_or_insert(timestamp_sec)
+    }
+
+    pub(crate) fn mark_tracked(&mut self) {
+        self.lost_since_sec = None;
+        self.pose_before_loss = None;
     }
 
     /// Counts a rejected two-view attempt against the bootstrap reference and

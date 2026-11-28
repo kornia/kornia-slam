@@ -499,6 +499,31 @@ fn observation_view<'a>(
     }
 }
 
+/// `observation`'s pixel residual and its Jacobian with respect to the right
+/// perturbation `T_cw · Exp(υ, ω)` of the primary pose `pose_cw`; `None`
+/// behind the camera.
+pub(crate) fn reprojection_row(
+    observation: &PoseInertialObservation,
+    primary: &PinholeCamera,
+    cameras: &[RigObservationCamera],
+    pose_cw: &Pose3d,
+) -> Option<ReprojectionRow> {
+    let (camera, pose) = observation_view(observation, primary, cameras, pose_cw)?;
+    let (residual, jacobian) = residual_and_pose_jacobian(
+        &pose,
+        &observation.point_w,
+        [observation.pixel.x, observation.pixel.y],
+        camera,
+        MIN_DEPTH_M,
+    )?;
+    Some(ReprojectionRow { residual, jacobian })
+}
+
+pub(crate) struct ReprojectionRow {
+    pub(crate) residual: SVecF64<2>,
+    pub(crate) jacobian: SMatF64<2, 6>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

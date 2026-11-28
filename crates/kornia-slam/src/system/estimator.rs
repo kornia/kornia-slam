@@ -20,6 +20,7 @@ use crate::tracking::pose_estimation::Estimate;
 use crate::tracking::pose_estimation::pose_inertial::{
     Anchor, FrameNavState, NavPrior, PoseInertialObservation, solve_pose_inertial,
 };
+use crate::tracking::pose_gate::ConsistencyScale;
 
 use super::{PoseInertial, PoseInertialMinInliers, SlamSystem};
 
@@ -39,6 +40,8 @@ pub(super) struct EstimatorState {
     pub(super) newest_marginal: Option<(usize, Mat15F64)>,
     /// The covariance trust of the frame at the timestamp it was taken for.
     pub(super) trust: Option<(f64, ImuTrust)>,
+    /// The NIS consistency of frames the pose gate accepted.
+    pub(super) innovation_scale: ConsistencyScale,
     pub(super) trusted_before: bool,
     /// Timestamp of the last relocalization.
     pub(super) last_relocalization_sec: Option<f64>,
@@ -383,7 +386,7 @@ impl SlamSystem {
     /// The tracked matches as reprojection rows: undistorted pixels weighted
     /// by their octave, `1/σ²` with `σ = 1.2^octave` (ORB-SLAM3's
     /// `invSigma2`).
-    fn pose_inertial_observations(
+    pub(super) fn pose_inertial_observations(
         &self,
         frame: &Frame,
         matches: &[(usize, usize)],
@@ -425,7 +428,7 @@ fn pixel_sigma_px(covariance: &Mat15F64, centre: Vec3F64, fx: f64, depth: f64) -
 
 /// `A = [−I | [c]×]`: the centre `c`'s change `δc = A (ρ, ω)` under
 /// `T_cw·Exp(ρ, ω)`.
-fn centre_jacobian(centre: Vec3F64) -> SMatF64<3, 6> {
+pub(super) fn centre_jacobian(centre: Vec3F64) -> SMatF64<3, 6> {
     let mut a = SMatF64::<3, 6>::zeros();
     a.fixed_view_mut::<3, 3>(0, 0)
         .copy_from(&-SMatF64::<3, 3>::identity());
@@ -438,7 +441,7 @@ fn centre_jacobian(centre: Vec3F64) -> SMatF64<3, 6> {
 
 /// The secondary cameras of `frame`'s rig, in rig order after the primary;
 /// empty outside a rig.
-fn rig_observation_cameras(frame: &Frame) -> Vec<RigObservationCamera> {
+pub(super) fn rig_observation_cameras(frame: &Frame) -> Vec<RigObservationCamera> {
     frame
         .rig
         .geometry

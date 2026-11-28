@@ -16,4 +16,16 @@ pub struct RunCounters {
     pub pose_inertial_rejects: u64,
     /// Transitions of the IMU prediction from trusted to untrusted.
     pub imu_trust_lost: u64,
+    /// `pose_gate: Innovation`: tracked frames with a trusted prediction whose
+    /// NIS was tested against the bound.
+    pub pose_innovation_judged: u64,
+    /// Of those, past the 99.9 % bound times the consistency scale.
+    pub pose_innovation_over: u64,
+    /// Poses refused under `Reject`; they coast.
+    pub pose_innovation_rejects: u64,
+    /// Frames not judged: no propagated covariance, a matrix not positive
+    /// definite, or fewer than 50 frames behind the scale.
+    pub pose_innovation_unavailable: u64,
+    /// Largest consistency scale `c`, in thousandths.
+    pub pose_innovation_scale_milli_max: u64,
 }

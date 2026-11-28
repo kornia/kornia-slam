@@ -14,6 +14,7 @@ use crate::mapping::LocalMappingMode;
 use crate::tracking::flow_pool::FlowPoolError;
 use crate::tracking::optical_flow::LkKernel;
 use crate::tracking::pose_estimation::map_projection::MapProjectionConfig;
+use crate::tracking::pose_gate::PoseGate;
 use crate::tracking::{KeyframePolicy, TrackingLossRecoveryPolicy};
 
 /// A [`SlamSystem`](crate::SlamSystem) that cannot be built from its
@@ -38,6 +39,7 @@ pub(crate) struct SystemSettings {
     pub keyframe_policy: KeyframePolicy,
     pub tracking_loss_grace: TrackingLossRecoveryPolicy,
     pub tracking: TrackingConfig,
+    pub pose_gate: PoseGate,
     pub local_mapping: LocalMappingMode,
     /// Metric baseline of the rectified pair under [`CameraSelection::Stereo`];
     /// `None` for every other selection, whatever the rig could offer.
@@ -139,6 +141,7 @@ impl SystemConfig {
             keyframe_policy: orb.keyframes,
             tracking_loss_grace: orb.tracking_loss.grace,
             tracking: orb.tracking,
+            pose_gate: orb.tracking_loss.pose_gate,
             local_mapping: orb.mapping.execution,
             stereo_baseline_m,
             multi_camera,

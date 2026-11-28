@@ -10,6 +10,7 @@ use crate::loop_closure::{LoopClosingConfig, LoopGraphInformation, LoopGraphSett
 use crate::mapping::LocalMappingMode;
 use crate::tracking::optical_flow::LkKernel;
 use crate::tracking::pose_estimation::map_projection::MapProjectionConfig;
+use crate::tracking::pose_gate::PoseGate;
 use crate::tracking::{KeyframePolicy, TrackingLossRecoveryPolicy};
 
 /// Schema version of [`SystemConfig`] this crate reads and writes.
@@ -345,6 +346,9 @@ impl StereoCloseDepth {
 pub struct TrackingLossConfig {
     /// How long tracking coasts before the map is reset.
     pub grace: TrackingLossRecoveryPolicy,
+    /// Whether a tracked pose that disagrees with the inertial prediction is
+    /// rejected; a reject coasts, as any other.
+    pub pose_gate: PoseGate,
 }
 
 /// Per-frame tracking estimators. The defaults are the behaviour before these
@@ -582,6 +586,14 @@ impl fmt::Display for SystemConfig {
                 grace.min_imu_confidence_sec,
                 grace.keyframe_interval_while_lost_sec,
             )?;
+        }
+        if orb.tracking_loss.pose_gate != PoseGate::default() {
+            match orb.tracking_loss.pose_gate {
+                PoseGate::Innovation(gate) => {
+                    writeln!(f, "  pose gate: innovation at 99.9 %, {:?}", gate.mode)?
+                }
+                PoseGate::Disabled => writeln!(f, "  pose gate: disabled")?,
+            }
         }
         let execution = match orb.mapping.execution {
             LocalMappingMode::Synchronous => "synchronous",

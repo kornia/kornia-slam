@@ -11,6 +11,7 @@ mod estimator;
 #[cfg(feature = "serde")]
 mod file;
 mod flow_counters;
+mod innovation;
 mod input;
 mod state;
 mod validation;
@@ -45,6 +46,7 @@ use crate::tracking::optical_flow::{FlowSurvivor, LkKernel};
 use crate::tracking::parallax::median_parallax_px_with;
 use crate::tracking::pose_estimation::Estimate;
 use crate::tracking::pose_estimation::map_projection::MapProjectionRejectReason;
+use crate::tracking::pose_gate::{GateReference, PoseGate};
 use crate::tracking::timings::TrackingTimings;
 use crate::tracking::tracker::{AnalyticSeedSource, FlowGuess, FrameInput, Tracker};
 
@@ -150,6 +152,7 @@ pub struct SlamSystem {
     keyframe_policy: KeyframePolicy,
     tracking_loss_grace: TrackingLossRecoveryPolicy,
     tracking_config: TrackingConfig,
+    pose_gate: PoseGate,
     estimator: estimator::EstimatorState,
     // mThDepth (metres): back-project close stereo points at each keyframe when set
     stereo_close_depth: Option<f64>,
@@ -261,6 +264,7 @@ impl SlamSystem {
             keyframe_policy: settings.keyframe_policy,
             tracking_loss_grace: settings.tracking_loss_grace,
             tracking_config: settings.tracking,
+            pose_gate: settings.pose_gate,
             estimator: estimator::EstimatorState::default(),
             stereo_close_depth: settings.stereo_close_depth_m,
             debug: false,
@@ -1340,6 +1344,12 @@ impl SlamSystem {
             .lost_since_sec
             .map_or(0.0, |t0| timestamp_sec - t0);
         let trusted_prediction = self.imu_confident(timestamp_sec);
+        let gate = self.pose_gate_reference(
+            candidate_pose,
+            predicted_velocity.filter(|_| trusted_prediction),
+            timestamp_sec - prev_timestamp,
+            currently_lost_for,
+        );
         let search = self.predicted_flow_search(trusted_prediction, predicted_velocity.is_some());
         let mut survivors = self.flow(previous_image, images, &candidate_pose, search);
         let estimation = Estimation {
@@ -1402,13 +1412,15 @@ impl SlamSystem {
             }
         };
         self.tracker.spawn_refills();
-        let result = match result {
-            Ok(mut estimate) => self
-                .refine_tracked_frame(&tracked, &mut estimate, prev_timestamp, timestamp_sec)
-                .then_some(estimate)
-                .ok_or(MapProjectionRejectReason::LowPnpInliers),
-            Err(reason) => Err(reason),
-        };
+        let result = result.and_then(|estimate| {
+            self.check_tracked_frame(
+                &tracked,
+                estimate,
+                gate.as_ref(),
+                prev_timestamp,
+                timestamp_sec,
+            )
+        });
         self.flow_counters.flow_due_orb_rejected += u64::from(flow_due && result.is_err());
 
         let (mut status, matches, tracked_inliers, reject_reason) = match result {
@@ -1482,12 +1494,14 @@ impl SlamSystem {
             // frame has its ORB frame already; this extracts only if a later
             // check rejects a flow-tracked pose.
             let frame = self.orb_frame(tracked)?;
-            if let Some(result) = self.recover_or_coast(&mut status, frame, timestamp_sec) {
+            if let Some(result) =
+                self.recover_or_coast(&mut status, frame, pose_before, timestamp_sec)
+            {
                 return Ok(result);
             }
         }
         if status != TrackingStatus::Skipped {
-            self.state.lost_since_sec = None;
+            self.state.mark_tracked();
         }
         self.state.last_frame_timestamp_sec = timestamp_sec;
         // Samples older than the last keyframe can't enter any future window
@@ -1498,27 +1512,54 @@ impl SlamSystem {
         Ok(self.frame_result(status))
     }
 
-    /// [`Self::refine_pose_inertial`] on the frame `tracked` holds: its ORB
-    /// frame, or the tracker's stand-in for a flow-tracked one.
-    fn refine_tracked_frame(
+    /// [`Self::refine_pose_inertial`] then [`Self::judge_pose_innovation`] on
+    /// the frame `tracked` holds: its ORB frame, or the tracker's stand-in for
+    /// a flow-tracked one.
+    fn check_tracked_frame(
         &mut self,
         tracked: &TrackedFrame<'_>,
-        estimate: &mut Estimate,
+        mut estimate: Estimate,
+        gate: Option<&GateReference>,
         prev_timestamp: f64,
         timestamp_sec: f64,
-    ) -> bool {
-        if self.tracking_config.pose_inertial == PoseInertial::Off {
-            return true;
+    ) -> Result<Estimate, MapProjectionRejectReason> {
+        let judged = gate.is_some() && self.pose_gate.innovation().is_some();
+        if self.tracking_config.pose_inertial == PoseInertial::Off && !judged {
+            return Ok(estimate);
         }
-        match tracked {
-            TrackedFrame::Orb(frame) => {
-                self.refine_pose_inertial(frame, estimate, prev_timestamp, timestamp_sec)
-            }
+        let stand_in;
+        let frame = match tracked {
+            TrackedFrame::Orb(frame) => frame,
             TrackedFrame::Flow(_) => {
-                let frame = self.tracker.flow_stand_in().clone();
-                self.refine_pose_inertial(&frame, estimate, prev_timestamp, timestamp_sec)
+                stand_in = self.tracker.flow_stand_in().clone();
+                &stand_in
             }
+        };
+        if !self.refine_pose_inertial(frame, &mut estimate, prev_timestamp, timestamp_sec) {
+            return Err(MapProjectionRejectReason::LowPnpInliers);
         }
+        self.judge_pose_innovation(frame, &estimate, gate, timestamp_sec)
+            .map(|()| estimate)
+    }
+
+    /// What this frame's tracked pose is checked against: the inertial
+    /// `prediction`, only when the IMU produced one (`velocity`) and is
+    /// trusted, and only when the gate judges it.
+    fn pose_gate_reference(
+        &self,
+        prediction: Pose3d,
+        velocity: Option<Vec3F64>,
+        dt_sec: f64,
+        lost_for_sec: f64,
+    ) -> Option<GateReference> {
+        (velocity.is_some() && self.pose_gate.innovation().is_some()).then(|| GateReference {
+            prediction,
+            lost: self
+                .state
+                .pose_before_loss
+                .filter(|_| self.state.lost_since_sec.is_some())
+                .map(|before_loss| (before_loss, lost_for_sec + dt_sec)),
+        })
     }
 
     /// A rejected frame: relocalization, which sets `status` to tracked, the
@@ -1528,6 +1569,7 @@ impl SlamSystem {
         &mut self,
         status: &mut TrackingStatus,
         frame: Frame,
+        pose_before: Pose3d,
         timestamp_sec: f64,
     ) -> Option<TrackingResult> {
         // With a settled IMU the system coasts instead (below): a relocalized
@@ -1541,7 +1583,7 @@ impl SlamSystem {
         }
         let policy = &self.tracking_loss_grace;
 
-        let lost_since = *self.state.lost_since_sec.get_or_insert(timestamp_sec);
+        let lost_since = self.state.mark_lost(timestamp_sec, pose_before);
         let recently_lost_for = timestamp_sec - lost_since;
 
         let imu_confident = self.imu_confident(timestamp_sec);
