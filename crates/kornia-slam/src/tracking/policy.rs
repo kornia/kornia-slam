@@ -400,8 +400,21 @@ mod tests {
 
     #[test]
     fn asks_any_equals_the_base_decision() {
-        for min_parallax_px in [None, Some(10.0)] {
+        let bounds = [
+            (2, 8),
+            (0, 8),
+            (0, 0),
+            (10, 4),
+            (2, usize::MAX),
+            (0, usize::MAX),
+        ];
+        for ((min_frames_between, max_frames_between), min_parallax_px) in bounds
+            .into_iter()
+            .flat_map(|b| [(b, None), (b, Some(10.0))])
+        {
             let policy = KeyframePolicy {
+                min_frames_between,
+                max_frames_between,
                 min_parallax_px,
                 ..KeyframePolicy::default()
             };
