@@ -408,7 +408,7 @@ struct LoopAcceptance<D: Descriptor> {
     temporal_gate: TemporalConsistencyGate,
     verified_loops: Vec<VerifiedLoopEdge>,
     verified_loop_pairs: HashSet<(usize, usize)>,
-    /// Keyframes joined across a gap in tracked odometry; dropped with their keyframe.
+    /// Keyframes joined across a gap in tracked odometry; a culled one's gap moves to the next.
     gaps: HashMap<usize, KeyframeGap>,
     solver: LoopSolver<D>,
     /// Accepted loops waiting for a background solve; each reports `Accepted` at its writeback.
@@ -565,14 +565,38 @@ impl<D: Descriptor> LoopAcceptance<D> {
 
     /// Drops the loops whose keyframes left the map, as a reset or a keyframe removal leaves
     /// them: a graph built from the map has no node for them, so they would refuse every later
-    /// solve.
+    /// solve. A departed keyframe's gap moves to the next live keyframe, whose edge now spans it.
     fn forget_departed_loops(&mut self, map: &Map<D>) {
         let live = |kf: usize| map.get_keyframe(kf).is_some();
         self.verified_loops
             .retain(|edge| live(edge.query_kf_idx) && live(edge.candidate_kf_idx));
         self.verified_loop_pairs
             .retain(|&(a, b)| live(a) && live(b));
+        if self.gaps.keys().all(|&kf| live(kf)) {
+            return;
+        }
+        let departed: Vec<(usize, KeyframeGap)> = self
+            .gaps
+            .iter()
+            .filter(|&(&kf, _)| !live(kf))
+            .map(|(&kf, &gap)| (kf, gap))
+            .collect();
         self.gaps.retain(|&kf, _| live(kf));
+        for (kf, gap) in departed {
+            // Keyframe indices grow in map order; past the last keyframe nothing spans the gap.
+            let Some(next) = map
+                .keyframes()
+                .iter()
+                .map(|keyframe| keyframe.frame.idx)
+                .find(|&idx| idx > kf)
+            else {
+                continue;
+            };
+            self.gaps
+                .entry(next)
+                .and_modify(|kept| *kept = kept.widest(gap))
+                .or_insert(gap);
+        }
     }
 
     /// Remembers an accepted loop, so its pair is never verified again and its edge joins every
@@ -1227,6 +1251,23 @@ pub(crate) enum KeyframeGap {
     /// Re-seeded after a loss at a pose this uncertain relative to the keyframe before it; the
     /// edge keeps at least the drift sigmas.
     Reseeded { sigma_m: f64, sigma_rad: f64 },
+}
+
+impl KeyframeGap {
+    /// The larger of each sigma of `self` and `other`.
+    fn widest(self, other: Self) -> Self {
+        let (
+            Self::Reseeded { sigma_m, sigma_rad },
+            Self::Reseeded {
+                sigma_m: m,
+                sigma_rad: r,
+            },
+        ) = (self, other);
+        Self::Reseeded {
+            sigma_m: sigma_m.max(m),
+            sigma_rad: sigma_rad.max(r),
+        }
+    }
 }
 
 /// The edge `gap` makes into its keyframe.

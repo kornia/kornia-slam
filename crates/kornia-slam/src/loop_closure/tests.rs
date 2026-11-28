@@ -2226,20 +2226,41 @@ fn a_reseeded_keyframe_edge_takes_the_gap_sigmas() {
     );
 }
 
-/// The gaps follow the map: a gap whose keyframe left it is dropped with the departed loops, so
-/// they hold one entry per live keyframe at most.
+/// The gaps follow the map: a gap whose keyframe left it moves to the next live keyframe, whose
+/// edge now spans it, keeping the larger of each sigma; past the last keyframe it is dropped.
 #[test]
-fn a_gap_of_a_removed_keyframe_is_dropped() {
+fn a_gap_of_a_removed_keyframe_moves_to_the_next_live_one() {
     let (mut closer, mut map) = closing_fixture(closing_config(), false);
-    let gap = KeyframeGap::Reseeded {
-        sigma_m: 1.0,
-        sigma_rad: 0.1,
-    };
-    closer.note_keyframe_gap(10, gap);
-    closer.note_keyframe_gap(9_999, gap);
+    let pose = map.get_keyframe(10).unwrap().frame.pose_world_to_cam;
+    for kf in [11, 12] {
+        map.insert_keyframe(Keyframe::from_frame(frame(kf, pose, &[], Vec::new())))
+            .unwrap();
+    }
+    let gap = |sigma_m, sigma_rad| KeyframeGap::Reseeded { sigma_m, sigma_rad };
+    closer.note_keyframe_gap(10, gap(1.0, 0.1));
+    closer.note_keyframe_gap(11, gap(0.5, 0.3));
+    closer.note_keyframe_gap(9_999, gap(1.0, 0.1));
     closer.forget_departed_loops_for_test(&map);
-    assert_eq!(closer.gaps_for_test().keys().collect::<Vec<_>>(), [&10]);
+    assert_eq!(
+        closer.gaps_for_test(),
+        &HashMap::from([(10, gap(1.0, 0.1)), (11, gap(0.5, 0.3))])
+    );
+
     map.remove_keyframe(10).unwrap();
+    closer.forget_departed_loops_for_test(&map);
+    assert_eq!(
+        closer.gaps_for_test(),
+        &HashMap::from([(11, gap(1.0, 0.3))])
+    );
+
+    map.remove_keyframe(11).unwrap();
+    closer.forget_departed_loops_for_test(&map);
+    assert_eq!(
+        closer.gaps_for_test(),
+        &HashMap::from([(12, gap(1.0, 0.3))])
+    );
+
+    map.remove_keyframe(12).unwrap();
     closer.forget_departed_loops_for_test(&map);
     assert!(closer.gaps_for_test().is_empty());
 }
