@@ -1777,3 +1777,71 @@ mod corrections_while_lost {
         );
     }
 }
+
+mod recovery_after_loss {
+    use super::*;
+    use crate::tracking::parallax::tests::frame_seeing_points;
+
+    /// World-to-camera pose of a camera centred at `(x, 0, 0)`.
+    fn centred_at(x: f64) -> Pose3d {
+        Pose3d::new(
+            kornia_algebra::Mat3F64::IDENTITY,
+            Vec3F64::new(-x, 0.0, 0.0),
+        )
+    }
+
+    /// A stereo-inertial system tracked to keyframe 40 at t = 10 s, lost from
+    /// t = 10 s at `centred_at(1.0)` and coasted to `centred_at(coast_x)`.
+    fn lost_metric_system(
+        coast_x: f64,
+        configure: impl FnOnce(&mut OrbSlamPipeline),
+    ) -> SlamSystem {
+        let mut config = config(CameraSelection::Stereo, true, LoopClosingMode::Disabled);
+        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
+        configure(orb);
+        let mut system = SlamSystem::build(config, stereo_imu_rig()).unwrap();
+        system.state.mode = SystemMode::Tracking;
+        system.state.imu_initialized = true;
+        system.state.imu_init_timestamp_sec = Some(2.0);
+        system.state.last_keyframe_idx = Some(40);
+        system.state.current_keyframe_idx = Some(40);
+        system.inertial.last_keyframe_timestamp_sec = Some(10.0);
+        system.state.mark_lost(10.0, centred_at(1.0));
+        system.state.pose_world_to_cam = centred_at(coast_x);
+        system.state.velocity_world = Vec3F64::new(1.2, 0.0, 0.0);
+        system
+    }
+
+    /// A stereo frame with no keypoints: bootstrap refuses it, so the state a
+    /// give-up leaves stays observable.
+    fn stereo_frame(idx: usize) -> Frame {
+        let mut frame = frame_seeing_points(idx, Pose3d::IDENTITY, &[]);
+        frame.depth = vec![2.0; frame.features.keypoints_xy.len().max(1)];
+        frame
+    }
+
+    /// The base's give-up: `SystemState::reset` with the coasted pose kept, and
+    /// the inertial estimates left alone.
+    #[test]
+    fn a_give_up_with_the_default_policy_resets_as_the_base() {
+        let mut system = lost_metric_system(7.0, |_| {});
+        let mut expected = system.state.clone();
+        expected.reset();
+        let (bias, gravity) = (system.inertial.bias, system.inertial.gravity_world);
+        let mut status = TrackingStatus::Skipped;
+
+        let result = system
+            .recover_or_coast(&mut status, stereo_frame(140), centred_at(7.0), 15.0)
+            .expect("an empty map gives up at once");
+
+        assert_eq!(result.status, TrackingStatus::Skipped);
+        assert_eq!(result.pose_world_to_cam, centred_at(7.0));
+        assert_eq!(format!("{:?}", system.state), format!("{expected:?}"));
+        assert_eq!(
+            (system.inertial.bias.accel, system.inertial.bias.gyro),
+            (bias.accel, bias.gyro)
+        );
+        assert_eq!(system.inertial.gravity_world, gravity);
+        assert!(!system.state.imu_initialized);
+    }
+}
