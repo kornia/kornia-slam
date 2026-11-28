@@ -2642,10 +2642,15 @@ impl SlamSystem {
             "[reloc] frame={} against kf={} inliers={}",
             frame.idx, found.keyframe_idx, found.estimate.inliers
         ));
-        self.state.pose_world_to_cam = found.estimate.pose;
-        self.state.current_keyframe_idx = Some(found.keyframe_idx);
-        self.state.velocity = None;
+        self.adopt_relocalized_pose(found.estimate.pose, found.keyframe_idx);
         true
+    }
+
+    /// Resumes tracking at `pose`, relocalized against `keyframe_idx`.
+    fn adopt_relocalized_pose(&mut self, pose: Pose3d, keyframe_idx: usize) {
+        self.state.pose_world_to_cam = pose;
+        self.state.current_keyframe_idx = Some(keyframe_idx);
+        self.state.velocity = None;
     }
 
     /// Whether to extend the map from this frame while coasting on the IMU:
