@@ -10,6 +10,29 @@ written for users of the `kornia-slam` and `kornia-sensors` crates and the
 
 ## [Unreleased]
 
+**A still-device detector can hold back keyframes while the rig rests (opt-in, not scored).**
+`keyframes.stillness` (`Off` by default, unchanged bit for bit) runs a detector that judges each
+frame still when no voter says moving and one vouches for rest: the image, or a quiet IMU when the
+frame has no image vote. The image vote is the median of `d² / 2` over at least 20 primary-camera
+matches against the last keyframe, `d` the pixel displacement, assuming 1 px of keypoint noise per
+view; it is still under `ln 4 + 3.09 · 2 / √n` (2.0 px of shift at 100 matches, 2.35 px at 20).
+The IMU judges the run since the last keyframe in 0.5 s chunks by constancy tests at 99.9 %, and
+once the gyro bias is known, by the rotation integrated since the keyframe. Any "moving" vote
+closes the run until the next keyframe. `Observe` only counts; `Gate` withholds bound asks (the
+frame and time bounds, and keyframes while lost) on still frames until a heartbeat: 3 s after the
+last keyframe once the inertial schedule settled, 0.5 s before. Quality asks (reference ratio,
+empty reference, parallax) always insert. Limits: windowed-flow frames (`klt_first` on
+`WindowedU8` with `AnalyticGn`) give no image vote, since their matches index flow seeds, so only
+a quiet IMU vouches there; without an IMU `Gate` lets no bound ask through while the image says
+still, as the heartbeat bounds an IMU edge. `SlamSystem::run_counters().stillness`
+(`system::StillnessCounters`) tallies the detector, and the CLI prints a `[summary] stillness`
+line only when it ran; the `[summary] tracking` line is unchanged.
+
+Breaking: `KeyframePolicy` gains the public field `stillness` (`tracking::Stillness`); a struct
+literal must set it or use `..KeyframePolicy::default()`. `KeyframePolicy::asks` and
+`tracking::KeyframeAsks` split the keyframe decision into bound and quality asks;
+`should_insert_with` returns `asks(..).any()`, the same decision as before.
+
 **Tracking judges each pose against the IMU, and a refused frame changes nothing it should not.**
 With an IMU, a tracked pose is now tested against the inertial prediction before it becomes the
 state: `δ = Log(T_pred⁻¹ T)`, with `T_pred` predicted from the last keyframe's state over this
