@@ -13,9 +13,9 @@ use kornia_sensors::imu::ImuBias;
 
 use crate::Frame;
 use crate::inertial::trust::{ImuTrust, ImuTrustMode};
-use crate::mapping::Keyframe;
 use crate::mapping::ba::schur::RigObservationCamera;
 use crate::mapping::map::ImuFactor;
+use crate::mapping::{Keyframe, Map};
 use crate::tracking::motion::{InertialPrediction, predict_pose};
 use crate::tracking::pose_estimation::Estimate;
 use crate::tracking::pose_estimation::map_projection::MapProjectionRejectReason;
@@ -363,7 +363,8 @@ impl SlamSystem {
         {
             return Ok(None);
         }
-        let observations = self.pose_inertial_observations(frame, &estimate.matches);
+        let (observations, match_of_row) =
+            self.indexed_pose_inertial_observations(frame, &estimate.matches);
         let initial = FrameNavState {
             pose_cw: estimate.pose,
             velocity: self.state.velocity_world,
@@ -399,6 +400,15 @@ impl SlamSystem {
         }
         estimate.pose = solution.state.pose_cw;
         estimate.inliers = inliers;
+        // The solve's outliers leave the frame, as ORB-SLAM3 drops them
+        // (`mvbOutlier`), so neither the tracks nor the keyframe decision
+        // read them.
+        estimate.matches = match_of_row
+            .iter()
+            .zip(&solution.inliers)
+            .filter(|&(_, &inlier)| inlier)
+            .map(|(&at, _)| estimate.matches[at])
+            .collect();
         let epoch = self.map.lock().ok().map(|map| map.world_epoch());
         Ok(Some(PoseInertialCommit {
             velocity: solution.state.velocity,
@@ -488,18 +498,42 @@ impl SlamSystem {
         };
         matches
             .iter()
-            .filter_map(|&(mp_idx, kp_idx)| {
-                let mp = map.map_points().get(mp_idx).filter(|mp| !mp.culled)?;
-                let [x, y] = frame.undistorted_xy(kp_idx, &self.camera)?;
-                let octave = frame.features.octaves.get(kp_idx).copied().unwrap_or(0);
-                Some(PoseInertialObservation {
-                    point_w: mp.position,
-                    pixel: Vec2F64::new(f64::from(x), f64::from(y)),
-                    information: ORB_SCALE_FACTOR.powi(-2 * i32::from(octave)),
-                    view: u8::try_from(frame.camera_of(kp_idx)).ok()?,
-                })
-            })
+            .filter_map(|&found| self.observation_row(&map, frame, found))
             .collect()
+    }
+
+    /// [`Self::pose_inertial_observations`], with the position in `matches`
+    /// each row came from: a match without a live landmark or pixel has none.
+    fn indexed_pose_inertial_observations(
+        &self,
+        frame: &Frame,
+        matches: &[(usize, usize)],
+    ) -> (Vec<PoseInertialObservation>, Vec<usize>) {
+        let Ok(map) = self.map.lock() else {
+            return (Vec::new(), Vec::new());
+        };
+        matches
+            .iter()
+            .enumerate()
+            .filter_map(|(at, &found)| Some((self.observation_row(&map, frame, found)?, at)))
+            .unzip()
+    }
+
+    fn observation_row(
+        &self,
+        map: &Map,
+        frame: &Frame,
+        (mp_idx, kp_idx): (usize, usize),
+    ) -> Option<PoseInertialObservation> {
+        let mp = map.map_points().get(mp_idx).filter(|mp| !mp.culled)?;
+        let [x, y] = frame.undistorted_xy(kp_idx, &self.camera)?;
+        let octave = frame.features.octaves.get(kp_idx).copied().unwrap_or(0);
+        Some(PoseInertialObservation {
+            point_w: mp.position,
+            pixel: Vec2F64::new(f64::from(x), f64::from(y)),
+            information: ORB_SCALE_FACTOR.powi(-2 * i32::from(octave)),
+            view: u8::try_from(frame.camera_of(kp_idx)).ok()?,
+        })
     }
 }
 

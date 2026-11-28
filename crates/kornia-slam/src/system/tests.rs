@@ -1111,6 +1111,41 @@ mod pose_inertial_guards {
         assert_eq!(with(PoseInertialMinInliers::WithPrediction), (true, 0));
     }
 
+    /// The solve's outliers leave the frame's matches, as ORB-SLAM3 drops
+    /// them: two swapped matches are not kept as associations.
+    #[test]
+    fn an_accepted_solve_keeps_only_its_inlier_matches() {
+        let points: Vec<Vec3F64> = (0..40)
+            .map(|i| {
+                Vec3F64::new(
+                    (i % 8) as f64 * 0.3 - 1.05,
+                    (i / 8) as f64 * 0.25 - 0.5,
+                    4.0,
+                )
+            })
+            .collect();
+        let mut system = system();
+        system.camera = parallax_camera();
+        *system.map.lock().unwrap() = map_with_keyframe_seeing(Pose3d::IDENTITY, points.clone());
+        system.inertial.gravity_world = Vec3F64::ZERO;
+        let frame = frame_seeing_points(10, Pose3d::IDENTITY, &points);
+        let mut matches: Vec<(usize, usize)> = (0..points.len()).map(|i| (i, i)).collect();
+        matches[0] = (0, 1);
+        matches[1] = (1, 0);
+        let mut estimate = Estimate {
+            pose: Pose3d::IDENTITY,
+            matches,
+            inliers: points.len(),
+        };
+        let commit = system
+            .refine_pose_inertial(&frame, &mut estimate, 0.45, 0.5)
+            .unwrap();
+        assert!(commit.is_some());
+        assert_eq!(estimate.inliers, 38);
+        assert_eq!(estimate.matches.len(), estimate.inliers);
+        assert!(!estimate.matches.contains(&(0, 1)) && !estimate.matches.contains(&(1, 0)));
+    }
+
     /// ORB-SLAM3 stays visual after a relocalization (`Tracking.cc:2973`),
     /// and a keyframe held exact over a window past a second is
     /// overconfident.
