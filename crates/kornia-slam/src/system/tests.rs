@@ -2851,7 +2851,7 @@ mod stillness {
         assert!(keyframes(&mut system, 1..20, &mut 0).is_empty());
         system.process_imu(&rest_samples(20));
         for idx in 21..33 {
-            let shove = (idx > 22).then_some(0.5).unwrap_or(0.0);
+            let shove = if idx > 22 { 0.5 } else { 0.0 };
             let samples: Vec<_> = rest_samples(idx)
                 .into_iter()
                 .map(|m| ImuMeasurement {
