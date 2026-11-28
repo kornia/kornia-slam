@@ -745,6 +745,45 @@ fn the_covariance_imu_trust_needs_the_imu_and_a_positive_sigma_count() {
 }
 
 #[test]
+fn the_pose_inertial_solve_needs_the_imu_and_its_bar_needs_the_solve() {
+    let with = |imu: bool, mode: PoseInertial, bar: PoseInertialMinInliers| {
+        let mut config = SystemConfig::default();
+        config.sensors.imu = imu;
+        let tracking = &mut orb_mut(&mut config).tracking;
+        tracking.pose_inertial = mode;
+        tracking.pose_inertial_min_inliers = bar;
+        config.validate()
+    };
+    use PoseInertialMinInliers::{Visual, WithPrediction};
+    assert_eq!(with(true, PoseInertial::OrbSlam3, WithPrediction), Ok(()));
+    assert_eq!(
+        with(false, PoseInertial::LastKeyframe, Visual),
+        Err(ConfigError::InertialKnobWithoutImu(
+            "tracking.pose_inertial"
+        ))
+    );
+    assert_eq!(
+        with(true, PoseInertial::Off, WithPrediction),
+        Err(ConfigError::PoseInertialMinInliersWithoutSolve)
+    );
+
+    let mut config = SystemConfig::default();
+    config.sensors.imu = true;
+    let orb = orb_mut(&mut config);
+    orb.tracking.pose_inertial = PoseInertial::OrbSlam3;
+    orb.frontend = FrontendConfig::Orb(OrbFrontendConfig {
+        klt_first: KltFirst::Enabled { min_tracks: 30 },
+        klt_kernel: LkKernel::WindowedU8,
+        flow_pose: FlowPose::AnalyticGn { max_iter: 5 },
+        ..OrbFrontendConfig::default()
+    });
+    assert_eq!(
+        config.validate(),
+        Err(ConfigError::PoseInertialWithLockFreeFlow)
+    );
+}
+
+#[test]
 fn settings_are_range_checked() {
     let mut config = SystemConfig::default();
     let orb = orb_mut(&mut config);

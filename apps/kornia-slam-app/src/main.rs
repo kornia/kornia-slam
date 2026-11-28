@@ -299,6 +299,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if repeated_stamps > 0 {
         eprintln!("[summary] input frames_skipped_stamp_not_advancing={repeated_stamps}");
     }
+    let counters = system.run_counters();
+    // Only when an estimator decided something, so default runs print what
+    // they printed before.
+    if counters != kornia_slam::system::RunCounters::default() {
+        eprintln!("{}", tracking_summary(&counters));
+    }
     // Only with klt_first, so default runs print what they printed before.
     if klt_first {
         eprintln!("{}", flow_summary(&system.flow_counters()));
@@ -353,6 +359,19 @@ fn print_loop_closure_events(events: Vec<LoopClosureEvent>) {
             } => eprintln!("[pgo] failed kf={query_kf_idx} ~ kf={candidate_kf_idx}: {reason}"),
         }
     }
+}
+
+/// The `[summary] tracking` line: what the per-frame estimators decided.
+fn tracking_summary(c: &kornia_slam::system::RunCounters) -> String {
+    format!(
+        "[summary] tracking pose_inertial_solves={} pose_inertial_keyframe_anchored={} \
+         pose_inertial_prior_dropped={} pose_inertial_rejects={} imu_trust_lost={}",
+        c.pose_inertial_solves,
+        c.pose_inertial_keyframe_anchored,
+        c.pose_inertial_prior_dropped,
+        c.pose_inertial_rejects,
+        c.imu_trust_lost,
+    )
 }
 
 /// The `[summary] flow` line of a `klt_first` run.

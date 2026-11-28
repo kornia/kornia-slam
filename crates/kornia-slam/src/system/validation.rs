@@ -2,10 +2,11 @@ use kornia_imgproc::features::OrbMatchConfig;
 use kornia_sensors::SensorRig;
 
 use super::config::{
-    CameraSelection, FlowPose, ForwardBackward, FrontendConfig, GyroGuess, KltRetry, KltRig,
-    LoopClosingMode, MAX_FLOW_THREADS, MAX_KLT_WINDOW, OrbFrontendConfig, OrbSlamPipeline,
-    OrbTuning, PipelineDefinition, SYSTEM_CONFIG_VERSION, SensorSelection, StereoCloseDepth,
-    SystemConfig, TrackRefill, TrackingConfig, TrackingLossConfig,
+    CameraSelection, FlowPose, ForwardBackward, FrontendConfig, GyroGuess, KltFirst, KltRetry,
+    KltRig, LoopClosingMode, MAX_FLOW_THREADS, MAX_KLT_WINDOW, OrbFrontendConfig, OrbSlamPipeline,
+    OrbTuning, PipelineDefinition, PoseInertial, PoseInertialMinInliers, SYSTEM_CONFIG_VERSION,
+    SensorSelection, StereoCloseDepth, SystemConfig, TrackRefill, TrackingConfig,
+    TrackingLossConfig,
 };
 use crate::inertial::trust::ImuTrustMode;
 use crate::initialization::two_view::TwoViewInitConfig;
@@ -53,6 +54,17 @@ pub enum ConfigError {
     MissingSensor(&'static str),
     #[error("{0} needs the IMU: select sensors.imu")]
     InertialKnobWithoutImu(&'static str),
+    #[error(
+        "tracking.pose_inertial_min_inliers WithPrediction has no effect with tracking.pose_inertial \
+         Off: it is the bar after the pose-inertial solve"
+    )]
+    PoseInertialMinInliersWithoutSolve,
+    #[error(
+        "tracking.pose_inertial needs descriptors on every frame it can reject, but with \
+         frontend.klt_first, klt_kernel WindowedU8 and flow_pose AnalyticGn a flow frame has \
+         none: set flow_pose RansacPnp or pose_inertial Off"
+    )]
+    PoseInertialWithLockFreeFlow,
     #[error("frontend.{knob} needs {needs}")]
     FrontendKnobNeeds {
         knob: &'static str,
@@ -97,6 +109,9 @@ impl OrbSlamPipeline {
         validate_loop_closing(&self.loop_closing, sensors)?;
         validate_tracking_loss(&self.tracking_loss)?;
         validate_estimator(&self.tracking, sensors.imu)?;
+        match &self.frontend {
+            FrontendConfig::Orb(orb) => validate_lock_free_flow(orb, &self.tracking)?,
+        }
         validate_tuning(&self.tuning, self.loop_closing.is_enabled())
     }
 }
@@ -361,8 +376,35 @@ fn validate_estimator(tracking: &TrackingConfig, imu: bool) -> Result<(), Config
     if let ImuTrustMode::Covariance { search_sigmas } = tracking.imu_trust {
         check("tracking.imu_trust.search_sigmas", search_sigmas, POSITIVE)?;
     }
-    if !imu && tracking.imu_trust != ImuTrustMode::TimeSinceInit {
-        return Err(ConfigError::InertialKnobWithoutImu("tracking.imu_trust"));
+    if !imu {
+        if tracking.pose_inertial != PoseInertial::Off {
+            return Err(ConfigError::InertialKnobWithoutImu(
+                "tracking.pose_inertial",
+            ));
+        }
+        if tracking.imu_trust != ImuTrustMode::TimeSinceInit {
+            return Err(ConfigError::InertialKnobWithoutImu("tracking.imu_trust"));
+        }
+    }
+    if tracking.pose_inertial_min_inliers != PoseInertialMinInliers::Visual
+        && tracking.pose_inertial == PoseInertial::Off
+    {
+        return Err(ConfigError::PoseInertialMinInliersWithoutSolve);
+    }
+    Ok(())
+}
+
+/// A flow frame built without the map has no descriptors, so it must not
+/// reach the lost path, which a late pose-inertial reject sends it to.
+fn validate_lock_free_flow(
+    frontend: &OrbFrontendConfig,
+    tracking: &TrackingConfig,
+) -> Result<(), ConfigError> {
+    let lock_free = frontend.klt_first != KltFirst::Disabled
+        && frontend.klt_kernel == LkKernel::WindowedU8
+        && matches!(frontend.flow_pose, FlowPose::AnalyticGn { .. });
+    if lock_free && tracking.pose_inertial != PoseInertial::Off {
+        return Err(ConfigError::PoseInertialWithLockFreeFlow);
     }
     Ok(())
 }

@@ -179,6 +179,26 @@ pub(crate) mod tests {
         map
     }
 
+    /// A map whose keyframe 0 sits at `kf_pose` and observes `pts` as
+    /// landmarks, feature `i` = landmark `i`.
+    pub(crate) fn map_with_keyframe_seeing(kf_pose: Pose3d, pts: Vec<Vec3F64>) -> Map {
+        let mut map = Map::new();
+        map.insert_keyframe(Keyframe::from_frame(frame_seeing_points(0, kf_pose, &pts)))
+            .unwrap();
+        for (i, p) in pts.into_iter().enumerate() {
+            map.insert_landmark(LandmarkSeed {
+                position: p,
+                color: [0; 3],
+                reference: ObservationKey {
+                    keyframe_idx: 0,
+                    feature_idx: i,
+                },
+            })
+            .unwrap();
+        }
+        map
+    }
+
     pub(crate) fn all_matches() -> Vec<(usize, usize)> {
         (0..points().len()).map(|i| (i, i)).collect()
     }

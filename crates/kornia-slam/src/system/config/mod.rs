@@ -353,8 +353,42 @@ pub struct TrackingLossConfig {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
 pub struct TrackingConfig {
+    pub pose_inertial: PoseInertial,
     /// How far the inertial prediction is trusted.
     pub imu_trust: ImuTrustMode,
+    /// The inlier count a pose-inertial solve must keep for its frame to track.
+    pub pose_inertial_min_inliers: PoseInertialMinInliers,
+}
+
+/// A pose-inertial solve per frame (the idea of PR #195, credit Astik):
+/// ORB-SLAM3's `PoseInertialOptimizationLast{Frame,KeyFrame}`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum PoseInertial {
+    /// Visual-only PnP; the IMU only seeds it.
+    #[default]
+    Off,
+    /// `PoseInertialOptimizationLastKeyFrame` on every frame: the last
+    /// keyframe held fixed.
+    LastKeyframe,
+    /// ORB-SLAM3's choice per frame: `...LastFrame` under the previous frame's
+    /// 15×15 prior; `...LastKeyFrame` on the first frame after the map changed
+    /// (`Tracking.cc:2970-2992`).
+    OrbSlam3,
+}
+
+/// Inlier bar after the pose-inertial solve. Read only with a
+/// [`PoseInertial`] mode other than `Off`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum PoseInertialMinInliers {
+    /// The visual PnP bar, `pnp.min_inliers`.
+    #[default]
+    Visual,
+    /// The bar with a trusted inertial prediction, `min_inliers_with_prediction`:
+    /// ORB-SLAM3 `TrackLocalMap` fails an IMU-stereo frame below 15 after the
+    /// pose-inertial solve.
+    WithPrediction,
 }
 
 /// Local mapping (keyframe insertion, culling and local BA / VI-BA).

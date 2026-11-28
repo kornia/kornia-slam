@@ -6,6 +6,7 @@
 
 mod build;
 mod config;
+mod counters;
 mod estimator;
 #[cfg(feature = "serde")]
 mod file;
@@ -18,10 +19,11 @@ pub use build::BuildError;
 pub use config::{
     CameraSelection, FlowPose, ForwardBackward, FrontendConfig, GyroGuess, KltFirst, KltPrediction,
     KltRetry, KltRig, LoopClosingExecution, LoopClosingMode, MAX_FLOW_THREADS, MAX_KLT_WINDOW,
-    MappingConfig, OrbFrontendConfig, OrbSlamPipeline, OrbTuning, PipelineDefinition,
-    SYSTEM_CONFIG_VERSION, SensorSelection, StereoCloseDepth, SystemConfig, TrackRefill,
-    TrackingConfig, TrackingLossConfig,
+    MappingConfig, OrbFrontendConfig, OrbSlamPipeline, OrbTuning, PipelineDefinition, PoseInertial,
+    PoseInertialMinInliers, SYSTEM_CONFIG_VERSION, SensorSelection, StereoCloseDepth, SystemConfig,
+    TrackRefill, TrackingConfig, TrackingLossConfig,
 };
+pub use counters::RunCounters;
 #[cfg(feature = "serde")]
 pub use file::LoadError;
 pub use flow_counters::FlowCounters;
@@ -42,6 +44,7 @@ use crate::tracking::motion::{InertialPrediction, predict_pose};
 use crate::tracking::optical_flow::{FlowSurvivor, LkKernel};
 use crate::tracking::parallax::median_parallax_px_with;
 use crate::tracking::pose_estimation::Estimate;
+use crate::tracking::pose_estimation::map_projection::MapProjectionRejectReason;
 use crate::tracking::timings::TrackingTimings;
 use crate::tracking::tracker::{AnalyticSeedSource, FlowGuess, FrameInput, Tracker};
 
@@ -173,6 +176,7 @@ pub struct SlamSystem {
     /// alone (`klt_first`); `None` extracts ORB on every frame.
     klt_min_tracks: Option<usize>,
     flow_counters: FlowCounters,
+    counters: RunCounters,
     /// `(max_level, max_iter)` of the optical-flow search from a trusted
     /// inertial prediction; `None` searches the full pyramid.
     klt_prediction: Option<(usize, usize)>,
@@ -275,6 +279,7 @@ impl SlamSystem {
             deferred_extraction: Duration::ZERO,
             klt_min_tracks: settings.klt_min_tracks,
             flow_counters: FlowCounters::default(),
+            counters: RunCounters::default(),
             klt_prediction: settings.klt_prediction,
             flow,
             rig_flow,
@@ -565,6 +570,11 @@ impl SlamSystem {
     }
 
     /// Tallies of optical-flow-first tracking (`klt_first`) so far.
+    /// Tallies of the per-frame estimators since the system was built.
+    pub fn run_counters(&self) -> RunCounters {
+        self.counters
+    }
+
     pub fn flow_counters(&self) -> FlowCounters {
         let (klt_errors, snap_errors) = self.tracker.flow_errors();
         FlowCounters {
@@ -741,6 +751,9 @@ impl SlamSystem {
         for result in results {
             if let Some(marginal) = result.newest_marginal {
                 self.estimator.newest_marginal = Some(marginal);
+            }
+            if !result.keyframe_corrections.is_empty() {
+                self.estimator.map_changed = true;
             }
             let Some(correction) = result
                 .keyframe_corrections
@@ -1389,6 +1402,13 @@ impl SlamSystem {
             }
         };
         self.tracker.spawn_refills();
+        let result = match result {
+            Ok(mut estimate) => self
+                .refine_tracked_frame(&tracked, &mut estimate, prev_timestamp, timestamp_sec)
+                .then_some(estimate)
+                .ok_or(MapProjectionRejectReason::LowPnpInliers),
+            Err(reason) => Err(reason),
+        };
         self.flow_counters.flow_due_orb_rejected += u64::from(flow_due && result.is_err());
 
         let (mut status, matches, tracked_inliers, reject_reason) = match result {
@@ -1478,6 +1498,29 @@ impl SlamSystem {
         Ok(self.frame_result(status))
     }
 
+    /// [`Self::refine_pose_inertial`] on the frame `tracked` holds: its ORB
+    /// frame, or the tracker's stand-in for a flow-tracked one.
+    fn refine_tracked_frame(
+        &mut self,
+        tracked: &TrackedFrame<'_>,
+        estimate: &mut Estimate,
+        prev_timestamp: f64,
+        timestamp_sec: f64,
+    ) -> bool {
+        if self.tracking_config.pose_inertial == PoseInertial::Off {
+            return true;
+        }
+        match tracked {
+            TrackedFrame::Orb(frame) => {
+                self.refine_pose_inertial(frame, estimate, prev_timestamp, timestamp_sec)
+            }
+            TrackedFrame::Flow(_) => {
+                let frame = self.tracker.flow_stand_in().clone();
+                self.refine_pose_inertial(&frame, estimate, prev_timestamp, timestamp_sec)
+            }
+        }
+    }
+
     /// A rejected frame: relocalization, which sets `status` to tracked, the
     /// coast on the IMU with its keyframe while lost, or giving up, which
     /// returns the bootstrap result.
@@ -1491,6 +1534,8 @@ impl SlamSystem {
         // pose taken from an older part of a drifted map would jump away from
         // the inertial state, which ORB-SLAM3 also avoids in inertial mode.
         if !self.imu_confident(timestamp_sec) && self.relocalize(&frame) {
+            self.estimator.last_relocalization_sec = Some(timestamp_sec);
+            self.estimator.frame_prior = None;
             *status = TrackingStatus::Tracked;
             return None;
         }

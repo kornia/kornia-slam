@@ -1,20 +1,36 @@
 //! Per-frame estimator state carried across frames: the IMU covariance trust
-//! (OpenVINS gates on the propagated marginal, `Propagator.cpp:33-130`).
-//! Each part is behind its setting; the defaults read none of it.
+//! (OpenVINS gates on the propagated marginal, `Propagator.cpp:33-130`) and
+//! ORB-SLAM3's pose-inertial solve per frame. Each part is behind its
+//! setting; the defaults read none of it.
 
 use std::collections::HashMap;
 
 use kornia_3d::pose::Pose3d;
-use kornia_algebra::{Mat15F64, SMatF64, Vec3F64};
+use kornia_algebra::{Mat15F64, SMatF64, Vec2F64, Vec3F64};
 use kornia_factors::inertial::NavState;
 use kornia_factors::inertial::preintegration::propagate_state_covariance;
 use kornia_sensors::imu::ImuBias;
 
+use crate::Frame;
 use crate::inertial::trust::{ImuTrust, ImuTrustMode};
 use crate::mapping::Keyframe;
+use crate::mapping::ba::schur::RigObservationCamera;
 use crate::mapping::map::ImuFactor;
+use crate::tracking::pose_estimation::Estimate;
+use crate::tracking::pose_estimation::pose_inertial::{
+    Anchor, FrameNavState, NavPrior, PoseInertialObservation, solve_pose_inertial,
+};
 
-use super::SlamSystem;
+use super::{PoseInertial, PoseInertialMinInliers, SlamSystem};
+
+/// ORB-SLAM3 stays visual for `mMaxFrames` frames after a relocalization
+/// (`Tracking.cc:2973`): one second at the camera rate.
+const VISUAL_AFTER_RELOCALIZATION_SEC: f64 = 1.0;
+/// Longest window a keyframe is held exact over: white-noise information
+/// alone overstates a longer gap.
+const MAX_FIXED_WINDOW_SEC: f64 = 1.0;
+/// ORB's pyramid scale; a keypoint at octave `o` has pixel sigma `1.2^o`.
+const ORB_SCALE_FACTOR: f64 = 1.2;
 
 /// Estimator state carried across frames.
 #[derive(Debug, Default)]
@@ -23,6 +39,24 @@ pub(super) struct EstimatorState {
     pub(super) newest_marginal: Option<(usize, Mat15F64)>,
     /// The covariance trust of the frame at the timestamp it was taken for.
     pub(super) trust: Option<(f64, ImuTrust)>,
+    pub(super) trusted_before: bool,
+    /// Timestamp of the last relocalization.
+    pub(super) last_relocalization_sec: Option<f64>,
+    /// The last frame the pose-inertial solve tracked: its index, the map's
+    /// world epoch then, and its prior for the next frame.
+    pub(super) frame_prior: Option<(usize, u64, NavPrior)>,
+    /// A local-BA write-back changed the map since the last solve
+    /// (ORB-SLAM3's `mbMapUpdated`).
+    pub(super) map_changed: bool,
+}
+
+/// What the pose-inertial solve of a frame starts from.
+enum SolveAnchor {
+    /// The last keyframe, held fixed, from its timestamp.
+    Keyframe(FrameNavState, f64),
+    /// The previous frame under its prior; boxed, as it is ten times the
+    /// keyframe variant.
+    Frame(Box<NavPrior>),
 }
 
 /// A keyframe's inertial state, copied out of the map.
@@ -63,6 +97,10 @@ impl SlamSystem {
             return;
         };
         let trust = self.covariance_trust(timestamp_sec, predicted_pose, search_sigmas);
+        if self.estimator.trusted_before && !trust.trusted {
+            self.counters.imu_trust_lost += 1;
+        }
+        self.estimator.trusted_before = trust.trusted;
         self.estimator.trust = Some((timestamp_sec, trust));
         self.tracker.set_search_scale_override(trust.search_scale);
         if self.debug {
@@ -201,6 +239,173 @@ impl SlamSystem {
         let map = self.map.lock().ok()?;
         map.scene_median_depth(self.state.current_keyframe_idx?)
     }
+
+    /// Under `tracking.pose_inertial`, refines a tracked `estimate` with the
+    /// pose-inertial solve and takes the frame's velocity and bias from it.
+    /// Returns `false` when the solve keeps fewer inliers than the
+    /// `tracking.pose_inertial_min_inliers` bar: the frame is rejected, as
+    /// ORB-SLAM3 fails it. Without a solve the visual estimate stays.
+    pub(super) fn refine_pose_inertial(
+        &mut self,
+        frame: &Frame,
+        estimate: &mut Estimate,
+        prev_timestamp: f64,
+        timestamp_sec: f64,
+    ) -> bool {
+        let mode = self.tracking_config.pose_inertial;
+        if mode == PoseInertial::Off || !self.state.imu_initialized {
+            return true;
+        }
+        if self.recently_relocalized(timestamp_sec) {
+            self.estimator.frame_prior = None;
+            return true;
+        }
+        let Some(anchor) = self.solve_anchor(mode, frame.idx) else {
+            self.estimator.frame_prior = None;
+            return true;
+        };
+        let (start_sec, keyframe_anchored) = match &anchor {
+            SolveAnchor::Keyframe(_, kf_sec) => (*kf_sec, true),
+            SolveAnchor::Frame(_) => (prev_timestamp, false),
+        };
+        let (preintegrated, _) =
+            self.inertial
+                .preintegrate_window(self.rig.imu_noise(), start_sec, timestamp_sec);
+        if preintegrated.dt <= 0.0 || (keyframe_anchored && preintegrated.dt > MAX_FIXED_WINDOW_SEC)
+        {
+            self.estimator.frame_prior = None;
+            return true;
+        }
+        let observations = self.pose_inertial_observations(frame, &estimate.matches);
+        let initial = FrameNavState {
+            pose_cw: estimate.pose,
+            velocity: self.state.velocity_world,
+            bias: self.inertial.bias,
+        };
+        let solution = solve_pose_inertial(
+            match &anchor {
+                SolveAnchor::Keyframe(state, _) => Anchor::Fixed(state),
+                SolveAnchor::Frame(prior) => Anchor::Prior(prior),
+            },
+            &preintegrated,
+            self.inertial.gravity_world,
+            self.rig.camera_to_body(),
+            &rig_observation_cameras(frame),
+            &self.camera,
+            initial,
+            &observations,
+        );
+        let inliers = solution.inliers.iter().filter(|&&inlier| inlier).count();
+        let min_inliers = self.pose_inertial_min_inliers();
+        if self.debug {
+            self.dbg(format!(
+                "[pose_inertial] frame={} anchor={} inliers={inliers} imu_chi2={:.3} prior_pd={}",
+                frame.idx,
+                if keyframe_anchored { "kf" } else { "frame" },
+                solution.imu_chi2,
+                u8::from(solution.prior.is_some()),
+            ));
+        }
+        if inliers < min_inliers {
+            self.estimator.frame_prior = None;
+            self.counters.pose_inertial_rejects += 1;
+            return false;
+        }
+
+        self.counters.pose_inertial_solves += 1;
+        if keyframe_anchored {
+            self.counters.pose_inertial_keyframe_anchored += 1;
+        }
+        if solution.prior.is_none() {
+            self.counters.pose_inertial_prior_dropped += 1;
+        }
+        estimate.pose = solution.state.pose_cw;
+        estimate.inliers = inliers;
+        self.state.velocity_world = solution.state.velocity;
+        self.inertial.bias = solution.state.bias;
+        let epoch = self.map.lock().ok().map(|map| map.world_epoch());
+        self.estimator.frame_prior = solution
+            .prior
+            .zip(epoch)
+            .map(|(prior, epoch)| (frame.idx, epoch, prior));
+        self.estimator.map_changed = false;
+        true
+    }
+
+    /// The inliers a pose-inertial solve must keep.
+    fn pose_inertial_min_inliers(&self) -> usize {
+        let config = self.tracker.map_projection_config();
+        match self.tracking_config.pose_inertial_min_inliers {
+            PoseInertialMinInliers::Visual => config.pnp.min_inliers,
+            PoseInertialMinInliers::WithPrediction => config.min_inliers_with_prediction,
+        }
+    }
+
+    /// Whether the frame falls in the visual-only stretch after the last
+    /// relocalization, [`VISUAL_AFTER_RELOCALIZATION_SEC`].
+    fn recently_relocalized(&self, timestamp_sec: f64) -> bool {
+        self.estimator
+            .last_relocalization_sec
+            .is_some_and(|reloc| timestamp_sec - reloc <= VISUAL_AFTER_RELOCALIZATION_SEC)
+    }
+
+    /// The previous frame's prior, when it is that frame's and the map has
+    /// not changed since.
+    fn valid_frame_prior(&self, frame_idx: usize) -> Option<NavPrior> {
+        let (prior_frame, epoch, prior) = self.estimator.frame_prior?;
+        let live_epoch = self.map.lock().ok()?.world_epoch();
+        (!self.estimator.map_changed && prior_frame + 1 == frame_idx && epoch == live_epoch)
+            .then_some(prior)
+    }
+
+    /// `OrbSlam3` solves from the previous frame under its prior while that
+    /// prior is valid (`Tracking.cc:2970-2992`); otherwise, and always with
+    /// `LastKeyframe`, from the last keyframe held fixed.
+    fn solve_anchor(&self, mode: PoseInertial, frame_idx: usize) -> Option<SolveAnchor> {
+        if mode == PoseInertial::OrbSlam3
+            && let Some(prior) = self.valid_frame_prior(frame_idx)
+        {
+            return Some(SolveAnchor::Frame(Box::new(prior)));
+        }
+        let kf_sec = self.inertial.last_keyframe_timestamp_sec?;
+        let map = self.map.lock().ok()?;
+        let kf = map.get_keyframe(self.state.last_keyframe_idx?)?;
+        Some(SolveAnchor::Keyframe(
+            FrameNavState {
+                pose_cw: kf.frame.pose_world_to_cam,
+                velocity: kf.velocity_world,
+                bias: kf.imu_bias,
+            },
+            kf_sec,
+        ))
+    }
+
+    /// The tracked matches as reprojection rows: undistorted pixels weighted
+    /// by their octave, `1/σ²` with `σ = 1.2^octave` (ORB-SLAM3's
+    /// `invSigma2`).
+    fn pose_inertial_observations(
+        &self,
+        frame: &Frame,
+        matches: &[(usize, usize)],
+    ) -> Vec<PoseInertialObservation> {
+        let Ok(map) = self.map.lock() else {
+            return Vec::new();
+        };
+        matches
+            .iter()
+            .filter_map(|&(mp_idx, kp_idx)| {
+                let mp = map.map_points().get(mp_idx).filter(|mp| !mp.culled)?;
+                let [x, y] = frame.undistorted_xy(kp_idx, &self.camera)?;
+                let octave = frame.features.octaves.get(kp_idx).copied().unwrap_or(0);
+                Some(PoseInertialObservation {
+                    point_w: mp.position,
+                    pixel: Vec2F64::new(f64::from(x), f64::from(y)),
+                    information: ORB_SCALE_FACTOR.powi(-2 * i32::from(octave)),
+                    view: u8::try_from(frame.camera_of(kp_idx)).ok()?,
+                })
+            })
+            .collect()
+    }
 }
 
 /// One-sigma reprojection spread, px: `f · √(σ_θ² + (σ_c / z)²)` from the
@@ -229,6 +434,26 @@ fn centre_jacobian(centre: Vec3F64) -> SMatF64<3, 6> {
             0.0, -centre.z, centre.y, centre.z, 0.0, -centre.x, -centre.y, centre.x, 0.0,
         ));
     a
+}
+
+/// The secondary cameras of `frame`'s rig, in rig order after the primary;
+/// empty outside a rig.
+fn rig_observation_cameras(frame: &Frame) -> Vec<RigObservationCamera> {
+    frame
+        .rig
+        .geometry
+        .as_ref()
+        .filter(|_| frame.is_rig())
+        .map(|rig| {
+            rig.views()
+                .skip(1)
+                .map(|view| RigObservationCamera {
+                    camera: view.pinhole.clone(),
+                    camera_from_primary: *view.camera_from_primary,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

@@ -984,3 +984,131 @@ mod windowed_flow {
         }
     }
 }
+
+mod pose_inertial_guards {
+    use super::*;
+    use crate::tracking::parallax::tests::{
+        camera as parallax_camera, frame_seeing_points, map_with_keyframe_at,
+        map_with_keyframe_seeing,
+    };
+    use crate::tracking::pose_estimation::Estimate;
+
+    /// A monocular-inertial system solving every tracked frame from its last
+    /// keyframe 0 (t = 0), with 2 s of IMU at rest and the debug log on.
+    fn system() -> SlamSystem {
+        let config = config(CameraSelection::Mono, true, LoopClosingMode::Disabled);
+        let rig = mono_rig().with_imu(Pose3d::IDENTITY);
+        let mut system = SlamSystem::build(config, rig).unwrap();
+        system.tracking_config.pose_inertial = PoseInertial::LastKeyframe;
+        *system.map.lock().unwrap() = map_with_keyframe_at(Pose3d::IDENTITY);
+        system.state.current_keyframe_idx = Some(0);
+        system.state.last_keyframe_idx = Some(0);
+        system.state.imu_initialized = true;
+        system.inertial.last_keyframe_timestamp_sec = Some(0.0);
+        let samples: Vec<ImuMeasurement> = (0..=400)
+            .map(|i| ImuMeasurement {
+                timestamp: i as f64 * 0.005,
+                gyro: Vec3F64::ZERO,
+                accel: Vec3F64::ZERO,
+            })
+            .collect();
+        system.process_imu(&samples);
+        system.set_debug(true);
+        system
+    }
+
+    /// Whether frame `idx` at `t` ran the pose-inertial solve.
+    fn solved(system: &mut SlamSystem, idx: usize, t: f64) -> bool {
+        refine(system, idx, t).0
+    }
+
+    /// Whether frame `idx` at `t` ran the solve, and whether it was kept.
+    fn refine(system: &mut SlamSystem, idx: usize, t: f64) -> (bool, bool) {
+        let (ran, kept, _) = refine_logged(system, idx, t);
+        (ran, kept)
+    }
+
+    /// [`refine`], plus the solve's debug line.
+    fn refine_logged(system: &mut SlamSystem, idx: usize, t: f64) -> (bool, bool, Option<String>) {
+        let points: Vec<Vec3F64> =
+            system.with_map_points(|mps| mps.iter().map(|mp| mp.position).collect());
+        let frame = frame_seeing_points(idx, Pose3d::IDENTITY, &points);
+        let mut estimate = Estimate {
+            pose: Pose3d::IDENTITY,
+            matches: (0..points.len()).map(|i| (i, i)).collect(),
+            inliers: points.len(),
+        };
+        system.drain_debug_messages();
+        let kept = system.refine_pose_inertial(&frame, &mut estimate, t - 0.05, t);
+        let line = system
+            .drain_debug_messages()
+            .into_iter()
+            .find(|m| m.starts_with("[pose_inertial]"));
+        (line.is_some(), kept, line)
+    }
+
+    /// A solve that keeps fewer than `min_inliers` fails the frame, as
+    /// ORB-SLAM3 does, and is counted; it does not keep the visual pose
+    /// silently.
+    #[test]
+    fn a_solve_with_too_few_inliers_rejects_the_frame() {
+        let mut system = system();
+        assert_eq!(refine(&mut system, 10, 0.5), (true, false));
+        assert_eq!(system.counters.pose_inertial_rejects, 1);
+        assert_eq!(system.counters.pose_inertial_solves, 0);
+        system.tracking_config.pose_inertial = PoseInertial::Off;
+        assert_eq!(
+            refine(&mut system, 11, 0.55),
+            (false, true),
+            "no solve, kept"
+        );
+    }
+
+    /// A 29-inlier solve fails the visual bar (30) and passes ORB-SLAM3's
+    /// inertial bar (15).
+    #[test]
+    fn the_with_prediction_bar_keeps_a_29_inlier_solve() {
+        let points: Vec<Vec3F64> = (0..29)
+            .map(|i| {
+                Vec3F64::new(
+                    (i % 6) as f64 * 0.3 - 0.75,
+                    (i / 6) as f64 * 0.25 - 0.5,
+                    4.0,
+                )
+            })
+            .collect();
+        let with = |bar: PoseInertialMinInliers| {
+            let mut system = system();
+            // The camera the frame's keypoints are projected with.
+            system.camera = parallax_camera();
+            *system.map.lock().unwrap() =
+                map_with_keyframe_seeing(Pose3d::IDENTITY, points.clone());
+            // The IMU samples read zero: without gravity the frame is at rest.
+            system.inertial.gravity_world = Vec3F64::ZERO;
+            system.tracking_config.pose_inertial_min_inliers = bar;
+            let (ran, kept, line) = refine_logged(&mut system, 10, 0.5);
+            assert!(ran && line.is_some_and(|l| l.contains(" inliers=29 ")));
+            (kept, system.counters.pose_inertial_rejects)
+        };
+        assert_eq!(with(PoseInertialMinInliers::Visual), (false, 1));
+        assert_eq!(with(PoseInertialMinInliers::WithPrediction), (true, 0));
+    }
+
+    /// ORB-SLAM3 stays visual after a relocalization (`Tracking.cc:2973`),
+    /// and a keyframe held exact over a window past a second is
+    /// overconfident.
+    #[test]
+    fn the_solve_waits_after_a_relocalization_and_skips_a_long_fixed_window() {
+        let mut system = system();
+        assert!(solved(&mut system, 10, 0.5), "a short window solves");
+        assert!(!solved(&mut system, 30, 1.5), "1.5 s held exact");
+
+        system.estimator.last_relocalization_sec = Some(0.2);
+        assert!(
+            !solved(&mut system, 40, 0.5),
+            "0.3 s after a relocalization"
+        );
+        system.estimator.last_relocalization_sec = Some(-0.6);
+        assert!(solved(&mut system, 41, 0.5), "past a second");
+    }
+}
