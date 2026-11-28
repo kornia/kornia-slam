@@ -46,7 +46,9 @@ Opt-in (defaults unchanged, not scored on a dataset):
   since initialization.
 - `tracking.pose_inertial: LastKeyframe | OrbSlam3` refines each tracked pose with ORB-SLAM3's
   pose-inertial solve (the idea of PR #195, credit Astik), with
-  `tracking.pose_inertial_min_inliers: Visual | WithPrediction`.
+  `tracking.pose_inertial_min_inliers: Visual | WithPrediction`. The pose gate judges the visual
+  pose before the solve (the fused pose already holds the inertial prior), and the solve runs
+  only on a pose the gate accepts.
 - `SlamSystem::run_counters()` reports the estimators' decisions; the CLI prints a
   `[summary] tracking` line when any is non-zero, which with the default gate is every
   inertial run.

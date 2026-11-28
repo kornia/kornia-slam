@@ -1232,6 +1232,31 @@ mod pose_gate {
         assert_eq!(gated.run_counters(), RunCounters::default());
     }
 
+    /// The gate tests the pose `S` describes, the visual one: with the
+    /// pose-inertial solve on, frame 6 is judged exactly as with it off.
+    /// Frames 0-5 run before IMU initialization, so no solve runs and both
+    /// systems reach frame 6 in the same state.
+    #[test]
+    fn the_gate_judges_the_visual_pose_before_the_solve() {
+        let judged_line = |pose_inertial: PoseInertial| {
+            let mut system = sliding_stereo_inertial(15);
+            system.tracking_config.pose_inertial = pose_inertial;
+            for idx in 0..6 {
+                process(&mut system, idx);
+            }
+            trust_a_tiny_covariance(&mut system);
+            system.set_debug(true);
+            process(&mut system, 6);
+            system
+                .drain_debug_messages()
+                .into_iter()
+                .find(|m| m.starts_with("[nis]"))
+        };
+        let visual = judged_line(PoseInertial::Off);
+        assert!(visual.is_some());
+        assert_eq!(judged_line(PoseInertial::LastKeyframe), visual);
+    }
+
     /// Frame 6 of A fails in the tracker (its with-prediction inlier bar is
     /// out of reach); frame 6 of B is tracked, then refused by the gate. B
     /// must leave what A leaves: the refused frame is a coasted frame.

@@ -139,17 +139,18 @@ impl SlamSystem {
     /// trusted prediction of `gate` (`None` without one: not judged). Fails
     /// open when the statistic is missing or the scale is warming up, but a
     /// non-finite one is past the bound. Only `Reject` refuses, with the
-    /// larger part as the reason.
+    /// larger part as the reason. An accepted pose returns its NIS, for the
+    /// caller to feed the scale once the frame is kept.
     pub(super) fn judge_pose_innovation(
         &mut self,
         frame: &Frame,
         estimate: &Estimate,
         gate: Option<&GateReference>,
         timestamp_sec: f64,
-    ) -> Result<(), MapProjectionRejectReason> {
+    ) -> Result<Option<f64>, MapProjectionRejectReason> {
         let (Some(&InnovationGate { mode }), Some(reference)) = (self.pose_gate.innovation(), gate)
         else {
-            return Ok(());
+            return Ok(None);
         };
         let (measured, inliers) =
             self.measure_innovation(frame, estimate, &reference.prediction, timestamp_sec);
@@ -157,9 +158,6 @@ impl SlamSystem {
         let verdict = Verdict::of(measured, scale);
         let refused = verdict.refused_under(mode);
         self.count_innovation(verdict, refused, scale);
-        if let Some(m) = measured.filter(|_| !refused) {
-            self.estimator.innovation_scale.push(m.nis6);
-        }
         if self.debug {
             let m = measured.unwrap_or(Innovation {
                 nis6: f64::NAN,
@@ -189,7 +187,7 @@ impl SlamSystem {
                 Err(MapProjectionRejectReason::RotationGap)
             }
             Some(_) if refused => Err(MapProjectionRejectReason::TranslationGap),
-            _ => Ok(()),
+            measured => Ok(measured.map(|m| m.nis6)),
         }
     }
 

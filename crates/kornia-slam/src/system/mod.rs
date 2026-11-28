@@ -1604,10 +1604,11 @@ impl SlamSystem {
         }
     }
 
-    /// [`Self::refine_pose_inertial`] then [`Self::judge_pose_innovation`] on
-    /// the frame `tracked` holds: its ORB frame, or the tracker's stand-in for
-    /// a flow-tracked one. The solve's state is written only for a pose both
-    /// accept.
+    /// [`Self::judge_pose_innovation`] on the visual pose, the one `S`
+    /// describes, then [`Self::refine_pose_inertial`], on the frame `tracked`
+    /// holds: its ORB frame, or the tracker's stand-in for a flow-tracked
+    /// one. The scale is fed and the solve's state written only for a pose
+    /// both accept.
     fn check_tracked_frame(
         &mut self,
         tracked: &TrackedFrame<'_>,
@@ -1628,9 +1629,12 @@ impl SlamSystem {
                 &stand_in
             }
         };
+        let accepted_nis = self.judge_pose_innovation(frame, &estimate, gate, timestamp_sec)?;
         let commit =
             self.refine_pose_inertial(frame, &mut estimate, prev_timestamp, timestamp_sec)?;
-        self.judge_pose_innovation(frame, &estimate, gate, timestamp_sec)?;
+        if let Some(nis) = accepted_nis {
+            self.estimator.innovation_scale.push(nis);
+        }
         self.apply_pose_inertial(commit);
         Ok(estimate)
     }
