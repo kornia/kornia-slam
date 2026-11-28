@@ -62,6 +62,20 @@ Opt-in (defaults unchanged, not scored on a dataset):
   pose before the solve (the fused pose already holds the inertial prior), and the solve runs
   only on a pose the gate accepts. An accepted solve keeps only its inlier matches, as ORB-SLAM3 drops
   the solve's outliers.
+- `tracking_loss.reseed: (keep_inertial: true)` keeps gravity, the biases and the metric scale
+  across a give-up of a metric, inertially initialized map, so the next map tracks inertially
+  at once. It starts at the coasted pose, with its velocity and an IMU edge bridging from the
+  last keyframe at 100x covariance, when the coast averaged under 4 m/s over the gap and over the
+  last 10 s; otherwise at the last tracked camera centre with the gyro attitude, at rest,
+  unbridged. A seed tilted more than 10 deg from the measured specific force is levelled about
+  its centre, and a bias outside 0.5 m/s² or 0.3 rad/s is zeroed. `seed: Held` always holds
+  the seed, and keeps the inertial state only after VIBA2. `min_seed_points` and
+  `min_cold_start_points` (both 50 by default) set the stereo points a re-seed and a cold
+  start need. With the default `keep_inertial: false` a give-up resets as before.
+- After a kept re-seed, the pose-graph odometry edge into the new map's first keyframe takes
+  the larger of its drift sigmas and the gap's: the bridge edge's preintegrated position and
+  rotation sigmas, or 4 m/s times the time since the last keyframe when unbridged. Without a
+  re-seed the graph is unchanged.
 - `SlamSystem::run_counters()` reports the estimators' decisions; the CLI prints a
   `[summary] tracking` line when any is non-zero, which with the default gate is every
   inertial run.
@@ -70,9 +84,10 @@ Breaking: `OrbTuning::loss_recovery` is removed; its five settings are
 `OrbSlamPipeline::tracking_loss.grace` (RON `tracking_loss: (grace: (...))`), range-checked
 (`min_keyframes_for_grace` at most 1000), and the
 run header prints them only when they differ from the defaults. New configuration sections
-`tracking_loss` and `tracking`. New variants `ProcessError::NonMonotonicTimestamp`,
-`ConfigError::{InertialKnobWithoutImu, PoseInertialMinInliersWithoutSolve,
-PoseInertialWithLockFreeFlow}` and `MapProjectionRejectReason::{RotationGap, TranslationGap}`.
+`tracking_loss` (with `tracking_loss.reseed`: `system::{RecoveryConfig, SeedPlacement}`) and
+`tracking`. New variants `ProcessError::NonMonotonicTimestamp`,
+`ConfigError::{InertialKnobWithoutImu, HeldSeedWithoutKeptInertialState,
+PoseInertialMinInliersWithoutSolve, PoseInertialWithLockFreeFlow}` and `MapProjectionRejectReason::{RotationGap, TranslationGap}`.
 `kornia-factors` gains `preintegration::propagate_state_covariance` (a non-finite input gives a
 non-finite covariance, `None` only for a singular finite Jacobian) and
 `reprojection::residual_and_pose_jacobian`; `ViBaParams::newest_marginal` and
