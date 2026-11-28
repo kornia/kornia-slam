@@ -778,16 +778,22 @@ impl SlamSystem {
             if !result.keyframe_corrections.is_empty() {
                 self.estimator.map_changed = true;
             }
-            let Some(correction) = result
-                .keyframe_corrections
-                .iter()
-                .find(|correction| correction.kf_idx == reference_idx)
-            else {
+            let correction_of = |kf_idx: Option<usize>| {
+                result
+                    .keyframe_corrections
+                    .iter()
+                    .find(|correction| Some(correction.kf_idx) == kf_idx)
+            };
+            if let Some(anchor) = correction_of(self.state.loss_anchor_kf) {
+                self.state
+                    .correct_pose_before_loss(anchor.pose_before, anchor.pose_after, 1.0);
+            }
+            let Some(correction) = correction_of(Some(reference_idx)) else {
                 continue;
             };
 
             self.state
-                .correct_poses(correction.pose_before, correction.pose_after);
+                .correct_tracking_pose(correction.pose_before, correction.pose_after);
             self.state.velocity_world = correction.velocity_world;
             self.inertial.bias = correction.imu_bias;
         }
@@ -1264,28 +1270,26 @@ impl SlamSystem {
         init: ImuInitResult,
         start_kf_idx: usize,
     ) -> Result<AppliedInitialization, InertialAlignmentError> {
-        let reference_before = self.initialized_reference_pose(start_kf_idx);
+        let anchor_before = self.loss_anchor_pose();
         let applied = self.inertial.apply_initialization(
             &mut self.map.lock().unwrap(),
             init,
             start_kf_idx,
         )?;
-        if let (Some(before), Some(aligned)) = (reference_before, applied.aligned) {
+        if let (Some(before), Some(after)) = (anchor_before, self.loss_anchor_pose()) {
             self.state
-                .correct_pose_before_loss(before, aligned.pose_world_to_cam);
+                .correct_pose_before_loss(before, after, applied.scale);
         }
         self.state.adopt_inertial_initialization(applied.aligned);
         self.refresh_track_positions();
         Ok(applied)
     }
 
-    /// The pose of the last keyframe an inertial initialization from
-    /// `start_kf_idx` aligns, the one tracking resumes from.
-    fn initialized_reference_pose(&self, start_kf_idx: usize) -> Option<Pose3d> {
+    /// The live pose of the keyframe the last tracked pose of a loss was
+    /// tracked against.
+    fn loss_anchor_pose(&self) -> Option<Pose3d> {
         let map = self.map.lock().ok()?;
-        map.keyframes()
-            .iter()
-            .rfind(|kf| kf.frame.idx >= start_kf_idx)
+        map.get_keyframe(self.state.loss_anchor_kf?)
             .map(|kf| kf.frame.pose_world_to_cam)
     }
 
@@ -2519,6 +2523,7 @@ impl SlamSystem {
             pose_world_to_cam: self.state.pose_world_to_cam,
             velocity_world: self.state.velocity_world,
             current_keyframe_idx: self.state.current_keyframe_idx,
+            loss_anchor_kf: self.state.loss_anchor_kf,
             imu_initialized: self.state.imu_initialized,
             gravity_world: self.inertial.gravity_world,
         }
@@ -2582,8 +2587,8 @@ impl SlamSystem {
         for message in outcome.gate_messages {
             self.dbg(message);
         }
-        for &(before, after) in &outcome.reference_corrections {
-            self.state.correct_pose_before_loss(before, after);
+        for &(before, after) in &outcome.loss_anchor_corrections {
+            self.state.correct_pose_before_loss(before, after, 1.0);
         }
         if let Some((corrected_tracking_pose, corrected_velocity)) = outcome.tracking_correction {
             self.state.pose_world_to_cam = corrected_tracking_pose;

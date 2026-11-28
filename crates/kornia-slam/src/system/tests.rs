@@ -1635,6 +1635,35 @@ mod corrections_while_lost {
         );
     }
 
+    /// Lost against keyframe 0, the system coasts with keyframe 1 as its
+    /// reference: the last tracked pose moves with 0, not with 1.
+    #[test]
+    fn the_last_tracked_pose_follows_its_anchor_not_the_coast_keyframe() {
+        let last_tracked = pose([0.0, 0.1, 0.0], [0.3, 0.0, 0.0]);
+        let mut system = lost_system(last_tracked, pose([0.0, 0.2, 0.0], [0.6, 0.0, 0.0]));
+        system.state.current_keyframe_idx = Some(1);
+        let (before, after) = correction();
+        let corrected = |kf_idx| LocalBaMergeResult {
+            keyframe_corrections: vec![KeyframeBaCorrection {
+                kf_idx,
+                pose_before: before,
+                pose_after: after,
+                velocity_world: Vec3F64::ZERO,
+                imu_bias: ImuBias::default(),
+            }],
+            ..LocalBaMergeResult::default()
+        };
+        system.local_mapping.push_result_for_test(corrected(1));
+        system.apply_local_mapping_results();
+        assert_eq!(system.state.pose_before_loss, Some(last_tracked));
+        system.local_mapping.push_result_for_test(corrected(0));
+        system.apply_local_mapping_results();
+        assert_eq!(
+            system.state.pose_before_loss,
+            Some(apply_reference_pose_correction(last_tracked, before, after))
+        );
+    }
+
     #[test]
     fn a_loop_correction_while_lost_moves_the_last_tracked_pose() {
         let last_tracked = pose([0.0, 0.1, 0.0], [0.3, 0.0, 0.0]);
@@ -1647,7 +1676,7 @@ mod corrections_while_lost {
                 apply_reference_pose_correction(coasted, before, after),
                 Vec3F64::ZERO,
             )),
-            reference_corrections: vec![(before, after), (second_before, second_after)],
+            loss_anchor_corrections: vec![(before, after), (second_before, second_after)],
             ..LoopClosingOutcome::default()
         });
         let once = apply_reference_pose_correction(last_tracked, before, after);

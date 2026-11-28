@@ -5,7 +5,9 @@ use kornia_3d::pose::Pose3d;
 use crate::frame::Frame;
 use crate::inertial::AlignedTrackingState;
 use crate::initialization::two_view::TwoViewRejectReason;
-use crate::pose_conversion::apply_reference_pose_correction;
+use crate::pose_conversion::{
+    apply_reference_pose_correction, apply_scaled_reference_pose_correction,
+};
 use kornia_algebra::Vec3F64;
 
 /// Status of processing one frame.
@@ -58,6 +60,10 @@ pub(crate) struct SystemState {
     /// Pose at the end of the last frame tracked before `lost_since_sec`: the
     /// last one with visual support.
     pub pose_before_loss: Option<Pose3d>,
+    /// The reference keyframe that pose was tracked against; while coasting
+    /// the reference moves on to coast keyframes, and `pose_before_loss`
+    /// moves with this one's corrections instead.
+    pub loss_anchor_kf: Option<usize>,
     /// Consecutive descriptor-starved two-view attempts against the stored
     /// bootstrap reference.
     pub bootstrap_low_match_rejections: usize,
@@ -86,6 +92,7 @@ impl SystemState {
             last_keyframe_idx: None,
             lost_since_sec: None,
             pose_before_loss: None,
+            loss_anchor_kf: None,
             bootstrap_low_match_rejections: 0,
             bootstrap_frame: None,
             imu_initialized: false,
@@ -102,6 +109,7 @@ impl SystemState {
         self.velocity = None;
         self.lost_since_sec = None;
         self.pose_before_loss = None;
+        self.loss_anchor_kf = None;
         self.bootstrap_low_match_rejections = 0;
         self.bootstrap_frame = None;
         // The new map starts at an unknown monocular scale, so the metric
@@ -112,34 +120,37 @@ impl SystemState {
     }
 
     /// Starts the lost clock at the first failed frame of a run, remembering
-    /// `pose_before` (that frame's starting pose, the last tracked one);
-    /// returns when the run began.
+    /// `pose_before` (that frame's starting pose, the last tracked one) and
+    /// the reference keyframe it was tracked against; returns when the run
+    /// began.
     pub(crate) fn mark_lost(&mut self, timestamp_sec: f64, pose_before: Pose3d) -> f64 {
         if self.lost_since_sec.is_none() {
             self.pose_before_loss = Some(pose_before);
+            self.loss_anchor_kf = self.current_keyframe_idx;
         }
         *self.lost_since_sec.get_or_insert(timestamp_sec)
     }
 
-    /// Carries a reference keyframe's correction from `before` to `after`
-    /// into the tracking pose and the last tracked pose of a loss.
-    pub(crate) fn correct_poses(&mut self, before: Pose3d, after: Pose3d) {
+    /// Carries the reference keyframe's correction from `before` to `after`
+    /// into the tracking pose.
+    pub(crate) fn correct_tracking_pose(&mut self, before: Pose3d, after: Pose3d) {
         self.pose_world_to_cam =
             apply_reference_pose_correction(self.pose_world_to_cam, before, after);
-        self.correct_pose_before_loss(before, after);
     }
 
-    /// Carries a reference keyframe's correction into the last tracked pose
-    /// of a loss only, for a caller that sets the tracking pose itself.
-    pub(crate) fn correct_pose_before_loss(&mut self, before: Pose3d, after: Pose3d) {
+    /// Carries the loss anchor keyframe's correction from `before` to `after`
+    /// into the last tracked pose, its offset from the anchor scaled by
+    /// `scale` (1 but for an inertial alignment).
+    pub(crate) fn correct_pose_before_loss(&mut self, before: Pose3d, after: Pose3d, scale: f64) {
         self.pose_before_loss = self
             .pose_before_loss
-            .map(|pose| apply_reference_pose_correction(pose, before, after));
+            .map(|pose| apply_scaled_reference_pose_correction(pose, before, after, scale));
     }
 
     pub(crate) fn mark_tracked(&mut self) {
         self.lost_since_sec = None;
         self.pose_before_loss = None;
+        self.loss_anchor_kf = None;
     }
 
     /// Counts a rejected two-view attempt against the bootstrap reference and

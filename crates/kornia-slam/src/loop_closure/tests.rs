@@ -604,6 +604,7 @@ fn closing_context(map: &Map) -> LoopClosingContext {
         pose_world_to_cam: map.get_keyframe(10).unwrap().frame.pose_world_to_cam,
         velocity_world: Vec3F64::ZERO,
         current_keyframe_idx: Some(10),
+        loss_anchor_kf: None,
         imu_initialized: false,
         gravity_world: Vec3F64::ZERO,
     }
@@ -1858,6 +1859,43 @@ fn a_removed_loop_keyframe_does_not_block_later_loops() {
 
     assert!(applied_alone(&outcome.events), "{:?}", outcome.events);
     assert_eq!(closer.verified_loop_count(), 1);
+}
+
+/// While lost, the last tracked pose moves with the keyframe it was tracked against (here 20),
+/// not the reference (23): the closer reports that keyframe's correction as written to the map,
+/// inline and through the background writeback.
+#[test]
+fn the_closer_reports_the_loss_anchor_correction() {
+    for background in [false, true] {
+        let (closer, _) = closing_fixture(background_config(), false);
+        let mut closer = if background {
+            closer.with_solver(LoopSolver::replay(1))
+        } else {
+            closer
+        };
+        let (mut map, _) = drifting_lap_map(Vec3F64::new(0.0, -1.0, 0.0));
+        let pose = |map: &Map, kf: usize| map.get_keyframe(kf).unwrap().frame.pose_world_to_cam;
+        let context = LoopClosingContext {
+            pose_world_to_cam: pose(&map, 23),
+            current_keyframe_idx: Some(23),
+            loss_anchor_kf: Some(20),
+            ..closing_context(&map)
+        };
+        let anchor_before = pose(&map, 20);
+        let edge = lap_loop(1, 23, &map);
+        let mut outcome = closer.handle_accepted_for_test(&mut map, &camera(), edge, context);
+        if background {
+            outcome = closer.on_frame(&mut map, &camera(), context);
+        }
+        assert!(outcome.pgo_applied, "background {background}");
+        let anchor_after = pose(&map, 20);
+        assert_ne!(anchor_before, anchor_after);
+        assert_eq!(
+            outcome.loss_anchor_corrections,
+            vec![(anchor_before, anchor_after)],
+            "background {background}"
+        );
+    }
 }
 
 /// After a map reset every earlier loop names keyframes the new map never held; a loop in the

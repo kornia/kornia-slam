@@ -56,7 +56,20 @@ pub(crate) fn apply_reference_pose_correction(
     reference_before: Pose3d,
     reference_after: Pose3d,
 ) -> Pose3d {
-    let current_from_reference = Pose3d::between(&reference_before, &current_pose);
+    apply_scaled_reference_pose_correction(current_pose, reference_before, reference_after, 1.0)
+}
+
+/// [`apply_reference_pose_correction`] across a world rescaled by `scale`,
+/// as an inertial alignment does: the camera's offset from the reference is
+/// in world units, so its translation scales with them (`x_c' = s·x_c`).
+pub(crate) fn apply_scaled_reference_pose_correction(
+    current_pose: Pose3d,
+    reference_before: Pose3d,
+    reference_after: Pose3d,
+    scale: f64,
+) -> Pose3d {
+    let mut current_from_reference = Pose3d::between(&reference_before, &current_pose);
+    current_from_reference.translation *= scale;
     rigid(current_from_reference.compose(&reference_after))
 }
 
@@ -91,6 +104,43 @@ mod tests {
             projected.translation.to_array(),
             pose.translation.to_array()
         );
+    }
+
+    /// Under `x' = s·Rg·x + tg` a camera `x_c = R x + t` becomes, in metric
+    /// units, `R' = R Rgᵀ`, `t' = s·t − R Rgᵀ tg`; carried from its reference
+    /// by the scaled correction it lands there, by the rigid one it does not.
+    #[test]
+    fn the_scaled_correction_follows_a_similarity_of_the_world() {
+        let (scale, rg, tg) = (
+            2.5,
+            SO3F64::exp(Vec3F64::new(0.2, -0.1, 0.4)).matrix(),
+            Vec3F64::new(0.3, -1.0, 2.0),
+        );
+        let transformed = |pose: Pose3d| {
+            let rotation = pose.rotation * rg.transpose();
+            Pose3d::new(rotation, pose.translation * scale - rotation * tg)
+        };
+        let reference = scaled_pose(1.0);
+        let current = Pose3d::new(
+            SO3F64::exp(Vec3F64::new(-0.1, 0.4, 0.2)).matrix(),
+            Vec3F64::new(1.0, 2.0, -3.0),
+        );
+        let (before, after) = (reference, transformed(reference));
+        let expected = transformed(current);
+        let scaled = apply_scaled_reference_pose_correction(current, before, after, scale);
+        assert!((scaled.translation - expected.translation).length() < 1e-12);
+        for (a, b) in scaled
+            .rotation
+            .to_cols_array()
+            .iter()
+            .zip(expected.rotation.to_cols_array())
+        {
+            assert!((a - b).abs() < 1e-12);
+        }
+        let rigid_only = apply_reference_pose_correction(current, before, after);
+        let offset = Pose3d::between(&before, &current).translation.length();
+        let miss = (rigid_only.translation - expected.translation).length();
+        assert!((miss - (scale - 1.0) * offset).abs() < 1e-9, "{miss}");
     }
 
     #[test]
