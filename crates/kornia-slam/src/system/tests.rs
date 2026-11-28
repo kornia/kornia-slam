@@ -2150,6 +2150,28 @@ mod recovery_after_loss {
         }
     }
 
+    /// The gap's sigmas are the largest axis of each block: a correlated
+    /// position block `[[4, 3, 0], [3, 4, 0], [0, 0, 1]]` has eigenvalue 7, not
+    /// its largest diagonal 4; the diagonal rotation block `(4, 1, 1)` is the
+    /// control. No time adds no anchor or bias terms.
+    #[test]
+    fn a_bridge_gap_takes_the_largest_eigenvalue_of_each_block() {
+        let mut covariance = Mat9F64::zeros();
+        for (i, v) in [4.0, 1.0, 1.0].into_iter().enumerate() {
+            covariance[(i, i)] = v;
+        }
+        for (i, v) in [4.0, 4.0, 1.0].into_iter().enumerate() {
+            covariance[(6 + i, 6 + i)] = v;
+        }
+        covariance[(6, 7)] = 3.0;
+        covariance[(7, 6)] = 3.0;
+
+        let KeyframeGap::Reseeded { sigma_m, sigma_rad } = bridge_gap(&covariance, 0.0);
+
+        assert!((sigma_m - 7f64.sqrt()).abs() < 1e-12, "{sigma_m}");
+        assert!((sigma_rad - 2.0).abs() < 1e-12, "{sigma_rad}");
+    }
+
     /// An unbridged re-seed is placed to within the coast speed over the time
     /// since the last keyframe, and turned to within the gyro noise and the
     /// largest kept gyro bias over it.
@@ -2406,20 +2428,23 @@ mod recovery_after_loss {
             })
             .collect();
         let stats = crate::inertial::ImuWindowStats::from_samples(&samples).unwrap();
-        // The body reads level, but the kept attitude is 20 deg off.
-        let tilted = kornia_algebra::SO3F64::exp(Vec3F64::new(20f64.to_radians(), 0.0, 0.0));
-        system
-            .tilt
-            .record(15.0, &stats, Vec3F64::ZERO, &tilted.matrix());
+        // The body reads level, but the kept attitude (camera = body) is 20 deg
+        // off, both in the tilt check and in the seed.
+        let tilted =
+            kornia_algebra::SO3F64::exp(Vec3F64::new(20f64.to_radians(), 0.0, 0.0)).matrix();
+        system.tilt.record(15.0, &stats, Vec3F64::ZERO, &tilted);
+        let centre = Vec3F64::new(7.0, 0.0, 0.0);
+        system.state.pose_world_to_cam =
+            Pose3d::new(tilted.transpose(), -(tilted.transpose() * centre));
 
         assert!(system.give_up(&stereo_frame(140), 5.0));
 
         let seed = system.state.pose_world_to_cam;
-        assert!((seed.camera_centre() - Vec3F64::new(7.0, 0.0, 0.0)).length() < 1e-9);
-        let turned = kornia_algebra::SO3F64::from_matrix(&seed.rotation)
-            .log()
-            .length();
-        assert!((turned - 20f64.to_radians()).abs() < 1e-6, "{turned}");
+        assert!((seed.camera_centre() - centre).length() < 1e-9);
+        // The levelled attitude carries the measured body force to world up.
+        let force_world = seed.inverse().rotation * stats.mean_accel;
+        let tilt = recovery::tilt_deg(force_world, gravity);
+        assert!(tilt.to_radians() < 1e-6, "{tilt} deg");
         assert_eq!(system.state.velocity_world, Vec3F64::ZERO);
         assert_eq!(system.state.bridge_anchor, None);
     }
