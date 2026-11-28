@@ -34,6 +34,40 @@ pub struct KeyframePolicy {
     /// bound. `SlamSystem` applies it from the frame timestamps;
     /// [`Self::should_insert_with`] does not see time.
     pub max_interval_sec: Option<f64>,
+    /// What a still device does to the bound asks; `Off` by default.
+    pub stillness: Stillness,
+}
+
+/// How keyframes are handled while the device is still: no voter says
+/// moving and the image or a quiet IMU vouches for rest.
+///
+/// The image vote assumes 1 px of keypoint noise and is not taken on
+/// windowed-flow (`klt_first` seed) frames, where only a quiet IMU vouches.
+/// Without an IMU, `Gate` lets no bound ask through while the image says
+/// still: the heartbeat bounds an IMU edge, and there is none.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum Stillness {
+    /// No detector.
+    #[default]
+    Off,
+    /// The detector runs and counts; no decision changes.
+    Observe,
+    /// Bound asks (frame, time and lost-interval keyframes) are withheld
+    /// while still, up to a heartbeat; quality asks still insert.
+    Gate,
+}
+
+impl Stillness {
+    /// Whether the detector runs.
+    pub fn observes(self) -> bool {
+        self != Self::Off
+    }
+
+    /// Whether still frames change keyframe decisions.
+    pub fn gates(self) -> bool {
+        self == Self::Gate
+    }
 }
 
 impl Default for KeyframePolicy {
@@ -44,6 +78,7 @@ impl Default for KeyframePolicy {
             ref_ratio: 0.6,
             min_parallax_px: None,
             max_interval_sec: None,
+            stillness: Stillness::Off,
         }
     }
 }

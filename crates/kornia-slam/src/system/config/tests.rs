@@ -10,7 +10,7 @@ use crate::mapping::LocalMappingMode;
 use crate::system::ConfigError;
 #[cfg(feature = "serde")]
 use crate::system::LoadError;
-use crate::tracking::KeyframePolicy;
+use crate::tracking::{KeyframePolicy, Stillness};
 
 fn orb_mut(config: &mut SystemConfig) -> &mut OrbSlamPipeline {
     let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
@@ -687,6 +687,20 @@ fn tracking_loss_defaults_reproduce_the_base() {
 }
 
 #[test]
+fn keyframes_stillness_defaults_to_off() {
+    assert_eq!(KeyframePolicy::default().stillness, Stillness::Off);
+    let PipelineDefinition::OrbSlam(orb) = SystemConfig::default().pipeline;
+    assert_eq!(orb.keyframes.stillness, Stillness::Off);
+    let header = SystemConfig::default().to_string();
+    assert!(!header.contains("stillness"), "{header}");
+    let mut observe = SystemConfig::default();
+    orb_mut(&mut observe).keyframes.stillness = Stillness::Observe;
+    let line =
+        "  stillness: Observe (99.9 %, 0.5 s IMU chunks, heartbeat 3 s settled, 0.5 s before)\n";
+    assert_eq!(observe.to_string().replacen(line, "", 1), header);
+}
+
+#[test]
 fn the_reseed_defaults_start_cold_and_print_nothing() {
     use crate::system::{RecoveryConfig, SeedPlacement};
     let reseed = RecoveryConfig::default();
@@ -1101,6 +1115,7 @@ mod runtime_settings {
             ref_ratio: 0.8,
             min_parallax_px: Some(12.0),
             max_interval_sec: Some(0.5),
+            stillness: Stillness::Observe,
         };
         orb.mapping.execution = LocalMappingMode::Synchronous;
         orb.tuning.initialization.acceptance_config.min_inliers = 40;
@@ -1419,6 +1434,18 @@ mod ron_files {
         assert_eq!(orb(&config).keyframes.max_frames_between, usize::MAX);
         assert_eq!(orb(&config).keyframes.min_parallax_px, Some(10.0));
         assert_eq!(orb(&config).keyframes.max_interval_sec, Some(0.5));
+    }
+
+    #[test]
+    fn keyframes_stillness_defaults_to_off_in_a_file() {
+        assert_eq!(
+            orb(&parse(EXPLICIT_DEFAULTS).unwrap()).keyframes.stillness,
+            Stillness::Off
+        );
+        let config =
+            parse("(version: 1, pipeline: OrbSlam((keyframes: (stillness: Gate))))").unwrap();
+        assert_eq!(orb(&config).keyframes.stillness, Stillness::Gate);
+        assert_eq!(ron(&parse(&ron(&config)).unwrap()), ron(&config));
     }
 
     /// Tuning is not part of the file format, so a file cannot set it.

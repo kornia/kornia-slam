@@ -97,6 +97,14 @@ impl InertialInitSchedule {
         self.viba2_done = true;
     }
 
+    /// Whether a refinement may still run on this window: the map may yet be
+    /// rotated or rescaled.
+    pub(crate) fn refinements_pending(&self, timestamp_sec: f64) -> bool {
+        self.window_start_sec.is_some_and(|start| {
+            timestamp_sec - start < 50.0 && !(self.viba1_done && self.viba2_done)
+        })
+    }
+
     /// Marks a refinement as spent, whether or not its solve was accepted.
     pub(crate) fn complete(&mut self, refinement: Refinement) {
         match refinement {

@@ -508,10 +508,10 @@ mod keyframe_evidence {
 
         let flow = system.flow_keyframe_evidence(&frame, &pose, 90, &[]);
         assert_eq!(flow.n_ref_map_points, 100);
-        assert!(!system.keyframe_due(&flow, 0.2));
+        assert!(!system.keyframe_due(&flow, None, 0.2));
         let orb = system.keyframe_evidence(&frame, &pose, 90, &[]);
         assert_eq!(orb.n_ref_map_points, 200);
-        assert!(system.keyframe_due(&orb, 0.2));
+        assert!(system.keyframe_due(&orb, None, 0.2));
     }
 
     /// A parked camera earns no keyframe from the motion policy; the time
@@ -534,10 +534,13 @@ mod keyframe_evidence {
             median_parallax_px: Some(0.3),
         };
         assert!(!system.keyframe_policy.should_insert_with(&parked));
-        assert!(!system.keyframe_due(&parked, 10.49));
-        assert!(system.keyframe_due(&parked, 10.5));
+        assert!(!system.keyframe_due(&parked, None, 10.49));
+        assert!(system.keyframe_due(&parked, None, 10.5));
         system.keyframe_policy.max_interval_sec = None;
-        assert!(!system.keyframe_due(&parked, 1e6), "no bound unless set");
+        assert!(
+            !system.keyframe_due(&parked, None, 1e6),
+            "no bound unless set"
+        );
     }
 }
 
@@ -2494,5 +2497,161 @@ mod recovery_after_loss {
 
         assert_eq!(system.state.mode, SystemMode::Tracking);
         assert_eq!(system.map.lock().unwrap().world_epoch(), epoch);
+    }
+}
+
+/// `keyframes.stillness` on a stereo-inertial rig at rest: the keyframe
+/// decisions of a sequence of identical frames. Insertion is emulated by
+/// moving the last keyframe's stamp (which restarts the run) while the image
+/// vote keeps measuring against map keyframe 0.
+mod stillness {
+    use super::*;
+    use crate::tracking::Stillness;
+    use crate::tracking::parallax::tests::{frame_seeing_points, grid, map_with_keyframe_seeing};
+
+    fn system(stillness: Stillness) -> SlamSystem {
+        let mut config = config(CameraSelection::Stereo, true, LoopClosingMode::Disabled);
+        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
+        orb.keyframes.stillness = stillness;
+        let mut system = SlamSystem::build(config, stereo_imu_rig()).unwrap();
+        *system.map.lock().unwrap() = map_with_keyframe_seeing(Pose3d::IDENTITY, grid());
+        system.state.imu_initialized = true;
+        system.inertial.schedule.close();
+        system.state.last_keyframe_idx = Some(0);
+        system.inertial.last_keyframe_timestamp_sec = Some(stamp(0));
+        system
+    }
+
+    /// At-rest samples of frame `idx`'s 50 ms at 200 Hz.
+    fn rest_samples(idx: usize) -> Vec<ImuMeasurement> {
+        (0..10)
+            .map(|i| ImuMeasurement {
+                timestamp: stamp(idx) - 0.05 + (i + 1) as f64 * 0.005,
+                gyro: Vec3F64::ZERO,
+                accel: Vec3F64::new(0.0, 0.0, 9.81),
+            })
+            .collect()
+    }
+
+    /// Steady tracking: the reference ratio holds, so only the frame bound asks.
+    fn steady(idx: usize, last: usize) -> KeyframeEvidence {
+        KeyframeEvidence::new(idx, Some(last), 80, 100)
+    }
+
+    fn grid_matches() -> Vec<(usize, usize)> {
+        (0..grid().len()).map(|i| (i, i)).collect()
+    }
+
+    /// Runs `frames`, each seeing the grid where keyframe 0 saw it, and
+    /// returns the frames a keyframe was due on; `last` is the last one.
+    fn keyframes(
+        system: &mut SlamSystem,
+        frames: std::ops::Range<usize>,
+        last: &mut usize,
+    ) -> Vec<usize> {
+        let matches = grid_matches();
+        let mut due = Vec::new();
+        for idx in frames {
+            let t = stamp(idx);
+            system.inertial.latest_image_timestamp_sec = Some(t);
+            system.process_imu(&rest_samples(idx));
+            system.advance_stillness();
+            let frame = frame_seeing_points(idx, Pose3d::IDENTITY, &grid());
+            let image = system.image_still_vote(&frame, &matches);
+            if system.keyframe_due(&steady(idx, *last), image, t) {
+                due.push(idx);
+                *last = idx;
+                system.inertial.last_keyframe_timestamp_sec = Some(t);
+            }
+        }
+        due
+    }
+
+    #[test]
+    fn a_still_rig_keeps_one_keyframe_per_heartbeat_under_gate() {
+        let mut gated = system(Stillness::Gate);
+        let gate = keyframes(&mut gated, 1..200, &mut 0);
+        assert!((1..=6).contains(&gate.len()), "{gate:?}");
+        let mut off = system(Stillness::Off);
+        assert_eq!(keyframes(&mut off, 1..200, &mut 0).len(), 24);
+        let c = gated.run_counters().stillness;
+        assert!(c.keyframe_asks_withheld > 0);
+        assert_eq!(c.heartbeat_keyframes, gate.len() as u64);
+        assert!(c.vouched_image > 0);
+        assert_eq!(off.run_counters().stillness, StillnessCounters::default());
+    }
+
+    #[test]
+    fn a_bound_ask_waits_for_the_heartbeat_and_a_quality_ask_does_not() {
+        let mut system = system(Stillness::Gate);
+        let mut last = 0;
+        assert!(
+            keyframes(&mut system, 1..40, &mut last).is_empty(),
+            "under 3 s"
+        );
+        // Frame 40's samples too: a missing 50 ms is a hole, which closes the run.
+        system.process_imu(&rest_samples(40));
+        system.advance_stillness();
+        let frame = frame_seeing_points(40, Pose3d::IDENTITY, &grid());
+        let image = system.image_still_vote(&frame, &grid_matches());
+        let empty_reference = KeyframeEvidence::new(40, Some(0), 80, 0);
+        assert!(system.keyframe_due(&empty_reference, image, stamp(40)));
+        assert_eq!(system.run_counters().stillness.still_quality_keyframes, 1);
+        let gate = keyframes(&mut system, 41..70, &mut last);
+        assert_eq!(gate, vec![60]);
+    }
+
+    /// A still rig that lost tracking at frame 21: each frame takes the lost
+    /// path's keyframe decision, with insertion emulated as in [`keyframes`],
+    /// and the buffer pruned as after every frame.
+    #[test]
+    fn a_lost_still_rig_keeps_one_lost_keyframe_per_heartbeat() {
+        let mut system = system(Stillness::Gate);
+        assert!(keyframes(&mut system, 1..21, &mut 0).is_empty());
+        let mut lost = Vec::new();
+        for idx in 21..141 {
+            let t = stamp(idx);
+            system.inertial.latest_image_timestamp_sec = Some(t);
+            system.process_imu(&rest_samples(idx));
+            system.advance_stillness();
+            let due = system.keyframe_due_while_lost(t);
+            if due && !system.withhold_lost_keyframe(idx, t, due) {
+                lost.push(idx);
+                system.inertial.last_keyframe_timestamp_sec = Some(t);
+            }
+            system.prune_imu_after_frame(t);
+        }
+        assert_eq!(lost, vec![60, 120]);
+        let c = system.run_counters().stillness;
+        assert!(c.vouched_imu >= 110, "{c:?}");
+        assert!(c.lost_keyframes_withheld >= 100, "{c:?}");
+        assert_eq!(c.runs_closed_imu, 0, "{c:?}");
+        assert_eq!(c.runs_carried, 2, "{c:?}");
+    }
+
+    #[test]
+    fn off_and_observe_change_no_decision() {
+        let mut off = system(Stillness::Off);
+        let mut observe = system(Stillness::Observe);
+        assert_eq!(
+            keyframes(&mut off, 1..200, &mut 0),
+            keyframes(&mut observe, 1..200, &mut 0)
+        );
+        let c = observe.run_counters().stillness;
+        assert!(c.still_frames > 0);
+        assert_eq!(c.keyframe_asks_withheld, 0);
+        assert_eq!(c.heartbeat_keyframes, 0);
+    }
+
+    #[test]
+    fn stillness_off_touches_no_state() {
+        let mut off = system(Stillness::Off);
+        let mut last = 0;
+        assert!(!keyframes(&mut off, 1..21, &mut last).is_empty());
+        let frame = frame_seeing_points(21, Pose3d::IDENTITY, &grid());
+        assert_eq!(off.image_still_vote(&frame, &grid_matches()), None);
+        assert!(!off.withhold_lost_keyframe(21, stamp(21), true));
+        assert_eq!(off.run_counters(), RunCounters::default());
+        assert_eq!(off.stillness.unjudged_from(), None);
     }
 }

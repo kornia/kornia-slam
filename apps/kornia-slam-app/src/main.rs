@@ -301,9 +301,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let counters = system.run_counters();
     // Only when an estimator decided something, so default runs print what
-    // they printed before.
-    if counters != kornia_slam::system::RunCounters::default() {
+    // they printed before. The still-device detector has its own line.
+    let mut tracking = counters;
+    tracking.stillness = Default::default();
+    if tracking != kornia_slam::system::RunCounters::default() {
         eprintln!("{}", tracking_summary(&counters));
+    }
+    // Only with keyframes.stillness set.
+    if counters.stillness != Default::default() {
+        eprintln!("{}", stillness_summary(&counters.stillness));
     }
     // Only with klt_first, so default runs print what they printed before.
     if klt_first {
@@ -378,6 +384,26 @@ fn tracking_summary(c: &kornia_slam::system::RunCounters) -> String {
         c.pose_innovation_rejects,
         c.pose_innovation_unavailable,
         c.pose_innovation_scale_milli_max,
+    )
+}
+
+/// The `[summary] stillness` line of a run with `keyframes.stillness` set.
+fn stillness_summary(c: &kornia_slam::system::StillnessCounters) -> String {
+    format!(
+        "[summary] stillness still_frames={} still_runs={} keyframe_asks_withheld={} \
+         heartbeat_keyframes={} still_quality_keyframes={} lost_keyframes_withheld={} \
+         runs_closed_imu={} runs_closed_image={} vouched_image={} vouched_imu={} runs_carried={}",
+        c.still_frames,
+        c.still_runs,
+        c.keyframe_asks_withheld,
+        c.heartbeat_keyframes,
+        c.still_quality_keyframes,
+        c.lost_keyframes_withheld,
+        c.runs_closed_imu,
+        c.runs_closed_image,
+        c.vouched_image,
+        c.vouched_imu,
+        c.runs_carried,
     )
 }
 
