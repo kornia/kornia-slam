@@ -132,6 +132,9 @@ impl<D: Descriptor> Map<D> {
         if poses_after.iter().any(|pose| !finite_pose(pose)) {
             return Err(PoseGraphCorrectionError::NonFinitePose);
         }
+        // Rigid before the corrections are formed: they invert by transpose.
+        let rigid_after: Vec<Pose3d> = poses_after.iter().copied().map(rigid).collect();
+        let poses_after = rigid_after.as_slice();
 
         let node_by_keyframe: HashMap<_, _> = keyframe_indices
             .iter()
@@ -274,6 +277,9 @@ impl<D: Descriptor> Map<D> {
         if !snapshot.iter().chain(solved).all(finite_pose) {
             return Err(PoseGraphCorrectionError::NonFinitePose);
         }
+        // Rigid before the corrections are formed: they invert by transpose.
+        let rigid_solved: Vec<Pose3d> = solved.iter().copied().map(rigid).collect();
+        let solved = rigid_solved.as_slice();
         let corrections: Vec<Pose3d> = snapshot
             .iter()
             .zip(solved)

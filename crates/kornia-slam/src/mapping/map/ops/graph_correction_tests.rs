@@ -187,6 +187,34 @@ fn a_scaled_moved_keyframe_is_stored_rigid() {
     assert!(corrected.rotation_defect() < 1e-12);
 }
 
+/// A solved pose with a scaled rotation is stored rigid by both writebacks, so its world
+/// correction does not scale what it moves either.
+#[test]
+fn a_scaled_solved_pose_is_stored_rigid() {
+    let defect = |synchronous: bool| {
+        let mut map = three_keyframe_map();
+        let (ids, before, mut after) = snapshot_and_solve(&map);
+        after[2] = Pose3d::new(after[2].rotation * 1.001, after[2].translation);
+        if synchronous {
+            map.apply_pose_graph_correction(&ids, &before, &after)
+                .unwrap();
+        } else {
+            map.apply_graph_correction(map.world_epoch, &ids, &before, &after)
+                .unwrap();
+        }
+        map.get_keyframe(2)
+            .unwrap()
+            .frame
+            .pose_world_to_cam
+            .rotation_defect()
+    };
+    let (background, synchronous) = (defect(false), defect(true));
+    assert!(
+        background < 1e-12 && synchronous < 1e-12,
+        "{background} {synchronous}"
+    );
+}
+
 /// (d) A solve from another world is refused without a write, and an accepted writeback makes a
 /// bundle adjustment captured before it stale.
 #[test]
