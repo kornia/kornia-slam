@@ -1422,6 +1422,96 @@ mod pose_gate {
         assert!(system.predicted_covariance(stamp(6), &pose).is_some());
     }
 
+    /// Keyframe 0 has two IMU edges, a 0 → 2 skip edge listed first and the
+    /// edge to keyframe 1: the marginal at 0 follows 0 → 1 → 2, the live
+    /// keyframe chain.
+    #[test]
+    fn the_marginal_follows_the_edge_to_the_next_live_keyframe() {
+        use crate::mapping::Keyframe;
+        use crate::mapping::map::{ImuFactor, MapInsertion};
+        use crate::tracking::parallax::tests::frame_seeing_points;
+        use kornia_factors::inertial::NavState;
+        use kornia_factors::inertial::preintegration::propagate_state_covariance;
+        use kornia_sensors::imu::{ImuBias, ImuCalib, PreintegratedImu};
+
+        let calib = |scale: f64| ImuCalib {
+            gyro_noise: 1.7e-4 * scale,
+            accel_noise: 2e-3 * scale,
+            gyro_bias_noise: 1.9e-5,
+            accel_bias_noise: 3e-3,
+        };
+        let edge = |prev: usize, curr: usize, noise: f64| {
+            let (t0, t1) = (0.25 * prev as f64, 0.25 * curr as f64);
+            let raw: Vec<ImuMeasurement> = (0..=(50 * (curr - prev)))
+                .map(|i| ImuMeasurement {
+                    timestamp: t0 + i as f64 * 0.005,
+                    gyro: Vec3F64::ZERO,
+                    accel: Vec3F64::new(0.0, 0.0, 9.81),
+                })
+                .collect();
+            ImuFactor {
+                prev_kf_idx: prev,
+                curr_kf_idx: curr,
+                preintegrated: PreintegratedImu::from_measurements(
+                    ImuBias::default(),
+                    calib(noise),
+                    &raw,
+                    t0,
+                    t1,
+                ),
+                raw_samples: raw,
+                t0,
+                t1,
+                bias_walk_extra_s: 0.0,
+            }
+        };
+        let mut system = sliding_stereo_inertial(15);
+        let (edge_01, edge_12) = (edge(0, 1, 1.0), edge(1, 2, 1.0));
+        {
+            let mut map = system.map.lock().unwrap();
+            for idx in 0..3 {
+                map.insert_keyframe(Keyframe::from_frame(frame_seeing_points(
+                    idx,
+                    Pose3d::IDENTITY,
+                    &[],
+                )))
+                .unwrap();
+            }
+            map.apply_insertion(MapInsertion {
+                imu_factors: vec![edge(0, 2, 10.0), edge_01.clone(), edge_12.clone()],
+                ..MapInsertion::default()
+            })
+            .unwrap();
+        }
+        system.state.last_keyframe_idx = Some(2);
+        system.inertial.last_keyframe_timestamp_sec = Some(0.5);
+        let epoch = system.map.lock().unwrap().world_epoch();
+        let marginal = Mat15F64::identity() * 1e-6;
+        system.estimator.newest_marginal = Some((0, epoch, marginal));
+
+        let pose = Pose3d::IDENTITY;
+        let at_rest = || NavState {
+            pose_cw: &pose,
+            velocity: Vec3F64::ZERO,
+            bias: ImuBias::default(),
+        };
+        let gravity = system.inertial.gravity_world;
+        let t_bc = system.rig.camera_to_body();
+        let step = |covariance: &Mat15F64, edge: &ImuFactor| {
+            propagate_state_covariance(
+                at_rest(),
+                covariance,
+                at_rest(),
+                &edge.preintegrated,
+                &gravity,
+                t_bc.as_ref(),
+            )
+            .unwrap()
+        };
+        let chained = step(&step(&marginal, &edge_01), &edge_12);
+        assert_eq!(system.predicted_covariance(0.5, &pose), Some(chained));
+    }
+
     /// Frame 6 of A fails in the tracker (its with-prediction inlier bar is
     /// out of reach); frame 6 of B is tracked, then refused by the gate. B
     /// must leave what A leaves: the refused frame is a coasted frame.

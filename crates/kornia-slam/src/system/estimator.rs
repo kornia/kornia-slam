@@ -225,22 +225,27 @@ impl SlamSystem {
             if map.world_epoch() != marginal_epoch {
                 return None;
             }
-            let mut edges: HashMap<usize, &ImuFactor> =
-                HashMap::with_capacity(map.imu_factors().len());
-            for edge in map.imu_factors() {
-                edges.entry(edge.prev_kf_idx).or_insert(edge);
-            }
+            let edges: HashMap<(usize, usize), &ImuFactor> = map
+                .imu_factors()
+                .iter()
+                .map(|edge| ((edge.prev_kf_idx, edge.curr_kf_idx), edge))
+                .collect();
+            // Live keyframes in map order: each step takes the edge to the
+            // next one, not whichever edge from this keyframe is listed first.
+            let keyframes = map.keyframes();
+            let start = keyframes
+                .iter()
+                .position(|kf| kf.frame.idx == marginal_kf)?;
             let mut covariance = marginal;
-            let mut current = KeyframeNav::of(map.get_keyframe(marginal_kf)?);
+            let mut current = KeyframeNav::of(&keyframes[start]);
             let mut current_idx = marginal_kf;
-            // Each step moves to a later keyframe, so the chain is at most
-            // the map's keyframes long.
-            for _ in 0..map.keyframes().len() {
+            for next_kf in &keyframes[start + 1..] {
                 if current_idx == last_kf {
                     break;
                 }
-                let edge = edges.get(&current_idx)?;
-                let next = KeyframeNav::of(map.get_keyframe(edge.curr_kf_idx)?);
+                let next_idx = next_kf.frame.idx;
+                let edge = edges.get(&(current_idx, next_idx))?;
+                let next = KeyframeNav::of(next_kf);
                 covariance = propagate_state_covariance(
                     current.nav_state(),
                     &covariance,
@@ -249,7 +254,7 @@ impl SlamSystem {
                     &gravity,
                     t_bc.as_ref(),
                 )?;
-                (current, current_idx) = (next, edge.curr_kf_idx);
+                (current, current_idx) = (next, next_idx);
             }
             (current_idx == last_kf).then_some((covariance, current))?
         };
