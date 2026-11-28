@@ -1799,7 +1799,16 @@ mod recovery_after_loss {
         coast_x: f64,
         configure: impl FnOnce(&mut OrbSlamPipeline),
     ) -> SlamSystem {
-        let mut config = config(CameraSelection::Stereo, true, LoopClosingMode::Disabled);
+        lost_system(CameraSelection::Stereo, coast_x, configure)
+    }
+
+    /// [`lost_metric_system`] with the given cameras.
+    fn lost_system(
+        cameras: CameraSelection,
+        coast_x: f64,
+        configure: impl FnOnce(&mut OrbSlamPipeline),
+    ) -> SlamSystem {
+        let mut config = config(cameras, true, LoopClosingMode::Disabled);
         let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
         configure(orb);
         let mut system = SlamSystem::build(config, stereo_imu_rig()).unwrap();
@@ -1973,11 +1982,27 @@ mod recovery_after_loss {
         assert!(!system.runaway.runaway(), "the runaway history is dropped");
     }
 
-    /// A monocular frame starts over as the default does: the coasted pose
+    /// A frame without keypoints has no depth and reads monocular, but the
+    /// map behind it is stereo: the inertial state is kept.
+    #[test]
+    fn a_featureless_frame_of_a_stereo_pipeline_keeps_the_inertial_state() {
+        let mut system = kept(7.0);
+        let featureless = frame_seeing_points(140, Pose3d::IDENTITY, &[]);
+        assert!(!featureless.is_metric());
+
+        assert!(system.give_up(&featureless, 5.0));
+
+        assert!(system.state.reseeding());
+        assert_eq!(system.state.pose_world_to_cam, centred_at(7.0));
+    }
+
+    /// A monocular pipeline starts over as the default does: the coasted pose
     /// kept, the inertial state reset.
     #[test]
-    fn a_monocular_frame_starts_over_as_the_default_does() {
-        let mut system = kept(7.0);
+    fn a_monocular_pipeline_starts_over_as_the_default_does() {
+        let mut system = lost_system(CameraSelection::Mono, 7.0, |orb| {
+            orb.tracking_loss.reseed.keep_inertial = true;
+        });
         assert!(!system.give_up(&frame_seeing_points(140, Pose3d::IDENTITY, &[]), 5.0));
         assert!(!system.state.imu_initialized);
         assert_eq!(system.state.pose_world_to_cam, centred_at(7.0));
@@ -2025,6 +2050,35 @@ mod recovery_after_loss {
         assert!(!kept.runaway.runaway());
         assert_eq!(kept.runaway.speed_mps(), None, "one centre since the move");
         assert!(kept.tilt.measured_up().is_none());
+    }
+
+    /// A relocalization moves the pose without moving the world, and a loop
+    /// tracking correction need not arrive with a new epoch: either restarts
+    /// the runaway window instead of reading the jump as speed.
+    #[test]
+    fn a_relocalized_or_loop_corrected_pose_restarts_the_runaway_window() {
+        let corrections: [fn(&mut SlamSystem); 2] = [
+            |system| system.adopt_relocalized_pose(centred_at(61.0), 40),
+            |system| {
+                system.adopt_loop_outcome(LoopClosingOutcome {
+                    tracking_correction: Some((centred_at(61.0), Vec3F64::ZERO)),
+                    ..Default::default()
+                })
+            },
+        ];
+        for correct in corrections {
+            let mut system = kept(7.0);
+            system.record_frame_pose(5.05, 5.1);
+            system.state.pose_world_to_cam = centred_at(60.0);
+            system.record_frame_pose(14.95, 15.0);
+            assert!(system.runaway.runaway());
+
+            correct(&mut system);
+            system.record_frame_pose(15.0, 15.05);
+
+            assert!(!system.runaway.runaway());
+            assert_eq!(system.runaway.speed_mps(), None);
+        }
     }
 
     /// The bridge is the IMU edge from the anchor to the new keyframe with
@@ -2085,12 +2139,40 @@ mod recovery_after_loss {
         let anchor_terms = recovery::BRIDGE_VELOCITY_SIGMA_MPS * 5.0
             + 0.5 * recovery::BRIDGE_ACCEL_BIAS_SIGMA * 25.0;
         assert!((anchor_terms - 3.0).abs() < 1e-12);
-        for (sigma, (low, high)) in [(sigma_m - anchor_terms, bounds(6)), (sigma_rad, bounds(0))] {
+        // The rotation adds the gyro bias error over the coast, 0.08 * 5 = 0.4 rad.
+        let gyro_bias_term = recovery::BRIDGE_GYRO_BIAS_SIGMA * 5.0;
+        assert!((gyro_bias_term - 0.4).abs() < 1e-12);
+        for (sigma, (low, high)) in [
+            (sigma_m - anchor_terms, bounds(6)),
+            (sigma_rad - gyro_bias_term, bounds(0)),
+        ] {
             assert!(
                 low - 1e-12 <= sigma && sigma <= high + 1e-12,
                 "{sigma} outside [{low}, {high}]"
             );
         }
+    }
+
+    /// The gap's sigmas are the largest axis of each block: a correlated
+    /// position block `[[4, 3, 0], [3, 4, 0], [0, 0, 1]]` has eigenvalue 7, not
+    /// its largest diagonal 4; the diagonal rotation block `(4, 1, 1)` is the
+    /// control. No time adds no anchor or bias terms.
+    #[test]
+    fn a_bridge_gap_takes_the_largest_eigenvalue_of_each_block() {
+        let mut covariance = Mat9F64::zeros();
+        for (i, v) in [4.0, 1.0, 1.0].into_iter().enumerate() {
+            covariance[(i, i)] = v;
+        }
+        for (i, v) in [4.0, 4.0, 1.0].into_iter().enumerate() {
+            covariance[(6 + i, 6 + i)] = v;
+        }
+        covariance[(6, 7)] = 3.0;
+        covariance[(7, 6)] = 3.0;
+
+        let KeyframeGap::Reseeded { sigma_m, sigma_rad } = bridge_gap(&covariance, 0.0);
+
+        assert!((sigma_m - 7f64.sqrt()).abs() < 1e-12, "{sigma_m}");
+        assert!((sigma_rad - 2.0).abs() < 1e-12, "{sigma_rad}");
     }
 
     /// An unbridged re-seed is placed to within the coast speed over the time
@@ -2109,6 +2191,27 @@ mod recovery_after_loss {
             "{sigma_rad} {expected}"
         );
         assert!((sigma_rad - 0.750268).abs() < 1e-6, "{sigma_rad}");
+    }
+
+    /// A held seed sits where the camera was last tracked (9.95 s), so its gap
+    /// spans from there, not from a coast keyframe inserted at 14 s.
+    #[test]
+    fn a_held_reseed_gap_spans_from_the_last_tracked_pose() {
+        let mut system = held(3.1);
+        assert!(system.give_up(&stereo_frame(140), 5.0));
+        system.inertial.last_keyframe_timestamp_sec = Some(14.0);
+
+        let KeyframeGap::Reseeded { sigma_m, sigma_rad } = system.unbridged_reseed_gap(15.0);
+
+        let gap_sec = 15.0 - 9.95;
+        assert!(
+            (sigma_m - recovery::MAX_COAST_SPEED_MPS * gap_sec).abs() < 1e-9,
+            "{sigma_m}"
+        );
+        assert!((sigma_m - 20.2).abs() < 1e-9);
+        let gyro_noise = system.rig.imu_noise().gyro_noise;
+        let rotation = gyro_noise * gap_sec.sqrt() + recovery::MAX_GYRO_BIAS * gap_sec;
+        assert!((sigma_rad - rotation).abs() < 1e-12, "{sigma_rad}");
     }
 
     /// A levelled seed was turned by the levelling angle: the gap covers it
@@ -2328,20 +2431,23 @@ mod recovery_after_loss {
             })
             .collect();
         let stats = crate::inertial::ImuWindowStats::from_samples(&samples).unwrap();
-        // The body reads level, but the kept attitude is 20 deg off.
-        let tilted = kornia_algebra::SO3F64::exp(Vec3F64::new(20f64.to_radians(), 0.0, 0.0));
-        system
-            .tilt
-            .record(15.0, &stats, Vec3F64::ZERO, &tilted.matrix());
+        // The body reads level, but the kept attitude (camera = body) is 20 deg
+        // off, both in the tilt check and in the seed.
+        let tilted =
+            kornia_algebra::SO3F64::exp(Vec3F64::new(20f64.to_radians(), 0.0, 0.0)).matrix();
+        system.tilt.record(15.0, &stats, Vec3F64::ZERO, &tilted);
+        let centre = Vec3F64::new(7.0, 0.0, 0.0);
+        system.state.pose_world_to_cam =
+            Pose3d::new(tilted.transpose(), -(tilted.transpose() * centre));
 
         assert!(system.give_up(&stereo_frame(140), 5.0));
 
         let seed = system.state.pose_world_to_cam;
-        assert!((seed.camera_centre() - Vec3F64::new(7.0, 0.0, 0.0)).length() < 1e-9);
-        let turned = kornia_algebra::SO3F64::from_matrix(&seed.rotation)
-            .log()
-            .length();
-        assert!((turned - 20f64.to_radians()).abs() < 1e-6, "{turned}");
+        assert!((seed.camera_centre() - centre).length() < 1e-9);
+        // The levelled attitude carries the measured body force to world up.
+        let force_world = seed.inverse().rotation * stats.mean_accel;
+        let tilt = recovery::tilt_deg(force_world, gravity);
+        assert!(tilt.to_radians() < 1e-6, "{tilt} deg");
         assert_eq!(system.state.velocity_world, Vec3F64::ZERO);
         assert_eq!(system.state.bridge_anchor, None);
     }
@@ -2412,14 +2518,18 @@ mod recovery_after_loss {
         }
     }
 
-    /// Once VIBA1 and VIBA2 ran (rejected on the empty map, but spent), a kept
-    /// re-seed leaves no refinement due to re-align the world under it.
+    /// Once VIBA1 and VIBA2 ran (VIBA2 taken as accepted), a kept re-seed
+    /// leaves no refinement due to re-align the world under it.
     #[test]
     fn a_kept_reseed_after_viba2_leaves_no_refinement_due() {
         let mut system = kept(7.0);
         system.inertial.schedule.start(0, 9.0);
         system.refine_inertial_init(14.5);
         system.refine_inertial_init(24.5);
+        system
+            .inertial
+            .schedule
+            .accept(crate::inertial::Refinement::Viba2);
         assert!(!system.inertial.schedule.recently_initialized());
 
         assert!(system.give_up(&stereo_frame(140), 5.0));
@@ -2430,6 +2540,21 @@ mod recovery_after_loss {
                 "t={t}"
             );
         }
+    }
+
+    /// VIBA1 and VIBA2 are spent but rejected on the empty map: gravity was
+    /// never refined, so the give-up still starts cold.
+    #[test]
+    fn a_rejected_viba2_leaves_the_keep_gate_closed() {
+        let mut system = kept(7.0);
+        system.inertial.schedule.start(0, 9.0);
+        system.refine_inertial_init(14.5);
+        system.refine_inertial_init(24.5);
+        assert!(system.inertial.schedule.due_refinement(30.0).is_none());
+
+        assert!(!system.give_up(&stereo_frame(140), 5.0));
+
+        assert!(!system.state.imu_initialized);
     }
 
     /// Under `Held` a plausible coast is no seed; the attitude is the coasted

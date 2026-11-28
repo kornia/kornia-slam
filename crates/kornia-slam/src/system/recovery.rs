@@ -22,9 +22,10 @@ use crate::pose_conversion::rigid;
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
 pub struct RecoveryConfig {
-    /// Keep the inertial state across a give-up when the map is metric and
-    /// inertially initialized and VIBA2 has run (ORB-SLAM3 `Tracking.cc:2149`
-    /// resets before it); otherwise the next map starts from scratch.
+    /// Keep the inertial state across a give-up when the capture is metric
+    /// (stereo or a rig), the map is inertially initialized and an accepted
+    /// VIBA2 refined it (ORB-SLAM3 `Tracking.cc:2149` resets before it);
+    /// otherwise the next map starts from scratch.
     pub keep_inertial: bool,
     /// Fewest stereo points that start a map while the inertial state is
     /// kept; at least 1.
@@ -78,6 +79,9 @@ pub(crate) const BRIDGE_VELOCITY_SIGMA_MPS: f64 = 0.1;
 /// at: EuRoC ground-truth biases stay under 0.2, so a kept estimate is at
 /// least that close.
 pub(crate) const BRIDGE_ACCEL_BIAS_SIGMA: f64 = 0.2;
+/// One-sigma error, rad/s, of the gyroscope bias a bridge is integrated at,
+/// by the same rule: EuRoC ground-truth gyro biases stay under 0.08.
+pub(crate) const BRIDGE_GYRO_BIAS_SIGMA: f64 = 0.08;
 /// Longest gap, seconds, a bridge edge spans; within the IMU buffer, or the
 /// edge would be integrated from a truncated one.
 pub(crate) const MAX_BRIDGE_SEC: f64 = 10.0;

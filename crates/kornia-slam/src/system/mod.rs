@@ -188,6 +188,8 @@ pub struct SlamSystem {
     reseed_coast_from_sec: f64,
     /// Angle, radians, the current re-seed was levelled by; 0 when it was not.
     reseed_level_rad: f64,
+    /// When the pose a held re-seed sits at was last tracked.
+    reseed_tracked_sec: f64,
     tracking_config: TrackingConfig,
     pose_gate: PoseGate,
     estimator: estimator::EstimatorState,
@@ -314,6 +316,7 @@ impl SlamSystem {
             reseed_held: false,
             reseed_coast_from_sec: 0.0,
             reseed_level_rad: 0.0,
+            reseed_tracked_sec: 0.0,
             tracking_config: settings.tracking,
             pose_gate: settings.pose_gate,
             estimator: estimator::EstimatorState::default(),
@@ -1860,8 +1863,8 @@ impl SlamSystem {
             .record(t1, &stats, self.inertial.bias.accel, &body.rotation);
     }
 
-    /// Ends the map tracking was lost in. By default, and for a map that is
-    /// not metric and inertially initialized, everything starts over
+    /// Ends the map tracking was lost in. By default, and for a capture that
+    /// is not metric or a map not inertially initialized, everything starts over
     /// ([`SystemState::reset`]). With `reseed.keep_inertial` the inertial
     /// state is kept, and the next map starts at the coasted pose when the
     /// coast `lost_for_sec` long is plausible (by its average and over the
@@ -1874,7 +1877,10 @@ impl SlamSystem {
     /// starts cold. Returns whether the inertial state was kept.
     fn give_up(&mut self, frame: &Frame, lost_for_sec: f64) -> bool {
         let held = self.recovery.seed == SeedPlacement::Held;
-        let keep = self.recovery.keep_inertial && self.state.imu_initialized && frame.is_metric();
+        // The capture decides whether the map is metric: a give-up frame without
+        // keypoints has no depth and reads monocular.
+        let metric_capture = self.stereo_baseline_m.is_some() || self.multi_camera;
+        let keep = self.recovery.keep_inertial && self.state.imu_initialized && metric_capture;
         // Gravity is kept only once VIBA2 has refined it (ORB-SLAM3
         // `Tracking.cc:2149` resets before it): a kept seed spends VIBA2.
         let refused = keep && self.inertial.schedule.recently_initialized();
@@ -1947,6 +1953,7 @@ impl SlamSystem {
             if relevel { " levelled" } else { "" },
         ));
         self.reseed_held = !plausible;
+        self.reseed_tracked_sec = give_up_sec - coast_sec;
         self.reseed_level_rad = if relevel { tilt.to_radians() } else { 0.0 };
         self.reseed_coast_from_sec = anchor.map_or(give_up_sec, |anchor| anchor.timestamp_sec);
         // No refinement re-aligns the world after a re-seed.
@@ -2066,14 +2073,17 @@ impl SlamSystem {
     }
 
     /// A re-seed without a bridge (held, levelled or starved) is placed only to
-    /// within the coast speed over the time since the last tracked keyframe,
+    /// within the coast speed over the time since the last keyframe, or for a
+    /// held one since its pose was last tracked (a coast keyframe is later),
     /// and turned to within the gyro's white noise and largest kept bias over
     /// it, or the levelling angle when larger.
     fn unbridged_reseed_gap(&self, timestamp_sec: f64) -> KeyframeGap {
-        let gap_sec = self
-            .inertial
-            .last_keyframe_timestamp_sec
-            .map_or(0.0, |t| (timestamp_sec - t).max(0.0));
+        let since_sec = if self.reseed_held {
+            Some(self.reseed_tracked_sec)
+        } else {
+            self.inertial.last_keyframe_timestamp_sec
+        };
+        let gap_sec = since_sec.map_or(0.0, |t| (timestamp_sec - t).max(0.0));
         let gyro_noise = self.rig.imu_noise().gyro_noise;
         KeyframeGap::Reseeded {
             sigma_m: recovery::MAX_COAST_SPEED_MPS * gap_sec,
@@ -2671,10 +2681,17 @@ impl SlamSystem {
             "[reloc] frame={} against kf={} inliers={}",
             frame.idx, found.keyframe_idx, found.estimate.inliers
         ));
-        self.state.pose_world_to_cam = found.estimate.pose;
-        self.state.current_keyframe_idx = Some(found.keyframe_idx);
-        self.state.velocity = None;
+        self.adopt_relocalized_pose(found.estimate.pose, found.keyframe_idx);
         true
+    }
+
+    /// Resumes tracking at `pose`, relocalized against `keyframe_idx`. The
+    /// world did not move, but the jump to `pose` is no speed.
+    fn adopt_relocalized_pose(&mut self, pose: Pose3d, keyframe_idx: usize) {
+        self.runaway.clear();
+        self.state.pose_world_to_cam = pose;
+        self.state.current_keyframe_idx = Some(keyframe_idx);
+        self.state.velocity = None;
     }
 
     /// Whether to extend the map from this frame while coasting on the IMU:
@@ -2891,10 +2908,13 @@ impl SlamSystem {
                         scale,
                         gyro_bias: bg,
                         ..
-                    }) => self.dbg(format!(
-                        "[imu_init] {stage} accepted: scale_correction={scale:.4} gyro_bias=({:.4},{:.4},{:.4})",
-                        bg.x, bg.y, bg.z
-                    )),
+                    }) => {
+                        self.inertial.schedule.accept(refinement);
+                        self.dbg(format!(
+                            "[imu_init] {stage} accepted: scale_correction={scale:.4} gyro_bias=({:.4},{:.4},{:.4})",
+                            bg.x, bg.y, bg.z
+                        ));
+                    }
                     Err(error) => {
                         self.dbg(format!("[imu_init] {stage} alignment refused: {error}"));
                     }
@@ -2985,6 +3005,8 @@ impl SlamSystem {
             self.state.correct_pose_before_loss(before, after, 1.0);
         }
         if let Some((corrected_tracking_pose, corrected_velocity)) = outcome.tracking_correction {
+            // The corrected centre is no speed, whether or not the epoch moved with it.
+            self.runaway.clear();
             self.state.pose_world_to_cam = corrected_tracking_pose;
             self.state.velocity_world = corrected_velocity;
             self.refresh_track_positions();
@@ -3009,8 +3031,9 @@ impl SlamSystem {
 
 /// A bridged re-seed's gap over `gap_sec`: the one-sigma bounds of the
 /// preintegrated position and rotation blocks (navigation order rot, vel, pos),
-/// largest axis. The position adds what the covariance leaves out, the anchor
-/// velocity error over the gap and half the accel bias error over its square.
+/// largest axis. Each adds what the covariance leaves out: the position, the
+/// anchor velocity error over the gap and half the accel bias error over its
+/// square; the rotation, the gyro bias error over the gap.
 fn bridge_gap(covariance: &Mat9F64, gap_sec: f64) -> KeyframeGap {
     let sigma = |base: usize| {
         covariance
@@ -3025,7 +3048,7 @@ fn bridge_gap(covariance: &Mat9F64, gap_sec: f64) -> KeyframeGap {
         + 0.5 * recovery::BRIDGE_ACCEL_BIAS_SIGMA * gap_sec * gap_sec;
     KeyframeGap::Reseeded {
         sigma_m: sigma(6) + anchor_m,
-        sigma_rad: sigma(0),
+        sigma_rad: sigma(0) + recovery::BRIDGE_GYRO_BIAS_SIGMA * gap_sec,
     }
 }
 
