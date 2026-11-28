@@ -592,12 +592,12 @@ impl SlamSystem {
         &self.tracking_timings
     }
 
-    /// Tallies of optical-flow-first tracking (`klt_first`) so far.
     /// Tallies of the per-frame estimators since the system was built.
     pub fn run_counters(&self) -> RunCounters {
         self.counters
     }
 
+    /// Tallies of optical-flow-first tracking (`klt_first`) so far.
     pub fn flow_counters(&self) -> FlowCounters {
         let (klt_errors, snap_errors) = self.tracker.flow_errors();
         FlowCounters {

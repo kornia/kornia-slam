@@ -21,7 +21,7 @@ accepted. The rest of the tracking-loss policy moves into the run file, and the 
 estimators gain opt-in modes.
 
 Behaviour changes on the default path:
-- `tracking_loss.pose_gate` defaults to `Innovation(mode: Reject)`. A pose is judged only when the
+- `tracking_loss.pose_gate` defaults to `Innovation((mode: Reject))`. A pose is judged only when the
   IMU is initialized and trusted and predicted this frame, a VI-BA marginal chains to the last
   keyframe, and 50 accepted frames fed the scale; runs without an IMU are not judged and are
   unchanged bit for bit. Local BA then also computes the newest keyframe's marginal: one more
