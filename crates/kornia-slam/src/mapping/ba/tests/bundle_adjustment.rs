@@ -175,7 +175,7 @@ fn local_window_solves_match_a_full_map_capture() {
         merged(run_local_ba(map.full_ba_snapshot(), &camera())),
     );
     let inertial =
-        |snapshot| run_local_inertial_ba(snapshot, &camera(), None, Vec3F64::ZERO, &[], &[]);
+        |snapshot| run_local_inertial_ba(snapshot, &camera(), None, Vec3F64::ZERO, &[], &[], false);
     assert_eq!(
         merged(inertial(map.ba_snapshot(&local_window(&map)))),
         merged(inertial(map.full_ba_snapshot())),
@@ -229,6 +229,7 @@ fn skipped_visual_and_inertial_solves_leave_the_map_unchanged() {
         Vec3F64::ZERO,
         &[],
         &[],
+        false,
     );
     assert_eq!(map.apply_ba_update(inertial).unwrap().map_points_updated, 0);
     assert_eq!(map.state_fingerprint_for_test(), before);
@@ -312,6 +313,7 @@ fn inertial_ba_repropagates_active_edges_and_preserves_new_live_edges() {
         Vec3F64::ZERO,
         &[],
         &[],
+        false,
     );
     assert_eq!(map.state_fingerprint_for_test(), before);
     // A boundary edge has one fixed endpoint and must still be repropagated.
@@ -353,6 +355,7 @@ fn failed_inertial_solve_still_returns_repropagated_measurements() {
         Vec3F64::ZERO,
         &[],
         &[],
+        false,
     );
     assert_eq!(update.imu_preintegrations[0].bias.accel.x, 0.05);
     let result = map.apply_ba_update(update).unwrap();
@@ -408,6 +411,7 @@ fn inertial_ba_maps_wheel_factors_by_frame_id_and_drops_inactive_ones() {
             Vec3F64::ZERO,
             wheel,
             &[],
+            false,
         );
         let mut map = map.clone();
         map.apply_ba_update(update).unwrap();
@@ -513,6 +517,7 @@ fn inertial_ba_repropagation_keeps_the_elided_bias_walk() {
         Vec3F64::ZERO,
         &[],
         &[],
+        false,
     );
     let repropagated = &update.imu_preintegrations[0];
     assert_eq!(repropagated.bias.accel.x, 0.05, "repropagated at all");
@@ -606,6 +611,7 @@ fn local_inertial_ba_reports_its_solve() {
         Vec3F64::ZERO,
         &[],
         &[],
+        false,
     );
     let stats = update.solve_stats().expect("the solver ran");
     assert!(stats.iterations > 0);

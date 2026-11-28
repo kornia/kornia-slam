@@ -346,6 +346,7 @@ fn the_imu_chain_is_merged_and_inertial_ba_still_runs() {
         Vec3F64::new(0.0, 9.81, 0.0),
         &[],
         &[],
+        false,
     );
     assert_eq!(update.snapshot.imu_factors().len(), 4);
     map.apply_ba_update(update).unwrap();
@@ -446,6 +447,7 @@ fn wheel_factors_are_composed_across_removed_keyframes() {
         Vec3F64::new(0.0, 9.81, 0.0),
         &factors,
         &[],
+        false,
     );
     map.apply_ba_update(update).unwrap();
     assert_map_consistent(&map);
@@ -460,6 +462,7 @@ fn solved_poses(map: &Map, factors: &[WheelOdomFactor]) -> Vec<Pose3d> {
         Vec3F64::new(0.0, 9.81, 0.0),
         factors,
         &[],
+        false,
     );
     update
         .keyframes
@@ -839,6 +842,7 @@ fn inertial_ba_holds_parked_keyframes_with_stationary_factors() {
             Vec3F64::new(0.0, 9.81, 0.0),
             &[],
             factors,
+            false,
         )
     };
     let update = solve(&factors);

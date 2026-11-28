@@ -212,3 +212,52 @@ fn the_visual_inertial_solve_matches_its_golden_fingerprint() {
     assert_eq!(solve_fingerprint(&parked), 0xfd48_c48c_1cb4_db92);
     assert_eq!(solve_fingerprint(&wheeled), 0x91cc_2254_fb3d_3345);
 }
+
+/// The newest marginal is the undamped system at the solution, so it does
+/// not depend on where λ started or ended.
+#[test]
+fn newest_marginal_is_the_undamped_system_at_the_solution() {
+    let window = cruise_window(5);
+    let position_sigma = |initial_lambda: f64| {
+        let params = ViBaParams {
+            initial_lambda,
+            newest_marginal: true,
+            ..ViBaParams::default()
+        };
+        let covariance = solve(&window, &params)
+            .newest_marginal
+            .expect("newest marginal");
+        (0..3).map(|d| covariance[(d, d)]).sum::<f64>().sqrt()
+    };
+    let (low, high) = (position_sigma(1e-2), position_sigma(1.0));
+    assert!(
+        (low / high - 1.0).abs() < 0.01,
+        "sigma {low:.4e} m from λ 1e-2, {high:.4e} m from λ 1"
+    );
+}
+
+#[test]
+fn asking_for_the_marginal_leaves_the_solve_bits_alone() {
+    let window = cruise_window(5);
+    let without = solve(&window, &ViBaParams::default());
+    let with = solve(
+        &window,
+        &ViBaParams {
+            newest_marginal: true,
+            ..ViBaParams::default()
+        },
+    );
+    assert!(without.newest_marginal.is_none());
+    assert!(with.newest_marginal.is_some());
+    assert_eq!(solve_fingerprint(&with), solve_fingerprint(&without));
+    assert_eq!(solve_fingerprint(&without), 0xea2c_1ef3_7e1f_863d);
+}
+
+#[test]
+fn a_marginal_outside_the_system_is_none() {
+    let information = Mat::<f64>::identity(30, 30);
+    assert!(newest_marginal_covariance(&information, 15).is_some());
+    assert!(newest_marginal_covariance(&information, 16).is_none());
+    assert!(newest_marginal_covariance(&information, usize::MAX).is_none());
+    assert!(newest_marginal_covariance(&Mat::<f64>::identity(30, 29), 0).is_none());
+}

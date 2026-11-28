@@ -90,6 +90,10 @@ const MIN_Z: f32 = 1e-3;
 /// with no curvature at all is still damped.
 const MIN_DAMPING_FLOOR: f64 = 1e-6;
 
+/// An undamped point block whose smallest eigenvalue is at most this
+/// fraction of its largest is rank-deficient: its landmark's depth is free.
+const UNDAMPED_POINT_CONDITION: f64 = 1e-9;
+
 /// Metres added to the depth gate's upper bound, so a near measurement is not
 /// gated by the noise of a small depth (see [`ViBaParams::depth_gate_factor`]).
 const DEPTH_GATE_MARGIN_M: f64 = 1.0;
@@ -238,6 +242,9 @@ pub struct ViBaParams {
     /// `rig_views[k - 1]`. Empty `observation_views` means all primary.
     pub rig_views: Vec<RigObservationCamera>,
     pub observation_views: Vec<u8>,
+    /// Report [`ViBaResult::newest_marginal`]; off, the solve does no extra
+    /// work.
+    pub newest_marginal: bool,
 }
 
 /// A secondary rig camera: its model and `T_CP` from the primary camera,
@@ -322,6 +329,7 @@ impl Default for ViBaParams {
             depth_gate_factor: 10.0,
             rig_views: Vec::new(),
             observation_views: Vec::new(),
+            newest_marginal: false,
         }
     }
 }
@@ -354,6 +362,10 @@ pub struct ViBaResult {
     /// Landmark steps held back (the landmark kept its position for that
     /// step) because they would have moved it behind an observing camera.
     pub cheirality_points_held: usize,
+    /// Marginal covariance of the last keyframe, layout `[ρ ω v b_g b_a]`,
+    /// when [`ViBaParams::newest_marginal`] asked for it, that keyframe is
+    /// free and the undamped system at the solution is positive definite.
+    pub newest_marginal: Option<Mat15F64>,
 }
 
 /// Upper bound of the depth gate for a measured depth `d`, metres.
@@ -1156,13 +1168,15 @@ struct ReducedSystem {
 }
 
 /// Builds the reduced system at `state`, the point blocks damped by
-/// `lambda`, and refreshes each observation's Huber inlier flag.
+/// `lambda`, and refreshes each observation's Huber inlier flag. The
+/// observations of the free points `dropped_points` marks are left out.
 fn build_reduced_system(
     inputs: &SystemInputs<'_>,
     state: &SystemState<'_>,
     lambda: f64,
     vis_inlier: &mut [bool],
     is_first_iter: bool,
+    dropped_points: &[bool],
 ) -> ReducedSystem {
     const KF_DOF: usize = 15;
     let SystemInputs {
@@ -1199,6 +1213,12 @@ fn build_reduced_system(
     {
         *inlier = false;
         if obs.pose_idx >= n_kf || obs.point_idx >= n_pts {
+            continue;
+        }
+        let dropped = usize::try_from(point_local[obs.point_idx])
+            .ok()
+            .is_some_and(|x| dropped_points.get(x) == Some(&true));
+        if dropped {
             continue;
         }
 
@@ -1591,7 +1611,7 @@ pub fn visual_inertial_bundle_adjust(
             vis,
             c_inv,
             cost: cost_f64,
-        } = build_reduced_system(&inputs, &state, lambda, &mut vis_inlier, is_first_iter);
+        } = build_reduced_system(&inputs, &state, lambda, &mut vis_inlier, is_first_iter, &[]);
         let dim = n_free_kf * KF_DOF;
         if initial_cost == f64::MAX {
             initial_cost = cost_f64;
@@ -1822,6 +1842,22 @@ pub fn visual_inertial_bundle_adjust(
         }
     }
 
+    let newest_marginal = if params.newest_marginal {
+        let state = SystemState {
+            kfs: &kfs,
+            se3s: &se3s,
+            xyz: &xyz,
+        };
+        kf_local
+            .last()
+            .and_then(|&newest| usize::try_from(newest).ok())
+            .and_then(|newest| {
+                newest_marginal_covariance(&undamped_information(&inputs, &state), newest * KF_DOF)
+            })
+    } else {
+        None
+    };
+
     // ── Post-convergence residual diagnostic ──────────────────────────────
     for edge in imu_edges {
         let i = edge.from_idx;
@@ -1878,7 +1914,57 @@ pub fn visual_inertial_bundle_adjust(
         points_reseeded,
         cheirality_rejections,
         cheirality_points_held,
+        newest_marginal,
     })
+}
+
+/// The undamped reduced system at `state`, the system whose inverse is the
+/// marginal covariance. A free point whose undamped block is rank-deficient
+/// (a depth-free landmark) is left out: it says nothing about the poses, and
+/// its inverse would be round-off.
+fn undamped_information(inputs: &SystemInputs<'_>, state: &SystemState<'_>) -> Mat<f64> {
+    let mut inliers = vec![false; inputs.observations.len()];
+    let system = build_reduced_system(inputs, state, 0.0, &mut inliers, false, &[]);
+    let rank_deficient: Vec<bool> = system
+        .vis
+        .c
+        .iter()
+        .map(|c| {
+            let eigenvalues = c.symmetric_eigenvalues();
+            eigenvalues.min() <= UNDAMPED_POINT_CONDITION * eigenvalues.max()
+        })
+        .collect();
+    if !rank_deficient.contains(&true) {
+        return system.m_mat;
+    }
+    build_reduced_system(inputs, state, 0.0, &mut inliers, false, &rank_deficient).m_mat
+}
+
+/// The 15×15 block of `information⁻¹` at `base`: the marginal covariance of
+/// one keyframe, the points already eliminated by the Schur complement.
+/// `None` when the block is outside the system or the system is not
+/// positive definite.
+fn newest_marginal_covariance(information: &Mat<f64>, base: usize) -> Option<Mat15F64> {
+    const KF_DOF: usize = 15;
+    let dim = information.nrows();
+    if information.ncols() != dim || base.checked_add(KF_DOF)? > dim {
+        return None;
+    }
+    let chol = information.llt(faer::Side::Lower).ok()?;
+    let unit = Mat::<f64>::from_fn(
+        dim,
+        KF_DOF,
+        |row, col| {
+            if row == base + col { 1.0 } else { 0.0 }
+        },
+    );
+    let solved = chol.solve(&unit);
+    let covariance =
+        Mat15F64::from_fn(|row, col| 0.5 * (solved[(base + row, col)] + solved[(base + col, row)]));
+    covariance
+        .iter()
+        .all(|v| v.is_finite())
+        .then_some(covariance)
 }
 
 #[cfg(test)]

@@ -1243,6 +1243,7 @@ impl SlamSystem {
             imu_initialized: true,
             imu_t_bc: self.rig.camera_to_body(),
             gravity_world: self.inertial.gravity_world,
+            newest_marginal: false,
         }) {
             self.dbg("[local_mapping] worker is unavailable".into());
         }
@@ -2199,6 +2200,7 @@ impl SlamSystem {
             imu_initialized,
             imu_t_bc: self.rig.camera_to_body(),
             gravity_world: self.inertial.gravity_world,
+            newest_marginal: false,
         }) {
             self.dbg("[local_mapping] worker is unavailable".into());
         }
@@ -2369,6 +2371,7 @@ impl SlamSystem {
                     imu_initialized: true,
                     imu_t_bc: self.rig.camera_to_body(),
                     gravity_world: self.inertial.gravity_world,
+                    newest_marginal: false,
                 }) {
                     self.dbg("[local_mapping] worker is unavailable after PGO".into());
                 }

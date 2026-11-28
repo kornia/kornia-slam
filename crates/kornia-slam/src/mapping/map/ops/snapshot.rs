@@ -7,7 +7,7 @@ use crate::features::Descriptor;
 use crate::features::RBrief;
 use crate::mapping::map::{ImuFactor, Keyframe, Map, MapPoint};
 use kornia_3d::pose::Pose3d;
-use kornia_algebra::Vec3F64;
+use kornia_algebra::{Mat15F64, Vec3F64};
 use kornia_sensors::imu::{ImuBias, PreintegratedImu};
 use std::collections::HashSet;
 
@@ -54,6 +54,9 @@ pub struct BaUpdate<D = RBrief> {
     pub(crate) imu_preintegrations: Vec<PreintegratedImu>,
     pub(crate) snapshot: BaSnapshot<D>,
     pub(crate) solve_stats: Option<LocalBaStats>,
+    /// The newest keyframe's id and marginal covariance, when the solve was
+    /// asked for it.
+    pub(crate) newest_marginal: Option<(usize, Mat15F64)>,
 }
 
 /// What a local solve did, for the caller to log; set by
@@ -149,6 +152,7 @@ impl<D> BaSnapshot<D> {
                 .collect(),
             snapshot: self,
             solve_stats: None,
+            newest_marginal: None,
         }
     }
 }

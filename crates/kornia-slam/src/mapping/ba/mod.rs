@@ -330,6 +330,7 @@ pub fn run_local_inertial_ba(
     gravity_world: Vec3F64,
     wheel_factors: &[WheelOdomFactor],
     stationary_factors: &[StationaryFactor],
+    newest_marginal: bool,
 ) -> BaUpdate {
     let mut update = snapshot.into_update();
     let snapshot = &update.snapshot;
@@ -504,6 +505,7 @@ pub fn run_local_inertial_ba(
             max_iterations: 50,
             rig_views: rig_views.clone(),
             observation_views: observation_views.clone(),
+            newest_marginal,
             ..ViBaParams::default()
         },
     ) {
@@ -539,6 +541,10 @@ pub fn run_local_inertial_ba(
         );
     }
     window.write_back_where(&vi_result.points, &keep, &mut update.map_points);
+    let newest_idx = snapshot.keyframes()[n_kfs - 1].frame.idx;
+    update.newest_marginal = vi_result
+        .newest_marginal
+        .map(|marginal| (newest_idx, marginal));
     update.solve_stats = Some(LocalBaStats {
         initial_cost: vi_result.initial_cost,
         final_cost: vi_result.final_cost,
