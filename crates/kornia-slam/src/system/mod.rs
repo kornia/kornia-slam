@@ -1601,7 +1601,10 @@ impl SlamSystem {
                     );
                     self.tracker.recycle_survivors(survivors);
                 }
-                Err(_) => self.tracker.settle_refused_flow(survivors),
+                Err(_) => {
+                    self.flow_counters.flow_refused += 1;
+                    self.tracker.settle_refused_flow(survivors);
+                }
             },
             (Unsettled::Orb(_), TrackedFrame::Flow(_)) => {}
         }

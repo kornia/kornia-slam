@@ -1306,6 +1306,41 @@ mod pose_gate {
         );
     }
 
+    /// Every deferred frame is counted once, a flow frame the gate refuses
+    /// as `flow_refused`.
+    #[test]
+    fn every_deferred_frame_lands_in_one_flow_bucket() {
+        use crate::system::config::KltFirst;
+        let mut config = config(CameraSelection::Stereo, true, LoopClosingMode::Disabled);
+        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
+        orb.frontend = FrontendConfig::Orb(OrbFrontendConfig {
+            klt_first: KltFirst::Enabled { min_tracks: 30 },
+            ..OrbFrontendConfig::default()
+        });
+        orb.tracking_loss.grace.min_keyframes_for_grace = 0;
+        let mut system = SlamSystem::build(config, stereo_imu_rig()).unwrap();
+        let buckets = |system: &SlamSystem| {
+            let c = system.flow_counters();
+            c.flow_frames + c.flow_keyframe_due + c.flow_refused + c.flow_unavailable
+        };
+        let rejects_before = system.run_counters().pose_innovation_rejects;
+        for idx in 0..20 {
+            if idx == 6 {
+                trust_a_tiny_covariance(&mut system);
+            }
+            let deferred =
+                system.state.mode != SystemMode::Bootstrap && system.previous_image.is_some();
+            let before = buckets(&system);
+            process(&mut system, idx);
+            assert_eq!(
+                buckets(&system) - before,
+                u64::from(deferred),
+                "frame {idx}"
+            );
+        }
+        assert!(system.run_counters().pose_innovation_rejects > rejects_before);
+    }
+
     /// Frame 6 of A fails in the tracker (its with-prediction inlier bar is
     /// out of reach); frame 6 of B is tracked, then refused by the gate. B
     /// must leave what A leaves: the refused frame is a coasted frame.
