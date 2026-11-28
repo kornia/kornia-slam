@@ -250,16 +250,35 @@ impl TiltMonitor {
         self.frames.clear();
     }
 
-    /// The measured up direction over the window, or `None` when empty.
-    pub(crate) fn measured_up(&self) -> Option<Vec3F64> {
+    /// The mean world specific force over the window, m/s^2, or `None` when
+    /// empty.
+    pub(crate) fn mean_force(&self) -> Option<Vec3F64> {
         let (sum, n) = self
             .frames
             .iter()
             .fold((Vec3F64::ZERO, 0usize), |(sum, n), &(_, f, k)| {
                 (sum + f, n + k)
             });
-        (n > 0 && sum.length() > 0.0).then(|| sum.normalize())
+        (n > 0).then(|| sum / n as f64)
     }
+
+    /// The measured up direction over the window, or `None` when empty.
+    pub(crate) fn measured_up(&self) -> Option<Vec3F64> {
+        self.mean_force()
+            .filter(|force| force.length() > 0.0)
+            .map(Vec3F64::normalize)
+    }
+}
+
+/// Whether `mean_force` reads gravity alone, so its direction measures the
+/// tilt. A sustained horizontal acceleration `a` turns it by `atan(a / g)` and
+/// lengthens it to `g / cos`, so one that reads past [`MAX_TILT_DEG`] is longer
+/// than `g / cos(MAX_TILT_DEG)`: the band `g (sec(MAX_TILT_DEG) - 1)`, 0.151
+/// m/s^2, refuses it by construction.
+pub(crate) fn reads_gravity(mean_force: Vec3F64, gravity_world: Vec3F64) -> bool {
+    let g = gravity_world.length();
+    let band = g * (1.0 / MAX_TILT_DEG.to_radians().cos() - 1.0);
+    (mean_force.length() - g).abs() <= band
 }
 
 /// Angle, degrees, between `measured_up` and world up (against
@@ -445,6 +464,21 @@ pub(crate) mod tests {
         );
         monitor.clear();
         assert!(monitor.measured_up().is_none());
+    }
+
+    #[test]
+    fn only_a_force_as_long_as_gravity_reads_a_tilt() {
+        let g = gravity();
+        let up = -g;
+        // A 10 deg tilt at rest keeps |g|; the band is 9.81 * (sec 10 deg - 1).
+        let tilted = rotation(Vec3F64::new(0.0, 0.0, 10f64.to_radians())) * up;
+        assert!(reads_gravity(tilted, g));
+        assert!(reads_gravity(up * (1.0 + 0.15 / 9.81), g));
+        assert!(!reads_gravity(up * (1.0 + 0.16 / 9.81), g));
+        assert!(!reads_gravity(up * (1.0 - 0.16 / 9.81), g));
+        // The horizontal acceleration that reads exactly 10 deg sits on the band's edge.
+        let a = 9.81 * 10f64.to_radians().tan();
+        assert!(!reads_gravity(up + Vec3F64::new(a * 1.01, 0.0, 0.0), g));
     }
 
     /// Heading of a camera-to-world rotation: the azimuth of its optical

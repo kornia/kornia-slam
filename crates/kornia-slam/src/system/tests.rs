@@ -2303,6 +2303,36 @@ mod recovery_after_loss {
         assert_eq!(system.state.bridge_anchor, None);
     }
 
+    /// 1.9 m/s^2 of sustained lateral acceleration on a level attitude turns
+    /// the mean specific force by 10.96 deg, but lengthens it to 9.99 m/s^2,
+    /// outside the band of g: the seed is not levelled and keeps its bridge.
+    #[test]
+    fn a_sustained_acceleration_is_not_levelled() {
+        let mut system = kept(7.0);
+        let gravity = system.inertial.gravity_world;
+        let samples: Vec<ImuMeasurement> = (0..=200)
+            .map(|i| ImuMeasurement {
+                timestamp: 13.0 + i as f64 * 0.01,
+                gyro: Vec3F64::ZERO,
+                accel: -gravity + Vec3F64::new(1.9, 0.0, 0.0),
+            })
+            .collect();
+        let stats = crate::inertial::ImuWindowStats::from_samples(&samples).unwrap();
+        system.tilt.record(
+            15.0,
+            &stats,
+            Vec3F64::ZERO,
+            &kornia_algebra::Mat3F64::IDENTITY,
+        );
+        let tilt = recovery::tilt_deg(system.tilt.measured_up().unwrap(), gravity);
+        assert!((tilt - 10.96).abs() < 0.01, "{tilt}");
+
+        assert!(system.give_up(&stereo_frame(140), 5.0));
+
+        assert_eq!(system.state.pose_world_to_cam, centred_at(7.0));
+        assert!(system.state.bridge_anchor.is_some());
+    }
+
     #[test]
     fn a_bias_outside_the_envelope_is_zeroed_at_a_reseed() {
         let mut system = kept(7.0);

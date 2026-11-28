@@ -1848,7 +1848,8 @@ impl SlamSystem {
     /// runaway window) and no bias was reset, with an IMU bridge from the
     /// last keyframe; otherwise at the last tracked position, at rest. Either
     /// way the seed takes the gyro's attitude, levelled when the measured
-    /// specific force is tilted past [`recovery::MAX_TILT_DEG`]. Under
+    /// specific force reads gravity alone and is tilted past
+    /// [`recovery::MAX_TILT_DEG`]. Under
     /// [`SeedPlacement::Held`] the seed is always held. A give-up before VIBA2
     /// starts cold. Returns whether the inertial state was kept.
     fn give_up(&mut self, frame: &Frame, lost_for_sec: f64) -> bool {
@@ -1904,7 +1905,12 @@ impl SlamSystem {
         let gravity_world = self.inertial.gravity_world;
         let measured_up = self.tilt.measured_up();
         let tilt = measured_up.map_or(f64::NAN, |up| recovery::tilt_deg(up, gravity_world));
-        let relevel = tilt > recovery::MAX_TILT_DEG;
+        // A sustained acceleration turns the mean force too, but lengthens it.
+        let relevel = tilt > recovery::MAX_TILT_DEG
+            && self
+                .tilt
+                .mean_force()
+                .is_some_and(|force| recovery::reads_gravity(force, gravity_world));
         if let Some(up) = measured_up.filter(|_| relevel) {
             seed = recovery::leveled(&seed, up, gravity_world);
             velocity_world = Vec3F64::ZERO;
