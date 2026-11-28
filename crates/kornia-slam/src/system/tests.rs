@@ -1796,7 +1796,16 @@ mod recovery_after_loss {
         coast_x: f64,
         configure: impl FnOnce(&mut OrbSlamPipeline),
     ) -> SlamSystem {
-        let mut config = config(CameraSelection::Stereo, true, LoopClosingMode::Disabled);
+        lost_system(CameraSelection::Stereo, coast_x, configure)
+    }
+
+    /// [`lost_metric_system`] with the given cameras.
+    fn lost_system(
+        cameras: CameraSelection,
+        coast_x: f64,
+        configure: impl FnOnce(&mut OrbSlamPipeline),
+    ) -> SlamSystem {
+        let mut config = config(cameras, true, LoopClosingMode::Disabled);
         let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
         configure(orb);
         let mut system = SlamSystem::build(config, stereo_imu_rig()).unwrap();
@@ -1970,11 +1979,27 @@ mod recovery_after_loss {
         assert!(!system.runaway.runaway(), "the runaway history is dropped");
     }
 
-    /// A monocular frame starts over as the default does: the coasted pose
+    /// A frame without keypoints has no depth and reads monocular, but the
+    /// map behind it is stereo: the inertial state is kept.
+    #[test]
+    fn a_featureless_frame_of_a_stereo_pipeline_keeps_the_inertial_state() {
+        let mut system = kept(7.0);
+        let featureless = frame_seeing_points(140, Pose3d::IDENTITY, &[]);
+        assert!(!featureless.is_metric());
+
+        assert!(system.give_up(&featureless, 5.0));
+
+        assert!(system.state.reseeding());
+        assert_eq!(system.state.pose_world_to_cam, centred_at(7.0));
+    }
+
+    /// A monocular pipeline starts over as the default does: the coasted pose
     /// kept, the inertial state reset.
     #[test]
-    fn a_monocular_frame_starts_over_as_the_default_does() {
-        let mut system = kept(7.0);
+    fn a_monocular_pipeline_starts_over_as_the_default_does() {
+        let mut system = lost_system(CameraSelection::Mono, 7.0, |orb| {
+            orb.tracking_loss.reseed.keep_inertial = true;
+        });
         assert!(!system.give_up(&frame_seeing_points(140, Pose3d::IDENTITY, &[]), 5.0));
         assert!(!system.state.imu_initialized);
         assert_eq!(system.state.pose_world_to_cam, centred_at(7.0));

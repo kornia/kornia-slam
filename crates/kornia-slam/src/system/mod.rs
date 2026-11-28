@@ -1840,8 +1840,8 @@ impl SlamSystem {
             .record(t1, &stats, self.inertial.bias.accel, &body.rotation);
     }
 
-    /// Ends the map tracking was lost in. By default, and for a map that is
-    /// not metric and inertially initialized, everything starts over
+    /// Ends the map tracking was lost in. By default, and for a capture that
+    /// is not metric or a map not inertially initialized, everything starts over
     /// ([`SystemState::reset`]). With `reseed.keep_inertial` the inertial
     /// state is kept, and the next map starts at the coasted pose when the
     /// coast `lost_for_sec` long is plausible (by its average and over the
@@ -1854,7 +1854,10 @@ impl SlamSystem {
     /// starts cold. Returns whether the inertial state was kept.
     fn give_up(&mut self, frame: &Frame, lost_for_sec: f64) -> bool {
         let held = self.recovery.seed == SeedPlacement::Held;
-        let keep = self.recovery.keep_inertial && self.state.imu_initialized && frame.is_metric();
+        // The capture decides whether the map is metric: a give-up frame without
+        // keypoints has no depth and reads monocular.
+        let metric_capture = self.stereo_baseline_m.is_some() || self.multi_camera;
+        let keep = self.recovery.keep_inertial && self.state.imu_initialized && metric_capture;
         // Gravity is kept only once VIBA2 has refined it (ORB-SLAM3
         // `Tracking.cc:2149` resets before it): a kept seed spends VIBA2.
         let refused = keep && self.inertial.schedule.recently_initialized();
