@@ -13,7 +13,9 @@ written for users of the `kornia-slam` and `kornia-sensors` crates and the
 **A still-device detector can hold back keyframes while the rig rests (opt-in, not scored).**
 `keyframes.stillness` (`Off` by default, unchanged bit for bit) runs a detector that judges each
 frame still when no voter says moving and one vouches for rest: the image, or a quiet IMU when the
-frame has no image vote. The image vote is the median of `d² / 2` over at least 20 primary-camera
+frame has no image vote, once the inertial state is initialized and only inside a run the image
+already vouched for (constancy cannot tell rest from constant velocity, so it only carries rest the
+image observed forward). The image vote is the median of `d² / 2` over at least 20 primary-camera
 matches against the last keyframe, `d` the pixel displacement, assuming 1 px of keypoint noise per
 view; it is still under `ln 4 + 3.09 · 2 / √n` (2.0 px of shift at 100 matches, 2.35 px at 20).
 The IMU judges the run since the last keyframe in 0.5 s chunks by constancy tests at 99.9 %, and
@@ -22,8 +24,9 @@ closes the run until the next keyframe. `Observe` only counts; `Gate` withholds 
 frame and time bounds, and keyframes while lost) on still frames until a heartbeat: 3 s after the
 last keyframe once the inertial schedule settled, 0.5 s before. Quality asks (reference ratio,
 empty reference, parallax) always insert. Limits: windowed-flow frames (`klt_first` on
-`WindowedU8` with `AnalyticGn`) give no image vote, since their matches index flow seeds, so only
-a quiet IMU vouches there; without an IMU `Gate` lets no bound ask through while the image says
+`WindowedU8` with `AnalyticGn`) give no image vote, since their matches index flow seeds, so a run
+of those alone is never still; on the lost path the IMU only carries a run the image opened before
+the loss; without an IMU `Gate` lets no bound ask through while the image says
 still, as the heartbeat bounds an IMU edge. `SlamSystem::run_counters().stillness`
 (`system::StillnessCounters`) tallies the detector, and the CLI prints a `[summary] stillness`
 line only when it ran; the `[summary] tracking` line is unchanged.

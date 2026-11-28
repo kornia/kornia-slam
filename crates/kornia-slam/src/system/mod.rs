@@ -2293,7 +2293,8 @@ impl SlamSystem {
             }
         };
         // The matches of a windowed frame index the seeds, not a frame's
-        // features, so its image does not vote: only a quiet IMU vouches.
+        // features, so its image does not vote: only a quiet IMU vouches,
+        // inside a run the image already vouched for.
         let (evidence, image) = if windowed {
             (self.seeds_keyframe_evidence(idx, &estimate), None)
         } else {

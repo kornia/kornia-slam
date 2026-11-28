@@ -2674,6 +2674,16 @@ mod stillness {
         frames: std::ops::Range<usize>,
         last: &mut usize,
     ) -> Vec<usize> {
+        keyframes_voting(system, frames, last, true)
+    }
+
+    /// [`keyframes`], with the image vote taken only if `image_votes`.
+    fn keyframes_voting(
+        system: &mut SlamSystem,
+        frames: std::ops::Range<usize>,
+        last: &mut usize,
+        image_votes: bool,
+    ) -> Vec<usize> {
         let matches = grid_matches();
         let mut due = Vec::new();
         for idx in frames {
@@ -2682,7 +2692,9 @@ mod stillness {
             system.process_imu(&rest_samples(idx));
             system.advance_stillness();
             let frame = frame_seeing_points(idx, Pose3d::IDENTITY, &grid());
-            let image = system.image_still_vote(&frame, &matches);
+            let image = image_votes
+                .then(|| system.image_still_vote(&frame, &matches))
+                .flatten();
             if system.keyframe_due(&steady(idx, *last), image, t) {
                 due.push(idx);
                 *last = idx;
@@ -2726,15 +2738,12 @@ mod stillness {
         assert_eq!(gate, vec![60]);
     }
 
-    /// A still rig that lost tracking at frame 21: each frame takes the lost
-    /// path's keyframe decision, with insertion emulated as in [`keyframes`],
-    /// and the buffer pruned as after every frame.
-    #[test]
-    fn a_lost_still_rig_keeps_one_lost_keyframe_per_heartbeat() {
-        let mut system = system(Stillness::Gate);
-        assert!(keyframes(&mut system, 1..21, &mut 0).is_empty());
+    /// Runs `frames` on the lost path's keyframe decision, with insertion
+    /// emulated as in [`keyframes`] and the buffer pruned as after every
+    /// frame; returns the frames a lost keyframe was inserted on.
+    fn lost_keyframes(system: &mut SlamSystem, frames: std::ops::Range<usize>) -> Vec<usize> {
         let mut lost = Vec::new();
-        for idx in 21..141 {
+        for idx in frames {
             let t = stamp(idx);
             system.inertial.latest_image_timestamp_sec = Some(t);
             system.process_imu(&rest_samples(idx));
@@ -2746,12 +2755,60 @@ mod stillness {
             }
             system.prune_imu_after_frame(t);
         }
+        lost
+    }
+
+    /// A still rig that lost tracking at frame 21.
+    #[test]
+    fn a_lost_still_rig_keeps_one_lost_keyframe_per_heartbeat() {
+        let mut system = system(Stillness::Gate);
+        assert!(keyframes(&mut system, 1..21, &mut 0).is_empty());
+        let lost = lost_keyframes(&mut system, 21..141);
         assert_eq!(lost, vec![60, 120]);
         let c = system.run_counters().stillness;
         assert!(c.vouched_imu >= 110, "{c:?}");
         assert!(c.lost_keyframes_withheld >= 100, "{c:?}");
         assert_eq!(c.runs_closed_imu, 0, "{c:?}");
         assert_eq!(c.runs_carried, 2, "{c:?}");
+    }
+
+    /// At-rest samples are also those of a constant velocity: with no image
+    /// vote in the run, a quiet IMU vouches for nothing. The frame bound is
+    /// 1.5 s, so a run lasts long enough for the IMU to judge chunks.
+    #[test]
+    fn a_quiet_imu_without_an_image_vote_withholds_nothing() {
+        let build = |stillness| {
+            let mut system = system(stillness);
+            system.keyframe_policy.max_frames_between = 30;
+            system
+        };
+        let (mut gated, mut off) = (build(Stillness::Gate), build(Stillness::Off));
+        assert_eq!(
+            keyframes_voting(&mut gated, 1..200, &mut 0, false),
+            keyframes_voting(&mut off, 1..200, &mut 0, false)
+        );
+        let (mut gated, mut off) = (build(Stillness::Gate), build(Stillness::Off));
+        assert!(keyframes_voting(&mut gated, 1..21, &mut 0, false).is_empty());
+        assert!(keyframes_voting(&mut off, 1..21, &mut 0, false).is_empty());
+        assert_eq!(
+            lost_keyframes(&mut gated, 21..141),
+            lost_keyframes(&mut off, 21..141)
+        );
+        let c = gated.run_counters().stillness;
+        assert_eq!((c.vouched_imu, c.lost_keyframes_withheld), (0, 0), "{c:?}");
+    }
+
+    /// The image opened the run, but without the inertial initialization
+    /// the IMU votes nothing.
+    #[test]
+    fn the_imu_votes_nothing_before_the_inertial_initialization() {
+        let mut system = system(Stillness::Gate);
+        system.state.imu_initialized = false;
+        keyframes(&mut system, 1..21, &mut 0);
+        assert!(system.run_counters().stillness.vouched_image > 0);
+        lost_keyframes(&mut system, 21..60);
+        let c = system.run_counters().stillness;
+        assert_eq!((c.vouched_imu, c.lost_keyframes_withheld), (0, 0), "{c:?}");
     }
 
     #[test]

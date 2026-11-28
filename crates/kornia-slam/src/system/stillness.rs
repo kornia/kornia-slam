@@ -2,7 +2,10 @@
 //!
 //! A frame is still when no voter says moving and one voter vouches for
 //! rest: the image (pixel-noise displacement against the last keyframe), or
-//! a quiet IMU when no image vote exists. Opening
+//! a quiet IMU when no image vote exists, once the inertial state is
+//! initialized and only inside a run the image vouched for: constancy cannot
+//! tell rest from constant velocity, so it only carries rest the image
+//! observed forward. Opening
 //! is hard and closing easy: a false close costs one keyframe, a false
 //! "still" costs accuracy. While still, `Gate` withholds the bound asks up
 //! to a heartbeat (ORB-SLAM3 `LocalMapping.cc:1022-1024`: 3 s once the
@@ -87,6 +90,9 @@ pub(crate) struct StillnessState {
     run_start_sec: f64,
     /// The image said moving: the run stays closed until the next keyframe.
     closed_by: Option<Voter>,
+    /// The image vouched for rest in this run, here or before a carry: the
+    /// IMU vouches only from then on.
+    image_vouched: bool,
     run_counted: bool,
     /// The verdict of the frame judged last, so every caller on a frame gets the same one.
     judged: Option<(usize, Verdict)>,
@@ -118,6 +124,7 @@ impl StillnessState {
         }
         self.run = last_keyframe.map(|(idx, t)| StillRun::new(idx, t));
         self.closed_by = None;
+        self.image_vouched = false;
         if self.run.is_some() {
             RunStart::Started
         } else {
@@ -173,25 +180,28 @@ impl StillnessState {
     }
 
     /// The verdict on `frame_idx` at `t`, judged once per frame; `image` is
-    /// the frame's image vote, if it has one.
+    /// the frame's image vote, if it has one. The IMU votes only once
+    /// `imu_initialized`.
     fn judge(
         &mut self,
         frame_idx: usize,
         t: f64,
         image: Option<NoiseDisplacement>,
+        imu_initialized: bool,
     ) -> (Verdict, bool) {
         if let Some((idx, verdict)) = self.judged
             && idx == frame_idx
         {
             return (verdict, false);
         }
-        let verdict = match self.vote(t, image) {
+        let verdict = match self.vote(t, image, imu_initialized) {
             Ok(voucher) => Verdict { voucher },
             Err(voter) => {
                 self.close(voter);
                 Verdict::default()
             }
         };
+        self.image_vouched |= verdict.voucher == Some(Voter::Image);
         self.count(verdict);
         self.judged = Some((frame_idx, verdict));
         self.last_still_sec = verdict.still().then_some(t);
@@ -199,7 +209,12 @@ impl StillnessState {
     }
 
     /// The vouching voter (`None`: nobody vouched), or the voter that says moving.
-    fn vote(&self, t: f64, image: Option<NoiseDisplacement>) -> Result<Option<Voter>, Voter> {
+    fn vote(
+        &self,
+        t: f64,
+        image: Option<NoiseDisplacement>,
+        imu_initialized: bool,
+    ) -> Result<Option<Voter>, Voter> {
         let Some(run) = self.run.as_ref() else {
             return Ok(None);
         };
@@ -212,7 +227,7 @@ impl StillnessState {
         }
         Ok(if image == Some(true) {
             Some(Voter::Image)
-        } else if run.quiet_at(t) {
+        } else if self.image_vouched && imu_initialized && run.quiet_at(t) {
             Some(Voter::Imu)
         } else {
             None
@@ -340,7 +355,9 @@ impl SlamSystem {
         timestamp_sec: f64,
         image: Option<NoiseDisplacement>,
     ) -> Verdict {
-        let (verdict, first) = self.stillness.judge(frame_idx, timestamp_sec, image);
+        let (verdict, first) =
+            self.stillness
+                .judge(frame_idx, timestamp_sec, image, self.state.imu_initialized);
         if first && self.debug {
             let (q, pairs) = image.map_or((f64::NAN, 0), |d| (d.median, d.pairs));
             let bound = if pairs > 0 {
@@ -466,19 +483,19 @@ mod tests {
     #[test]
     fn a_keyframe_on_a_still_frame_carries_the_run() {
         let mut state = state_on_keyframe();
-        assert!(state.judge(5, 1.05, still_image()).0.still());
+        assert!(state.judge(5, 1.05, still_image(), true).0.still());
         assert_eq!(state.sync(Some((5, 1.05))), RunStart::Carried);
         assert_eq!(state.run.as_ref().map(|r| r.kf_idx), Some(5));
         assert_eq!(state.counters.runs_carried, 1);
         assert_eq!(state.unjudged_from(), Some(1.0), "the judged end stays");
-        assert!(state.judge(6, 1.1, still_image()).0.still());
+        assert!(state.judge(6, 1.1, still_image(), true).0.still());
         assert_eq!(state.counters.still_runs, 2, "a carried run counts again");
     }
 
     #[test]
     fn a_keyframe_on_a_frame_not_still_restarts_the_run() {
         let mut state = state_on_keyframe();
-        assert!(!state.judge(5, 1.05, None).0.still());
+        assert!(!state.judge(5, 1.05, None, true).0.still());
         assert_eq!(state.sync(Some((5, 1.05))), RunStart::Started);
         assert_eq!(state.unjudged_from(), Some(1.05));
         assert_eq!(state.counters.runs_carried, 0);
@@ -487,7 +504,7 @@ mod tests {
     #[test]
     fn a_keyframe_stamped_off_the_still_frame_restarts_the_run() {
         let mut state = state_on_keyframe();
-        assert!(state.judge(5, 1.05, still_image()).0.still());
+        assert!(state.judge(5, 1.05, still_image(), true).0.still());
         assert_eq!(state.sync(Some((6, 1.1))), RunStart::Started);
         assert_eq!(state.counters.runs_carried, 0);
     }
@@ -495,7 +512,7 @@ mod tests {
     #[test]
     fn a_closed_run_restarts_at_the_next_keyframe() {
         let mut state = state_on_keyframe();
-        assert!(state.judge(5, 1.05, still_image()).0.still());
+        assert!(state.judge(5, 1.05, still_image(), true).0.still());
         state.close(Voter::Image);
         assert_eq!(state.unjudged_from(), None);
         assert_eq!(state.sync(Some((5, 1.05))), RunStart::Started);
@@ -513,27 +530,27 @@ mod tests {
     #[test]
     fn the_image_vouches_and_a_moving_vote_closes_the_run_until_the_next_keyframe() {
         let mut state = state_on_keyframe();
-        let (verdict, first) = state.judge(5, 1.05, still_image());
+        let (verdict, first) = state.judge(5, 1.05, still_image(), true);
         assert!(first);
         assert_eq!(verdict.voucher, Some(Voter::Image));
-        assert_eq!(state.judge(5, 1.05, moved_image()), (verdict, false));
-        assert!(!state.judge(6, 1.1, moved_image()).0.still());
-        assert!(!state.judge(7, 1.15, still_image()).0.still());
+        assert_eq!(state.judge(5, 1.05, moved_image(), true), (verdict, false));
+        assert!(!state.judge(6, 1.1, moved_image(), true).0.still());
+        assert!(!state.judge(7, 1.15, still_image(), true).0.still());
         assert_eq!(state.counters.runs_closed_image, 1);
         assert_eq!(state.counters.still_frames, 1);
         assert_eq!(state.counters.still_runs, 1);
         state.sync(Some((8, 1.2)));
-        assert!(state.judge(9, 1.25, still_image()).0.still());
+        assert!(state.judge(9, 1.25, still_image(), true).0.still());
         assert_eq!(state.counters.still_runs, 2);
     }
 
     #[test]
     fn no_vote_is_not_still() {
         let mut state = state_on_keyframe();
-        assert!(!state.judge(6, 1.1, None).0.still());
+        assert!(!state.judge(6, 1.1, None, true).0.still());
         assert!(
             !StillnessState::default()
-                .judge(1, 0.0, still_image())
+                .judge(1, 0.0, still_image(), true)
                 .0
                 .still()
         );
