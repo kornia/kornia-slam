@@ -1118,6 +1118,308 @@ fn stationary_cost(
         .sum()
 }
 
+/// What a build of the reduced system reads and never changes.
+#[derive(Clone, Copy)]
+struct SystemInputs<'a> {
+    observations: &'a [BaObservation],
+    depth_on: &'a [bool],
+    views: ObservationViews<'a>,
+    camera: &'a PinholeCamera,
+    params: &'a ViBaParams,
+    kf_local: &'a [i64],
+    point_local: &'a [i64],
+    n_free_kf: usize,
+    n_free_pts: usize,
+    imu_edges: &'a [ImuFactor],
+    wheel_edges: &'a [WheelOdomFactor],
+    wheel_info: &'a [Mat6F64],
+    stationary_edges: &'a [StationaryFactor],
+    stationary_info: &'a [StationaryInfo],
+}
+
+/// The state a build linearizes at.
+#[derive(Clone, Copy)]
+struct SystemState<'s> {
+    kfs: &'s [ViBaKeyframe],
+    se3s: &'s [SE3F32],
+    xyz: &'s [Vec3F64],
+}
+
+/// The reduced keyframe system of one linearization, before LM damping of
+/// the keyframe block, and what back-substitution needs from the points.
+struct ReducedSystem {
+    m_mat: Mat<f64>,
+    m_vec: Vec<f64>,
+    vis: VisualBlocks,
+    c_inv: Vec<Option<SMatF64<3, 3>>>,
+    cost: f64,
+}
+
+/// Builds the reduced system at `state`, the point blocks damped by
+/// `lambda`, and refreshes each observation's Huber inlier flag.
+fn build_reduced_system(
+    inputs: &SystemInputs<'_>,
+    state: &SystemState<'_>,
+    lambda: f64,
+    vis_inlier: &mut [bool],
+    is_first_iter: bool,
+) -> ReducedSystem {
+    const KF_DOF: usize = 15;
+    let SystemInputs {
+        observations,
+        depth_on,
+        views,
+        camera,
+        params,
+        kf_local,
+        point_local,
+        n_free_kf,
+        n_free_pts,
+        imu_edges,
+        wheel_edges,
+        wheel_info,
+        stationary_edges,
+        stationary_info,
+    } = *inputs;
+    let SystemState { kfs, se3s, xyz } = *state;
+    let (n_kf, n_pts) = (kfs.len(), xyz.len());
+
+    // ── 1. Schur blocks for visual residuals ─────────────────────────
+    // The blocks of bundle_adjust_schur_with_priors, but A is 6×6 (pose
+    // only) and is scattered into the 15×15 keyframe slot when building
+    // m_mat.
+    let mut vis = VisualBlocks::new(n_free_kf, n_free_pts);
+    let mut cost_vis = 0.0f64;
+
+    for (o, ((obs, &depth_row), inlier)) in observations
+        .iter()
+        .zip(depth_on)
+        .zip(vis_inlier.iter_mut())
+        .enumerate()
+    {
+        *inlier = false;
+        if obs.pose_idx >= n_kf || obs.point_idx >= n_pts {
+            continue;
+        }
+
+        let pose = &se3s[obs.pose_idx];
+        let point = &xyz[obs.point_idx];
+        let (obs_camera, obs_pose) = views.camera_pose(o, camera, pose);
+        // residual_and_jacobians is f32 internally; cast results to f64.
+        let (r_f32, jp_f32, jx_f32) =
+            residual_and_jacobians(&obs_pose, point, obs.pixel, obs_camera);
+
+        let r_raw = SVecF64::<2>::from_fn(|i, _| f64::from(r_f32[i]));
+        let chi2_vis = r_raw.norm_squared();
+        *inlier = chi2_vis <= params.huber_reproj_px_sq;
+        let (hw_vis, c_vis) = visual_huber(chi2_vis, params.huber_reproj_px_sq);
+        cost_vis += c_vis;
+        let sqrt_hw_vis = hw_vis.sqrt();
+        let jp = SMatF64::<2, 6>::from_fn(|i, k| f64::from(jp_f32[i * 6 + k]) * sqrt_hw_vis);
+        let jx = SMatF64::<2, 3>::from_fn(|i, k| f64::from(jx_f32[i * 3 + k]) * sqrt_hw_vis);
+
+        let pli = usize::try_from(kf_local[obs.pose_idx]).ok();
+        let xli = usize::try_from(point_local[obs.point_idx]).ok();
+        vis.add_rows(pli, xli, &jp, &jx, &(r_raw * sqrt_hw_vis));
+
+        // Depth residual (stereo metric anchor) — see
+        // depth_residual_and_jacobian for why this matters here.
+        if let Some(d_meas) = obs.depth_meas.filter(|_| depth_row) {
+            let sigma = (obs.depth_sigma as f64).max(1e-6);
+            let (r_z_raw, jpd_raw, jxd_raw) =
+                depth_residual_and_jacobian(pose, point, d_meas as f64, sigma);
+            let chi2_depth = r_z_raw * r_z_raw;
+            let (hw_depth, c_depth) = visual_huber(chi2_depth, params.huber_depth_sigma_sq);
+            cost_vis += c_depth;
+            let sqrt_hw_depth = hw_depth.sqrt();
+            let jpd = SMatF64::<1, 6>::from_row_slice(&jpd_raw) * sqrt_hw_depth;
+            let jxd = SMatF64::<1, 3>::from_row_slice(&jxd_raw) * sqrt_hw_depth;
+            let r_z = SVecF64::<1>::new(r_z_raw * sqrt_hw_depth);
+            vis.add_rows(pli, xli, &jpd, &jxd, &r_z);
+        }
+    }
+
+    // ── 2. Invert C blocks, build Schur-reduced system ───────────────
+    // dim is 15*n_free_kf. Visual terms only touch the first 6 DOF of
+    // each 15-DOF block; IMU terms fill the rest.
+    let dim = n_free_kf * KF_DOF;
+    let mut m_mat = Mat::<f64>::zeros(dim, dim);
+    let mut m_vec = vec![0.0f64; dim];
+
+    // Scatter A blocks into the upper-left 6×6 of each 15×15 slot.
+    for (k, (ab, gp)) in vis.a.iter().zip(&vis.g_pose).enumerate() {
+        let base = k * KF_DOF;
+        add_block(&mut m_mat, base, base, ab);
+        m_vec[base..(6 + base)].copy_from_slice(gp.as_slice());
+    }
+
+    // Schur point elimination: M -= B C⁻¹ Bᵀ,  m -= B C⁻¹ g_point.
+    // Point back-substitution only needs the first 6 elements of each
+    // keyframe's delta (pose DOF), so the B blocks are 6×3 as before.
+
+    damp_point_blocks(&mut vis.c, lambda);
+    let c_inv: Vec<Option<SMatF64<3, 3>>> = vis.c.iter().map(invert_point_block).collect();
+
+    for ((b_for_j, ci), g_point) in vis.b_by_point.iter().zip(&c_inv).zip(&vis.g_point) {
+        let Some(ci) = ci else {
+            continue;
+        };
+        let bc: Vec<(usize, SMatF64<6, 3>)> =
+            b_for_j.iter().map(|(i_loc, b)| (*i_loc, b * ci)).collect();
+
+        for (i_loc, bc_block) in &bc {
+            sub_from(&mut m_vec, i_loc * KF_DOF, &(bc_block * g_point));
+        }
+        for (i1_loc, bc1) in &bc {
+            for (i2_loc, b2) in b_for_j {
+                let s = bc1 * b2.transpose();
+                add_block(&mut m_mat, i1_loc * KF_DOF, i2_loc * KF_DOF, &-s);
+            }
+        }
+    }
+
+    // ── 3. IMU normal equations ───────────────────────────────────────
+    // Each edge contributes J_i^T Ω J_i, J_j^T Ω J_j (diagonal 15×15
+    // blocks) and J_i^T Ω J_j, J_j^T Ω J_i (off-diagonal 15×15 blocks).
+    let mut cost_imu = 0.0f64;
+
+    for edge in imu_edges {
+        let i = edge.from_idx;
+        let j = edge.to_idx;
+        let li = kf_local[i];
+        let lj = kf_local[j];
+        if li < 0 && lj < 0 {
+            continue;
+        }
+
+        let (res, ji, jj) = preintegration::residual_and_jacobians(
+            kfs[i].nav_state(),
+            kfs[j].nav_state(),
+            &edge.preintegrated,
+            &params.gravity,
+            params.imu_t_bc.as_ref(),
+        );
+
+        let mut omega_raw = imu_information_matrix(&edge.preintegrated, params.imu_weight);
+        // Boundary edge (from a permanently-fixed KF into the active window):
+        // downweight so this window's estimate can't accumulate error onto a
+        // value that will never be revisited. See `boundary_imu_info_scale` doc.
+        if li < 0 && lj >= 0 {
+            for x in omega_raw.iter_mut() {
+                *x *= params.boundary_imu_info_scale;
+            }
+        }
+        // Huber robustification: down-weight edges whose nav-block Mahalanobis
+        // chi2 exceeds the threshold. This handles large residuals from rough
+        // post-init velocity estimates without a fixed weight compromise.
+        // Only the nav 9×9 sub-block (rows/cols 0-8) is scaled by `hw` — the
+        // bias-random-walk 6×6 sub-block (rows/cols 9-14) is a separate,
+        // uncorrelated measurement (see `imu_information_matrix`) that ORB-SLAM3
+        // robustifies independently (EdgeInertial vs EdgeGyroRW/EdgeAccRW are
+        // distinct g2o edges). Scaling it by the *nav* residual's outlier-ness
+        // was silencing the one thing meant to resist a bad nav window explaining
+        // itself away through bias, in exactly the windows where that matters.
+        let (hw, c_imu) = preintegration::weight_and_cost(&res, &omega_raw, params.huber_imu_chi2);
+        cost_imu += c_imu;
+        let omega: Mat15F64 = {
+            let mut o = omega_raw;
+            let mut nav = o.fixed_view_mut::<9, 9>(0, 0);
+            nav *= hw;
+            o
+        };
+
+        if is_first_iter {
+            let [nr, nv, np, nbg, nba] = imu_residual_norms(&res);
+            let om_min = omega_raw
+                .iter()
+                .cloned()
+                .filter(|&x| x > 0.0)
+                .fold(f64::MAX, f64::min);
+            let om_max = omega_raw.iter().cloned().fold(f64::MIN, f64::max);
+            debug_eprintln!(
+                "[vi_ba] edge {i}→{j}  dt={:.3}s  |r_R|={nr:.4e}  |r_v|={nv:.4e}  \
+                    |r_p|={np:.4e}  |r_bg|={nbg:.4e}  |r_ba|={nba:.4e}  \
+                    Ω∈[{om_min:.2e},{om_max:.2e}]  hw={hw:.4}",
+                edge.preintegrated.dt,
+            );
+        }
+
+        // Accumulate H_ii, g_i.
+        if li >= 0 {
+            let base_i = li as usize * KF_DOF;
+            accum_jt_omega_j(
+                &mut m_mat, &mut m_vec, base_i, base_i, &ji, &ji, &omega, &res, true,
+            );
+        }
+        // Accumulate H_jj, g_j.
+        if lj >= 0 {
+            let base_j = lj as usize * KF_DOF;
+            accum_jt_omega_j(
+                &mut m_mat, &mut m_vec, base_j, base_j, &jj, &jj, &omega, &res, true,
+            );
+        }
+        // Off-diagonal H_ij and H_ji (symmetric pair).
+        if li >= 0 && lj >= 0 {
+            let base_i = li as usize * KF_DOF;
+            let base_j = lj as usize * KF_DOF;
+            accum_jt_omega_j(
+                &mut m_mat, &mut m_vec, base_i, base_j, &ji, &jj, &omega, &res, false,
+            );
+            accum_jt_omega_j(
+                &mut m_mat, &mut m_vec, base_j, base_i, &jj, &ji, &omega, &res, false,
+            );
+        }
+    }
+
+    // ── 3b. Accel-bias magnitude prior (unary, per free keyframe) ────────
+    // See ViBaParams::accel_bias_prior_weight doc. Deliberately not scaled
+    // by any Huber weight — this is the one bias regularizer that must
+    // hold even when nav residuals are bad.
+    let mut cost_bias_prior = 0.0f64;
+    if params.accel_bias_prior_weight > 0.0 {
+        let w = params.accel_bias_prior_weight;
+        for (i, kf) in kfs.iter().enumerate() {
+            let li = kf_local[i];
+            if li < 0 {
+                continue;
+            }
+            let base = li as usize * KF_DOF;
+            let ba = [kf.bias.accel.x, kf.bias.accel.y, kf.bias.accel.z];
+            for d in 0..3 {
+                m_mat[(base + 12 + d, base + 12 + d)] += w;
+                m_vec[base + 12 + d] -= w * ba[d];
+                cost_bias_prior += 0.5 * w * ba[d] * ba[d];
+            }
+        }
+    }
+
+    let cost_wheel = accumulate_wheel_edges(
+        &mut m_mat,
+        &mut m_vec,
+        &kfs,
+        &kf_local,
+        wheel_edges,
+        &wheel_info,
+    );
+
+    let cost_stationary = accumulate_stationary_edges(
+        &mut m_mat,
+        &mut m_vec,
+        &kfs,
+        &kf_local,
+        stationary_edges,
+        &stationary_info,
+    );
+
+    ReducedSystem {
+        m_mat,
+        m_vec,
+        vis,
+        c_inv,
+        cost: cost_vis + cost_imu + cost_bias_prior + cost_wheel + cost_stationary,
+    }
+}
+
 /// Visual-inertial bundle adjustment via dense Schur-complement reduction.
 ///
 /// Jointly optimises keyframe poses, velocities, and IMU biases (15 DOF each)
@@ -1257,239 +1559,40 @@ pub fn visual_inertial_bundle_adjust(
     // current linearization point (refreshed by every system build).
     let mut vis_inlier = vec![false; observations.len()];
 
+    let inputs = SystemInputs {
+        observations,
+        depth_on: &depth_on,
+        views,
+        camera,
+        params,
+        kf_local: &kf_local,
+        point_local: &point_local,
+        n_free_kf,
+        n_free_pts,
+        imu_edges,
+        wheel_edges,
+        wheel_info: &wheel_info,
+        stationary_edges,
+        stationary_info: &stationary_info,
+    };
+
     for _iter in 0..params.max_iterations {
         iters_done += 1;
         let is_first_iter = iters_done == 1;
 
-        // ── 1. Schur blocks for visual residuals ─────────────────────────
-        // The blocks of bundle_adjust_schur_with_priors, but A is 6×6 (pose
-        // only) and is scattered into the 15×15 keyframe slot when building
-        // m_mat.
-        let mut vis = VisualBlocks::new(n_free_kf, n_free_pts);
-        let mut cost_vis = 0.0f64;
-
-        for (o, ((obs, &depth_row), inlier)) in observations
-            .iter()
-            .zip(&depth_on)
-            .zip(vis_inlier.iter_mut())
-            .enumerate()
-        {
-            *inlier = false;
-            if obs.pose_idx >= n_kf || obs.point_idx >= n_pts {
-                continue;
-            }
-
-            let pose = &se3s[obs.pose_idx];
-            let point = &xyz[obs.point_idx];
-            let (obs_camera, obs_pose) = views.camera_pose(o, camera, pose);
-            // residual_and_jacobians is f32 internally; cast results to f64.
-            let (r_f32, jp_f32, jx_f32) =
-                residual_and_jacobians(&obs_pose, point, obs.pixel, obs_camera);
-
-            let r_raw = SVecF64::<2>::from_fn(|i, _| f64::from(r_f32[i]));
-            let chi2_vis = r_raw.norm_squared();
-            *inlier = chi2_vis <= params.huber_reproj_px_sq;
-            let (hw_vis, c_vis) = visual_huber(chi2_vis, params.huber_reproj_px_sq);
-            cost_vis += c_vis;
-            let sqrt_hw_vis = hw_vis.sqrt();
-            let jp = SMatF64::<2, 6>::from_fn(|i, k| f64::from(jp_f32[i * 6 + k]) * sqrt_hw_vis);
-            let jx = SMatF64::<2, 3>::from_fn(|i, k| f64::from(jx_f32[i * 3 + k]) * sqrt_hw_vis);
-
-            let pli = usize::try_from(kf_local[obs.pose_idx]).ok();
-            let xli = usize::try_from(point_local[obs.point_idx]).ok();
-            vis.add_rows(pli, xli, &jp, &jx, &(r_raw * sqrt_hw_vis));
-
-            // Depth residual (stereo metric anchor) — see
-            // depth_residual_and_jacobian for why this matters here.
-            if let Some(d_meas) = obs.depth_meas.filter(|_| depth_row) {
-                let sigma = (obs.depth_sigma as f64).max(1e-6);
-                let (r_z_raw, jpd_raw, jxd_raw) =
-                    depth_residual_and_jacobian(pose, point, d_meas as f64, sigma);
-                let chi2_depth = r_z_raw * r_z_raw;
-                let (hw_depth, c_depth) = visual_huber(chi2_depth, params.huber_depth_sigma_sq);
-                cost_vis += c_depth;
-                let sqrt_hw_depth = hw_depth.sqrt();
-                let jpd = SMatF64::<1, 6>::from_row_slice(&jpd_raw) * sqrt_hw_depth;
-                let jxd = SMatF64::<1, 3>::from_row_slice(&jxd_raw) * sqrt_hw_depth;
-                let r_z = SVecF64::<1>::new(r_z_raw * sqrt_hw_depth);
-                vis.add_rows(pli, xli, &jpd, &jxd, &r_z);
-            }
-        }
-
-        // ── 2. Invert C blocks, build Schur-reduced system ───────────────
-        // dim is 15*n_free_kf. Visual terms only touch the first 6 DOF of
-        // each 15-DOF block; IMU terms fill the rest.
+        let state = SystemState {
+            kfs: &kfs,
+            se3s: &se3s,
+            xyz: &xyz,
+        };
+        let ReducedSystem {
+            mut m_mat,
+            m_vec,
+            vis,
+            c_inv,
+            cost: cost_f64,
+        } = build_reduced_system(&inputs, &state, lambda, &mut vis_inlier, is_first_iter);
         let dim = n_free_kf * KF_DOF;
-        let mut m_mat = Mat::<f64>::zeros(dim, dim);
-        let mut m_vec = vec![0.0f64; dim];
-
-        // Scatter A blocks into the upper-left 6×6 of each 15×15 slot.
-        for (k, (ab, gp)) in vis.a.iter().zip(&vis.g_pose).enumerate() {
-            let base = k * KF_DOF;
-            add_block(&mut m_mat, base, base, ab);
-            m_vec[base..(6 + base)].copy_from_slice(gp.as_slice());
-        }
-
-        // Schur point elimination: M -= B C⁻¹ Bᵀ,  m -= B C⁻¹ g_point.
-        // Point back-substitution only needs the first 6 elements of each
-        // keyframe's delta (pose DOF), so the B blocks are 6×3 as before.
-
-        damp_point_blocks(&mut vis.c, lambda);
-        let c_inv: Vec<Option<SMatF64<3, 3>>> = vis.c.iter().map(invert_point_block).collect();
-
-        for ((b_for_j, ci), g_point) in vis.b_by_point.iter().zip(&c_inv).zip(&vis.g_point) {
-            let Some(ci) = ci else {
-                continue;
-            };
-            let bc: Vec<(usize, SMatF64<6, 3>)> =
-                b_for_j.iter().map(|(i_loc, b)| (*i_loc, b * ci)).collect();
-
-            for (i_loc, bc_block) in &bc {
-                sub_from(&mut m_vec, i_loc * KF_DOF, &(bc_block * g_point));
-            }
-            for (i1_loc, bc1) in &bc {
-                for (i2_loc, b2) in b_for_j {
-                    let s = bc1 * b2.transpose();
-                    add_block(&mut m_mat, i1_loc * KF_DOF, i2_loc * KF_DOF, &-s);
-                }
-            }
-        }
-
-        // ── 3. IMU normal equations ───────────────────────────────────────
-        // Each edge contributes J_i^T Ω J_i, J_j^T Ω J_j (diagonal 15×15
-        // blocks) and J_i^T Ω J_j, J_j^T Ω J_i (off-diagonal 15×15 blocks).
-        let mut cost_imu = 0.0f64;
-
-        for edge in imu_edges {
-            let i = edge.from_idx;
-            let j = edge.to_idx;
-            let li = kf_local[i];
-            let lj = kf_local[j];
-            if li < 0 && lj < 0 {
-                continue;
-            }
-
-            let (res, ji, jj) = preintegration::residual_and_jacobians(
-                kfs[i].nav_state(),
-                kfs[j].nav_state(),
-                &edge.preintegrated,
-                &params.gravity,
-                params.imu_t_bc.as_ref(),
-            );
-
-            let mut omega_raw = imu_information_matrix(&edge.preintegrated, params.imu_weight);
-            // Boundary edge (from a permanently-fixed KF into the active window):
-            // downweight so this window's estimate can't accumulate error onto a
-            // value that will never be revisited. See `boundary_imu_info_scale` doc.
-            if li < 0 && lj >= 0 {
-                for x in omega_raw.iter_mut() {
-                    *x *= params.boundary_imu_info_scale;
-                }
-            }
-            // Huber robustification: down-weight edges whose nav-block Mahalanobis
-            // chi2 exceeds the threshold. This handles large residuals from rough
-            // post-init velocity estimates without a fixed weight compromise.
-            // Only the nav 9×9 sub-block (rows/cols 0-8) is scaled by `hw` — the
-            // bias-random-walk 6×6 sub-block (rows/cols 9-14) is a separate,
-            // uncorrelated measurement (see `imu_information_matrix`) that ORB-SLAM3
-            // robustifies independently (EdgeInertial vs EdgeGyroRW/EdgeAccRW are
-            // distinct g2o edges). Scaling it by the *nav* residual's outlier-ness
-            // was silencing the one thing meant to resist a bad nav window explaining
-            // itself away through bias, in exactly the windows where that matters.
-            let (hw, c_imu) =
-                preintegration::weight_and_cost(&res, &omega_raw, params.huber_imu_chi2);
-            cost_imu += c_imu;
-            let omega: Mat15F64 = {
-                let mut o = omega_raw;
-                let mut nav = o.fixed_view_mut::<9, 9>(0, 0);
-                nav *= hw;
-                o
-            };
-
-            if is_first_iter {
-                let [nr, nv, np, nbg, nba] = imu_residual_norms(&res);
-                let om_min = omega_raw
-                    .iter()
-                    .cloned()
-                    .filter(|&x| x > 0.0)
-                    .fold(f64::MAX, f64::min);
-                let om_max = omega_raw.iter().cloned().fold(f64::MIN, f64::max);
-                debug_eprintln!(
-                    "[vi_ba] edge {i}→{j}  dt={:.3}s  |r_R|={nr:.4e}  |r_v|={nv:.4e}  \
-                        |r_p|={np:.4e}  |r_bg|={nbg:.4e}  |r_ba|={nba:.4e}  \
-                        Ω∈[{om_min:.2e},{om_max:.2e}]  hw={hw:.4}",
-                    edge.preintegrated.dt,
-                );
-            }
-
-            // Accumulate H_ii, g_i.
-            if li >= 0 {
-                let base_i = li as usize * KF_DOF;
-                accum_jt_omega_j(
-                    &mut m_mat, &mut m_vec, base_i, base_i, &ji, &ji, &omega, &res, true,
-                );
-            }
-            // Accumulate H_jj, g_j.
-            if lj >= 0 {
-                let base_j = lj as usize * KF_DOF;
-                accum_jt_omega_j(
-                    &mut m_mat, &mut m_vec, base_j, base_j, &jj, &jj, &omega, &res, true,
-                );
-            }
-            // Off-diagonal H_ij and H_ji (symmetric pair).
-            if li >= 0 && lj >= 0 {
-                let base_i = li as usize * KF_DOF;
-                let base_j = lj as usize * KF_DOF;
-                accum_jt_omega_j(
-                    &mut m_mat, &mut m_vec, base_i, base_j, &ji, &jj, &omega, &res, false,
-                );
-                accum_jt_omega_j(
-                    &mut m_mat, &mut m_vec, base_j, base_i, &jj, &ji, &omega, &res, false,
-                );
-            }
-        }
-
-        // ── 3b. Accel-bias magnitude prior (unary, per free keyframe) ────────
-        // See ViBaParams::accel_bias_prior_weight doc. Deliberately not scaled
-        // by any Huber weight — this is the one bias regularizer that must
-        // hold even when nav residuals are bad.
-        let mut cost_bias_prior = 0.0f64;
-        if params.accel_bias_prior_weight > 0.0 {
-            let w = params.accel_bias_prior_weight;
-            for (i, kf) in kfs.iter().enumerate() {
-                let li = kf_local[i];
-                if li < 0 {
-                    continue;
-                }
-                let base = li as usize * KF_DOF;
-                let ba = [kf.bias.accel.x, kf.bias.accel.y, kf.bias.accel.z];
-                for d in 0..3 {
-                    m_mat[(base + 12 + d, base + 12 + d)] += w;
-                    m_vec[base + 12 + d] -= w * ba[d];
-                    cost_bias_prior += 0.5 * w * ba[d] * ba[d];
-                }
-            }
-        }
-
-        let cost_wheel = accumulate_wheel_edges(
-            &mut m_mat,
-            &mut m_vec,
-            &kfs,
-            &kf_local,
-            wheel_edges,
-            &wheel_info,
-        );
-
-        let cost_stationary = accumulate_stationary_edges(
-            &mut m_mat,
-            &mut m_vec,
-            &kfs,
-            &kf_local,
-            stationary_edges,
-            &stationary_info,
-        );
-
-        let cost_f64 = cost_vis + cost_imu + cost_bias_prior + cost_wheel + cost_stationary;
         if initial_cost == f64::MAX {
             initial_cost = cost_f64;
         }
@@ -1943,3 +2046,7 @@ mod stationary_tests;
 #[cfg(test)]
 #[path = "tests/flung_landmark.rs"]
 mod flung_landmark_tests;
+
+#[cfg(test)]
+#[path = "tests/reduced_system.rs"]
+mod reduced_system_tests;
