@@ -1820,13 +1820,22 @@ mod recovery_after_loss {
         frame
     }
 
-    /// The base's give-up: `SystemState::reset` with the coasted pose kept, and
-    /// the inertial estimates left alone.
+    /// The base's give-up and the cold map after it. The expected values are
+    /// frozen from 4baeacf, where the same scenario ran before the re-seed
+    /// existed: a give-up resets, and the next 60-point stereo frame starts a
+    /// map that waits for inertial initialization, with no pose-graph gap.
     #[test]
     fn a_give_up_with_the_default_policy_resets_as_the_base() {
-        let mut system = lost_metric_system(7.0, |_| {});
-        let mut expected = system.state.clone();
-        expected.reset();
+        let vocabulary = saved_vocabulary("default-give-up");
+        let mut system = lost_metric_system(7.0, |orb| {
+            orb.loop_closing = LoopClosingMode::Enabled {
+                vocabulary: vocabulary.0.clone(),
+                graph: LoopGraphSettings::default(),
+                execution: LoopClosingExecution::default(),
+            };
+        });
+        system.inertial.latest_image_timestamp_sec = Some(15.0);
+        system.process_imu(&level_samples(14.0, 400, Vec3F64::ZERO));
         let (bias, gravity) = (system.inertial.bias, system.inertial.gravity_world);
         let mut status = TrackingStatus::Skipped;
 
@@ -1836,13 +1845,44 @@ mod recovery_after_loss {
 
         assert_eq!(result.status, TrackingStatus::Skipped);
         assert_eq!(result.pose_world_to_cam, centred_at(7.0));
-        assert_eq!(format!("{:?}", system.state), format!("{expected:?}"));
+        assert!(!system.state.imu_initialized);
         assert_eq!(
             (system.inertial.bias.accel, system.inertial.bias.gyro),
             (bias.accel, bias.gyro)
         );
         assert_eq!(system.inertial.gravity_world, gravity);
+
+        let pose = system.state.pose_world_to_cam;
+        let points: Vec<Vec3F64> = (0..60)
+            .map(|i| {
+                pose.untransform_point(&Vec3F64::new(
+                    (i % 10) as f64 * 0.1 - 0.45,
+                    (i / 10) as f64 * 0.1 - 0.25,
+                    2.0,
+                ))
+            })
+            .collect();
+        let mut seed = frame_seeing_points(141, pose, &points);
+        seed.depth = vec![2.0; points.len()];
+        let booted = system.bootstrap_step(seed, 15.05);
+
+        // Frozen from 4baeacf.
+        assert_eq!(booted.status, TrackingStatus::KeyframeAccepted);
+        assert_eq!(system.state.mode, SystemMode::ImuInit);
         assert!(!system.state.imu_initialized);
+        assert_eq!(system.state.pose_world_to_cam, centred_at(7.0));
+        assert_eq!(system.state.velocity_world, Vec3F64::ZERO);
+        assert_eq!(system.state.velocity, None);
+        assert_eq!(system.state.current_keyframe_idx, Some(141));
+        assert_eq!(system.state.last_keyframe_idx, Some(141));
+        assert_eq!(system.inertial.first_sample_sec(), Some(15.05));
+        assert_eq!(system.inertial.pending_sample_count(), 191);
+        assert_eq!(system.inertial.schedule.start_kf_idx(), Some(141));
+        let map = system.map.lock().unwrap();
+        assert_eq!((map.keyframes().len(), map.map_points().len()), (1, 60));
+        drop(map);
+        let closer = system.loop_closer.as_ref().expect("loop closing is on");
+        assert!(closer.gaps_for_test().is_empty());
     }
 
     /// The lost system with the inertial state kept across a give-up.
