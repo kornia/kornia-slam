@@ -25,8 +25,8 @@ Behaviour changes on the default path:
 - `tracking_loss.pose_gate` defaults to `Innovation((mode: Reject))`. A pose is judged only when the
   IMU is initialized and trusted and predicted this frame, a VI-BA marginal chains to the last
   keyframe, and 50 accepted frames fed the scale; runs without an IMU are not judged and are
-  unchanged bit for bit. A judged pose or covariance that is not finite is refused, even while
-  the scale warms up. A lock-free flow frame (`klt_first`, `WindowedU8`, `AnalyticGn`) is not
+  unchanged bit for bit. A judged pose or covariance that is not finite, or a statistic that
+  overflows, is refused, even while the scale warms up. A lock-free flow frame (`klt_first`, `WindowedU8`, `AnalyticGn`) is not
   judged: its matches index the flow seeds, not an ORB frame's keypoints.
   A flow frame the gate refuses counts as `FlowCounters::flow_refused`, so the flow buckets still
   sum to the deferred frames.

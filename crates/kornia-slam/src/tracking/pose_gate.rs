@@ -62,10 +62,10 @@ impl InnovationGate {
     }
 }
 
-/// `δᵀ S⁻¹ δ`; `None` when `S` is not positive definite.
+/// `δᵀ S⁻¹ δ`, which may overflow to a non-finite value; `None` only when
+/// `S` is not positive definite.
 pub(crate) fn nis<const N: usize>(delta: &SVecF64<N>, s: &SMatF64<N, N>) -> Option<f64> {
-    let value = delta.dot(&s.cholesky()?.solve(delta));
-    value.is_finite().then_some(value)
+    Some(delta.dot(&s.cholesky()?.solve(delta)))
 }
 
 /// How far the NIS of accepted frames runs above χ²₆: `c = max(1, median /

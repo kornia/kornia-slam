@@ -38,6 +38,10 @@ fn pose_delta(prediction: &Pose3d, pose: &Pose3d) -> SVecF64<6> {
 }
 
 impl Innovation {
+    fn is_finite(&self) -> bool {
+        self.nis6.is_finite() && self.nis_rot.is_finite() && self.nis_trans.is_finite()
+    }
+
     /// A non-finite `δ` or `S`: a diverged pose, never one to accept.
     const NON_FINITE: Self = Self {
         nis6: f64::NAN,
@@ -48,8 +52,9 @@ impl Innovation {
 
 /// The innovation of `pose` against `prediction`, with the prediction's
 /// pose covariance `p_pred` and the visual information `vis_information`
-/// of `pose`, both in `δ`'s layout. All NaN when `δ` or `S` is not finite;
-/// `None` when a finite matrix is not positive definite.
+/// of `pose`, both in `δ`'s layout. All NaN when `δ` or `S` is not finite,
+/// and a part may overflow to infinity; `None` only when a finite matrix is
+/// not positive definite.
 pub(crate) fn innovation(
     prediction: &Pose3d,
     pose: &Pose3d,
@@ -116,12 +121,13 @@ enum Verdict {
 }
 
 impl Verdict {
-    /// The verdict on `measured` under the consistency scale, if warm; a
-    /// non-finite innovation is past the bound even while warming up.
+    /// The verdict on `measured` under the consistency scale, if warm; an
+    /// innovation with any non-finite part is past the bound even while
+    /// warming up.
     fn of(measured: Option<Innovation>, scale: Option<f64>) -> Self {
         match (measured, scale) {
             (None, _) => Self::Unavailable,
-            (Some(m), _) if m.nis6.is_nan() => Self::Over,
+            (Some(m), _) if !m.is_finite() => Self::Over,
             (Some(_), None) => Self::WarmingUp,
             (Some(m), Some(c)) if InnovationGate::is_over(m.nis6, c) => Self::Over,
             (Some(_), Some(_)) => Self::Within,
@@ -594,6 +600,26 @@ mod tests {
             assert_eq!(Verdict::of(measured, None), Verdict::Over);
             assert_eq!(Verdict::of(measured, Some(1.0)), Verdict::Over);
         }
+    }
+
+    /// Finite inputs whose NIS overflows are infinitely past the bound, not
+    /// a missing statistic.
+    #[test]
+    fn an_overflowing_innovation_is_past_the_bound() {
+        let prediction = Pose3d::IDENTITY;
+        let far = Pose3d::new(prediction.rotation, Vec3F64::new(1e155, 0.0, 0.0));
+        let measured = innovation(
+            &prediction,
+            &far,
+            &tracking_covariance(),
+            &information_at(&prediction, 20),
+        );
+        assert!(
+            measured.is_some_and(|m| m.nis6 == f64::INFINITY),
+            "{measured:?}"
+        );
+        assert_eq!(Verdict::of(measured, None), Verdict::Over);
+        assert_eq!(Verdict::of(measured, Some(1.0)), Verdict::Over);
     }
 
     #[test]
