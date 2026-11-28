@@ -66,7 +66,7 @@ Opt-in (defaults unchanged, not scored on a dataset):
   across a give-up of a metric, inertially initialized map, so the next map tracks inertially
   at once. It starts at the coasted pose, with its velocity and an IMU edge bridging from the
   last keyframe at 100x covariance, when the coast averaged under 4 m/s over the gap and over the
-  last 10 s; otherwise at the last tracked camera centre with the gyro attitude, at rest,
+  last 10 s (a world correction restarts both windows); otherwise at the last tracked camera centre with the gyro attitude, at rest,
   unbridged. A seed tilted more than 10 deg from the measured specific force is levelled about
   its centre, and a bias outside 0.5 m/s² or 0.3 rad/s is zeroed and holds the seed unbridged.
   A give-up before VIBA2 starts cold, as ORB-SLAM3 resets before it. `seed: Held` always holds

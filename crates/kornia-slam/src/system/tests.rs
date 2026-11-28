@@ -1955,6 +1955,35 @@ mod recovery_after_loss {
         assert!(kept.runaway.runaway(), "a non-finite coast");
     }
 
+    /// A loop or VIBA correction moves the recorded centres and the world the
+    /// specific force was rotated into: the history is dropped, not read as
+    /// a 60 m jump.
+    #[test]
+    fn a_world_correction_clears_the_runaway_and_tilt_history() {
+        let mut kept = kept(7.0);
+        kept.record_frame_pose(5.05, 5.1);
+        kept.state.pose_world_to_cam = centred_at(60.0);
+        kept.record_frame_pose(14.95, 15.0);
+        let level =
+            crate::inertial::ImuWindowStats::from_samples(&level_samples(14.0, 200, Vec3F64::ZERO))
+                .unwrap();
+        kept.tilt.record(
+            15.0,
+            &level,
+            Vec3F64::ZERO,
+            &kornia_algebra::Mat3F64::IDENTITY,
+        );
+        assert!(kept.runaway.runaway(), "53 m in 10 s in one world");
+        assert!(kept.tilt.measured_up().is_some());
+
+        kept.map.lock().unwrap().advance_world_epoch_for_test();
+        kept.record_frame_pose(15.0, 15.05);
+
+        assert!(!kept.runaway.runaway());
+        assert_eq!(kept.runaway.speed_mps(), None, "one centre since the move");
+        assert!(kept.tilt.measured_up().is_none());
+    }
+
     /// The bridge is the IMU edge from the anchor to the new keyframe with
     /// its covariance scaled by `BRIDGE_COVARIANCE_SCALE`.
     #[test]

@@ -177,6 +177,8 @@ pub struct SlamSystem {
     /// Fed only while `recovery.keep_inertial`: a kept give-up reads it.
     runaway: RunawayDetector,
     tilt: TiltMonitor,
+    /// World epoch `runaway` and `tilt` were recorded in.
+    recovery_world_epoch: u64,
     /// The current re-seed holds its translation at the last tracked
     /// position; the attitude still follows the gyro.
     reseed_held: bool,
@@ -284,7 +286,9 @@ impl SlamSystem {
         {
             tracker = tracker.with_rig_flow(Arc::clone(geometry), flow.threads);
         }
-        let map = Arc::new(Mutex::new(Map::new()));
+        let map = Map::new();
+        let recovery_world_epoch = map.world_epoch();
+        let map = Arc::new(Mutex::new(map));
         let local_mapping =
             LocalMapping::new(settings.local_mapping, Arc::clone(&map), camera.clone());
         let map_publication_gate = local_mapping.publication_gate();
@@ -303,6 +307,7 @@ impl SlamSystem {
                 recovery::MAX_COAST_SPEED_MPS,
             ),
             tilt: TiltMonitor::default(),
+            recovery_world_epoch,
             reseed_held: false,
             reseed_coast_from_sec: 0.0,
             reseed_level_rad: 0.0,
@@ -1801,9 +1806,24 @@ impl SlamSystem {
         if !self.recovery.keep_inertial {
             return;
         }
+        self.forget_recovery_history_of_a_moved_world();
         let pose = self.state.pose_world_to_cam;
         self.runaway.record(t1, pose.camera_centre());
         self.record_tilt(&pose, t0, t1);
+    }
+
+    /// Drops the runaway and tilt history once a loop or inertial correction
+    /// moved the world it was recorded in: a moved centre reads as speed, and
+    /// the force was rotated into the old world.
+    fn forget_recovery_history_of_a_moved_world(&mut self) {
+        let Some(epoch) = self.map.lock().ok().map(|map| map.world_epoch()) else {
+            return;
+        };
+        if epoch != self.recovery_world_epoch {
+            self.runaway.clear();
+            self.tilt.clear();
+            self.recovery_world_epoch = epoch;
+        }
     }
 
     /// Adds the IMU window `[t0, t1]` of a frame at `pose_world_to_cam` to the
@@ -1842,6 +1862,7 @@ impl SlamSystem {
             self.state.reset();
             return false;
         }
+        self.forget_recovery_history_of_a_moved_world();
         let coasted = self.state.pose_world_to_cam;
         let before = self.state.pose_before_loss.unwrap_or(coasted);
         let give_up_sec = self.state.lost_since_sec.unwrap_or(0.0) + lost_for_sec;
@@ -1932,6 +1953,7 @@ impl SlamSystem {
     /// either way. Returns whether the pose was carried on an inertial
     /// prediction.
     fn coast_while_reseeding(&mut self, frame_idx: usize, timestamp_sec: f64) -> bool {
+        self.forget_recovery_history_of_a_moved_world();
         let pose_before = self.state.pose_world_to_cam;
         let prev_timestamp = self.state.last_frame_timestamp_sec;
         let (coasted, inertial) =
