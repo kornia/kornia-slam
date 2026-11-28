@@ -1257,6 +1257,55 @@ mod pose_gate {
         assert_eq!(judged_line(PoseInertial::LastKeyframe), visual);
     }
 
+    /// A lock-free flow frame's matches index the flow seeds, not the
+    /// stand-in frame's keypoints, so the gate cannot read its pixels and
+    /// does not judge it; its ORB frames are still judged.
+    #[test]
+    fn the_gate_skips_a_lock_free_flow_frame() {
+        use crate::system::config::KltFirst;
+        use crate::tracking::optical_flow::LkKernel;
+        let mut config = config(CameraSelection::Stereo, true, LoopClosingMode::Disabled);
+        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
+        orb.frontend = FrontendConfig::Orb(OrbFrontendConfig {
+            klt_kernel: LkKernel::WindowedU8,
+            klt_window: 11,
+            klt_first: KltFirst::Enabled { min_tracks: 30 },
+            adopt_landmarks: true,
+            flow_pose: FlowPose::AnalyticGn { max_iter: 3 },
+            ..OrbFrontendConfig::default()
+        });
+        orb.tracking_loss.pose_gate = PoseGate::Innovation(InnovationGate {
+            mode: InnovationMode::Observe,
+        });
+        orb.tracking_loss.grace.min_keyframes_for_grace = 0;
+        let mut system = SlamSystem::build(config, stereo_imu_rig()).unwrap();
+        for idx in 0..6 {
+            process(&mut system, idx);
+        }
+        trust_a_tiny_covariance(&mut system);
+        let looked_at = |system: &SlamSystem| {
+            let c = system.run_counters();
+            c.pose_innovation_judged + c.pose_innovation_unavailable
+        };
+        let (mut flow_frames, mut judged_orb) = (0, 0);
+        for idx in 6..30 {
+            let (flow_before, gate_before) =
+                (system.flow_counters().flow_frames, looked_at(&system));
+            process(&mut system, idx);
+            let gate_moved = looked_at(&system) - gate_before;
+            if system.flow_counters().flow_frames > flow_before {
+                flow_frames += 1;
+                assert_eq!(gate_moved, 0, "flow frame {idx} was judged");
+            } else {
+                judged_orb += gate_moved;
+            }
+        }
+        assert!(
+            flow_frames > 0 && judged_orb > 0,
+            "{flow_frames} {judged_orb}"
+        );
+    }
+
     /// Frame 6 of A fails in the tracker (its with-prediction inlier bar is
     /// out of reach); frame 6 of B is tracked, then refused by the gate. B
     /// must leave what A leaves: the refused frame is a coasted frame.

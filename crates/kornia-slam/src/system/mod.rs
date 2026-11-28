@@ -1447,6 +1447,9 @@ impl SlamSystem {
                 )
             }
         };
+        // A lock-free flow frame's matches index the flow seeds, which the
+        // gate cannot read from the stand-in frame's keypoints.
+        let gate = gate.filter(|_| !matches!(&unsettled, Unsettled::Flow(f) if f.seed_pixels));
         let result = result.and_then(|estimate| {
             self.check_tracked_frame(
                 &tracked,

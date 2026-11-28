@@ -62,7 +62,8 @@ pub enum ConfigError {
     #[error(
         "tracking.pose_inertial needs descriptors on every frame it can reject, but with \
          frontend.klt_first, klt_kernel WindowedU8 and flow_pose AnalyticGn a flow frame has \
-         none: set flow_pose RansacPnp or pose_inertial Off"
+         none (the pose gate does not judge these frames either): set flow_pose RansacPnp or \
+         pose_inertial Off"
     )]
     PoseInertialWithLockFreeFlow,
     #[error("frontend.{knob} needs {needs}")]
@@ -395,7 +396,8 @@ fn validate_estimator(tracking: &TrackingConfig, imu: bool) -> Result<(), Config
 }
 
 /// A flow frame built without the map has no descriptors, so it must not
-/// reach the lost path, which a late pose-inertial reject sends it to.
+/// reach the lost path, which a late pose-inertial reject sends it to. Its
+/// matches index the flow seeds, so the pose gate does not judge it either.
 fn validate_lock_free_flow(
     frontend: &OrbFrontendConfig,
     tracking: &TrackingConfig,

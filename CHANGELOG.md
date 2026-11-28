@@ -25,7 +25,8 @@ Behaviour changes on the default path:
   IMU is initialized and trusted and predicted this frame, a VI-BA marginal chains to the last
   keyframe, and 50 accepted frames fed the scale; runs without an IMU are not judged and are
   unchanged bit for bit. A judged pose or covariance that is not finite is refused, even while
-  the scale warms up. Local BA then also computes the newest keyframe's marginal: one more
+  the scale warms up. A lock-free flow frame (`klt_first`, `WindowedU8`, `AnalyticGn`) is not
+  judged: its matches index the flow seeds, not an ORB frame's keypoints. Local BA then also computes the newest keyframe's marginal: one more
   undamped system build and dense Cholesky per VI-BA (about +5 ms at 5 keyframes on the unit
   fixture). **Not scored on a dataset**: the expected refusal rate is about 1 in 1000 judged frames
   on a consistent sequence; `Observe` and `Disabled` remain selectable.
