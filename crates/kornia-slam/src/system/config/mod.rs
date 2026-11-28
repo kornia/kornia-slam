@@ -4,11 +4,13 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use crate::inertial::trust::ImuTrustMode;
 use crate::initialization::two_view::TwoViewInitConfig;
 use crate::loop_closure::{LoopClosingConfig, LoopGraphInformation, LoopGraphSettings};
 use crate::mapping::LocalMappingMode;
 use crate::tracking::optical_flow::LkKernel;
 use crate::tracking::pose_estimation::map_projection::MapProjectionConfig;
+use crate::tracking::pose_gate::PoseGate;
 use crate::tracking::{KeyframePolicy, TrackingLossRecoveryPolicy};
 
 /// Schema version of [`SystemConfig`] this crate reads and writes.
@@ -85,6 +87,8 @@ pub struct OrbSlamPipeline {
     pub keyframes: KeyframePolicy,
     pub mapping: MappingConfig,
     pub loop_closing: LoopClosingMode,
+    pub tracking_loss: TrackingLossConfig,
+    pub tracking: TrackingConfig,
     /// Algorithm tuning, set from Rust only: configuration files always use the
     /// defaults.
     #[cfg_attr(feature = "serde", serde(skip))]
@@ -335,6 +339,62 @@ impl StereoCloseDepth {
     }
 }
 
+/// What the system does while tracking is lost.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
+pub struct TrackingLossConfig {
+    /// How long tracking coasts before the map is reset.
+    pub grace: TrackingLossRecoveryPolicy,
+    /// Whether a tracked pose that disagrees with the inertial prediction is
+    /// rejected; a reject coasts, as any other.
+    pub pose_gate: PoseGate,
+}
+
+/// Per-frame tracking estimators. The defaults are the behaviour before these
+/// settings existed.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
+pub struct TrackingConfig {
+    pub pose_inertial: PoseInertial,
+    /// How far the inertial prediction is trusted.
+    pub imu_trust: ImuTrustMode,
+    /// The inlier count a pose-inertial solve must keep for its frame to track.
+    pub pose_inertial_min_inliers: PoseInertialMinInliers,
+}
+
+/// A pose-inertial solve per frame (the idea of PR #195, credit Astik):
+/// ORB-SLAM3's `PoseInertialOptimizationLast{Frame,KeyFrame}`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum PoseInertial {
+    /// Visual-only PnP; the IMU only seeds it.
+    #[default]
+    Off,
+    /// `PoseInertialOptimizationLastKeyFrame` on every frame: the last
+    /// keyframe held fixed.
+    LastKeyframe,
+    /// ORB-SLAM3's choice per frame: `...LastFrame` under the previous frame's
+    /// 15×15 prior; `...LastKeyFrame` on the first frame after the map changed
+    /// (`Tracking.cc:2970-2992`).
+    OrbSlam3,
+}
+
+/// Inlier bar after the pose-inertial solve. Read only with a
+/// [`PoseInertial`] mode other than `Off`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum PoseInertialMinInliers {
+    /// The visual PnP bar, `pnp.min_inliers`.
+    #[default]
+    Visual,
+    /// The bar with a trusted inertial prediction, `min_inliers_with_prediction`:
+    /// ORB-SLAM3 `TrackLocalMap` fails an IMU-stereo frame below 15 after the
+    /// pose-inertial solve.
+    WithPrediction,
+}
+
 /// Local mapping (keyframe insertion, culling and local BA / VI-BA).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -444,7 +504,6 @@ pub struct OrbTuning {
     /// triangulation settings that keyframe growth shares with it.
     pub initialization: TwoViewInitConfig,
     pub map_projection: MapProjectionConfig,
-    pub loss_recovery: TrackingLossRecoveryPolicy,
     /// Used when loop closing is enabled.
     pub loop_correction: LoopClosingConfig,
 }
@@ -514,6 +573,27 @@ impl fmt::Display for SystemConfig {
         match k.max_interval_sec {
             Some(secs) => writeln!(f, ", at most {secs} s apart")?,
             None => writeln!(f)?,
+        }
+        let grace = &orb.tracking_loss.grace;
+        if *grace != TrackingLossRecoveryPolicy::default() {
+            writeln!(
+                f,
+                "  tracking loss: grace {} s with the IMU, {} s without, after {} keyframes; \
+                 IMU trusted after {} s; a keyframe every {} s while lost",
+                grace.timeout_imu_sec,
+                grace.timeout_visual_sec,
+                grace.min_keyframes_for_grace,
+                grace.min_imu_confidence_sec,
+                grace.keyframe_interval_while_lost_sec,
+            )?;
+        }
+        if orb.tracking_loss.pose_gate != PoseGate::default() {
+            match orb.tracking_loss.pose_gate {
+                PoseGate::Innovation(gate) => {
+                    writeln!(f, "  pose gate: innovation at 99.9 %, {:?}", gate.mode)?
+                }
+                PoseGate::Disabled => writeln!(f, "  pose gate: disabled")?,
+            }
         }
         let execution = match orb.mapping.execution {
             LocalMappingMode::Synchronous => "synchronous",

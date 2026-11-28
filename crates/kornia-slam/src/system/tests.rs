@@ -336,6 +336,43 @@ fn frames_are_numbered_in_call_order_and_failures_keep_the_number() {
     }
 }
 
+#[test]
+fn a_timestamp_that_does_not_advance_changes_nothing() {
+    let config = config(CameraSelection::Mono, true, LoopClosingMode::Disabled);
+    let mut system = SlamSystem::build(config, mono_rig().with_imu(Pose3d::IDENTITY)).unwrap();
+    let (first, second) = (textured(0), textured(1));
+    system.process_imu(&imu_samples());
+    system.process_image(stamp(2), &first).unwrap();
+    // The first capture pruned the samples before it; these wait for the next.
+    let later: Vec<ImuMeasurement> = imu_samples()
+        .into_iter()
+        .map(|sample| ImuMeasurement {
+            timestamp: stamp(2) + 0.005 + sample.timestamp,
+            ..sample
+        })
+        .collect();
+    system.process_imu(&later);
+    let buffered = system.inertial.pending_sample_count();
+    assert!(buffered > 0);
+
+    for repeated in [stamp(2), stamp(1)] {
+        assert!(matches!(
+            system.process_image(repeated, &second),
+            Err(ProcessError::NonMonotonicTimestamp { .. })
+        ));
+        assert_eq!(system.next_frame_idx, 1);
+        assert_eq!(
+            system.previous_image.as_ref().unwrap().as_slice(),
+            first.as_slice()
+        );
+        assert_eq!(system.inertial.latest_image_timestamp_sec, Some(stamp(2)));
+        assert_eq!(system.inertial.pending_sample_count(), buffered);
+    }
+
+    system.process_image(stamp(3), &second).unwrap();
+    assert_eq!(system.next_frame_idx, 2);
+}
+
 mod keyframe_evidence {
     use super::*;
     use crate::tracking::parallax::tests::{
@@ -589,6 +626,25 @@ mod klt_first {
         assert_eq!(system.predicted_flow_search(true, true), Some((1, 10)));
         assert_eq!(system.predicted_flow_search(true, false), None);
         assert_eq!(system.predicted_flow_search(false, true), None);
+    }
+
+    /// A lost frame is a coast whose prediction error grows with the coast:
+    /// its flow search keeps the full pyramid.
+    #[test]
+    fn the_flow_pyramid_is_not_capped_while_lost() {
+        let mut config = mono();
+        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
+        orb.frontend = FrontendConfig::Orb(OrbFrontendConfig {
+            klt_prediction: crate::system::config::KltPrediction::Enabled {
+                max_level: 1,
+                max_iter: 10,
+            },
+            ..OrbFrontendConfig::default()
+        });
+        let mut system = SlamSystem::build(config, SensorRig::mono(camera(), IMAGE_SIZE)).unwrap();
+        assert_eq!(system.predicted_flow_search(true, true), Some((1, 10)));
+        system.state.lost_since_sec = Some(1.0);
+        assert_eq!(system.predicted_flow_search(true, true), None);
     }
 
     fn visibility(system: &SlamSystem) -> Vec<u32> {
@@ -937,5 +993,787 @@ mod windowed_flow {
                 );
             }
         }
+    }
+}
+
+mod pose_inertial_guards {
+    use super::*;
+    use crate::tracking::parallax::tests::{
+        camera as parallax_camera, frame_seeing_points, map_with_keyframe_at,
+        map_with_keyframe_seeing,
+    };
+    use crate::tracking::pose_estimation::Estimate;
+
+    /// A monocular-inertial system solving every tracked frame from its last
+    /// keyframe 0 (t = 0), with 2 s of IMU at rest and the debug log on.
+    fn system() -> SlamSystem {
+        let config = config(CameraSelection::Mono, true, LoopClosingMode::Disabled);
+        let rig = mono_rig().with_imu(Pose3d::IDENTITY);
+        let mut system = SlamSystem::build(config, rig).unwrap();
+        system.tracking_config.pose_inertial = PoseInertial::LastKeyframe;
+        *system.map.lock().unwrap() = map_with_keyframe_at(Pose3d::IDENTITY);
+        system.state.current_keyframe_idx = Some(0);
+        system.state.last_keyframe_idx = Some(0);
+        system.state.imu_initialized = true;
+        system.inertial.last_keyframe_timestamp_sec = Some(0.0);
+        let samples: Vec<ImuMeasurement> = (0..=400)
+            .map(|i| ImuMeasurement {
+                timestamp: i as f64 * 0.005,
+                gyro: Vec3F64::ZERO,
+                accel: Vec3F64::ZERO,
+            })
+            .collect();
+        system.process_imu(&samples);
+        system.set_debug(true);
+        system
+    }
+
+    /// Whether frame `idx` at `t` ran the pose-inertial solve.
+    fn solved(system: &mut SlamSystem, idx: usize, t: f64) -> bool {
+        refine(system, idx, t).0
+    }
+
+    /// Whether frame `idx` at `t` ran the solve, and whether it was kept.
+    fn refine(system: &mut SlamSystem, idx: usize, t: f64) -> (bool, bool) {
+        let (ran, kept, _) = refine_logged(system, idx, t);
+        (ran, kept)
+    }
+
+    /// [`refine`], plus the solve's debug line.
+    fn refine_logged(system: &mut SlamSystem, idx: usize, t: f64) -> (bool, bool, Option<String>) {
+        let points: Vec<Vec3F64> =
+            system.with_map_points(|mps| mps.iter().map(|mp| mp.position).collect());
+        let frame = frame_seeing_points(idx, Pose3d::IDENTITY, &points);
+        let mut estimate = Estimate {
+            pose: Pose3d::IDENTITY,
+            matches: (0..points.len()).map(|i| (i, i)).collect(),
+            inliers: points.len(),
+        };
+        system.drain_debug_messages();
+        let kept = match system.refine_pose_inertial(&frame, &mut estimate, t - 0.05, t) {
+            Ok(commit) => {
+                system.apply_pose_inertial(commit);
+                true
+            }
+            Err(_) => false,
+        };
+        let line = system
+            .drain_debug_messages()
+            .into_iter()
+            .find(|m| m.starts_with("[pose_inertial]"));
+        (line.is_some(), kept, line)
+    }
+
+    /// A solve that keeps fewer than `min_inliers` fails the frame, as
+    /// ORB-SLAM3 does, and is counted; it does not keep the visual pose
+    /// silently.
+    #[test]
+    fn a_solve_with_too_few_inliers_rejects_the_frame() {
+        let mut system = system();
+        assert_eq!(refine(&mut system, 10, 0.5), (true, false));
+        assert_eq!(system.counters.pose_inertial_rejects, 1);
+        assert_eq!(system.counters.pose_inertial_solves, 0);
+        system.tracking_config.pose_inertial = PoseInertial::Off;
+        assert_eq!(
+            refine(&mut system, 11, 0.55),
+            (false, true),
+            "no solve, kept"
+        );
+    }
+
+    /// A 29-inlier solve fails the visual bar (30) and passes ORB-SLAM3's
+    /// inertial bar (15).
+    #[test]
+    fn the_with_prediction_bar_keeps_a_29_inlier_solve() {
+        let points: Vec<Vec3F64> = (0..29)
+            .map(|i| {
+                Vec3F64::new(
+                    (i % 6) as f64 * 0.3 - 0.75,
+                    (i / 6) as f64 * 0.25 - 0.5,
+                    4.0,
+                )
+            })
+            .collect();
+        let with = |bar: PoseInertialMinInliers| {
+            let mut system = system();
+            // The camera the frame's keypoints are projected with.
+            system.camera = parallax_camera();
+            *system.map.lock().unwrap() =
+                map_with_keyframe_seeing(Pose3d::IDENTITY, points.clone());
+            // The IMU samples read zero: without gravity the frame is at rest.
+            system.inertial.gravity_world = Vec3F64::ZERO;
+            system.tracking_config.pose_inertial_min_inliers = bar;
+            let (ran, kept, line) = refine_logged(&mut system, 10, 0.5);
+            assert!(ran && line.is_some_and(|l| l.contains(" inliers=29 ")));
+            (kept, system.counters.pose_inertial_rejects)
+        };
+        assert_eq!(with(PoseInertialMinInliers::Visual), (false, 1));
+        assert_eq!(with(PoseInertialMinInliers::WithPrediction), (true, 0));
+    }
+
+    /// The solve's outliers leave the frame's matches, as ORB-SLAM3 drops
+    /// them: two swapped matches are not kept as associations.
+    #[test]
+    fn an_accepted_solve_keeps_only_its_inlier_matches() {
+        let points: Vec<Vec3F64> = (0..40)
+            .map(|i| {
+                Vec3F64::new(
+                    (i % 8) as f64 * 0.3 - 1.05,
+                    (i / 8) as f64 * 0.25 - 0.5,
+                    4.0,
+                )
+            })
+            .collect();
+        let mut system = system();
+        system.camera = parallax_camera();
+        *system.map.lock().unwrap() = map_with_keyframe_seeing(Pose3d::IDENTITY, points.clone());
+        system.inertial.gravity_world = Vec3F64::ZERO;
+        let frame = frame_seeing_points(10, Pose3d::IDENTITY, &points);
+        let mut matches: Vec<(usize, usize)> = (0..points.len()).map(|i| (i, i)).collect();
+        matches[0] = (0, 1);
+        matches[1] = (1, 0);
+        let mut estimate = Estimate {
+            pose: Pose3d::IDENTITY,
+            matches,
+            inliers: points.len(),
+        };
+        let commit = system
+            .refine_pose_inertial(&frame, &mut estimate, 0.45, 0.5)
+            .unwrap();
+        assert!(commit.is_some());
+        assert_eq!(estimate.inliers, 38);
+        assert_eq!(estimate.matches.len(), estimate.inliers);
+        assert!(!estimate.matches.contains(&(0, 1)) && !estimate.matches.contains(&(1, 0)));
+    }
+
+    /// ORB-SLAM3 stays visual after a relocalization (`Tracking.cc:2973`),
+    /// and a keyframe held exact over a window past a second is
+    /// overconfident.
+    #[test]
+    fn the_solve_waits_after_a_relocalization_and_skips_a_long_fixed_window() {
+        let mut system = system();
+        assert!(solved(&mut system, 10, 0.5), "a short window solves");
+        assert!(!solved(&mut system, 30, 1.5), "1.5 s held exact");
+
+        system.estimator.last_relocalization_sec = Some(0.2);
+        assert!(
+            !solved(&mut system, 40, 0.5),
+            "0.3 s after a relocalization"
+        );
+        system.estimator.last_relocalization_sec = Some(-0.6);
+        assert!(solved(&mut system, 41, 0.5), "past a second");
+    }
+}
+
+mod pose_gate {
+    use super::*;
+    use crate::tracking::pose_gate::{InnovationGate, InnovationMode, PoseGate};
+    use kornia_algebra::Mat15F64;
+
+    /// 10 samples at 200 Hz at rest, ending at frame `idx`'s stamp.
+    fn frame_samples(idx: usize) -> Vec<ImuMeasurement> {
+        (0..10)
+            .map(|k| ImuMeasurement {
+                timestamp: stamp(idx) - 0.045 + k as f64 * 0.005,
+                gyro: Vec3F64::ZERO,
+                accel: Vec3F64::new(0.0, 0.0, 9.81),
+            })
+            .collect()
+    }
+
+    /// A synchronous stereo-inertial system under a rejecting innovation
+    /// gate, over frames of a camera sliding sideways one pixel a frame.
+    fn sliding_stereo_inertial(min_inliers_with_prediction: usize) -> SlamSystem {
+        let mut config = config(CameraSelection::Stereo, true, LoopClosingMode::Disabled);
+        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
+        orb.tracking_loss.pose_gate = PoseGate::Innovation(InnovationGate {
+            mode: InnovationMode::Reject,
+        });
+        orb.tuning.map_projection.min_inliers_with_prediction = min_inliers_with_prediction;
+        // A young map coasts instead of resetting at the first reject.
+        orb.tracking_loss.grace.min_keyframes_for_grace = 0;
+        SlamSystem::build(config, stereo_imu_rig()).unwrap()
+    }
+
+    fn process(system: &mut SlamSystem, idx: usize) -> TrackingResult {
+        system.process_imu(&frame_samples(idx));
+        system
+            .process_stereo(stamp(idx), &textured(idx), &textured(idx + 8))
+            .unwrap()
+    }
+
+    /// The IMU initialized and trusted, a marginal of 1e-12 at the last
+    /// keyframe so any visual step is far past the bound, and a consistency
+    /// scale already read from 50 frames.
+    fn trust_a_tiny_covariance(system: &mut SlamSystem) {
+        system.state.imu_initialized = true;
+        system.state.imu_init_timestamp_sec = Some(-10.0);
+        let last_kf = system.state.last_keyframe_idx.unwrap();
+        let epoch = system.map.lock().unwrap().world_epoch();
+        system.estimator.newest_marginal = Some((last_kf, epoch, Mat15F64::identity() * 1e-12));
+        for _ in 0..50 {
+            system.estimator.innovation_scale.push(5.348);
+        }
+    }
+
+    /// What a frame leaves for the next one to start from.
+    fn carried_state(system: &SlamSystem) -> String {
+        format!(
+            "{:?} {:?} {:?} {:?} {:?} {}",
+            system.state.pose_world_to_cam,
+            system.state.velocity_world,
+            system.inertial.bias,
+            system.estimator.frame_prior,
+            system.tracker.tracks(),
+            system.tracker.followed_baseline(),
+        )
+    }
+
+    /// The scale needs 50 accepted frames: with 49 the frame a tiny
+    /// covariance would refuse is taken and feeds the scale, and the next one
+    /// is refused.
+    #[test]
+    fn nothing_is_refused_before_50_accepted_frames() {
+        let mut system = sliding_stereo_inertial(15);
+        for idx in 0..6 {
+            process(&mut system, idx);
+        }
+        trust_a_tiny_covariance(&mut system);
+        system.estimator.innovation_scale = Default::default();
+        for _ in 0..49 {
+            system.estimator.innovation_scale.push(5.348);
+        }
+        assert_ne!(process(&mut system, 6).status, TrackingStatus::Skipped);
+        let counters = system.run_counters();
+        assert_eq!(counters.pose_innovation_rejects, 0);
+        assert_eq!(counters.pose_innovation_unavailable, 1);
+
+        let last_kf = system.state.last_keyframe_idx.unwrap();
+        let epoch = system.map.lock().unwrap().world_epoch();
+        system.estimator.newest_marginal = Some((last_kf, epoch, Mat15F64::identity() * 1e-12));
+        process(&mut system, 7);
+        assert_eq!(system.run_counters().pose_innovation_rejects, 1);
+    }
+
+    /// Without an IMU there is no inertial prediction to judge against: the
+    /// default gate and `Disabled` track the stereo slide bit for bit.
+    #[test]
+    fn the_default_gate_changes_nothing_without_an_imu() {
+        let build = |gate: PoseGate| {
+            let mut config = config(CameraSelection::Stereo, false, LoopClosingMode::Disabled);
+            let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
+            orb.tracking_loss.pose_gate = gate;
+            SlamSystem::build(
+                config,
+                SensorRig::rectified_stereo(camera(), IMAGE_SIZE, 0.11),
+            )
+            .unwrap()
+        };
+        let (mut gated, mut disabled) = (build(PoseGate::default()), build(PoseGate::Disabled));
+        for idx in 0..40 {
+            let (left, right) = (textured(idx), textured(idx + 8));
+            let a = gated.process_stereo(stamp(idx), &left, &right).unwrap();
+            let b = disabled.process_stereo(stamp(idx), &left, &right).unwrap();
+            // Debug prints every f64 in full, so equal text is equal bits.
+            assert_eq!(format!("{a:?}"), format!("{b:?}"), "frame {idx}");
+        }
+        assert_eq!(gated.run_counters(), RunCounters::default());
+    }
+
+    /// The gate tests the pose `S` describes, the visual one: with the
+    /// pose-inertial solve on, frame 6 is judged exactly as with it off.
+    /// Frames 0-5 run before IMU initialization, so no solve runs and both
+    /// systems reach frame 6 in the same state.
+    #[test]
+    fn the_gate_judges_the_visual_pose_before_the_solve() {
+        let judged_line = |pose_inertial: PoseInertial| {
+            let mut system = sliding_stereo_inertial(15);
+            system.tracking_config.pose_inertial = pose_inertial;
+            for idx in 0..6 {
+                process(&mut system, idx);
+            }
+            trust_a_tiny_covariance(&mut system);
+            system.set_debug(true);
+            process(&mut system, 6);
+            system
+                .drain_debug_messages()
+                .into_iter()
+                .find(|m| m.starts_with("[nis]"))
+        };
+        let visual = judged_line(PoseInertial::Off);
+        assert!(visual.is_some());
+        assert_eq!(judged_line(PoseInertial::LastKeyframe), visual);
+    }
+
+    /// A lock-free flow frame's matches index the flow seeds, not the
+    /// stand-in frame's keypoints, so the gate cannot read its pixels and
+    /// does not judge it; its ORB frames are still judged.
+    #[test]
+    fn the_gate_skips_a_lock_free_flow_frame() {
+        use crate::system::config::KltFirst;
+        use crate::tracking::optical_flow::LkKernel;
+        let mut config = config(CameraSelection::Stereo, true, LoopClosingMode::Disabled);
+        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
+        orb.frontend = FrontendConfig::Orb(OrbFrontendConfig {
+            klt_kernel: LkKernel::WindowedU8,
+            klt_window: 11,
+            klt_first: KltFirst::Enabled { min_tracks: 30 },
+            adopt_landmarks: true,
+            flow_pose: FlowPose::AnalyticGn { max_iter: 3 },
+            ..OrbFrontendConfig::default()
+        });
+        orb.tracking_loss.pose_gate = PoseGate::Innovation(InnovationGate {
+            mode: InnovationMode::Observe,
+        });
+        orb.tracking_loss.grace.min_keyframes_for_grace = 0;
+        let mut system = SlamSystem::build(config, stereo_imu_rig()).unwrap();
+        for idx in 0..6 {
+            process(&mut system, idx);
+        }
+        trust_a_tiny_covariance(&mut system);
+        let looked_at = |system: &SlamSystem| {
+            let c = system.run_counters();
+            c.pose_innovation_judged + c.pose_innovation_unavailable
+        };
+        let (mut flow_frames, mut judged_orb) = (0, 0);
+        for idx in 6..30 {
+            let (flow_before, gate_before) =
+                (system.flow_counters().flow_frames, looked_at(&system));
+            process(&mut system, idx);
+            let gate_moved = looked_at(&system) - gate_before;
+            if system.flow_counters().flow_frames > flow_before {
+                flow_frames += 1;
+                assert_eq!(gate_moved, 0, "flow frame {idx} was judged");
+            } else {
+                judged_orb += gate_moved;
+            }
+        }
+        assert!(
+            flow_frames > 0 && judged_orb > 0,
+            "{flow_frames} {judged_orb}"
+        );
+    }
+
+    /// Every deferred frame is counted once, a flow frame the gate refuses
+    /// as `flow_refused`.
+    #[test]
+    fn every_deferred_frame_lands_in_one_flow_bucket() {
+        use crate::system::config::KltFirst;
+        let mut config = config(CameraSelection::Stereo, true, LoopClosingMode::Disabled);
+        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
+        orb.frontend = FrontendConfig::Orb(OrbFrontendConfig {
+            klt_first: KltFirst::Enabled { min_tracks: 30 },
+            ..OrbFrontendConfig::default()
+        });
+        orb.tracking_loss.grace.min_keyframes_for_grace = 0;
+        let mut system = SlamSystem::build(config, stereo_imu_rig()).unwrap();
+        let buckets = |system: &SlamSystem| {
+            let c = system.flow_counters();
+            c.flow_frames + c.flow_keyframe_due + c.flow_refused + c.flow_unavailable
+        };
+        let rejects_before = system.run_counters().pose_innovation_rejects;
+        for idx in 0..20 {
+            if idx == 6 {
+                trust_a_tiny_covariance(&mut system);
+            }
+            let deferred =
+                system.state.mode != SystemMode::Bootstrap && system.previous_image.is_some();
+            let before = buckets(&system);
+            process(&mut system, idx);
+            assert_eq!(
+                buckets(&system) - before,
+                u64::from(deferred),
+                "frame {idx}"
+            );
+        }
+        assert!(system.run_counters().pose_innovation_rejects > rejects_before);
+    }
+
+    /// Frame 6's window after frame 5 holds no IMU sample, so its pose is the
+    /// visual model's guess: the covariance rule does not trust it, whatever
+    /// the keyframe window says.
+    #[test]
+    fn the_covariance_trust_needs_an_inertial_prediction() {
+        use crate::inertial::trust::ImuTrustMode;
+        let mut system = sliding_stereo_inertial(15);
+        system.tracking_config.imu_trust = ImuTrustMode::Covariance { search_sigmas: 3.0 };
+        for idx in 0..5 {
+            process(&mut system, idx);
+        }
+        let early: Vec<ImuMeasurement> = frame_samples(5)
+            .into_iter()
+            .map(|sample| ImuMeasurement {
+                timestamp: sample.timestamp - 0.01,
+                ..sample
+            })
+            .collect();
+        system.process_imu(&early);
+        system
+            .process_stereo(stamp(5), &textured(5), &textured(13))
+            .unwrap();
+        trust_a_tiny_covariance(&mut system);
+        system
+            .process_stereo(stamp(6), &textured(6), &textured(14))
+            .unwrap();
+        let (t, trust) = system.estimator.trust.unwrap();
+        assert_eq!(t, stamp(6));
+        assert!(!trust.trusted && trust.search_scale.is_none(), "{trust:?}");
+    }
+
+    /// Frame 6 is flow-tracked, refused by the gate, and its ORB extraction
+    /// for the coast fails: the call changes none of the estimators' tallies
+    /// or trust, and the retry counts as in a twin that never failed.
+    #[test]
+    fn a_failed_extraction_after_a_refusal_counts_the_retry_once() {
+        use crate::inertial::trust::ImuTrustMode;
+        use crate::system::config::KltFirst;
+        let build = || {
+            let mut config = config(CameraSelection::Stereo, true, LoopClosingMode::Disabled);
+            let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
+            orb.frontend = FrontendConfig::Orb(OrbFrontendConfig {
+                klt_first: KltFirst::Enabled { min_tracks: 30 },
+                ..OrbFrontendConfig::default()
+            });
+            orb.tracking.imu_trust = ImuTrustMode::Covariance { search_sigmas: 3.0 };
+            orb.tracking_loss.grace.min_keyframes_for_grace = 0;
+            SlamSystem::build(config, stereo_imu_rig()).unwrap()
+        };
+        let (mut system, mut twin) = (build(), build());
+        for idx in 0..6 {
+            process(&mut system, idx);
+            process(&mut twin, idx);
+        }
+        trust_a_tiny_covariance(&mut system);
+        trust_a_tiny_covariance(&mut twin);
+        let estimators = |system: &SlamSystem| {
+            format!(
+                "{:?} {:?} {} {:?}",
+                system.run_counters(),
+                system.estimator.trust,
+                system.estimator.trusted_before,
+                system.tracker.search_scale_override(),
+            )
+        };
+        let before = estimators(&system);
+        system.process_imu(&frame_samples(6));
+        system.set_debug(true);
+        system.frontend.fail_next_extraction();
+        assert!(
+            system
+                .process_stereo(stamp(6), &textured(6), &textured(14))
+                .is_err()
+        );
+        // The gate ran and refused before the extraction failed.
+        let messages = system.drain_debug_messages();
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.starts_with("[nis] frame=6 ") && m.ends_with("verdict=reject")),
+            "{messages:?}"
+        );
+        system.set_debug(false);
+        assert_eq!(estimators(&system), before);
+
+        system
+            .process_stereo(stamp(6), &textured(6), &textured(14))
+            .unwrap();
+        process(&mut twin, 6);
+        assert_eq!(twin.run_counters().pose_innovation_rejects, 1);
+        assert_eq!(estimators(&system), estimators(&twin));
+    }
+
+    /// A map change of world (here an identity pose-graph writeback, which
+    /// advances the epoch as a loop correction does) leaves the marginal in
+    /// the old world: it is no longer propagated, until VI-BA reports anew.
+    #[test]
+    fn a_marginal_from_another_world_is_not_propagated() {
+        let mut system = sliding_stereo_inertial(15);
+        for idx in 0..6 {
+            process(&mut system, idx);
+        }
+        trust_a_tiny_covariance(&mut system);
+        let pose = system.state.pose_world_to_cam;
+        assert!(system.predicted_covariance(stamp(6), &pose).is_some());
+        {
+            let mut map = system.map.lock().unwrap();
+            let (indices, poses): (Vec<usize>, Vec<Pose3d>) = map
+                .keyframes()
+                .iter()
+                .map(|kf| (kf.frame.idx, kf.frame.pose_world_to_cam))
+                .unzip();
+            map.apply_pose_graph_correction(&indices, &poses, &poses)
+                .unwrap();
+        }
+        assert!(system.predicted_covariance(stamp(6), &pose).is_none());
+        trust_a_tiny_covariance(&mut system);
+        assert!(system.predicted_covariance(stamp(6), &pose).is_some());
+    }
+
+    /// Keyframe 0 has two IMU edges, a 0 → 2 skip edge listed first and the
+    /// edge to keyframe 1: the marginal at 0 follows 0 → 1 → 2, the live
+    /// keyframe chain.
+    #[test]
+    fn the_marginal_follows_the_edge_to_the_next_live_keyframe() {
+        use crate::mapping::Keyframe;
+        use crate::mapping::map::{ImuFactor, MapInsertion};
+        use crate::tracking::parallax::tests::frame_seeing_points;
+        use kornia_factors::inertial::NavState;
+        use kornia_factors::inertial::preintegration::propagate_state_covariance;
+        use kornia_sensors::imu::{ImuBias, ImuCalib, PreintegratedImu};
+
+        let calib = |scale: f64| ImuCalib {
+            gyro_noise: 1.7e-4 * scale,
+            accel_noise: 2e-3 * scale,
+            gyro_bias_noise: 1.9e-5,
+            accel_bias_noise: 3e-3,
+        };
+        let edge = |prev: usize, curr: usize, noise: f64| {
+            let (t0, t1) = (0.25 * prev as f64, 0.25 * curr as f64);
+            let raw: Vec<ImuMeasurement> = (0..=(50 * (curr - prev)))
+                .map(|i| ImuMeasurement {
+                    timestamp: t0 + i as f64 * 0.005,
+                    gyro: Vec3F64::ZERO,
+                    accel: Vec3F64::new(0.0, 0.0, 9.81),
+                })
+                .collect();
+            ImuFactor {
+                prev_kf_idx: prev,
+                curr_kf_idx: curr,
+                preintegrated: PreintegratedImu::from_measurements(
+                    ImuBias::default(),
+                    calib(noise),
+                    &raw,
+                    t0,
+                    t1,
+                ),
+                raw_samples: raw,
+                t0,
+                t1,
+                bias_walk_extra_s: 0.0,
+            }
+        };
+        let mut system = sliding_stereo_inertial(15);
+        let (edge_01, edge_12) = (edge(0, 1, 1.0), edge(1, 2, 1.0));
+        {
+            let mut map = system.map.lock().unwrap();
+            for idx in 0..3 {
+                map.insert_keyframe(Keyframe::from_frame(frame_seeing_points(
+                    idx,
+                    Pose3d::IDENTITY,
+                    &[],
+                )))
+                .unwrap();
+            }
+            map.apply_insertion(MapInsertion {
+                imu_factors: vec![edge(0, 2, 10.0), edge_01.clone(), edge_12.clone()],
+                ..MapInsertion::default()
+            })
+            .unwrap();
+        }
+        system.state.last_keyframe_idx = Some(2);
+        system.inertial.last_keyframe_timestamp_sec = Some(0.5);
+        let epoch = system.map.lock().unwrap().world_epoch();
+        let marginal = Mat15F64::identity() * 1e-6;
+        system.estimator.newest_marginal = Some((0, epoch, marginal));
+
+        let pose = Pose3d::IDENTITY;
+        let at_rest = || NavState {
+            pose_cw: &pose,
+            velocity: Vec3F64::ZERO,
+            bias: ImuBias::default(),
+        };
+        let gravity = system.inertial.gravity_world;
+        let t_bc = system.rig.camera_to_body();
+        let step = |covariance: &Mat15F64, edge: &ImuFactor| {
+            propagate_state_covariance(
+                at_rest(),
+                covariance,
+                at_rest(),
+                &edge.preintegrated,
+                &gravity,
+                t_bc.as_ref(),
+            )
+            .unwrap()
+        };
+        let chained = step(&step(&marginal, &edge_01), &edge_12);
+        assert_eq!(system.predicted_covariance(0.5, &pose), Some(chained));
+    }
+
+    /// `P_pred` is propagated from the last keyframe, so the mean is too: a
+    /// tracking pose moved 1 cm before frame 6, which the tracker still
+    /// tracks to the same visual pose, leaves the judged NIS where it was.
+    #[test]
+    fn the_gate_judges_against_the_keyframe_not_the_previous_frame() {
+        let nis6 = |moved_m: f64| {
+            let mut system = sliding_stereo_inertial(15);
+            system.pose_gate = PoseGate::Innovation(InnovationGate {
+                mode: InnovationMode::Observe,
+            });
+            for idx in 0..6 {
+                process(&mut system, idx);
+            }
+            trust_a_tiny_covariance(&mut system);
+            system.state.pose_world_to_cam.translation.x += moved_m;
+            system.set_debug(true);
+            process(&mut system, 6);
+            let line = system
+                .drain_debug_messages()
+                .into_iter()
+                .find(|m| m.starts_with("[nis]"))
+                .unwrap();
+            let value = line
+                .split("nis6=")
+                .nth(1)
+                .unwrap()
+                .split(' ')
+                .next()
+                .unwrap();
+            value.parse::<f64>().unwrap()
+        };
+        let (still, moved) = (nis6(0.0), nis6(0.01));
+        assert!(
+            (moved - still).abs() <= 0.01 * still,
+            "{still} against {moved}"
+        );
+    }
+
+    /// Frame 6 of A fails in the tracker (its with-prediction inlier bar is
+    /// out of reach); frame 6 of B is tracked, then refused by the gate. B
+    /// must leave what A leaves: the refused frame is a coasted frame.
+    #[test]
+    fn a_frame_the_gate_refuses_leaves_the_state_a_coasted_frame_leaves() {
+        let mut coasted = sliding_stereo_inertial(usize::MAX);
+        let mut refused = sliding_stereo_inertial(15);
+        for idx in 0..6 {
+            let (a, b) = (process(&mut coasted, idx), process(&mut refused, idx));
+            assert_eq!(a.status, b.status, "frame {idx}");
+            assert_eq!(carried_state(&coasted), carried_state(&refused));
+        }
+        trust_a_tiny_covariance(&mut coasted);
+        trust_a_tiny_covariance(&mut refused);
+        let rejects = refused.run_counters().pose_innovation_rejects;
+
+        // A coasted frame may still be a keyframe extending the map while lost.
+        let a = process(&mut coasted, 6);
+        let b = process(&mut refused, 6);
+        assert_eq!(a.status, b.status);
+        assert!(coasted.state.lost_since_sec.is_some() && refused.state.lost_since_sec.is_some());
+        assert_eq!(refused.run_counters().pose_innovation_rejects, rejects + 1);
+        assert_eq!(coasted.run_counters().pose_innovation_rejects, 0);
+        assert_eq!(carried_state(&coasted), carried_state(&refused));
+    }
+}
+
+mod corrections_while_lost {
+    use super::*;
+    use crate::mapping::map::{KeyframeBaCorrection, LocalBaMergeResult};
+    use crate::pose_conversion::apply_reference_pose_correction;
+    use crate::tracking::parallax::tests::map_with_keyframe_at;
+    use kornia_algebra::SO3F64;
+    use kornia_sensors::imu::ImuBias;
+
+    fn pose(rotation: [f64; 3], translation: [f64; 3]) -> Pose3d {
+        Pose3d::new(
+            SO3F64::exp(Vec3F64::new(rotation[0], rotation[1], rotation[2])).matrix(),
+            Vec3F64::new(translation[0], translation[1], translation[2]),
+        )
+    }
+
+    /// A system lost since t = 1 s after tracking last at `last_tracked`,
+    /// coasted to `coasted`, against reference keyframe 0.
+    fn lost_system(last_tracked: Pose3d, coasted: Pose3d) -> SlamSystem {
+        let mut system = SlamSystem::build(mono(), mono_rig()).unwrap();
+        *system.map.lock().unwrap() = map_with_keyframe_at(Pose3d::IDENTITY);
+        system.state.current_keyframe_idx = Some(0);
+        system.state.mode = SystemMode::Tracking;
+        system.state.mark_lost(1.0, last_tracked);
+        system.state.pose_world_to_cam = coasted;
+        system
+    }
+
+    fn correction() -> (Pose3d, Pose3d) {
+        (
+            Pose3d::IDENTITY,
+            pose([0.01, -0.02, 0.03], [0.1, -0.05, 0.2]),
+        )
+    }
+
+    #[test]
+    fn a_local_ba_correction_while_lost_moves_the_last_tracked_pose() {
+        let last_tracked = pose([0.0, 0.1, 0.0], [0.3, 0.0, 0.0]);
+        let mut system = lost_system(last_tracked, pose([0.0, 0.2, 0.0], [0.6, 0.0, 0.0]));
+        let (before, after) = correction();
+        system
+            .local_mapping
+            .push_result_for_test(LocalBaMergeResult {
+                keyframe_corrections: vec![KeyframeBaCorrection {
+                    kf_idx: 0,
+                    pose_before: before,
+                    pose_after: after,
+                    velocity_world: Vec3F64::ZERO,
+                    imu_bias: ImuBias::default(),
+                }],
+                ..LocalBaMergeResult::default()
+            });
+        system.apply_local_mapping_results();
+        assert_eq!(
+            system.state.pose_before_loss,
+            Some(apply_reference_pose_correction(last_tracked, before, after))
+        );
+    }
+
+    /// Lost against keyframe 0, the system coasts with keyframe 1 as its
+    /// reference: the last tracked pose moves with 0, not with 1.
+    #[test]
+    fn the_last_tracked_pose_follows_its_anchor_not_the_coast_keyframe() {
+        let last_tracked = pose([0.0, 0.1, 0.0], [0.3, 0.0, 0.0]);
+        let mut system = lost_system(last_tracked, pose([0.0, 0.2, 0.0], [0.6, 0.0, 0.0]));
+        system.state.current_keyframe_idx = Some(1);
+        let (before, after) = correction();
+        let corrected = |kf_idx| LocalBaMergeResult {
+            keyframe_corrections: vec![KeyframeBaCorrection {
+                kf_idx,
+                pose_before: before,
+                pose_after: after,
+                velocity_world: Vec3F64::ZERO,
+                imu_bias: ImuBias::default(),
+            }],
+            ..LocalBaMergeResult::default()
+        };
+        system.local_mapping.push_result_for_test(corrected(1));
+        system.apply_local_mapping_results();
+        assert_eq!(system.state.pose_before_loss, Some(last_tracked));
+        system.local_mapping.push_result_for_test(corrected(0));
+        system.apply_local_mapping_results();
+        assert_eq!(
+            system.state.pose_before_loss,
+            Some(apply_reference_pose_correction(last_tracked, before, after))
+        );
+    }
+
+    #[test]
+    fn a_loop_correction_while_lost_moves_the_last_tracked_pose() {
+        let last_tracked = pose([0.0, 0.1, 0.0], [0.3, 0.0, 0.0]);
+        let coasted = pose([0.0, 0.2, 0.0], [0.6, 0.0, 0.0]);
+        let mut system = lost_system(last_tracked, coasted);
+        let (before, after) = correction();
+        let (second_before, second_after) = (after, pose([0.0, 0.0, 0.01], [0.0, 0.1, 0.0]));
+        system.adopt_loop_outcome(LoopClosingOutcome {
+            tracking_correction: Some((
+                apply_reference_pose_correction(coasted, before, after),
+                Vec3F64::ZERO,
+            )),
+            loss_anchor_corrections: vec![(before, after), (second_before, second_after)],
+            ..LoopClosingOutcome::default()
+        });
+        let once = apply_reference_pose_correction(last_tracked, before, after);
+        assert_eq!(
+            system.state.pose_before_loss,
+            Some(apply_reference_pose_correction(
+                once,
+                second_before,
+                second_after
+            ))
+        );
     }
 }

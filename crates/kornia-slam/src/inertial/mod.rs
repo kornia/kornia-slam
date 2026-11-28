@@ -6,6 +6,7 @@
 
 pub mod initialization;
 mod schedule;
+pub mod trust;
 
 pub use initialization::{
     AlignedTrackingState, ImuInitConfig, ImuInitResult, ImuInitializer, ImuWindowStats,
@@ -64,12 +65,18 @@ impl InertialState {
     /// [`MAX_BUFFERED_SEC`] older than the latest image (the newest sample
     /// before the first image). Samples more than that ahead of the latest
     /// image are rejected, so a camera that stops delivering frames cannot grow
-    /// the buffer without bound.
+    /// the buffer without bound. A sample with a non-finite stamp or reading
+    /// is dropped: it would enter every window and keyframe edge spanning it.
     pub(crate) fn insert_buffer_samples(&mut self, samples: &[ImuMeasurement]) {
         let image_ts = self.latest_image_timestamp_sec;
         for sample in samples
             .iter()
-            .filter(|m| m.timestamp.is_finite())
+            .filter(|m| {
+                m.timestamp.is_finite()
+                    && [m.gyro, m.accel]
+                        .iter()
+                        .all(|v| v.to_array().iter().all(|c| c.is_finite()))
+            })
             .filter(|m| image_ts.is_none_or(|t| m.timestamp <= t + MAX_BUFFERED_SEC))
             .copied()
         {
@@ -247,6 +254,26 @@ mod tests {
         let times: Vec<f64> = state.pending_samples.iter().map(|m| m.timestamp).collect();
         assert_eq!(times.len(), 100);
         assert!(times.iter().all(|&t| t < 1.0));
+    }
+
+    /// A non-finite reading would enter every window and keyframe edge that
+    /// spans it, so it is dropped as a non-finite timestamp is.
+    #[test]
+    fn non_finite_imu_samples_are_refused() {
+        let mut state = InertialState::new();
+        state.latest_image_timestamp_sec = Some(0.0);
+        let bad_accel = ImuMeasurement {
+            accel: Vec3F64::new(0.0, f64::NAN, 0.0),
+            ..sample(0.01)
+        };
+        let bad_gyro = ImuMeasurement {
+            gyro: Vec3F64::new(f64::INFINITY, 0.0, 0.0),
+            ..sample(0.02)
+        };
+        state.insert_buffer_samples(&[bad_accel, bad_gyro]);
+        assert_eq!(state.pending_sample_count(), 0);
+        state.insert_buffer_samples(&[sample(0.01)]);
+        assert_eq!(state.pending_sample_count(), 1);
     }
 
     #[test]

@@ -180,6 +180,11 @@ pub enum MapProjectionRejectReason {
     LowReferenceMatches,
     /// Too few valid 3D-2D correspondences could be built from reference matches.
     LowReferenceCorrespondences,
+    /// The pose gate refused the pose, its rotation the larger part of the
+    /// disagreement with the inertial prediction.
+    RotationGap,
+    /// The pose gate refused the pose, its position the larger part.
+    TranslationGap,
 }
 
 /// Map-projection-based pose estimator.

@@ -4,7 +4,7 @@ use kornia_sensors::SensorRig;
 use super::config::{
     CameraSelection, FlowPose, ForwardBackward, FrontendConfig, GyroGuess, KltRetry, KltRig,
     LoopClosingExecution, LoopClosingMode, OrbFrontendConfig, OrbSlamPipeline, PipelineDefinition,
-    SensorSelection, SystemConfig, TrackRefill,
+    SensorSelection, SystemConfig, TrackRefill, TrackingConfig,
 };
 use super::validation::ConfigError;
 use crate::initialization::two_view::TwoViewInitConfig;
@@ -14,6 +14,7 @@ use crate::mapping::LocalMappingMode;
 use crate::tracking::flow_pool::FlowPoolError;
 use crate::tracking::optical_flow::LkKernel;
 use crate::tracking::pose_estimation::map_projection::MapProjectionConfig;
+use crate::tracking::pose_gate::PoseGate;
 use crate::tracking::{KeyframePolicy, TrackingLossRecoveryPolicy};
 
 /// A [`SlamSystem`](crate::SlamSystem) that cannot be built from its
@@ -36,7 +37,9 @@ pub(crate) struct SystemSettings {
     pub two_view_init: TwoViewInitConfig,
     pub map_projection: MapProjectionConfig,
     pub keyframe_policy: KeyframePolicy,
-    pub tracking_loss_recovery: TrackingLossRecoveryPolicy,
+    pub tracking_loss_grace: TrackingLossRecoveryPolicy,
+    pub tracking: TrackingConfig,
+    pub pose_gate: PoseGate,
     pub local_mapping: LocalMappingMode,
     /// Metric baseline of the rectified pair under [`CameraSelection::Stereo`];
     /// `None` for every other selection, whatever the rig could offer.
@@ -136,7 +139,9 @@ impl SystemConfig {
             two_view_init: tuning.initialization.clone(),
             map_projection: tuning.map_projection.clone(),
             keyframe_policy: orb.keyframes,
-            tracking_loss_recovery: tuning.loss_recovery,
+            tracking_loss_grace: orb.tracking_loss.grace,
+            tracking: orb.tracking,
+            pose_gate: orb.tracking_loss.pose_gate,
             local_mapping: orb.mapping.execution,
             stereo_baseline_m,
             multi_camera,

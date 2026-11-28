@@ -185,6 +185,8 @@ impl KeyframePolicy {
 /// resume. Without a settled inertial state tracking gets only the short
 /// visual grace period, and a map that's too young is reset at once.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
 pub struct TrackingLossRecoveryPolicy {
     /// A map with at most this many keyframes is reset as soon as tracking
     /// fails, with no grace period.

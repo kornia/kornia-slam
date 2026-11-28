@@ -8,7 +8,8 @@ pub struct FlowCounters {
     /// Deferred frames whose flow-only pose was accepted but that were due as
     /// a keyframe, so ORB ran.
     pub flow_keyframe_due: u64,
-    /// Deferred frames whose flow-only pose was refused.
+    /// Deferred frames whose flow-only pose was refused, by the flow solve or
+    /// after it (the pose gate or the pose-inertial solve).
     pub flow_refused: u64,
     /// Deferred frames without flow or with too few survivors on a map point.
     pub flow_unavailable: u64,

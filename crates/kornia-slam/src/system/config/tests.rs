@@ -671,6 +671,163 @@ fn invalid_setting(config: &SystemConfig) -> Option<String> {
 }
 
 #[test]
+fn tracking_loss_defaults_reproduce_the_base() {
+    let PipelineDefinition::OrbSlam(orb) = SystemConfig::default().pipeline;
+    let grace = orb.tracking_loss.grace;
+    assert_eq!(grace.min_keyframes_for_grace, 10);
+    assert_eq!(grace.timeout_imu_sec, 5.0);
+    assert_eq!(grace.timeout_visual_sec, 0.5);
+    assert_eq!(grace.min_imu_confidence_sec, 2.0);
+    assert_eq!(grace.keyframe_interval_while_lost_sec, 0.2);
+    assert!(
+        !SystemConfig::default()
+            .to_string()
+            .contains("tracking loss")
+    );
+}
+
+#[test]
+fn negative_or_nan_grace_settings_are_refused_by_name() {
+    type Field = fn(&mut TrackingLossRecoveryPolicy) -> &mut f64;
+    let fields: [(&str, Field); 4] = [
+        ("timeout_imu_sec", |g| &mut g.timeout_imu_sec),
+        ("timeout_visual_sec", |g| &mut g.timeout_visual_sec),
+        ("min_imu_confidence_sec", |g| &mut g.min_imu_confidence_sec),
+        ("keyframe_interval_while_lost_sec", |g| {
+            &mut g.keyframe_interval_while_lost_sec
+        }),
+    ];
+    for (name, field) in fields {
+        for value in [-1.0, f64::NAN, f64::INFINITY] {
+            let mut config = SystemConfig::default();
+            *field(&mut orb_mut(&mut config).tracking_loss.grace) = value;
+            assert_eq!(
+                invalid_setting(&config),
+                Some(format!("tracking_loss.grace.{name}")),
+                "{value}"
+            );
+        }
+    }
+    let mut config = SystemConfig::default();
+    orb_mut(&mut config)
+        .tracking_loss
+        .grace
+        .keyframe_interval_while_lost_sec = 0.0;
+    assert_eq!(
+        invalid_setting(&config).as_deref(),
+        Some("tracking_loss.grace.keyframe_interval_while_lost_sec")
+    );
+}
+
+/// A map is young below a few dozen keyframes; a count past 1000 never
+/// grants the grace period on any run (`usize::MAX` reads as "always reset").
+#[test]
+fn a_keyframe_count_for_grace_past_1000_is_refused() {
+    for (value, refused) in [(0, false), (1000, false), (1001, true), (usize::MAX, true)] {
+        let mut config = SystemConfig::default();
+        orb_mut(&mut config)
+            .tracking_loss
+            .grace
+            .min_keyframes_for_grace = value;
+        assert_eq!(
+            invalid_setting(&config).as_deref(),
+            refused.then_some("tracking_loss.grace.min_keyframes_for_grace"),
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn the_covariance_imu_trust_needs_the_imu_and_a_positive_sigma_count() {
+    use crate::inertial::trust::ImuTrustMode;
+    let with = |imu: bool, search_sigmas: f64| {
+        let mut config = SystemConfig::default();
+        config.sensors.imu = imu;
+        orb_mut(&mut config).tracking.imu_trust = ImuTrustMode::Covariance { search_sigmas };
+        config.validate()
+    };
+    assert_eq!(with(true, 3.0), Ok(()));
+    assert_eq!(
+        with(false, 3.0),
+        Err(ConfigError::InertialKnobWithoutImu("tracking.imu_trust"))
+    );
+    for bad in [0.0, -1.0, f64::NAN] {
+        assert!(matches!(
+            with(true, bad),
+            Err(ConfigError::InvalidSetting { setting, .. })
+                if setting == "tracking.imu_trust.search_sigmas"
+        ));
+    }
+    let PipelineDefinition::OrbSlam(orb) = SystemConfig::default().pipeline;
+    assert_eq!(orb.tracking.imu_trust, ImuTrustMode::TimeSinceInit);
+}
+
+#[test]
+fn the_pose_inertial_solve_needs_the_imu_and_its_bar_needs_the_solve() {
+    let with = |imu: bool, mode: PoseInertial, bar: PoseInertialMinInliers| {
+        let mut config = SystemConfig::default();
+        config.sensors.imu = imu;
+        let tracking = &mut orb_mut(&mut config).tracking;
+        tracking.pose_inertial = mode;
+        tracking.pose_inertial_min_inliers = bar;
+        config.validate()
+    };
+    use PoseInertialMinInliers::{Visual, WithPrediction};
+    assert_eq!(with(true, PoseInertial::OrbSlam3, WithPrediction), Ok(()));
+    assert_eq!(
+        with(false, PoseInertial::LastKeyframe, Visual),
+        Err(ConfigError::InertialKnobWithoutImu(
+            "tracking.pose_inertial"
+        ))
+    );
+    assert_eq!(
+        with(true, PoseInertial::Off, WithPrediction),
+        Err(ConfigError::PoseInertialMinInliersWithoutSolve)
+    );
+
+    let mut config = SystemConfig::default();
+    config.sensors.imu = true;
+    let orb = orb_mut(&mut config);
+    orb.tracking.pose_inertial = PoseInertial::OrbSlam3;
+    orb.frontend = FrontendConfig::Orb(OrbFrontendConfig {
+        klt_first: KltFirst::Enabled { min_tracks: 30 },
+        klt_kernel: LkKernel::WindowedU8,
+        flow_pose: FlowPose::AnalyticGn { max_iter: 5 },
+        ..OrbFrontendConfig::default()
+    });
+    assert_eq!(
+        config.validate(),
+        Err(ConfigError::PoseInertialWithLockFreeFlow)
+    );
+}
+
+#[test]
+fn the_default_gate_rejects() {
+    use crate::tracking::pose_gate::{InnovationGate, InnovationMode, PoseGate};
+    let PipelineDefinition::OrbSlam(orb) = SystemConfig::default().pipeline;
+    assert_eq!(
+        orb.tracking_loss.pose_gate,
+        PoseGate::Innovation(InnovationGate {
+            mode: InnovationMode::Reject
+        })
+    );
+    assert_eq!(InnovationMode::default(), InnovationMode::Reject);
+    assert!(!SystemConfig::default().to_string().contains("pose gate"));
+}
+
+#[test]
+fn the_innovation_pose_gate_is_inert_without_the_imu() {
+    use crate::tracking::pose_gate::{InnovationGate, InnovationMode, PoseGate};
+    for mode in [InnovationMode::Observe, InnovationMode::Reject] {
+        let mut config = SystemConfig::default();
+        config.sensors.imu = false;
+        orb_mut(&mut config).tracking_loss.pose_gate =
+            PoseGate::Innovation(InnovationGate { mode });
+        assert_eq!(config.validate(), Ok(()));
+    }
+}
+
+#[test]
 fn settings_are_range_checked() {
     let mut config = SystemConfig::default();
     let orb = orb_mut(&mut config);
@@ -894,14 +1051,14 @@ mod runtime_settings {
         orb.mapping.execution = LocalMappingMode::Synchronous;
         orb.tuning.initialization.acceptance_config.min_inliers = 40;
         orb.tuning.map_projection.pnp.min_inliers = 12;
-        orb.tuning.loss_recovery.timeout_imu_sec = 2.0;
+        orb.tracking_loss.grace.timeout_imu_sec = 2.0;
 
         let slam = config.settings(&rig());
         assert_eq!(slam.keyframe_policy, orb_keyframes(&config));
         assert_eq!(slam.local_mapping, LocalMappingMode::Synchronous);
         assert_eq!(slam.two_view_init.acceptance_config.min_inliers, 40);
         assert_eq!(slam.map_projection.pnp.min_inliers, 12);
-        assert_eq!(slam.tracking_loss_recovery.timeout_imu_sec, 2.0);
+        assert_eq!(slam.tracking_loss_grace.timeout_imu_sec, 2.0);
         assert_eq!(config.orb_detector().n_keypoints, 3000);
     }
 
@@ -1218,12 +1375,78 @@ mod ron_files {
             "tuning"
         ));
         let mut config = SystemConfig::default();
-        orb_mut(&mut config).tuning.loss_recovery.timeout_imu_sec = 9.0;
+        orb_mut(&mut config).tuning.map_projection.pnp.min_inliers = 99;
         let reloaded = parse(&ron(&config)).unwrap();
         assert_eq!(
-            orb(&reloaded).tuning.loss_recovery.timeout_imu_sec,
-            OrbTuning::default().loss_recovery.timeout_imu_sec
+            orb(&reloaded).tuning.map_projection.pnp.min_inliers,
+            OrbTuning::default().map_projection.pnp.min_inliers
         );
+    }
+
+    #[test]
+    fn imu_trust_parses_from_ron() {
+        let config = parse(
+            "(version: 1, sensors: (imu: true), pipeline: OrbSlam((tracking: (imu_trust: Covariance(search_sigmas: 3.0)))))",
+        )
+        .unwrap();
+        assert_eq!(
+            orb(&config).tracking.imu_trust,
+            crate::inertial::trust::ImuTrustMode::Covariance { search_sigmas: 3.0 }
+        );
+    }
+
+    #[test]
+    fn the_default_gate_round_trips_through_ron() {
+        let default = SystemConfig::default();
+        let reloaded = parse(&ron(&default)).unwrap();
+        assert_eq!(orb(&reloaded).tracking_loss, orb(&default).tracking_loss);
+        assert_eq!(
+            orb(&parse("(version: 1)").unwrap()).tracking_loss,
+            orb(&default).tracking_loss
+        );
+    }
+
+    #[test]
+    fn the_pose_gate_parses_from_ron() {
+        use crate::tracking::pose_gate::{InnovationGate, InnovationMode, PoseGate};
+        let config = parse(
+            "(version: 1, sensors: (imu: true), pipeline: OrbSlam((tracking_loss: (pose_gate: Innovation((mode: Reject))))))",
+        )
+        .unwrap();
+        assert_eq!(
+            orb(&config).tracking_loss.pose_gate,
+            PoseGate::Innovation(InnovationGate {
+                mode: InnovationMode::Reject
+            })
+        );
+        let reloaded = parse(&ron(&config)).unwrap();
+        assert_eq!(orb(&reloaded).tracking_loss, orb(&config).tracking_loss);
+    }
+
+    #[test]
+    fn tracking_loss_grace_parses_from_ron() {
+        let config = parse(
+            "(version: 1, pipeline: OrbSlam((tracking_loss: (grace: (timeout_imu_sec: 3.0, min_keyframes_for_grace: 4)))))",
+        )
+        .unwrap();
+        let grace = orb(&config).tracking_loss.grace;
+        assert_eq!(grace.timeout_imu_sec, 3.0);
+        assert_eq!(grace.min_keyframes_for_grace, 4);
+        assert_eq!(
+            grace.timeout_visual_sec,
+            TrackingLossRecoveryPolicy::default().timeout_visual_sec
+        );
+        let reloaded = parse(&ron(&config)).unwrap();
+        assert_eq!(orb(&reloaded).tracking_loss, orb(&config).tracking_loss);
+        assert!(rejects_field(
+            "(version: 1, pipeline: OrbSlam((tracking_loss: (grace: (timeout_sec: 1.0)))))",
+            "timeout_sec"
+        ));
+        assert!(matches!(
+            parse("(version: 1, pipeline: OrbSlam((tracking_loss: (grace: (timeout_imu_sec: -1.0)))))"),
+            Err(LoadError::Invalid(ConfigError::InvalidSetting { setting, .. }))
+                if setting == "tracking_loss.grace.timeout_imu_sec"
+        ));
     }
 
     #[test]

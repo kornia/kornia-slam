@@ -9,8 +9,9 @@
 use super::snapshot::KeyframeBaState;
 use crate::features::Descriptor;
 use crate::mapping::map::{BaUpdate, Map};
+use crate::pose_conversion::rigid;
 use kornia_3d::pose::Pose3d;
-use kornia_algebra::{SO3F64, Vec3F64};
+use kornia_algebra::{Mat15F64, SO3F64, Vec3F64};
 use kornia_sensors::imu::ImuBias;
 use std::collections::{HashMap, HashSet};
 
@@ -131,6 +132,9 @@ impl<D: Descriptor> Map<D> {
         if poses_after.iter().any(|pose| !finite_pose(pose)) {
             return Err(PoseGraphCorrectionError::NonFinitePose);
         }
+        // Rigid before the corrections are formed: they invert by transpose.
+        let rigid_after: Vec<Pose3d> = poses_after.iter().copied().map(rigid).collect();
+        let poses_after = rigid_after.as_slice();
 
         let node_by_keyframe: HashMap<_, _> = keyframe_indices
             .iter()
@@ -273,6 +277,9 @@ impl<D: Descriptor> Map<D> {
         if !snapshot.iter().chain(solved).all(finite_pose) {
             return Err(PoseGraphCorrectionError::NonFinitePose);
         }
+        // Rigid before the corrections are formed: they invert by transpose.
+        let rigid_solved: Vec<Pose3d> = solved.iter().copied().map(rigid).collect();
+        let solved = rigid_solved.as_slice();
         let corrections: Vec<Pose3d> = snapshot
             .iter()
             .zip(solved)
@@ -294,10 +301,10 @@ impl<D: Descriptor> Map<D> {
             let (after, correction) = match node_by_keyframe.get(&idx) {
                 Some(&node) if before == snapshot[node] => (solved[node], corrections[node]),
                 Some(&node) => (
-                    before.compose(&corrections[node].inverse()),
+                    rigid(before.compose(&corrections[node].inverse())),
                     corrections[node],
                 ),
-                None => (before.compose(&frontier.inverse()), frontier),
+                None => (rigid(before.compose(&frontier.inverse())), frontier),
             };
             if !finite_pose(&correction) || !finite_pose(&after) {
                 return Err(PoseGraphCorrectionError::NonFiniteCorrection);
@@ -556,6 +563,12 @@ pub struct KeyframeBaCorrection {
 pub struct LocalBaMergeResult {
     pub keyframe_corrections: Vec<KeyframeBaCorrection>,
     pub map_points_updated: usize,
+    /// The newest keyframe's id and marginal covariance, layout
+    /// `[ρ ω v b_g b_a]`, when the solve was asked for it.
+    pub newest_marginal: Option<(usize, Mat15F64)>,
+    /// The map's world epoch the merge wrote into: the world
+    /// `newest_marginal` is expressed in.
+    pub world_epoch: u64,
 }
 
 impl<D: Descriptor> Map<D> {
@@ -610,7 +623,11 @@ impl<D: Descriptor> Map<D> {
             }
         }
 
-        let mut result = LocalBaMergeResult::default();
+        let mut result = LocalBaMergeResult {
+            newest_marginal: update.newest_marginal,
+            world_epoch: self.world_epoch,
+            ..LocalBaMergeResult::default()
+        };
         // Which estimates to publish is decided against the capture baseline;
         // which landmarks became stale is decided against the *live* pose,
         // because that is the camera centre their geometry was derived from.

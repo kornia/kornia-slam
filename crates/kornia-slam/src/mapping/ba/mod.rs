@@ -9,6 +9,7 @@ use crate::mapping::ba::schur::{RigObservationCamera, ViBaKeyframe};
 use crate::mapping::map::{
     BaSnapshot, BaUpdate, BaUpdateError, BaWindow, Keyframe, LocalBaStats, Map,
 };
+use crate::pose_conversion::rigid;
 use kornia_3d::ba::{BaObservation, BaParams};
 use kornia_3d::ba_schur::{SchurBaError, bundle_adjust_schur};
 use kornia_3d::camera::PinholeCamera;
@@ -221,7 +222,7 @@ pub fn run_initial_ba(
         ba_result.converged
     );
 
-    update.keyframes[kf_indices[1]].pose_world_to_cam = ba_result.poses[1];
+    update.keyframes[kf_indices[1]].pose_world_to_cam = rigid(ba_result.poses[1]);
     window.write_back(&ba_result.points, &mut update.map_points);
     map.apply_ba_update(update)?;
 
@@ -296,7 +297,7 @@ pub fn run_local_ba(snapshot: BaSnapshot, camera: &PinholeCamera) -> BaUpdate {
 
     for (kf_idx, pose) in ba_result.poses.iter().enumerate() {
         if kf_idx >= active_start {
-            update.keyframes[kf_idx].pose_world_to_cam = *pose;
+            update.keyframes[kf_idx].pose_world_to_cam = rigid(*pose);
         }
     }
 
@@ -329,6 +330,7 @@ pub fn run_local_inertial_ba(
     gravity_world: Vec3F64,
     wheel_factors: &[WheelOdomFactor],
     stationary_factors: &[StationaryFactor],
+    newest_marginal: bool,
 ) -> BaUpdate {
     let mut update = snapshot.into_update();
     let snapshot = &update.snapshot;
@@ -503,6 +505,7 @@ pub fn run_local_inertial_ba(
             max_iterations: 50,
             rig_views: rig_views.clone(),
             observation_views: observation_views.clone(),
+            newest_marginal,
             ..ViBaParams::default()
         },
     ) {
@@ -516,7 +519,7 @@ pub fn run_local_inertial_ba(
     // Write back optimised poses, velocities, and biases for active keyframes.
     for kf_idx in active_start..n_kfs {
         let vi_kf = &vi_result.keyframes[kf_idx];
-        update.keyframes[kf_idx].pose_world_to_cam = vi_kf.pose;
+        update.keyframes[kf_idx].pose_world_to_cam = rigid(vi_kf.pose);
         update.keyframes[kf_idx].velocity_world = vi_kf.velocity;
         update.keyframes[kf_idx].imu_bias = vi_kf.bias;
     }
@@ -538,6 +541,10 @@ pub fn run_local_inertial_ba(
         );
     }
     window.write_back_where(&vi_result.points, &keep, &mut update.map_points);
+    let newest_idx = snapshot.keyframes()[n_kfs - 1].frame.idx;
+    update.newest_marginal = vi_result
+        .newest_marginal
+        .map(|marginal| (newest_idx, marginal));
     update.solve_stats = Some(LocalBaStats {
         initial_cost: vi_result.initial_cost,
         final_cost: vi_result.final_cost,

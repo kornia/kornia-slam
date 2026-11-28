@@ -126,6 +126,8 @@ pub(crate) struct LoopClosingContext {
     pub pose_world_to_cam: Pose3d,
     pub velocity_world: Vec3F64,
     pub current_keyframe_idx: Option<usize>,
+    /// While lost: the keyframe the last tracked pose was tracked against.
+    pub loss_anchor_kf: Option<usize>,
     pub imu_initialized: bool,
     pub gravity_world: Vec3F64,
 }
@@ -141,6 +143,10 @@ pub(crate) struct LoopClosingOutcome {
     /// Corrected `(pose_world_to_cam, velocity_world)`, set only when the map
     /// was actually corrected.
     pub tracking_correction: Option<(Pose3d, Vec3F64)>,
+    /// The loss anchor keyframe's `(before, after)` pose of each applied
+    /// correction that moved it, in order: the last tracked pose of a loss
+    /// moves with them.
+    pub loss_anchor_corrections: Vec<(Pose3d, Pose3d)>,
     pub pgo_applied: bool,
     /// The applied solve had stopped at its iteration cap.
     pub pgo_capped: bool,
@@ -160,6 +166,8 @@ impl LoopClosingOutcome {
         if later.tracking_correction.is_some() {
             self.tracking_correction = later.tracking_correction;
         }
+        self.loss_anchor_corrections
+            .extend(later.loss_anchor_corrections);
         self.pgo_applied |= later.pgo_applied;
         self.pgo_capped |= later.pgo_capped;
         self.written_back = later.written_back.or(self.written_back);
@@ -677,7 +685,7 @@ impl<D: Descriptor> LoopAcceptance<D> {
                     world.rotation * context.velocity_world,
                 )
             });
-        let Some(tracking_correction) = tracking_correction else {
+        let Some((pose, velocity)) = tracking_correction else {
             return outcome.events.push(failed(
                 "current reference keyframe is outside the PGO snapshot".into(),
             ));
@@ -697,7 +705,16 @@ impl<D: Descriptor> LoopAcceptance<D> {
         let fuse_started = Instant::now();
         fuse_verified_loop(map, camera, representative, &self.config.fusion);
         outcome.timing.fuse = fuse_started.elapsed();
-        outcome.tracking_correction = Some(tracking_correction);
+        outcome.tracking_correction = Some((pose, velocity));
+        let anchor = context.loss_anchor_kf.and_then(|anchor| {
+            let node = result
+                .keyframe_indices
+                .iter()
+                .position(|&kf| kf == anchor)?;
+            let before = *result.original_poses.get(node)?;
+            Some((before, map.get_keyframe(anchor)?.frame.pose_world_to_cam))
+        });
+        outcome.loss_anchor_corrections.extend(anchor);
         outcome.pgo_applied = true;
         outcome.pgo_capped = result.capped;
     }
@@ -951,6 +968,13 @@ impl<D: Descriptor> LoopAcceptance<D> {
         let written = written.map_err(|error| format!("live map correction rejected: {error}"))?;
         outcome.pgo_applied = true;
         outcome.pgo_capped = result.capped;
+        outcome.loss_anchor_corrections.extend(
+            written
+                .keyframes
+                .iter()
+                .find(|change| Some(change.kf_idx) == context.loss_anchor_kf)
+                .map(|change| (change.before, change.after)),
+        );
         if let Some(change) = viewed_correction(
             &written.keyframes,
             reference,
@@ -1388,6 +1412,7 @@ mod tests {
             pose_world_to_cam: Pose3d::IDENTITY,
             velocity_world: Vec3F64::new(1.0, 0.0, 0.0),
             current_keyframe_idx: Some(0),
+            loss_anchor_kf: None,
             imu_initialized: false,
             gravity_world: Vec3F64::new(0.0, 0.0, -9.81),
         }

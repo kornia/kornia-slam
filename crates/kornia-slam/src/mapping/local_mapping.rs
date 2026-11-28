@@ -36,6 +36,8 @@ pub struct KeyframeJob {
     pub imu_initialized: bool,
     pub imu_t_bc: Option<Pose3d>,
     pub gravity_world: Vec3F64,
+    /// Ask the inertial solve for the newest keyframe's marginal covariance.
+    pub newest_marginal: bool,
 }
 
 fn capture_local_window(map: &Map) -> BaSnapshot {
@@ -51,6 +53,7 @@ fn solve_snapshot(snapshot: BaSnapshot, camera: &PinholeCamera, job: &KeyframeJo
             job.gravity_world,
             &[],
             &[],
+            job.newest_marginal,
         )
     } else {
         super::ba::run_local_ba(snapshot, camera)
@@ -141,6 +144,17 @@ impl LocalMapping {
                 true
             }
             LocalMappingBackend::Asynchronous { handle, .. } => handle.submit(job),
+        }
+    }
+
+    /// Queues `result` as if a synchronous job had produced it.
+    #[cfg(test)]
+    pub(crate) fn push_result_for_test(&self, result: LocalBaMergeResult) {
+        if let LocalMappingBackend::Synchronous { results, .. } = &self.backend {
+            results
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(result);
         }
     }
 
@@ -339,6 +353,7 @@ mod tests {
             imu_initialized: false,
             imu_t_bc: None,
             gravity_world: Vec3F64::ZERO,
+            newest_marginal: false,
         }
     }
 

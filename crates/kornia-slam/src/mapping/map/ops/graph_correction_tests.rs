@@ -168,6 +168,53 @@ fn a_keyframe_moved_during_the_solve_keeps_its_refinement() {
     );
 }
 
+/// A keyframe moved during the solve to a scaled rotation is stored rigid: the correction
+/// composes with its transpose inverse, which would carry the scale on.
+#[test]
+fn a_scaled_moved_keyframe_is_stored_rigid() {
+    let mut map = three_keyframe_map();
+    let (ids, before, after) = snapshot_and_solve(&map);
+    let refinement = pose([0.01, -0.005, 0.0], [0.02, 0.0, -0.01]).compose(&before[1]);
+    map.set_keyframe_pose_for_test(
+        1,
+        Pose3d::new(refinement.rotation * 1.001, refinement.translation),
+    );
+
+    map.apply_graph_correction(map.world_epoch, &ids, &before, &after)
+        .unwrap();
+
+    let corrected = map.get_keyframe(1).unwrap().frame.pose_world_to_cam;
+    assert!(corrected.rotation_defect() < 1e-12);
+}
+
+/// A solved pose with a scaled rotation is stored rigid by both writebacks, so its world
+/// correction does not scale what it moves either.
+#[test]
+fn a_scaled_solved_pose_is_stored_rigid() {
+    let defect = |synchronous: bool| {
+        let mut map = three_keyframe_map();
+        let (ids, before, mut after) = snapshot_and_solve(&map);
+        after[2] = Pose3d::new(after[2].rotation * 1.001, after[2].translation);
+        if synchronous {
+            map.apply_pose_graph_correction(&ids, &before, &after)
+                .unwrap();
+        } else {
+            map.apply_graph_correction(map.world_epoch, &ids, &before, &after)
+                .unwrap();
+        }
+        map.get_keyframe(2)
+            .unwrap()
+            .frame
+            .pose_world_to_cam
+            .rotation_defect()
+    };
+    let (background, synchronous) = (defect(false), defect(true));
+    assert!(
+        background < 1e-12 && synchronous < 1e-12,
+        "{background} {synchronous}"
+    );
+}
+
 /// (d) A solve from another world is refused without a write, and an accepted writeback makes a
 /// bundle adjustment captured before it stale.
 #[test]

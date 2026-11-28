@@ -6,9 +6,12 @@
 
 mod build;
 mod config;
+mod counters;
+mod estimator;
 #[cfg(feature = "serde")]
 mod file;
 mod flow_counters;
+mod innovation;
 mod input;
 mod state;
 mod validation;
@@ -17,9 +20,11 @@ pub use build::BuildError;
 pub use config::{
     CameraSelection, FlowPose, ForwardBackward, FrontendConfig, GyroGuess, KltFirst, KltPrediction,
     KltRetry, KltRig, LoopClosingExecution, LoopClosingMode, MAX_FLOW_THREADS, MAX_KLT_WINDOW,
-    MappingConfig, OrbFrontendConfig, OrbSlamPipeline, OrbTuning, PipelineDefinition,
-    SYSTEM_CONFIG_VERSION, SensorSelection, StereoCloseDepth, SystemConfig, TrackRefill,
+    MappingConfig, OrbFrontendConfig, OrbSlamPipeline, OrbTuning, PipelineDefinition, PoseInertial,
+    PoseInertialMinInliers, SYSTEM_CONFIG_VERSION, SensorSelection, StereoCloseDepth, SystemConfig,
+    TrackRefill, TrackingConfig, TrackingLossConfig,
 };
+pub use counters::RunCounters;
 #[cfg(feature = "serde")]
 pub use file::LoadError;
 pub use flow_counters::FlowCounters;
@@ -40,6 +45,8 @@ use crate::tracking::motion::{InertialPrediction, predict_pose};
 use crate::tracking::optical_flow::{FlowSurvivor, LkKernel};
 use crate::tracking::parallax::median_parallax_px_with;
 use crate::tracking::pose_estimation::Estimate;
+use crate::tracking::pose_estimation::map_projection::MapProjectionRejectReason;
+use crate::tracking::pose_gate::{GateReference, PoseGate};
 use crate::tracking::timings::TrackingTimings;
 use crate::tracking::tracker::{AnalyticSeedSource, FlowGuess, FrameInput, Tracker};
 
@@ -47,6 +54,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::Frame;
+use crate::inertial::trust::{ImuTrust, ImuTrustMode};
 use crate::inertial::{
     AppliedInitialization, ImuInitResult, InertialState, viba0_accel_bias_prior,
 };
@@ -63,7 +71,6 @@ use crate::mapping::map::{
     InertialAlignmentError, Keyframe, Map, MapInsertion, MapMutationError, MapPoint,
 };
 use crate::mapping::{KeyframeJob, LocalMapping};
-use crate::pose_conversion::apply_reference_pose_correction;
 use build::{FlowSettings, SystemSettings};
 use kornia_3d::camera::PinholeCamera;
 use kornia_3d::pose::Pose3d;
@@ -126,8 +133,28 @@ enum FlowOnly {
     /// The flow-only pose was accepted, but the frame is due as a keyframe,
     /// which needs ORB; the pose seeds the full estimate.
     KeyframeDue(Pose3d),
-    /// Tracked without ORB, on the tracker's flow stand-in frame.
-    Tracked(Estimate),
+    /// Tracked without ORB, on the tracker's flow stand-in frame; the tracks
+    /// advance once the pose is accepted.
+    Tracked(Estimate, FlowFrame),
+}
+
+/// What a flow-tracked frame records once its pose is accepted.
+#[derive(Debug, Clone, Copy)]
+struct FlowFrame {
+    n_seeded: usize,
+    secondary: usize,
+    analytic: bool,
+    /// The frontend observes the seeds' pixels, not the stand-in frame's
+    /// (`WindowedU8` with the analytic pose).
+    seed_pixels: bool,
+}
+
+/// The tracks a frame's estimate has not settled yet.
+enum Unsettled {
+    /// An ORB estimate, with the flow survivors the tracker handed back.
+    Orb(Option<Vec<FlowSurvivor>>),
+    /// A flow-tracked frame.
+    Flow(FlowFrame),
 }
 
 /// Top-level ORB-SLAM system: orchestrates tracking, mapping, and state transitions.
@@ -142,7 +169,10 @@ pub struct SlamSystem {
     tracker: Tracker,
     two_view_init_config: TwoViewInitConfig,
     keyframe_policy: KeyframePolicy,
-    tracking_loss_recovery: TrackingLossRecoveryPolicy,
+    tracking_loss_grace: TrackingLossRecoveryPolicy,
+    tracking_config: TrackingConfig,
+    pose_gate: PoseGate,
+    estimator: estimator::EstimatorState,
     // mThDepth (metres): back-project close stereo points at each keyframe when set
     stereo_close_depth: Option<f64>,
     debug: bool,
@@ -168,6 +198,7 @@ pub struct SlamSystem {
     /// alone (`klt_first`); `None` extracts ORB on every frame.
     klt_min_tracks: Option<usize>,
     flow_counters: FlowCounters,
+    counters: RunCounters,
     /// `(max_level, max_iter)` of the optical-flow search from a trusted
     /// inertial prediction; `None` searches the full pyramid.
     klt_prediction: Option<(usize, usize)>,
@@ -250,7 +281,10 @@ impl SlamSystem {
             tracker,
             two_view_init_config: settings.two_view_init,
             keyframe_policy: settings.keyframe_policy,
-            tracking_loss_recovery: settings.tracking_loss_recovery,
+            tracking_loss_grace: settings.tracking_loss_grace,
+            tracking_config: settings.tracking,
+            pose_gate: settings.pose_gate,
+            estimator: estimator::EstimatorState::default(),
             stereo_close_depth: settings.stereo_close_depth_m,
             debug: false,
             debug_messages: Vec::new(),
@@ -268,6 +302,7 @@ impl SlamSystem {
             deferred_extraction: Duration::ZERO,
             klt_min_tracks: settings.klt_min_tracks,
             flow_counters: FlowCounters::default(),
+            counters: RunCounters::default(),
             klt_prediction: settings.klt_prediction,
             flow,
             rig_flow,
@@ -324,7 +359,8 @@ impl SlamSystem {
     ///
     /// # Errors
     ///
-    /// Invalid input, a stereo rig (use [`Self::process_stereo`]) or a
+    /// Invalid input (including a timestamp not later than the previous
+    /// processed frame's), a stereo rig (use [`Self::process_stereo`]) or a
     /// feature-extraction failure; the system state, including image history,
     /// is then unchanged, except that `klt_kernel: WindowedU8` keeps the
     /// failed image as its previous flow frame and so drops its tracks on the
@@ -334,7 +370,11 @@ impl SlamSystem {
         timestamp_sec: f64,
         image: &Image<u8, 1>,
     ) -> Result<TrackingResult, ProcessError> {
-        input::validate_image(timestamp_sec, image)?;
+        input::validate_image(
+            timestamp_sec,
+            self.inertial.latest_image_timestamp_sec,
+            image,
+        )?;
         if self.stereo_baseline_m.is_some() {
             return Err(ProcessError::StereoRequired);
         }
@@ -352,7 +392,12 @@ impl SlamSystem {
         left: &Image<u8, 1>,
         right: &Image<u8, 1>,
     ) -> Result<TrackingResult, ProcessError> {
-        input::validate_stereo_pair(timestamp_sec, left, right)?;
+        input::validate_stereo_pair(
+            timestamp_sec,
+            self.inertial.latest_image_timestamp_sec,
+            left,
+            right,
+        )?;
         if self.multi_camera {
             return Err(ProcessError::RigRequired);
         }
@@ -373,7 +418,12 @@ impl SlamSystem {
         if !self.multi_camera {
             return Err(ProcessError::NotARig);
         }
-        input::validate_rig_images(timestamp_sec, images, self.rig.cameras())?;
+        input::validate_rig_images(
+            timestamp_sec,
+            self.inertial.latest_image_timestamp_sec,
+            images,
+            self.rig.cameras(),
+        )?;
         let Some(&primary) = images.first() else {
             return Err(ProcessError::NotARig);
         };
@@ -540,6 +590,11 @@ impl SlamSystem {
     /// `WindowedU8`'s `flow_prepare`).
     pub fn tracking_timings(&self) -> &TrackingTimings {
         &self.tracking_timings
+    }
+
+    /// Tallies of the per-frame estimators since the system was built.
+    pub fn run_counters(&self) -> RunCounters {
+        self.counters
     }
 
     /// Tallies of optical-flow-first tracking (`klt_first`) so far.
@@ -717,19 +772,28 @@ impl SlamSystem {
             self.refresh_track_positions();
         }
         for result in results {
-            let Some(correction) = result
-                .keyframe_corrections
-                .iter()
-                .find(|correction| correction.kf_idx == reference_idx)
-            else {
+            if let Some((kf_idx, marginal)) = result.newest_marginal {
+                self.estimator.newest_marginal = Some((kf_idx, result.world_epoch, marginal));
+            }
+            if !result.keyframe_corrections.is_empty() {
+                self.estimator.map_changed = true;
+            }
+            let correction_of = |kf_idx: Option<usize>| {
+                result
+                    .keyframe_corrections
+                    .iter()
+                    .find(|correction| Some(correction.kf_idx) == kf_idx)
+            };
+            if let Some(anchor) = correction_of(self.state.loss_anchor_kf) {
+                self.state
+                    .correct_pose_before_loss(anchor.pose_before, anchor.pose_after, 1.0);
+            }
+            let Some(correction) = correction_of(Some(reference_idx)) else {
                 continue;
             };
 
-            self.state.pose_world_to_cam = apply_reference_pose_correction(
-                self.state.pose_world_to_cam,
-                correction.pose_before,
-                correction.pose_after,
-            );
+            self.state
+                .correct_tracking_pose(correction.pose_before, correction.pose_after);
             self.state.velocity_world = correction.velocity_world;
             self.inertial.bias = correction.imu_bias;
         }
@@ -1206,14 +1270,27 @@ impl SlamSystem {
         init: ImuInitResult,
         start_kf_idx: usize,
     ) -> Result<AppliedInitialization, InertialAlignmentError> {
+        let anchor_before = self.loss_anchor_pose();
         let applied = self.inertial.apply_initialization(
             &mut self.map.lock().unwrap(),
             init,
             start_kf_idx,
         )?;
+        if let (Some(before), Some(after)) = (anchor_before, self.loss_anchor_pose()) {
+            self.state
+                .correct_pose_before_loss(before, after, applied.scale);
+        }
         self.state.adopt_inertial_initialization(applied.aligned);
         self.refresh_track_positions();
         Ok(applied)
+    }
+
+    /// The live pose of the keyframe the last tracked pose of a loss was
+    /// tracked against.
+    fn loss_anchor_pose(&self) -> Option<Pose3d> {
+        let map = self.map.lock().ok()?;
+        map.get_keyframe(self.state.loss_anchor_kf?)
+            .map(|kf| kf.frame.pose_world_to_cam)
     }
 
     fn resume_tracking_after_viba0(&mut self, timestamp_sec: f64, applied: AppliedInitialization) {
@@ -1227,6 +1304,7 @@ impl SlamSystem {
             imu_initialized: true,
             imu_t_bc: self.rig.camera_to_body(),
             gravity_world: self.inertial.gravity_world,
+            newest_marginal: self.wants_newest_marginal(),
         }) {
             self.dbg("[local_mapping] worker is unavailable".into());
         }
@@ -1257,7 +1335,7 @@ impl SlamSystem {
         let prev_timestamp = self.state.last_frame_timestamp_sec;
         // Restored when a deferred extraction fails, with the rest of the
         // frame's state (see `track_frame`).
-        let (velocity_world_before, bias_before) = (self.state.velocity_world, self.inertial.bias);
+        let rollback = self.rollback_point();
 
         // Local BA updates keyframe state asynchronously, so refresh cached IMU state.
         if let Some(kf_idx) = self.state.current_keyframe_idx
@@ -1289,6 +1367,12 @@ impl SlamSystem {
         if let Some(velocity_world) = predicted_velocity {
             self.state.velocity_world = velocity_world; // propagate for next frame
         }
+        self.update_imu_trust(
+            frame_idx,
+            timestamp_sec,
+            &candidate_pose,
+            predicted_velocity.is_some(),
+        );
         // A ray seen in the previous camera, in the current one: R_cur_prev
         // over this frame only.
         self.gyro_rotation = (self.flow.gyro_guess == GyroGuess::RotatedRay
@@ -1300,6 +1384,11 @@ impl SlamSystem {
             .lost_since_sec
             .map_or(0.0, |t0| timestamp_sec - t0);
         let trusted_prediction = self.imu_confident(timestamp_sec);
+        let gate = self.pose_gate_reference(
+            predicted_velocity.filter(|_| trusted_prediction),
+            timestamp_sec - prev_timestamp,
+            currently_lost_for,
+        );
         let search = self.predicted_flow_search(trusted_prediction, predicted_velocity.is_some());
         let mut survivors = self.flow(previous_image, images, &candidate_pose, search);
         let estimation = Estimation {
@@ -1321,17 +1410,17 @@ impl SlamSystem {
             FlowOnly::Unavailable
         };
         let flow_due = matches!(flow_only, FlowOnly::KeyframeDue(_));
-        let (tracked, result) = match flow_only {
-            FlowOnly::Tracked(estimate) => {
-                self.tracker.recycle_survivors(survivors.take());
-                (TrackedFrame::Flow(source), Ok(estimate))
-            }
+        let (tracked, result, unsettled) = match flow_only {
+            FlowOnly::Tracked(estimate, flow_frame) => (
+                TrackedFrame::Flow(source),
+                Ok(estimate),
+                Unsettled::Flow(flow_frame),
+            ),
             outcome => {
                 let frame = match self.resolve(source) {
                     Ok(frame) => frame,
                     Err(error) => {
-                        self.state.velocity_world = velocity_world_before;
-                        self.inertial.bias = bias_before;
+                        self.roll_back(rollback);
                         return Err(error);
                     }
                 };
@@ -1342,7 +1431,7 @@ impl SlamSystem {
                     FlowOnly::KeyframeDue(pose) => pose,
                     _ => candidate_pose,
                 };
-                let result = {
+                let (result, handed_back) = {
                     let map = self.map.lock().unwrap();
                     self.tracker.estimate(
                         FrameInput {
@@ -1358,9 +1447,38 @@ impl SlamSystem {
                         &self.camera,
                     )
                 };
-                (TrackedFrame::Orb(frame), result)
+                (
+                    TrackedFrame::Orb(frame),
+                    result,
+                    Unsettled::Orb(handed_back),
+                )
             }
         };
+        // A lock-free flow frame's matches index the flow seeds, which the
+        // gate cannot read from the stand-in frame's keypoints.
+        let gate = gate.filter(|_| !matches!(&unsettled, Unsettled::Flow(f) if f.seed_pixels));
+        let result = result.and_then(|estimate| {
+            self.check_tracked_frame(
+                &tracked,
+                estimate,
+                gate.as_ref(),
+                prev_timestamp,
+                timestamp_sec,
+            )
+        });
+        // A refused flow frame coasts, which needs its ORB frame: extracted
+        // before the tracks move, so a failed extraction changes nothing.
+        let tracked = match (tracked, &result) {
+            (TrackedFrame::Flow(source), Err(_)) => match self.resolve(source) {
+                Ok(frame) => TrackedFrame::Orb(frame),
+                Err(error) => {
+                    self.roll_back(rollback);
+                    return Err(error);
+                }
+            },
+            (tracked, _) => tracked,
+        };
+        self.settle_tracks(frame_idx, &tracked, &result, unsettled, survivors.take());
         self.tracker.spawn_refills();
         self.flow_counters.flow_due_orb_rejected += u64::from(flow_due && result.is_err());
 
@@ -1435,12 +1553,14 @@ impl SlamSystem {
             // frame has its ORB frame already; this extracts only if a later
             // check rejects a flow-tracked pose.
             let frame = self.orb_frame(tracked)?;
-            if let Some(result) = self.recover_or_coast(&mut status, frame, timestamp_sec) {
+            if let Some(result) =
+                self.recover_or_coast(&mut status, frame, pose_before, timestamp_sec)
+            {
                 return Ok(result);
             }
         }
         if status != TrackingStatus::Skipped {
-            self.state.lost_since_sec = None;
+            self.state.mark_tracked();
         }
         self.state.last_frame_timestamp_sec = timestamp_sec;
         // Samples older than the last keyframe can't enter any future window
@@ -1451,6 +1571,104 @@ impl SlamSystem {
         Ok(self.frame_result(status))
     }
 
+    /// Settles the tracks once the frame's pose is accepted or refused: an ORB
+    /// frame reconciles them with its matches or carries the flow survivors;
+    /// a flow-tracked frame advances them onto its estimate, or carries the
+    /// survivors as a rejected ORB frame does.
+    fn settle_tracks(
+        &mut self,
+        frame_idx: usize,
+        tracked: &TrackedFrame<'_>,
+        result: &Result<Estimate, MapProjectionRejectReason>,
+        unsettled: Unsettled,
+        survivors: Option<Vec<FlowSurvivor>>,
+    ) {
+        match (unsettled, tracked) {
+            (Unsettled::Orb(handed_back), TrackedFrame::Orb(frame)) => {
+                let map = self.map.lock().unwrap();
+                self.tracker.settle(result, handed_back, frame, &map);
+            }
+            (Unsettled::Flow(flow_frame), _) => match result {
+                Ok(estimate) => {
+                    self.tracker
+                        .accept_flow_only(estimate, survivors.as_deref().unwrap_or_default());
+                    let pixels = if flow_frame.seed_pixels {
+                        &self.tracker.flow_seeds().pixels
+                    } else {
+                        &self.tracker.flow_stand_in().features.keypoints_xy
+                    };
+                    self.frontend.observe_flow(pixels);
+                    self.count_flow_frame(
+                        frame_idx,
+                        flow_frame.n_seeded,
+                        estimate,
+                        flow_frame.secondary,
+                        flow_frame.analytic,
+                    );
+                    self.tracker.recycle_survivors(survivors);
+                }
+                Err(_) => {
+                    self.flow_counters.flow_refused += 1;
+                    self.tracker.settle_refused_flow(survivors);
+                }
+            },
+            (Unsettled::Orb(_), TrackedFrame::Flow(_)) => {}
+        }
+    }
+
+    /// [`Self::judge_pose_innovation`] on the visual pose, the one `S`
+    /// describes, then [`Self::refine_pose_inertial`], on the frame `tracked`
+    /// holds: its ORB frame, or the tracker's stand-in for a flow-tracked
+    /// one. The scale is fed and the solve's state written only for a pose
+    /// both accept.
+    fn check_tracked_frame(
+        &mut self,
+        tracked: &TrackedFrame<'_>,
+        mut estimate: Estimate,
+        gate: Option<&GateReference>,
+        prev_timestamp: f64,
+        timestamp_sec: f64,
+    ) -> Result<Estimate, MapProjectionRejectReason> {
+        let judged = gate.is_some() && self.pose_gate.innovation().is_some();
+        if self.tracking_config.pose_inertial == PoseInertial::Off && !judged {
+            return Ok(estimate);
+        }
+        let stand_in;
+        let frame = match tracked {
+            TrackedFrame::Orb(frame) => frame,
+            TrackedFrame::Flow(_) => {
+                stand_in = self.tracker.flow_stand_in().clone();
+                &stand_in
+            }
+        };
+        let accepted_nis = self.judge_pose_innovation(frame, &estimate, gate, timestamp_sec)?;
+        let commit =
+            self.refine_pose_inertial(frame, &mut estimate, prev_timestamp, timestamp_sec)?;
+        if let Some(nis) = accepted_nis {
+            self.estimator.innovation_scale.push(nis);
+        }
+        self.apply_pose_inertial(commit);
+        Ok(estimate)
+    }
+
+    /// Whether this frame's tracked pose is checked against the inertial
+    /// prediction: only when the IMU produced one (`velocity`) and is
+    /// trusted, and only when the gate judges it.
+    fn pose_gate_reference(
+        &self,
+        velocity: Option<Vec3F64>,
+        dt_sec: f64,
+        lost_for_sec: f64,
+    ) -> Option<GateReference> {
+        (velocity.is_some() && self.pose_gate.innovation().is_some()).then(|| GateReference {
+            lost: self
+                .state
+                .pose_before_loss
+                .filter(|_| self.state.lost_since_sec.is_some())
+                .map(|before_loss| (before_loss, lost_for_sec + dt_sec)),
+        })
+    }
+
     /// A rejected frame: relocalization, which sets `status` to tracked, the
     /// coast on the IMU with its keyframe while lost, or giving up, which
     /// returns the bootstrap result.
@@ -1458,18 +1676,21 @@ impl SlamSystem {
         &mut self,
         status: &mut TrackingStatus,
         frame: Frame,
+        pose_before: Pose3d,
         timestamp_sec: f64,
     ) -> Option<TrackingResult> {
         // With a settled IMU the system coasts instead (below): a relocalized
         // pose taken from an older part of a drifted map would jump away from
         // the inertial state, which ORB-SLAM3 also avoids in inertial mode.
         if !self.imu_confident(timestamp_sec) && self.relocalize(&frame) {
+            self.estimator.last_relocalization_sec = Some(timestamp_sec);
+            self.estimator.frame_prior = None;
             *status = TrackingStatus::Tracked;
             return None;
         }
-        let policy = &self.tracking_loss_recovery;
+        let policy = &self.tracking_loss_grace;
 
-        let lost_since = *self.state.lost_since_sec.get_or_insert(timestamp_sec);
+        let lost_since = self.state.mark_lost(timestamp_sec, pose_before);
         let recently_lost_for = timestamp_sec - lost_since;
 
         let imu_confident = self.imu_confident(timestamp_sec);
@@ -1614,11 +1835,15 @@ impl SlamSystem {
             }
             return FlowOnly::KeyframeDue(estimate.pose);
         }
-        self.tracker.accept_flow_only(&estimate, survivors);
-        self.frontend
-            .observe_flow(&self.tracker.flow_stand_in().features.keypoints_xy);
-        self.count_flow_frame(idx, n_seeded, &estimate, secondary, false);
-        FlowOnly::Tracked(estimate)
+        FlowOnly::Tracked(
+            estimate,
+            FlowFrame {
+                n_seeded,
+                secondary,
+                analytic: false,
+                seed_pixels: false,
+            },
+        )
     }
 
     /// [`Self::track_flow_only`] by the analytic flow pose
@@ -1706,15 +1931,13 @@ impl SlamSystem {
             }
             return Some(FlowOnly::KeyframeDue(estimate.pose));
         }
-        self.tracker.accept_flow_only(&estimate, survivors);
-        let pixels = if windowed {
-            &self.tracker.flow_seeds().pixels
-        } else {
-            &self.tracker.flow_stand_in().features.keypoints_xy
+        let flow_frame = FlowFrame {
+            n_seeded,
+            secondary,
+            analytic: true,
+            seed_pixels: windowed,
         };
-        self.frontend.observe_flow(pixels);
-        self.count_flow_frame(idx, n_seeded, &estimate, secondary, true);
-        Some(FlowOnly::Tracked(estimate))
+        Some(FlowOnly::Tracked(estimate, flow_frame))
     }
 
     /// Counts a frame tracked from flow alone.
@@ -1745,7 +1968,7 @@ impl SlamSystem {
             FlowOnly::Unavailable => &mut self.flow_counters.flow_unavailable,
             FlowOnly::Refused => &mut self.flow_counters.flow_refused,
             FlowOnly::KeyframeDue(_) => &mut self.flow_counters.flow_keyframe_due,
-            FlowOnly::Tracked(_) => return,
+            FlowOnly::Tracked(..) => return,
         };
         *counter += 1;
     }
@@ -1753,14 +1976,16 @@ impl SlamSystem {
     /// The `(max_level, max_iter)` of `klt_prediction` when this frame's
     /// pose comes from a trusted inertial prediction; a trusted IMU whose
     /// window held no samples falls back to the visual model, too weak a
-    /// start for the shallow search.
+    /// start for the shallow search. A lost frame is a coast whose error
+    /// grows with the coast, so it keeps the full pyramid.
     fn predicted_flow_search(
         &self,
         trusted_prediction: bool,
         inertial_prediction: bool,
     ) -> Option<(usize, usize)> {
-        self.klt_prediction
-            .filter(|_| trusted_prediction && inertial_prediction)
+        self.klt_prediction.filter(|_| {
+            trusted_prediction && inertial_prediction && self.state.lost_since_sec.is_none()
+        })
     }
 
     /// The optical-flow survivors of the current frame, searched from the
@@ -1981,9 +2206,33 @@ impl SlamSystem {
         interval_elapsed || self.keyframe_policy.should_insert_with(evidence)
     }
 
-    /// Whether the IMU has been initialized long enough to coast on.
+    /// Whether the IMU prediction is trusted enough to coast on.
     fn imu_confident(&self, timestamp_sec: f64) -> bool {
-        let min_confidence_sec = self.tracking_loss_recovery.min_imu_confidence_sec;
+        self.imu_trust(timestamp_sec).trusted
+    }
+
+    /// Whether local BA reports the newest keyframe's marginal: the covariance
+    /// trust and the innovation gate read it.
+    fn wants_newest_marginal(&self) -> bool {
+        matches!(
+            self.tracking_config.imu_trust,
+            ImuTrustMode::Covariance { .. }
+        ) || (self.rig.imu.is_some() && self.pose_gate.innovation().is_some())
+    }
+
+    /// How far the inertial prediction at `timestamp_sec` can be trusted.
+    fn imu_trust(&self, timestamp_sec: f64) -> ImuTrust {
+        match self.tracking_config.imu_trust {
+            ImuTrustMode::TimeSinceInit => ImuTrust::by_time(self.trusted_by_time(timestamp_sec)),
+            ImuTrustMode::Covariance { search_sigmas } => {
+                self.cached_covariance_trust(timestamp_sec, search_sigmas)
+            }
+        }
+    }
+
+    /// Whether the IMU has been initialized for `min_imu_confidence_sec`.
+    fn trusted_by_time(&self, timestamp_sec: f64) -> bool {
+        let min_confidence_sec = self.tracking_loss_grace.min_imu_confidence_sec;
         self.state.imu_initialized
             && self
                 .state
@@ -2047,7 +2296,7 @@ impl SlamSystem {
     fn keyframe_due_while_lost(&self, timestamp_sec: f64) -> bool {
         self.inertial
             .last_keyframe_timestamp_sec
-            .is_some_and(|t| self.tracking_loss_recovery.keyframe_due(timestamp_sec - t))
+            .is_some_and(|t| self.tracking_loss_grace.keyframe_due(timestamp_sec - t))
     }
 
     fn try_insert_keyframe(
@@ -2183,6 +2432,7 @@ impl SlamSystem {
             imu_initialized,
             imu_t_bc: self.rig.camera_to_body(),
             gravity_world: self.inertial.gravity_world,
+            newest_marginal: self.wants_newest_marginal(),
         }) {
             self.dbg("[local_mapping] worker is unavailable".into());
         }
@@ -2278,6 +2528,7 @@ impl SlamSystem {
             pose_world_to_cam: self.state.pose_world_to_cam,
             velocity_world: self.state.velocity_world,
             current_keyframe_idx: self.state.current_keyframe_idx,
+            loss_anchor_kf: self.state.loss_anchor_kf,
             imu_initialized: self.state.imu_initialized,
             gravity_world: self.inertial.gravity_world,
         }
@@ -2341,6 +2592,9 @@ impl SlamSystem {
         for message in outcome.gate_messages {
             self.dbg(message);
         }
+        for &(before, after) in &outcome.loss_anchor_corrections {
+            self.state.correct_pose_before_loss(before, after, 1.0);
+        }
         if let Some((corrected_tracking_pose, corrected_velocity)) = outcome.tracking_correction {
             self.state.pose_world_to_cam = corrected_tracking_pose;
             self.state.velocity_world = corrected_velocity;
@@ -2353,6 +2607,7 @@ impl SlamSystem {
                     imu_initialized: true,
                     imu_t_bc: self.rig.camera_to_body(),
                     gravity_world: self.inertial.gravity_world,
+                    newest_marginal: self.wants_newest_marginal(),
                 }) {
                     self.dbg("[local_mapping] worker is unavailable after PGO".into());
                 }
