@@ -9,6 +9,7 @@
 use super::snapshot::KeyframeBaState;
 use crate::features::Descriptor;
 use crate::mapping::map::{BaUpdate, Map};
+use crate::pose_conversion::rigid;
 use kornia_3d::pose::Pose3d;
 use kornia_algebra::{SO3F64, Vec3F64};
 use kornia_sensors::imu::ImuBias;
@@ -294,10 +295,10 @@ impl<D: Descriptor> Map<D> {
             let (after, correction) = match node_by_keyframe.get(&idx) {
                 Some(&node) if before == snapshot[node] => (solved[node], corrections[node]),
                 Some(&node) => (
-                    before.compose(&corrections[node].inverse()),
+                    rigid(before.compose(&corrections[node].inverse())),
                     corrections[node],
                 ),
-                None => (before.compose(&frontier.inverse()), frontier),
+                None => (rigid(before.compose(&frontier.inverse())), frontier),
             };
             if !finite_pose(&correction) || !finite_pose(&after) {
                 return Err(PoseGraphCorrectionError::NonFiniteCorrection);

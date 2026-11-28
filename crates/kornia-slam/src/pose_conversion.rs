@@ -32,6 +32,22 @@ pub(crate) fn vec3_to_f64(v: Vec3AF32) -> Vec3F64 {
     Vec3F64::new(v.x as f64, v.y as f64, v.z as f64)
 }
 
+/// Largest [`Pose3d::rotation_defect`] a stored rotation may carry before it is
+/// projected back onto SO(3). One f32 round trip leaves about 1e-7 and repeated
+/// trips do not compound it, so only a genuinely scaled rotation is projected.
+pub(crate) const RIGID_TOLERANCE: f64 = 1e-6;
+
+/// `pose` itself when its rotation is rigid within [`RIGID_TOLERANCE`], else
+/// with the rotation projected onto SO(3): `inverse` is a transpose, so a
+/// scaled rotation fed back compounds its scale.
+pub(crate) fn rigid(pose: Pose3d) -> Pose3d {
+    if pose.rotation_defect() <= RIGID_TOLERANCE {
+        pose
+    } else {
+        pose.orthonormalized()
+    }
+}
+
 /// Carries a reference-keyframe correction into the current tracking pose while
 /// preserving the current camera's pose relative to that reference. Used for
 /// both bundle-adjustment and pose-graph corrections.
@@ -41,12 +57,73 @@ pub(crate) fn apply_reference_pose_correction(
     reference_after: Pose3d,
 ) -> Pose3d {
     let current_from_reference = Pose3d::between(&reference_before, &current_pose);
-    current_from_reference.compose(&reference_after)
+    rigid(current_from_reference.compose(&reference_after))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kornia_algebra::SO3F64;
+
+    fn rotation() -> Mat3F64 {
+        SO3F64::exp(Vec3F64::new(0.3, -0.2, 0.9)).matrix()
+    }
+
+    fn scaled_pose(scale: f64) -> Pose3d {
+        Pose3d::new(rotation() * scale, Vec3F64::new(4.0, -1.5, 12.0))
+    }
+
+    #[test]
+    fn a_pose_within_tolerance_is_returned_bit_for_bit() {
+        let pose = scaled_pose(1.0 + 2.5e-7);
+        assert!((pose.rotation_defect() - 5e-7).abs() < 1e-9);
+        let kept = rigid(pose);
+        assert_eq!(kept.rotation.to_cols_array(), pose.rotation.to_cols_array());
+        assert_eq!(kept.translation.to_array(), pose.translation.to_array());
+    }
+
+    #[test]
+    fn a_scaled_pose_comes_back_rigid() {
+        let pose = scaled_pose(1.001);
+        let projected = rigid(pose);
+        assert!(projected.rotation_defect() < 1e-12);
+        assert_eq!(
+            projected.translation.to_array(),
+            pose.translation.to_array()
+        );
+    }
+
+    #[test]
+    fn reference_correction_is_rigid_whichever_input_is_scaled() {
+        let rigid_pose = scaled_pose(1.0);
+        let other = Pose3d::new(
+            SO3F64::exp(Vec3F64::new(-0.1, 0.4, 0.2)).matrix(),
+            Vec3F64::new(1.0, 2.0, -3.0),
+        );
+        for scaled in 0..3 {
+            let mut inputs = [rigid_pose, other, other.compose(&rigid_pose)];
+            inputs[scaled] =
+                Pose3d::new(inputs[scaled].rotation * 1.001, inputs[scaled].translation);
+            let corrected = apply_reference_pose_correction(inputs[0], inputs[1], inputs[2]);
+            assert!(corrected.rotation_defect() < 1e-12, "input {scaled}");
+        }
+    }
+
+    /// Measures how far repeated f32 round trips, as each solve's writeback
+    /// does, drift a rotation off SO(3).
+    #[test]
+    fn the_f32_round_trip_defect_over_100_trips() {
+        let mut pose = scaled_pose(1.0);
+        let mut defects = Vec::with_capacity(3);
+        for trip in 1..=100 {
+            pose = se3_to_pose(&pose_to_se3(&pose));
+            if [1, 10, 100].contains(&trip) {
+                defects.push((trip, pose.rotation_defect()));
+            }
+        }
+        println!("f32 round-trip defect (trips, defect): {defects:?}");
+        assert!(defects.iter().all(|&(_, defect)| defect < 1e-5));
+    }
 
     #[test]
     fn precision_casts_are_element_wise_and_column_major() {
