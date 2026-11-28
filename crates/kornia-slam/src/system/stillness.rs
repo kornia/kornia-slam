@@ -84,7 +84,7 @@ pub(crate) enum RunStart {
 }
 
 /// The run since the last keyframe and the detector's tallies.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct StillnessState {
     run: Option<StillRun>,
     run_start_sec: f64,

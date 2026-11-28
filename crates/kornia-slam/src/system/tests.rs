@@ -550,12 +550,20 @@ mod klt_first {
 
     /// A synchronous stereo system tracking by optical flow first.
     fn stereo_klt_first(min_tracks: usize) -> SlamSystem {
+        stereo_klt_first_with(min_tracks, crate::tracking::Stillness::Off)
+    }
+
+    fn stereo_klt_first_with(
+        min_tracks: usize,
+        stillness: crate::tracking::Stillness,
+    ) -> SlamSystem {
         let mut config = config(CameraSelection::Stereo, false, LoopClosingMode::Disabled);
         let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
         orb.frontend = FrontendConfig::Orb(OrbFrontendConfig {
             klt_first: KltFirst::Enabled { min_tracks },
             ..OrbFrontendConfig::default()
         });
+        orb.keyframes.stillness = stillness;
         SlamSystem::build(
             config,
             SensorRig::rectified_stereo(camera(), IMAGE_SIZE, 0.11),
@@ -731,6 +739,43 @@ mod klt_first {
             format!("{:?}", expected.pose_world_to_cam)
         );
         assert_eq!(system.flow_counters(), twin.flow_counters());
+    }
+
+    /// Frame 8 is judged by the still-device detector on the flow path
+    /// before its deferred extraction fails: the retry judges it afresh, as
+    /// a twin that never failed does.
+    #[test]
+    fn a_deferred_extraction_failure_leaves_the_still_detector_as_before() {
+        use crate::tracking::Stillness;
+        let mut system = stereo_klt_first_with(30, Stillness::Observe);
+        let mut twin = stereo_klt_first_with(30, Stillness::Observe);
+        run(&mut system, 0..8);
+        run(&mut twin, 0..8);
+        let still_lines = |system: &mut SlamSystem| -> Vec<String> {
+            system
+                .drain_debug_messages()
+                .into_iter()
+                .filter(|m| m.starts_with("[still]"))
+                .collect()
+        };
+        let (left, right) = sliding_pair(8);
+        system.set_debug(true);
+        twin.set_debug(true);
+        system.frontend.fail_next_extraction();
+        assert!(system.process_stereo(stamp(8), &left, &right).is_err());
+        assert!(
+            still_lines(&mut system)
+                .iter()
+                .any(|m| m.starts_with("[still] frame=8 ")),
+            "judged before the extraction"
+        );
+        system.process_stereo(stamp(8), &left, &right).unwrap();
+        twin.process_stereo(stamp(8), &left, &right).unwrap();
+        assert_eq!(still_lines(&mut system), still_lines(&mut twin));
+        assert_eq!(
+            system.run_counters().stillness,
+            twin.run_counters().stillness
+        );
     }
 }
 
