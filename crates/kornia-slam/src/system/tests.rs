@@ -336,6 +336,32 @@ fn frames_are_numbered_in_call_order_and_failures_keep_the_number() {
     }
 }
 
+#[test]
+fn a_timestamp_that_does_not_advance_changes_nothing() {
+    let mut system = SlamSystem::build(mono(), stereo_imu_rig()).unwrap();
+    let (first, second) = (textured(0), textured(1));
+    system.process_imu(&imu_samples());
+    system.process_image(stamp(2), &first).unwrap();
+    let buffered = system.inertial.pending_sample_count();
+
+    for repeated in [stamp(2), stamp(1)] {
+        assert!(matches!(
+            system.process_image(repeated, &second),
+            Err(ProcessError::NonMonotonicTimestamp { .. })
+        ));
+        assert_eq!(system.next_frame_idx, 1);
+        assert_eq!(
+            system.previous_image.as_ref().unwrap().as_slice(),
+            first.as_slice()
+        );
+        assert_eq!(system.inertial.latest_image_timestamp_sec, Some(stamp(2)));
+        assert_eq!(system.inertial.pending_sample_count(), buffered);
+    }
+
+    system.process_image(stamp(3), &second).unwrap();
+    assert_eq!(system.next_frame_idx, 2);
+}
+
 mod keyframe_evidence {
     use super::*;
     use crate::tracking::parallax::tests::{

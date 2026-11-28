@@ -10,6 +10,11 @@ use kornia_sensors::RigCamera;
 pub enum ProcessError {
     #[error("timestamp {timestamp_sec} is not finite")]
     NonFiniteTimestamp { timestamp_sec: f64 },
+    #[error("timestamp {timestamp_sec} does not advance past the previous frame's {previous_sec}")]
+    NonMonotonicTimestamp {
+        timestamp_sec: f64,
+        previous_sec: f64,
+    },
     #[error("the image is empty")]
     EmptyImage,
     #[error("the stereo pipeline needs a right image, use process_stereo")]
@@ -44,6 +49,7 @@ pub enum ProcessError {
 /// rig camera, each of its calibrated size.
 pub(crate) fn validate_rig_images(
     timestamp_sec: f64,
+    previous_sec: Option<f64>,
     images: &[&Image<u8, 1>],
     cameras: &[RigCamera],
 ) -> Result<(), ProcessError> {
@@ -54,7 +60,7 @@ pub(crate) fn validate_rig_images(
         });
     }
     for (camera, (image, calibration)) in images.iter().zip(cameras).enumerate() {
-        validate_image(timestamp_sec, image)?;
+        validate_image(timestamp_sec, previous_sec, image)?;
         if image.size() != calibration.size {
             return Err(ProcessError::RigSizeMismatch {
                 camera,
@@ -67,10 +73,12 @@ pub(crate) fn validate_rig_images(
 }
 
 /// Checks one image before any system state is touched.
-pub(crate) fn validate_image(timestamp_sec: f64, image: &Image<u8, 1>) -> Result<(), ProcessError> {
-    if !timestamp_sec.is_finite() {
-        return Err(ProcessError::NonFiniteTimestamp { timestamp_sec });
-    }
+pub(crate) fn validate_image(
+    timestamp_sec: f64,
+    previous_sec: Option<f64>,
+    image: &Image<u8, 1>,
+) -> Result<(), ProcessError> {
+    validate_timestamp(timestamp_sec, previous_sec)?;
     if is_empty(image.size()) {
         return Err(ProcessError::EmptyImage);
     }
@@ -80,10 +88,11 @@ pub(crate) fn validate_image(timestamp_sec: f64, image: &Image<u8, 1>) -> Result
 /// Checks a stereo pair before any system state is touched.
 pub(crate) fn validate_stereo_pair(
     timestamp_sec: f64,
+    previous_sec: Option<f64>,
     left: &Image<u8, 1>,
     right: &Image<u8, 1>,
 ) -> Result<(), ProcessError> {
-    validate_image(timestamp_sec, left)?;
+    validate_image(timestamp_sec, previous_sec, left)?;
     if right.size() != left.size() {
         return Err(ProcessError::StereoSizeMismatch {
             left: left.size(),
@@ -91,6 +100,23 @@ pub(crate) fn validate_stereo_pair(
         });
     }
     Ok(())
+}
+
+/// A frame's stamp must be finite and later than the previous frame's: the
+/// IMU window between them is integrated over their difference.
+fn validate_timestamp(timestamp_sec: f64, previous_sec: Option<f64>) -> Result<(), ProcessError> {
+    if !timestamp_sec.is_finite() {
+        return Err(ProcessError::NonFiniteTimestamp { timestamp_sec });
+    }
+    match previous_sec {
+        Some(previous_sec) if timestamp_sec <= previous_sec => {
+            Err(ProcessError::NonMonotonicTimestamp {
+                timestamp_sec,
+                previous_sec,
+            })
+        }
+        _ => Ok(()),
+    }
 }
 
 fn is_empty(size: ImageSize) -> bool {
@@ -108,9 +134,9 @@ mod tests {
     #[test]
     fn stereo_input_needs_a_matching_right_image() {
         let (left, right, small) = (image(8, 6), image(8, 6), image(4, 4));
-        assert!(validate_stereo_pair(1.0, &left, &right).is_ok());
+        assert!(validate_stereo_pair(1.0, None, &left, &right).is_ok());
         assert!(matches!(
-            validate_stereo_pair(1.0, &left, &small),
+            validate_stereo_pair(1.0, None, &left, &small),
             Err(ProcessError::StereoSizeMismatch { .. })
         ));
     }
@@ -132,16 +158,16 @@ mod tests {
         };
         let cameras = [camera(8, 6), camera(7, 5)];
         let (first, second) = (image(8, 6), image(7, 5));
-        assert!(validate_rig_images(1.0, &[&first, &second], &cameras).is_ok());
+        assert!(validate_rig_images(1.0, None, &[&first, &second], &cameras).is_ok());
         assert!(matches!(
-            validate_rig_images(1.0, &[&first], &cameras),
+            validate_rig_images(1.0, None, &[&first], &cameras),
             Err(ProcessError::RigImageCount {
                 expected: 2,
                 got: 1
             })
         ));
         assert!(matches!(
-            validate_rig_images(1.0, &[&first, &first], &cameras),
+            validate_rig_images(1.0, None, &[&first, &first], &cameras),
             Err(ProcessError::RigSizeMismatch { camera: 1, .. })
         ));
     }
@@ -150,11 +176,11 @@ mod tests {
     fn rejects_empty_images() {
         let (empty, right) = (image(0, 6), image(0, 6));
         assert!(matches!(
-            validate_image(1.0, &empty),
+            validate_image(1.0, None, &empty),
             Err(ProcessError::EmptyImage)
         ));
         assert!(matches!(
-            validate_stereo_pair(1.0, &empty, &right),
+            validate_stereo_pair(1.0, None, &empty, &right),
             Err(ProcessError::EmptyImage)
         ));
     }
@@ -164,8 +190,26 @@ mod tests {
         let left = image(8, 6);
         for timestamp_sec in [f64::NAN, f64::INFINITY] {
             assert!(matches!(
-                validate_image(timestamp_sec, &left),
+                validate_image(timestamp_sec, None, &left),
                 Err(ProcessError::NonFiniteTimestamp { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn a_timestamp_must_advance_past_the_previous_frame() {
+        let left = image(8, 6);
+        for first in [0.0, -1.0] {
+            assert!(validate_image(first, None, &left).is_ok());
+        }
+        assert!(validate_image(1.0 + 1e-9, Some(1.0), &left).is_ok());
+        for timestamp_sec in [1.0, 0.5] {
+            assert!(matches!(
+                validate_image(timestamp_sec, Some(1.0), &left),
+                Err(ProcessError::NonMonotonicTimestamp {
+                    previous_sec: 1.0,
+                    ..
+                })
             ));
         }
     }

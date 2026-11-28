@@ -324,7 +324,8 @@ impl SlamSystem {
     ///
     /// # Errors
     ///
-    /// Invalid input, a stereo rig (use [`Self::process_stereo`]) or a
+    /// Invalid input (including a timestamp not later than the previous
+    /// processed frame's), a stereo rig (use [`Self::process_stereo`]) or a
     /// feature-extraction failure; the system state, including image history,
     /// is then unchanged, except that `klt_kernel: WindowedU8` keeps the
     /// failed image as its previous flow frame and so drops its tracks on the
@@ -334,7 +335,11 @@ impl SlamSystem {
         timestamp_sec: f64,
         image: &Image<u8, 1>,
     ) -> Result<TrackingResult, ProcessError> {
-        input::validate_image(timestamp_sec, image)?;
+        input::validate_image(
+            timestamp_sec,
+            self.inertial.latest_image_timestamp_sec,
+            image,
+        )?;
         if self.stereo_baseline_m.is_some() {
             return Err(ProcessError::StereoRequired);
         }
@@ -352,7 +357,12 @@ impl SlamSystem {
         left: &Image<u8, 1>,
         right: &Image<u8, 1>,
     ) -> Result<TrackingResult, ProcessError> {
-        input::validate_stereo_pair(timestamp_sec, left, right)?;
+        input::validate_stereo_pair(
+            timestamp_sec,
+            self.inertial.latest_image_timestamp_sec,
+            left,
+            right,
+        )?;
         if self.multi_camera {
             return Err(ProcessError::RigRequired);
         }
@@ -373,7 +383,12 @@ impl SlamSystem {
         if !self.multi_camera {
             return Err(ProcessError::NotARig);
         }
-        input::validate_rig_images(timestamp_sec, images, self.rig.cameras())?;
+        input::validate_rig_images(
+            timestamp_sec,
+            self.inertial.latest_image_timestamp_sec,
+            images,
+            self.rig.cameras(),
+        )?;
         let Some(&primary) = images.first() else {
             return Err(ProcessError::NotARig);
         };
