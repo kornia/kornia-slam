@@ -1,5 +1,5 @@
 //! Rotation-compensated parallax between a keyframe and the current frame,
-//! the motion measure behind [`super::KeyframePolicy::min_parallax_px`], and the
+//! the motion measure behind [`super::KeyframeInsertionStrategy::Parallax`], and the
 //! pixel-noise displacement an image stillness vote reads.
 
 use crate::frame::Frame;

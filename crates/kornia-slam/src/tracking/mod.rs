@@ -22,8 +22,8 @@ pub use local_map::{
 };
 pub use parallax::{median_compensated_parallax_px, median_parallax_px};
 pub use policy::{
-    KeyframeAsks, KeyframeEvidence, KeyframePolicy, KeyframeRules, KeyframesWhileLost, Stillness,
-    TrackingLossRecoveryPolicy,
+    KeyframeAsks, KeyframeEvidence, KeyframeInsertionStrategy, KeyframePolicy, KeyframeRules,
+    KeyframesWhileLost, Stillness, TrackingLossRecoveryPolicy,
 };
 pub use pose_estimation::MapProjectionEstimator;
 pub use timings::TrackingTimings;

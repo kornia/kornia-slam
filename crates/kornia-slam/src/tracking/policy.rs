@@ -3,8 +3,8 @@
 /// Keyframe insertion heuristics.
 ///
 /// The defaults are the frame-count policy: a keyframe at least every
-/// `max_frames_between` frames. Setting `max_frames_between` to `usize::MAX`
-/// and `min_parallax_px` to a threshold gives ORB-SLAM3 / VINS-Mono style
+/// `max_frames_between` frames. Selecting [`KeyframeInsertionStrategy::Parallax`]
+/// and setting `max_frames_between` to `usize::MAX` gives ORB-SLAM3 / VINS-Mono style
 /// insertion instead, where a keyframe is earned by motion (parallax) or by
 /// losing the reference keyframe's landmarks, and a parked camera adds none.
 /// With inertial input that mode also needs `max_interval_sec`, as ORB-SLAM3
@@ -13,9 +13,19 @@
 /// buffers (and rescans) every sample of the stop and then bridges it with
 /// one IMU edge. [`SlamSystem::build`](crate::system::SlamSystem::build)
 /// refuses an inertial system with neither bound.
+/// The criterion that earns a keyframe after the standard safety checks.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+pub enum KeyframeInsertionStrategy {
+    /// Preserve the default frame-based insertion behavior.
+    FrameBased,
+    /// Insert once rotation-compensated parallax reaches this threshold.
+    Parallax { min_parallax_px: f64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct KeyframePolicy {
     /// Minimum frame gap before allowing keyframe insertion.
     pub min_frames_between: usize,
@@ -24,11 +34,8 @@ pub struct KeyframePolicy {
     pub max_frames_between: usize,
     /// Relative inlier ratio threshold (vs reference keyframe tracked map points).
     pub ref_ratio: f64,
-    /// Insert once the median rotation-compensated parallax since the last
-    /// keyframe reaches this many pixels ([`KeyframeEvidence::median_parallax_px`]).
-    /// `None` (the default) ignores parallax. VINS-Mono uses 10 px at a
-    /// 460 px focal length.
-    pub min_parallax_px: Option<f64>,
+    /// The insertion criterion after the standard safety checks.
+    pub insertion: KeyframeInsertionStrategy,
     /// Force a keyframe once this many seconds have passed since the last
     /// one (outside `min_frames_between`). `None` (the default) sets no time
     /// bound. `SlamSystem` applies it from the frame timestamps;
@@ -96,7 +103,7 @@ impl Default for KeyframePolicy {
             min_frames_between: 3,
             max_frames_between: 8,
             ref_ratio: 0.6,
-            min_parallax_px: None,
+            insertion: KeyframeInsertionStrategy::FrameBased,
             max_interval_sec: None,
             stillness: Stillness::Off,
             rules: KeyframeRules::Kornia,
@@ -194,6 +201,14 @@ impl KeyframeAsks {
 const MIN_INLIERS_FOR_RATIO_INSERT: usize = 15;
 
 impl KeyframePolicy {
+    /// The configured parallax threshold, if parallax insertion is selected.
+    pub const fn parallax_threshold_px(&self) -> Option<f64> {
+        match self.insertion {
+            KeyframeInsertionStrategy::FrameBased => None,
+            KeyframeInsertionStrategy::Parallax { min_parallax_px } => Some(min_parallax_px),
+        }
+    }
+
     /// Decide whether a new keyframe should be inserted.
     ///
     /// Equivalent to [`Self::should_insert_with`] without a parallax measurement.
@@ -218,7 +233,7 @@ impl KeyframePolicy {
     /// `min_frames_between`; always at `max_frames_between`; always when the
     /// reference keyframe holds no map points (tracking is weak); when the
     /// tracked ratio against the reference falls below `ref_ratio`; and, if
-    /// `min_parallax_px` is set, when the measured parallax reaches it.
+    /// parallax insertion is selected, when the measured parallax reaches its threshold.
     pub fn should_insert_with(&self, evidence: &KeyframeEvidence) -> bool {
         self.asks(evidence).any()
     }
@@ -260,7 +275,7 @@ impl KeyframePolicy {
         }
 
         matches!(
-            (self.min_parallax_px, evidence.median_parallax_px),
+            (self.parallax_threshold_px(), evidence.median_parallax_px),
             (Some(threshold), Some(parallax)) if parallax >= threshold
         )
     }
@@ -279,6 +294,121 @@ impl KeyframePolicy {
             && self
                 .max_interval_sec
                 .is_some_and(|max| secs_since_last_kf >= max)
+    }
+}
+
+#[cfg(feature = "serde")]
+#[derive(serde::Deserialize)]
+#[serde(default, deny_unknown_fields, rename = "KeyframePolicy")]
+struct KeyframePolicyCompat {
+    insertion: InsertionField,
+    min_frames_between: usize,
+    max_frames_between: usize,
+    ref_ratio: f64,
+    min_parallax_px: LegacyParallaxField,
+    max_interval_sec: Option<f64>,
+    stillness: Stillness,
+    rules: KeyframeRules,
+}
+
+#[cfg(feature = "serde")]
+impl Default for KeyframePolicyCompat {
+    fn default() -> Self {
+        let policy = KeyframePolicy::default();
+        Self {
+            insertion: InsertionField::default(),
+            min_frames_between: policy.min_frames_between,
+            max_frames_between: policy.max_frames_between,
+            ref_ratio: policy.ref_ratio,
+            min_parallax_px: LegacyParallaxField::default(),
+            max_interval_sec: policy.max_interval_sec,
+            stillness: policy.stillness,
+            rules: policy.rules,
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+#[derive(Default)]
+struct InsertionField {
+    present: bool,
+    value: Option<KeyframeInsertionStrategy>,
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for InsertionField {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Ok(Self {
+            present: true,
+            value: Some(KeyframeInsertionStrategy::deserialize(deserializer)?),
+        })
+    }
+}
+
+#[cfg(feature = "serde")]
+#[derive(Default)]
+struct LegacyParallaxField {
+    present: bool,
+    value: Option<f64>,
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for LegacyParallaxField {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Ok(Self {
+            present: true,
+            value: Option::<f64>::deserialize(deserializer)?,
+        })
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for KeyframePolicy {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::Error as _;
+
+        let compat = KeyframePolicyCompat::deserialize(deserializer)?;
+        let insertion = match (compat.insertion, compat.min_parallax_px) {
+            (InsertionField { present: true, .. }, LegacyParallaxField { present: true, .. }) => {
+                return Err(D::Error::custom(
+                    "keyframes.insertion and legacy keyframes.min_parallax_px are ambiguous",
+                ));
+            }
+            (
+                InsertionField {
+                    value: Some(insertion),
+                    ..
+                },
+                _,
+            ) => insertion,
+            (
+                InsertionField { present: false, .. },
+                LegacyParallaxField {
+                    value: Some(min_parallax_px),
+                    ..
+                },
+            ) => KeyframeInsertionStrategy::Parallax { min_parallax_px },
+            (InsertionField { present: false, .. }, _) => KeyframeInsertionStrategy::FrameBased,
+            _ => KeyframeInsertionStrategy::FrameBased,
+        };
+        Ok(Self {
+            insertion,
+            min_frames_between: compat.min_frames_between,
+            max_frames_between: compat.max_frames_between,
+            ref_ratio: compat.ref_ratio,
+            max_interval_sec: compat.max_interval_sec,
+            stillness: compat.stillness,
+            rules: compat.rules,
+        })
     }
 }
 
@@ -432,7 +562,9 @@ mod tests {
     fn parallax_policy() -> KeyframePolicy {
         KeyframePolicy {
             max_frames_between: usize::MAX,
-            min_parallax_px: Some(10.0),
+            insertion: KeyframeInsertionStrategy::Parallax {
+                min_parallax_px: 10.0,
+            },
             ..KeyframePolicy::default()
         }
     }
@@ -593,7 +725,7 @@ mod tests {
         }
 
         matches!(
-            (policy.min_parallax_px, evidence.median_parallax_px),
+            (policy.parallax_threshold_px(), evidence.median_parallax_px),
             (Some(threshold), Some(parallax)) if parallax >= threshold
         )
     }
@@ -615,7 +747,9 @@ mod tests {
             let policy = KeyframePolicy {
                 min_frames_between,
                 max_frames_between,
-                min_parallax_px,
+                insertion: min_parallax_px
+                    .map(|min_parallax_px| KeyframeInsertionStrategy::Parallax { min_parallax_px })
+                    .unwrap_or(KeyframeInsertionStrategy::FrameBased),
                 ..KeyframePolicy::default()
             };
             let mut cases = vec![KeyframeEvidence {
