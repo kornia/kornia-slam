@@ -19,7 +19,7 @@ use evaluation::associate_gt;
 use kornia_algebra::Vec3F64;
 use kornia_sensors::rig_calibration::RigCalibration;
 use kornia_slam::system::{FrontendConfig, PipelineDefinition};
-use kornia_slam::{LoopClosureEvent, SlamSystem};
+use kornia_slam::{LoopClosureEvent, ProcessError, SlamSystem};
 use source::{FrameItem, OpenedSource};
 use std::time::{Duration, Instant};
 use utils::trajectory_point_from_pose;
@@ -152,6 +152,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (Vec::new(), Vec::new());
     let mut trajectory: Vec<[f32; 3]> = Vec::new();
     let mut processed: usize = 0;
+    let mut repeated_stamps: usize = 0;
 
     while let Some(item) = source.next_frame()? {
         let now = Instant::now();
@@ -178,14 +179,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         system.process_imu(&imu_samples);
-        let result = match right_image.as_ref() {
-            Some(right) => system.process_stereo(timestamp_sec, &image, right)?,
+        let tracked = match right_image.as_ref() {
+            Some(right) => system.process_stereo(timestamp_sec, &image, right),
             None if !rig_images.is_empty() => {
                 let images: Vec<&kornia_image::Image<u8, 1>> =
                     std::iter::once(&image).chain(&rig_images).collect();
-                system.process_rig(timestamp_sec, &images)?
+                system.process_rig(timestamp_sec, &images)
             }
-            None => system.process_image(timestamp_sec, &image)?,
+            None => system.process_image(timestamp_sec, &image),
+        };
+        let Some(result) = skip_repeated_stamp(tracked, idx, &mut repeated_stamps)? else {
+            continue;
         };
         let frame_ms = system.tracking_duration().as_secs_f64() * 1000.0;
         let frontend_ms = system.frontend_observation().duration.as_secs_f64() * 1000.0;
@@ -292,6 +296,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!(
         "Done. Final map: total={total_pts}  active={active_pts}  obs_per_active_mp={obs_mean:.2}  max_obs={obs_max}"
     );
+    if repeated_stamps > 0 {
+        eprintln!("[summary] input frames_skipped_stamp_not_advancing={repeated_stamps}");
+    }
     // Only with klt_first, so default runs print what they printed before.
     if klt_first {
         eprintln!("{}", flow_summary(&system.flow_counters()));
@@ -304,6 +311,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )?;
     }
     Ok(())
+}
+
+/// A frame whose stamp does not advance past the previous one is skipped and
+/// counted rather than ending the run; the first one is reported.
+fn skip_repeated_stamp<T>(
+    tracked: Result<T, ProcessError>,
+    idx: usize,
+    skipped: &mut usize,
+) -> Result<Option<T>, ProcessError> {
+    match tracked {
+        Ok(result) => Ok(Some(result)),
+        Err(ProcessError::NonMonotonicTimestamp {
+            timestamp_sec,
+            previous_sec,
+        }) => {
+            if *skipped == 0 {
+                eprintln!(
+                    "[warn] frame {idx} at {timestamp_sec} s does not advance past {previous_sec} s: \
+                     skipped, and so is every later such frame (counted in the summary)"
+                );
+            }
+            *skipped += 1;
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn print_loop_closure_events(events: Vec<LoopClosureEvent>) {
@@ -361,5 +394,28 @@ mod cli_tests {
         let args = parse(&["--config", "r.ron", "--evaluate", "--eval-out", "out"]).unwrap();
         assert!(args.evaluate);
         assert_eq!(args.eval_out, "out");
+    }
+
+    #[test]
+    fn a_repeated_stamp_is_skipped_and_counted_and_other_errors_end_the_run() {
+        let mut skipped = 0;
+        assert_eq!(
+            skip_repeated_stamp(Ok(7), 0, &mut skipped).unwrap(),
+            Some(7)
+        );
+        for idx in 1..=2 {
+            let repeated = Err(ProcessError::NonMonotonicTimestamp {
+                timestamp_sec: 1.0,
+                previous_sec: 1.0,
+            });
+            assert_eq!(
+                skip_repeated_stamp::<i32>(repeated, idx, &mut skipped).unwrap(),
+                None
+            );
+        }
+        assert_eq!(skipped, 2);
+        let empty = skip_repeated_stamp::<i32>(Err(ProcessError::EmptyImage), 3, &mut skipped);
+        assert!(matches!(empty, Err(ProcessError::EmptyImage)));
+        assert_eq!(skipped, 2);
     }
 }
