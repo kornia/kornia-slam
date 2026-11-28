@@ -53,7 +53,7 @@ Behaviour changes on the default path:
 Opt-in (defaults unchanged, not scored on a dataset):
 - `tracking.imu_trust: Covariance(search_sigmas)` trusts the IMU prediction while that many
   propagated pixel sigmas fit inside the widest projection search, instead of after a fixed time
-  since initialization.
+  since initialization; a frame whose window held no IMU sample (a visual guess) is not trusted.
 - `tracking.pose_inertial: LastKeyframe | OrbSlam3` refines each tracked pose with ORB-SLAM3's
   pose-inertial solve (the idea of PR #195, credit Astik), with
   `tracking.pose_inertial_min_inliers: Visual | WithPrediction`. The pose gate judges the visual

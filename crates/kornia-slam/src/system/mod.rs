@@ -1367,7 +1367,12 @@ impl SlamSystem {
         if let Some(velocity_world) = predicted_velocity {
             self.state.velocity_world = velocity_world; // propagate for next frame
         }
-        self.update_imu_trust(frame_idx, timestamp_sec, &candidate_pose);
+        self.update_imu_trust(
+            frame_idx,
+            timestamp_sec,
+            &candidate_pose,
+            predicted_velocity.is_some(),
+        );
         // A ray seen in the previous camera, in the current one: R_cur_prev
         // over this frame only.
         self.gyro_rotation = (self.flow.gyro_guess == GyroGuess::RotatedRay

@@ -136,16 +136,23 @@ impl SlamSystem {
 
     /// Under [`ImuTrustMode::Covariance`], decides this frame's trust from its
     /// predicted pose and caches it; the search scale goes to the tracker.
+    /// A pose the IMU did not predict (`inertial` false: no sample in the
+    /// frame's window, so the visual model guessed) is not trusted.
     pub(super) fn update_imu_trust(
         &mut self,
         frame_idx: usize,
         timestamp_sec: f64,
         predicted_pose: &Pose3d,
+        inertial: bool,
     ) {
         let ImuTrustMode::Covariance { search_sigmas } = self.tracking_config.imu_trust else {
             return;
         };
-        let trust = self.covariance_trust(timestamp_sec, predicted_pose, search_sigmas);
+        let trust = if inertial {
+            self.covariance_trust(timestamp_sec, predicted_pose, search_sigmas)
+        } else {
+            ImuTrust::by_time(false)
+        };
         if self.estimator.trusted_before && !trust.trusted {
             self.counters.imu_trust_lost += 1;
         }

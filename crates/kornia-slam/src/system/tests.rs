@@ -1389,6 +1389,37 @@ mod pose_gate {
         assert!(system.run_counters().pose_innovation_rejects > rejects_before);
     }
 
+    /// Frame 6's window after frame 5 holds no IMU sample, so its pose is the
+    /// visual model's guess: the covariance rule does not trust it, whatever
+    /// the keyframe window says.
+    #[test]
+    fn the_covariance_trust_needs_an_inertial_prediction() {
+        use crate::inertial::trust::ImuTrustMode;
+        let mut system = sliding_stereo_inertial(15);
+        system.tracking_config.imu_trust = ImuTrustMode::Covariance { search_sigmas: 3.0 };
+        for idx in 0..5 {
+            process(&mut system, idx);
+        }
+        let early: Vec<ImuMeasurement> = frame_samples(5)
+            .into_iter()
+            .map(|sample| ImuMeasurement {
+                timestamp: sample.timestamp - 0.01,
+                ..sample
+            })
+            .collect();
+        system.process_imu(&early);
+        system
+            .process_stereo(stamp(5), &textured(5), &textured(13))
+            .unwrap();
+        trust_a_tiny_covariance(&mut system);
+        system
+            .process_stereo(stamp(6), &textured(6), &textured(14))
+            .unwrap();
+        let (t, trust) = system.estimator.trust.unwrap();
+        assert_eq!(t, stamp(6));
+        assert!(!trust.trusted && trust.search_scale.is_none(), "{trust:?}");
+    }
+
     /// Frame 6 is flow-tracked, refused by the gate, and its ORB extraction
     /// for the coast fails: the call changes none of the estimators' tallies
     /// or trust, and the retry counts as in a twin that never failed.
