@@ -338,11 +338,22 @@ fn frames_are_numbered_in_call_order_and_failures_keep_the_number() {
 
 #[test]
 fn a_timestamp_that_does_not_advance_changes_nothing() {
-    let mut system = SlamSystem::build(mono(), stereo_imu_rig()).unwrap();
+    let config = config(CameraSelection::Mono, true, LoopClosingMode::Disabled);
+    let mut system = SlamSystem::build(config, mono_rig().with_imu(Pose3d::IDENTITY)).unwrap();
     let (first, second) = (textured(0), textured(1));
     system.process_imu(&imu_samples());
     system.process_image(stamp(2), &first).unwrap();
+    // The first capture pruned the samples before it; these wait for the next.
+    let later: Vec<ImuMeasurement> = imu_samples()
+        .into_iter()
+        .map(|sample| ImuMeasurement {
+            timestamp: stamp(2) + 0.005 + sample.timestamp,
+            ..sample
+        })
+        .collect();
+    system.process_imu(&later);
     let buffered = system.inertial.pending_sample_count();
+    assert!(buffered > 0);
 
     for repeated in [stamp(2), stamp(1)] {
         assert!(matches!(
