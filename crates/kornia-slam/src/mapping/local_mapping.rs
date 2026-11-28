@@ -147,6 +147,17 @@ impl LocalMapping {
         }
     }
 
+    /// Queues `result` as if a synchronous job had produced it.
+    #[cfg(test)]
+    pub(crate) fn push_result_for_test(&self, result: LocalBaMergeResult) {
+        if let LocalMappingBackend::Synchronous { results, .. } = &self.backend {
+            results
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(result);
+        }
+    }
+
     pub fn drain_results(&self) -> Vec<LocalBaMergeResult> {
         match &self.backend {
             LocalMappingBackend::Synchronous { results, .. } => std::mem::take(

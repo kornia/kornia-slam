@@ -141,6 +141,9 @@ pub(crate) struct LoopClosingOutcome {
     /// Corrected `(pose_world_to_cam, velocity_world)`, set only when the map
     /// was actually corrected.
     pub tracking_correction: Option<(Pose3d, Vec3F64)>,
+    /// The reference keyframe's `(before, after)` pose of each applied
+    /// correction, in order: what else the runtime holds moves with them.
+    pub reference_corrections: Vec<(Pose3d, Pose3d)>,
     pub pgo_applied: bool,
     /// The applied solve had stopped at its iteration cap.
     pub pgo_capped: bool,
@@ -160,6 +163,8 @@ impl LoopClosingOutcome {
         if later.tracking_correction.is_some() {
             self.tracking_correction = later.tracking_correction;
         }
+        self.reference_corrections
+            .extend(later.reference_corrections);
         self.pgo_applied |= later.pgo_applied;
         self.pgo_capped |= later.pgo_capped;
         self.written_back = later.written_back.or(self.written_back);
@@ -675,9 +680,10 @@ impl<D: Descriptor> LoopAcceptance<D> {
                         reference_after,
                     ),
                     world.rotation * context.velocity_world,
+                    (reference_before, reference_after),
                 )
             });
-        let Some(tracking_correction) = tracking_correction else {
+        let Some((pose, velocity, reference)) = tracking_correction else {
             return outcome.events.push(failed(
                 "current reference keyframe is outside the PGO snapshot".into(),
             ));
@@ -697,7 +703,8 @@ impl<D: Descriptor> LoopAcceptance<D> {
         let fuse_started = Instant::now();
         fuse_verified_loop(map, camera, representative, &self.config.fusion);
         outcome.timing.fuse = fuse_started.elapsed();
-        outcome.tracking_correction = Some(tracking_correction);
+        outcome.tracking_correction = Some((pose, velocity));
+        outcome.reference_corrections.push(reference);
         outcome.pgo_applied = true;
         outcome.pgo_capped = result.capped;
     }
@@ -964,6 +971,9 @@ impl<D: Descriptor> LoopAcceptance<D> {
                 ));
             }
             let world = change.after.inverse().compose(&change.before);
+            outcome
+                .reference_corrections
+                .push((change.before, change.after));
             outcome.tracking_correction = Some((
                 apply_reference_pose_correction(
                     context.pose_world_to_cam,

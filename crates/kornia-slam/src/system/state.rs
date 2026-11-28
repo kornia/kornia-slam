@@ -5,6 +5,7 @@ use kornia_3d::pose::Pose3d;
 use crate::frame::Frame;
 use crate::inertial::AlignedTrackingState;
 use crate::initialization::two_view::TwoViewRejectReason;
+use crate::pose_conversion::apply_reference_pose_correction;
 use kornia_algebra::Vec3F64;
 
 /// Status of processing one frame.
@@ -118,6 +119,22 @@ impl SystemState {
             self.pose_before_loss = Some(pose_before);
         }
         *self.lost_since_sec.get_or_insert(timestamp_sec)
+    }
+
+    /// Carries a reference keyframe's correction from `before` to `after`
+    /// into the tracking pose and the last tracked pose of a loss.
+    pub(crate) fn correct_poses(&mut self, before: Pose3d, after: Pose3d) {
+        self.pose_world_to_cam =
+            apply_reference_pose_correction(self.pose_world_to_cam, before, after);
+        self.correct_pose_before_loss(before, after);
+    }
+
+    /// Carries a reference keyframe's correction into the last tracked pose
+    /// of a loss only, for a caller that sets the tracking pose itself.
+    pub(crate) fn correct_pose_before_loss(&mut self, before: Pose3d, after: Pose3d) {
+        self.pose_before_loss = self
+            .pose_before_loss
+            .map(|pose| apply_reference_pose_correction(pose, before, after));
     }
 
     pub(crate) fn mark_tracked(&mut self) {

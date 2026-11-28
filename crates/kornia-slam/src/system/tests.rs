@@ -1208,3 +1208,88 @@ mod pose_gate {
         assert_eq!(carried_state(&coasted), carried_state(&refused));
     }
 }
+
+mod corrections_while_lost {
+    use super::*;
+    use crate::mapping::map::{KeyframeBaCorrection, LocalBaMergeResult};
+    use crate::pose_conversion::apply_reference_pose_correction;
+    use crate::tracking::parallax::tests::map_with_keyframe_at;
+    use kornia_algebra::SO3F64;
+    use kornia_sensors::imu::ImuBias;
+
+    fn pose(rotation: [f64; 3], translation: [f64; 3]) -> Pose3d {
+        Pose3d::new(
+            SO3F64::exp(Vec3F64::new(rotation[0], rotation[1], rotation[2])).matrix(),
+            Vec3F64::new(translation[0], translation[1], translation[2]),
+        )
+    }
+
+    /// A system lost since t = 1 s after tracking last at `last_tracked`,
+    /// coasted to `coasted`, against reference keyframe 0.
+    fn lost_system(last_tracked: Pose3d, coasted: Pose3d) -> SlamSystem {
+        let mut system = SlamSystem::build(mono(), mono_rig()).unwrap();
+        *system.map.lock().unwrap() = map_with_keyframe_at(Pose3d::IDENTITY);
+        system.state.current_keyframe_idx = Some(0);
+        system.state.mode = SystemMode::Tracking;
+        system.state.mark_lost(1.0, last_tracked);
+        system.state.pose_world_to_cam = coasted;
+        system
+    }
+
+    fn correction() -> (Pose3d, Pose3d) {
+        (
+            Pose3d::IDENTITY,
+            pose([0.01, -0.02, 0.03], [0.1, -0.05, 0.2]),
+        )
+    }
+
+    #[test]
+    fn a_local_ba_correction_while_lost_moves_the_last_tracked_pose() {
+        let last_tracked = pose([0.0, 0.1, 0.0], [0.3, 0.0, 0.0]);
+        let mut system = lost_system(last_tracked, pose([0.0, 0.2, 0.0], [0.6, 0.0, 0.0]));
+        let (before, after) = correction();
+        system
+            .local_mapping
+            .push_result_for_test(LocalBaMergeResult {
+                keyframe_corrections: vec![KeyframeBaCorrection {
+                    kf_idx: 0,
+                    pose_before: before,
+                    pose_after: after,
+                    velocity_world: Vec3F64::ZERO,
+                    imu_bias: ImuBias::default(),
+                }],
+                ..LocalBaMergeResult::default()
+            });
+        system.apply_local_mapping_results();
+        assert_eq!(
+            system.state.pose_before_loss,
+            Some(apply_reference_pose_correction(last_tracked, before, after))
+        );
+    }
+
+    #[test]
+    fn a_loop_correction_while_lost_moves_the_last_tracked_pose() {
+        let last_tracked = pose([0.0, 0.1, 0.0], [0.3, 0.0, 0.0]);
+        let coasted = pose([0.0, 0.2, 0.0], [0.6, 0.0, 0.0]);
+        let mut system = lost_system(last_tracked, coasted);
+        let (before, after) = correction();
+        let (second_before, second_after) = (after, pose([0.0, 0.0, 0.01], [0.0, 0.1, 0.0]));
+        system.adopt_loop_outcome(LoopClosingOutcome {
+            tracking_correction: Some((
+                apply_reference_pose_correction(coasted, before, after),
+                Vec3F64::ZERO,
+            )),
+            reference_corrections: vec![(before, after), (second_before, second_after)],
+            ..LoopClosingOutcome::default()
+        });
+        let once = apply_reference_pose_correction(last_tracked, before, after);
+        assert_eq!(
+            system.state.pose_before_loss,
+            Some(apply_reference_pose_correction(
+                once,
+                second_before,
+                second_after
+            ))
+        );
+    }
+}

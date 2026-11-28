@@ -71,7 +71,6 @@ use crate::mapping::map::{
     InertialAlignmentError, Keyframe, Map, MapInsertion, MapMutationError, MapPoint,
 };
 use crate::mapping::{KeyframeJob, LocalMapping};
-use crate::pose_conversion::apply_reference_pose_correction;
 use build::{FlowSettings, SystemSettings};
 use kornia_3d::camera::PinholeCamera;
 use kornia_3d::pose::Pose3d;
@@ -787,11 +786,8 @@ impl SlamSystem {
                 continue;
             };
 
-            self.state.pose_world_to_cam = apply_reference_pose_correction(
-                self.state.pose_world_to_cam,
-                correction.pose_before,
-                correction.pose_after,
-            );
+            self.state
+                .correct_poses(correction.pose_before, correction.pose_after);
             self.state.velocity_world = correction.velocity_world;
             self.inertial.bias = correction.imu_bias;
         }
@@ -1268,14 +1264,29 @@ impl SlamSystem {
         init: ImuInitResult,
         start_kf_idx: usize,
     ) -> Result<AppliedInitialization, InertialAlignmentError> {
+        let reference_before = self.initialized_reference_pose(start_kf_idx);
         let applied = self.inertial.apply_initialization(
             &mut self.map.lock().unwrap(),
             init,
             start_kf_idx,
         )?;
+        if let (Some(before), Some(aligned)) = (reference_before, applied.aligned) {
+            self.state
+                .correct_pose_before_loss(before, aligned.pose_world_to_cam);
+        }
         self.state.adopt_inertial_initialization(applied.aligned);
         self.refresh_track_positions();
         Ok(applied)
+    }
+
+    /// The pose of the last keyframe an inertial initialization from
+    /// `start_kf_idx` aligns, the one tracking resumes from.
+    fn initialized_reference_pose(&self, start_kf_idx: usize) -> Option<Pose3d> {
+        let map = self.map.lock().ok()?;
+        map.keyframes()
+            .iter()
+            .rfind(|kf| kf.frame.idx >= start_kf_idx)
+            .map(|kf| kf.frame.pose_world_to_cam)
     }
 
     fn resume_tracking_after_viba0(&mut self, timestamp_sec: f64, applied: AppliedInitialization) {
@@ -2565,6 +2576,9 @@ impl SlamSystem {
     fn adopt_loop_outcome(&mut self, outcome: LoopClosingOutcome) {
         for message in outcome.gate_messages {
             self.dbg(message);
+        }
+        for &(before, after) in &outcome.reference_corrections {
+            self.state.correct_pose_before_loss(before, after);
         }
         if let Some((corrected_tracking_pose, corrected_velocity)) = outcome.tracking_correction {
             self.state.pose_world_to_cam = corrected_tracking_pose;
