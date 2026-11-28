@@ -37,19 +37,38 @@ fn pose_delta(prediction: &Pose3d, pose: &Pose3d) -> SVecF64<6> {
     SVecF64::<6>::new(upsilon.x, upsilon.y, upsilon.z, omega.x, omega.y, omega.z)
 }
 
+impl Innovation {
+    /// A non-finite `δ` or `S`: a diverged pose, never one to accept.
+    const NON_FINITE: Self = Self {
+        nis6: f64::NAN,
+        nis_rot: f64::NAN,
+        nis_trans: f64::NAN,
+    };
+}
+
 /// The innovation of `pose` against `prediction`, with the prediction's
 /// pose covariance `p_pred` and the visual information `vis_information`
-/// of `pose`, both in `δ`'s layout. `None` when a matrix is not positive
-/// definite.
+/// of `pose`, both in `δ`'s layout. All NaN when `δ` or `S` is not finite;
+/// `None` when a finite matrix is not positive definite.
 pub(crate) fn innovation(
     prediction: &Pose3d,
     pose: &Pose3d,
     p_pred: &SMatF64<6, 6>,
     vis_information: &SMatF64<6, 6>,
 ) -> Option<Innovation> {
+    let finite = |m: &[f64]| m.iter().all(|v| v.is_finite());
     let delta = pose_delta(prediction, pose);
+    if !(finite(delta.as_slice())
+        && finite(p_pred.as_slice())
+        && finite(vis_information.as_slice()))
+    {
+        return Some(Innovation::NON_FINITE);
+    }
     let s = p_pred + vis_information.cholesky()?.inverse();
     let s = (s + s.transpose()) * 0.5;
+    if !finite(s.as_slice()) {
+        return Some(Innovation::NON_FINITE);
+    }
     let omega: SVecF64<3> = delta.fixed_rows::<3>(3).into_owned();
     let s_rot: SMatF64<3, 3> = s.fixed_view::<3, 3>(3, 3).into_owned();
     let a = centre_jacobian(prediction.camera_centre());
@@ -92,11 +111,23 @@ enum Verdict {
     Over,
     /// Fewer than 50 accepted frames feed the consistency scale.
     WarmingUp,
-    /// No propagated covariance, or a matrix not positive definite.
+    /// No propagated covariance, or a finite matrix not positive definite.
     Unavailable,
 }
 
 impl Verdict {
+    /// The verdict on `measured` under the consistency scale, if warm; a
+    /// non-finite innovation is past the bound even while warming up.
+    fn of(measured: Option<Innovation>, scale: Option<f64>) -> Self {
+        match (measured, scale) {
+            (None, _) => Self::Unavailable,
+            (Some(m), _) if m.nis6.is_nan() => Self::Over,
+            (Some(_), None) => Self::WarmingUp,
+            (Some(m), Some(c)) if InnovationGate::is_over(m.nis6, c) => Self::Over,
+            (Some(_), Some(_)) => Self::Within,
+        }
+    }
+
     /// Only `Reject` refuses, and only a pose past the bound.
     fn refused_under(self, mode: InnovationMode) -> bool {
         self == Self::Over && mode == InnovationMode::Reject
@@ -106,8 +137,9 @@ impl Verdict {
 impl SlamSystem {
     /// Under `pose_gate: Innovation`, judges a tracked `estimate` against the
     /// trusted prediction of `gate` (`None` without one: not judged). Fails
-    /// open when the statistic is missing or the scale is warming up. Only
-    /// `Reject` refuses, with the larger part as the reason.
+    /// open when the statistic is missing or the scale is warming up, but a
+    /// non-finite one is past the bound. Only `Reject` refuses, with the
+    /// larger part as the reason.
     pub(super) fn judge_pose_innovation(
         &mut self,
         frame: &Frame,
@@ -122,12 +154,7 @@ impl SlamSystem {
         let (measured, inliers) =
             self.measure_innovation(frame, estimate, &reference.prediction, timestamp_sec);
         let scale = self.estimator.innovation_scale.scale();
-        let verdict = match (measured, scale) {
-            (None, _) => Verdict::Unavailable,
-            (Some(_), None) => Verdict::WarmingUp,
-            (Some(m), Some(c)) if InnovationGate::is_over(m.nis6, c) => Verdict::Over,
-            (Some(_), Some(_)) => Verdict::Within,
-        };
+        let verdict = Verdict::of(measured, scale);
         let refused = verdict.refused_under(mode);
         self.count_innovation(verdict, refused, scale);
         if let Some(m) = measured.filter(|_| !refused) {
@@ -548,8 +575,30 @@ mod tests {
         }
     }
 
+    /// A diverged pose or covariance is no pose to accept: past the bound.
     #[test]
-    fn a_non_finite_or_singular_input_is_unavailable() {
+    fn a_non_finite_pose_or_covariance_is_past_the_bound() {
+        let prediction = Pose3d::IDENTITY;
+        let information = information_at(&prediction, 20);
+        let nan_pose = Pose3d::new(prediction.rotation, Vec3F64::new(f64::NAN, 0.0, 0.0));
+        let nan_p_pred = tracking_covariance() * f64::NAN;
+        for (pose, p_pred, information) in [
+            (nan_pose, tracking_covariance(), information),
+            (prediction, nan_p_pred, information),
+            (prediction, tracking_covariance(), information * f64::NAN),
+        ] {
+            let measured = innovation(&prediction, &pose, &p_pred, &information);
+            assert!(
+                measured.is_some_and(|m| InnovationGate::is_over(m.nis6, 1.0)),
+                "{measured:?}"
+            );
+            assert_eq!(Verdict::of(measured, None), Verdict::Over);
+            assert_eq!(Verdict::of(measured, Some(1.0)), Verdict::Over);
+        }
+    }
+
+    #[test]
+    fn a_singular_visual_information_is_unavailable() {
         let prediction = Pose3d::IDENTITY;
         assert_eq!(
             innovation(
