@@ -1416,19 +1416,19 @@ fn build_reduced_system(
     let cost_wheel = accumulate_wheel_edges(
         &mut m_mat,
         &mut m_vec,
-        &kfs,
-        &kf_local,
+        kfs,
+        kf_local,
         wheel_edges,
-        &wheel_info,
+        wheel_info,
     );
 
     let cost_stationary = accumulate_stationary_edges(
         &mut m_mat,
         &mut m_vec,
-        &kfs,
-        &kf_local,
+        kfs,
+        kf_local,
         stationary_edges,
-        &stationary_info,
+        stationary_info,
     );
 
     ReducedSystem {
