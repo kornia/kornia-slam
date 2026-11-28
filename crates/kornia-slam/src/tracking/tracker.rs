@@ -70,6 +70,9 @@ pub(crate) struct FlowGuess<'a> {
 
 pub(crate) struct Tracker {
     estimator: MapProjectionEstimator,
+    /// Projection search scale set by the IMU covariance trust; `None` keeps
+    /// `search_scale_for`.
+    search_scale_override: Option<f32>,
     klt_tracker: KltTracker,
     klt_cache: KltPyramidCache,
     track_set: TrackSet,
@@ -103,6 +106,7 @@ impl Tracker {
     pub(crate) fn new(config: MapProjectionConfig) -> Self {
         Self {
             estimator: MapProjectionEstimator::new(config),
+            search_scale_override: None,
             klt_tracker: KltTracker::default(),
             klt_cache: KltPyramidCache::new(),
             track_set: TrackSet::new(),
@@ -464,10 +468,18 @@ impl Tracker {
         self.estimator.config()
     }
 
+    /// Replaces the projection search scale, `None` restoring
+    /// `search_scale_for`; set per frame by the IMU covariance trust.
+    pub(crate) fn set_search_scale_override(&mut self, search_scale: Option<f32>) {
+        self.search_scale_override = search_scale;
+    }
+
     fn search_scale(&self, input: &FrameInput<'_>) -> f32 {
-        self.estimator
-            .config()
-            .search_scale_for(input.lost_for_sec, input.trusted_prediction)
+        self.search_scale_override.unwrap_or_else(|| {
+            self.estimator
+                .config()
+                .search_scale_for(input.lost_for_sec, input.trusted_prediction)
+        })
     }
 
     /// With a trusted inertial prediction the threshold drops to ORB-SLAM3's

@@ -720,6 +720,31 @@ fn negative_or_nan_grace_settings_are_refused_by_name() {
 }
 
 #[test]
+fn the_covariance_imu_trust_needs_the_imu_and_a_positive_sigma_count() {
+    use crate::inertial::trust::ImuTrustMode;
+    let with = |imu: bool, search_sigmas: f64| {
+        let mut config = SystemConfig::default();
+        config.sensors.imu = imu;
+        orb_mut(&mut config).tracking.imu_trust = ImuTrustMode::Covariance { search_sigmas };
+        config.validate()
+    };
+    assert_eq!(with(true, 3.0), Ok(()));
+    assert_eq!(
+        with(false, 3.0),
+        Err(ConfigError::InertialKnobWithoutImu("tracking.imu_trust"))
+    );
+    for bad in [0.0, -1.0, f64::NAN] {
+        assert!(matches!(
+            with(true, bad),
+            Err(ConfigError::InvalidSetting { setting, .. })
+                if setting == "tracking.imu_trust.search_sigmas"
+        ));
+    }
+    let PipelineDefinition::OrbSlam(orb) = SystemConfig::default().pipeline;
+    assert_eq!(orb.tracking.imu_trust, ImuTrustMode::TimeSinceInit);
+}
+
+#[test]
 fn settings_are_range_checked() {
     let mut config = SystemConfig::default();
     let orb = orb_mut(&mut config);
@@ -1272,6 +1297,18 @@ mod ron_files {
         assert_eq!(
             orb(&reloaded).tuning.map_projection.pnp.min_inliers,
             OrbTuning::default().map_projection.pnp.min_inliers
+        );
+    }
+
+    #[test]
+    fn imu_trust_parses_from_ron() {
+        let config = parse(
+            "(version: 1, sensors: (imu: true), pipeline: OrbSlam((tracking: (imu_trust: Covariance(search_sigmas: 3.0)))))",
+        )
+        .unwrap();
+        assert_eq!(
+            orb(&config).tracking.imu_trust,
+            crate::inertial::trust::ImuTrustMode::Covariance { search_sigmas: 3.0 }
         );
     }
 

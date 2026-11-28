@@ -6,6 +6,7 @@
 
 mod build;
 mod config;
+mod estimator;
 #[cfg(feature = "serde")]
 mod file;
 mod flow_counters;
@@ -19,7 +20,7 @@ pub use config::{
     KltRetry, KltRig, LoopClosingExecution, LoopClosingMode, MAX_FLOW_THREADS, MAX_KLT_WINDOW,
     MappingConfig, OrbFrontendConfig, OrbSlamPipeline, OrbTuning, PipelineDefinition,
     SYSTEM_CONFIG_VERSION, SensorSelection, StereoCloseDepth, SystemConfig, TrackRefill,
-    TrackingLossConfig,
+    TrackingConfig, TrackingLossConfig,
 };
 #[cfg(feature = "serde")]
 pub use file::LoadError;
@@ -48,6 +49,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::Frame;
+use crate::inertial::trust::{ImuTrust, ImuTrustMode};
 use crate::inertial::{
     AppliedInitialization, ImuInitResult, InertialState, viba0_accel_bias_prior,
 };
@@ -144,6 +146,8 @@ pub struct SlamSystem {
     two_view_init_config: TwoViewInitConfig,
     keyframe_policy: KeyframePolicy,
     tracking_loss_grace: TrackingLossRecoveryPolicy,
+    tracking_config: TrackingConfig,
+    estimator: estimator::EstimatorState,
     // mThDepth (metres): back-project close stereo points at each keyframe when set
     stereo_close_depth: Option<f64>,
     debug: bool,
@@ -252,6 +256,8 @@ impl SlamSystem {
             two_view_init_config: settings.two_view_init,
             keyframe_policy: settings.keyframe_policy,
             tracking_loss_grace: settings.tracking_loss_grace,
+            tracking_config: settings.tracking,
+            estimator: estimator::EstimatorState::default(),
             stereo_close_depth: settings.stereo_close_depth_m,
             debug: false,
             debug_messages: Vec::new(),
@@ -733,6 +739,9 @@ impl SlamSystem {
             self.refresh_track_positions();
         }
         for result in results {
+            if let Some(marginal) = result.newest_marginal {
+                self.estimator.newest_marginal = Some(marginal);
+            }
             let Some(correction) = result
                 .keyframe_corrections
                 .iter()
@@ -1243,7 +1252,7 @@ impl SlamSystem {
             imu_initialized: true,
             imu_t_bc: self.rig.camera_to_body(),
             gravity_world: self.inertial.gravity_world,
-            newest_marginal: false,
+            newest_marginal: self.wants_newest_marginal(),
         }) {
             self.dbg("[local_mapping] worker is unavailable".into());
         }
@@ -1306,6 +1315,7 @@ impl SlamSystem {
         if let Some(velocity_world) = predicted_velocity {
             self.state.velocity_world = velocity_world; // propagate for next frame
         }
+        self.update_imu_trust(frame_idx, timestamp_sec, &candidate_pose);
         // A ray seen in the previous camera, in the current one: R_cur_prev
         // over this frame only.
         self.gyro_rotation = (self.flow.gyro_guess == GyroGuess::RotatedRay
@@ -1770,14 +1780,16 @@ impl SlamSystem {
     /// The `(max_level, max_iter)` of `klt_prediction` when this frame's
     /// pose comes from a trusted inertial prediction; a trusted IMU whose
     /// window held no samples falls back to the visual model, too weak a
-    /// start for the shallow search.
+    /// start for the shallow search. A lost frame is a coast whose error
+    /// grows with the coast, so it keeps the full pyramid.
     fn predicted_flow_search(
         &self,
         trusted_prediction: bool,
         inertial_prediction: bool,
     ) -> Option<(usize, usize)> {
-        self.klt_prediction
-            .filter(|_| trusted_prediction && inertial_prediction)
+        self.klt_prediction.filter(|_| {
+            trusted_prediction && inertial_prediction && self.state.lost_since_sec.is_none()
+        })
     }
 
     /// The optical-flow survivors of the current frame, searched from the
@@ -1998,8 +2010,32 @@ impl SlamSystem {
         interval_elapsed || self.keyframe_policy.should_insert_with(evidence)
     }
 
-    /// Whether the IMU has been initialized long enough to coast on.
+    /// Whether the IMU prediction is trusted enough to coast on.
     fn imu_confident(&self, timestamp_sec: f64) -> bool {
+        self.imu_trust(timestamp_sec).trusted
+    }
+
+    /// Whether local BA reports the newest keyframe's marginal: the covariance
+    /// trust reads it.
+    fn wants_newest_marginal(&self) -> bool {
+        matches!(
+            self.tracking_config.imu_trust,
+            ImuTrustMode::Covariance { .. }
+        )
+    }
+
+    /// How far the inertial prediction at `timestamp_sec` can be trusted.
+    fn imu_trust(&self, timestamp_sec: f64) -> ImuTrust {
+        match self.tracking_config.imu_trust {
+            ImuTrustMode::TimeSinceInit => ImuTrust::by_time(self.trusted_by_time(timestamp_sec)),
+            ImuTrustMode::Covariance { search_sigmas } => {
+                self.cached_covariance_trust(timestamp_sec, search_sigmas)
+            }
+        }
+    }
+
+    /// Whether the IMU has been initialized for `min_imu_confidence_sec`.
+    fn trusted_by_time(&self, timestamp_sec: f64) -> bool {
         let min_confidence_sec = self.tracking_loss_grace.min_imu_confidence_sec;
         self.state.imu_initialized
             && self
@@ -2200,7 +2236,7 @@ impl SlamSystem {
             imu_initialized,
             imu_t_bc: self.rig.camera_to_body(),
             gravity_world: self.inertial.gravity_world,
-            newest_marginal: false,
+            newest_marginal: self.wants_newest_marginal(),
         }) {
             self.dbg("[local_mapping] worker is unavailable".into());
         }
@@ -2371,7 +2407,7 @@ impl SlamSystem {
                     imu_initialized: true,
                     imu_t_bc: self.rig.camera_to_body(),
                     gravity_world: self.inertial.gravity_world,
-                    newest_marginal: false,
+                    newest_marginal: self.wants_newest_marginal(),
                 }) {
                     self.dbg("[local_mapping] worker is unavailable after PGO".into());
                 }

@@ -4,6 +4,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use crate::inertial::trust::ImuTrustMode;
 use crate::initialization::two_view::TwoViewInitConfig;
 use crate::loop_closure::{LoopClosingConfig, LoopGraphInformation, LoopGraphSettings};
 use crate::mapping::LocalMappingMode;
@@ -86,6 +87,7 @@ pub struct OrbSlamPipeline {
     pub mapping: MappingConfig,
     pub loop_closing: LoopClosingMode,
     pub tracking_loss: TrackingLossConfig,
+    pub tracking: TrackingConfig,
     /// Algorithm tuning, set from Rust only: configuration files always use the
     /// defaults.
     #[cfg_attr(feature = "serde", serde(skip))]
@@ -343,6 +345,16 @@ impl StereoCloseDepth {
 pub struct TrackingLossConfig {
     /// How long tracking coasts before the map is reset.
     pub grace: TrackingLossRecoveryPolicy,
+}
+
+/// Per-frame tracking estimators. The defaults are the behaviour before these
+/// settings existed.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
+pub struct TrackingConfig {
+    /// How far the inertial prediction is trusted.
+    pub imu_trust: ImuTrustMode,
 }
 
 /// Local mapping (keyframe insertion, culling and local BA / VI-BA).

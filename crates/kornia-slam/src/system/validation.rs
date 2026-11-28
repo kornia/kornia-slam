@@ -5,8 +5,9 @@ use super::config::{
     CameraSelection, FlowPose, ForwardBackward, FrontendConfig, GyroGuess, KltRetry, KltRig,
     LoopClosingMode, MAX_FLOW_THREADS, MAX_KLT_WINDOW, OrbFrontendConfig, OrbSlamPipeline,
     OrbTuning, PipelineDefinition, SYSTEM_CONFIG_VERSION, SensorSelection, StereoCloseDepth,
-    SystemConfig, TrackRefill, TrackingLossConfig,
+    SystemConfig, TrackRefill, TrackingConfig, TrackingLossConfig,
 };
+use crate::inertial::trust::ImuTrustMode;
 use crate::initialization::two_view::TwoViewInitConfig;
 use crate::loop_closure::{
     LoopClosingConfig, LoopGraphInformation, LoopOdometryGate, LoopTemporalConsistency,
@@ -50,6 +51,8 @@ pub enum ConfigError {
     LoopClosingWithoutMetricScale,
     #[error("configuration requests {0}, but the source does not provide it")]
     MissingSensor(&'static str),
+    #[error("{0} needs the IMU: select sensors.imu")]
+    InertialKnobWithoutImu(&'static str),
     #[error("frontend.{knob} needs {needs}")]
     FrontendKnobNeeds {
         knob: &'static str,
@@ -93,6 +96,7 @@ impl OrbSlamPipeline {
         validate_keyframes(&self.keyframes, sensors.imu)?;
         validate_loop_closing(&self.loop_closing, sensors)?;
         validate_tracking_loss(&self.tracking_loss)?;
+        validate_estimator(&self.tracking, sensors.imu)?;
         validate_tuning(&self.tuning, self.loop_closing.is_enabled())
     }
 }
@@ -350,6 +354,17 @@ fn validate_tracking(tuning: &OrbTuning) -> Result<(), ConfigError> {
         projection.geometric_filter_threshold_px,
         POSITIVE,
     )
+}
+
+/// The per-frame estimator settings that read the IMU need it.
+fn validate_estimator(tracking: &TrackingConfig, imu: bool) -> Result<(), ConfigError> {
+    if let ImuTrustMode::Covariance { search_sigmas } = tracking.imu_trust {
+        check("tracking.imu_trust.search_sigmas", search_sigmas, POSITIVE)?;
+    }
+    if !imu && tracking.imu_trust != ImuTrustMode::TimeSinceInit {
+        return Err(ConfigError::InertialKnobWithoutImu("tracking.imu_trust"));
+    }
+    Ok(())
 }
 
 fn validate_tracking_loss(config: &TrackingLossConfig) -> Result<(), ConfigError> {

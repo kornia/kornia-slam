@@ -617,6 +617,25 @@ mod klt_first {
         assert_eq!(system.predicted_flow_search(false, true), None);
     }
 
+    /// A lost frame is a coast whose prediction error grows with the coast:
+    /// its flow search keeps the full pyramid.
+    #[test]
+    fn the_flow_pyramid_is_not_capped_while_lost() {
+        let mut config = mono();
+        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
+        orb.frontend = FrontendConfig::Orb(OrbFrontendConfig {
+            klt_prediction: crate::system::config::KltPrediction::Enabled {
+                max_level: 1,
+                max_iter: 10,
+            },
+            ..OrbFrontendConfig::default()
+        });
+        let mut system = SlamSystem::build(config, SensorRig::mono(camera(), IMAGE_SIZE)).unwrap();
+        assert_eq!(system.predicted_flow_search(true, true), Some((1, 10)));
+        system.state.lost_since_sec = Some(1.0);
+        assert_eq!(system.predicted_flow_search(true, true), None);
+    }
+
     fn visibility(system: &SlamSystem) -> Vec<u32> {
         system.with_map_points(|points| points.iter().map(|mp| mp.n_visible).collect())
     }

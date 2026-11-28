@@ -4,7 +4,7 @@ use kornia_sensors::SensorRig;
 use super::config::{
     CameraSelection, FlowPose, ForwardBackward, FrontendConfig, GyroGuess, KltRetry, KltRig,
     LoopClosingExecution, LoopClosingMode, OrbFrontendConfig, OrbSlamPipeline, PipelineDefinition,
-    SensorSelection, SystemConfig, TrackRefill,
+    SensorSelection, SystemConfig, TrackRefill, TrackingConfig,
 };
 use super::validation::ConfigError;
 use crate::initialization::two_view::TwoViewInitConfig;
@@ -37,6 +37,7 @@ pub(crate) struct SystemSettings {
     pub map_projection: MapProjectionConfig,
     pub keyframe_policy: KeyframePolicy,
     pub tracking_loss_grace: TrackingLossRecoveryPolicy,
+    pub tracking: TrackingConfig,
     pub local_mapping: LocalMappingMode,
     /// Metric baseline of the rectified pair under [`CameraSelection::Stereo`];
     /// `None` for every other selection, whatever the rig could offer.
@@ -137,6 +138,7 @@ impl SystemConfig {
             map_projection: tuning.map_projection.clone(),
             keyframe_policy: orb.keyframes,
             tracking_loss_grace: orb.tracking_loss.grace,
+            tracking: orb.tracking,
             local_mapping: orb.mapping.execution,
             stereo_baseline_m,
             multi_camera,
