@@ -234,35 +234,40 @@ impl StillRun {
     }
 
     /// Judges the samples after the judged end once a chunk's worth has
-    /// arrived. `samples` must hold every buffered sample from there on, in
-    /// time order. `view` is the gyro view check, when the bias is known.
+    /// arrived, one chunk at a time while two chunks' worth are pending.
+    /// `samples` must hold every buffered sample from there on, in time
+    /// order. `view` is the gyro view check, when the bias is known.
     pub(crate) fn advance(
         &mut self,
         samples: &[ImuMeasurement],
         calib: &ImuCalib,
         view: Option<GyroView>,
     ) {
-        if !self.is_open() {
-            return;
-        }
-        let from = self.end_sec;
         let Some(newest) = samples.last().map(|m| m.timestamp) else {
             return;
         };
-        if newest < from + RUN_CHUNK_SEC {
-            return;
-        }
-        let start = samples.partition_point(|m| m.timestamp < from);
-        let chunk = &samples[start..];
-        match judge_chunk(chunk, from, calib) {
-            Some((mean, rate)) => {
-                self.sample_period_sec = 1.0 / rate;
-                self.reference_sec.get_or_insert(newest);
-                self.accept(mean, newest - from, view);
+        while self.is_open() && newest >= self.end_sec + RUN_CHUNK_SEC {
+            let from = self.end_sec;
+            let start = samples.partition_point(|m| m.timestamp < from);
+            // With two chunks pending, a pooled mean would let opposite
+            // halves cancel: cut at the first sample a chunk past `from`.
+            let end = if newest >= from + 2.0 * RUN_CHUNK_SEC {
+                samples.partition_point(|m| m.timestamp < from + RUN_CHUNK_SEC) + 1
+            } else {
+                samples.len()
+            };
+            let chunk = &samples[start..end];
+            let chunk_end = chunk.last().map_or(newest, |m| m.timestamp);
+            match judge_chunk(chunk, from, calib) {
+                Some((mean, rate)) => {
+                    self.sample_period_sec = 1.0 / rate;
+                    self.reference_sec.get_or_insert(chunk_end);
+                    self.accept(mean, chunk_end - from, view);
+                }
+                None => self.close(ImuCloser::Hole, None),
             }
-            None => self.close(ImuCloser::Hole, None),
+            self.end_sec = chunk_end;
         }
-        self.end_sec = newest;
     }
 
     fn accept(&mut self, mean: ChunkMean, span: f64, view: Option<GyroView>) {
@@ -571,6 +576,31 @@ mod tests {
         assert_eq!(run.vote(), ImuVote::Unknown, "Unknown holds within a run");
         run.carry_to(4);
         assert_eq!(run.vote(), ImuVote::Quiet, "the newest chunk is quiet");
+    }
+
+    /// A turn of +w then -w over two chunks cancels in a pooled mean: the
+    /// vote must not depend on whether the samples came in one call.
+    #[test]
+    fn two_pending_chunks_are_judged_one_by_one() {
+        let w = 0.01;
+        let turn = |t: f64| {
+            let g = if (1.0..1.5).contains(&t) {
+                w
+            } else if (1.5..2.0).contains(&t) {
+                -w
+            } else {
+                0.0
+            };
+            (Vec3F64::ZERO, Vec3F64::new(0.0, 0.0, g))
+        };
+        let samples = imu(2.2, Vec3F64::ZERO, turn);
+        let batched = run_over(&samples, None);
+        assert_eq!(batched.vote(), ImuVote::Moving(ImuCloser::GyroMean));
+        let mut at_once = StillRun::new(1, 0.0);
+        feed(&mut at_once, &samples[..200], 0);
+        assert_eq!(at_once.vote(), ImuVote::Quiet);
+        at_once.advance(&samples, &calib(), None);
+        assert_eq!(at_once.vote(), batched.vote());
     }
 
     /// Past the judged end the samples are untested: the IMU vouches no
