@@ -47,6 +47,8 @@ Behaviour changes on the default path:
   SO(3) (`Pose3d::orthonormalized`) at the BA and pose-graph writebacks, the reference
   correction, both motion models and the rig PnP start. One f32 round trip leaves about 1e-7 and
   100 trips do not compound it, so only a genuinely scaled rotation changes.
+- An IMU sample whose gyro or accel reading is not finite is dropped at the buffer, as one with a
+  non-finite timestamp already was: it would enter every window and keyframe edge spanning it.
 - With `frontend.klt_prediction` enabled, a lost frame searches the full optical-flow pyramid
   instead of the shallow predicted one.
 
