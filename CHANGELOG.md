@@ -71,7 +71,8 @@ run header prints them only when they differ from the defaults. New configuratio
 `tracking_loss` and `tracking`. New variants `ProcessError::NonMonotonicTimestamp`,
 `ConfigError::{InertialKnobWithoutImu, PoseInertialMinInliersWithoutSolve,
 PoseInertialWithLockFreeFlow}` and `MapProjectionRejectReason::{RotationGap, TranslationGap}`.
-`kornia-factors` gains `preintegration::propagate_state_covariance` and
+`kornia-factors` gains `preintegration::propagate_state_covariance` (a non-finite input gives a
+non-finite covariance, `None` only for a singular finite Jacobian) and
 `reprojection::residual_and_pose_jacobian`; `ViBaParams::newest_marginal` and
 `ViBaResult::newest_marginal` are new, and `LocalBaMergeResult` gains `newest_marginal` and
 `world_epoch`.

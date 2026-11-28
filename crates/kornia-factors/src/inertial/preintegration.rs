@@ -214,8 +214,9 @@ fn inverse_variance(var: f64) -> f64 {
 }
 
 /// Covariance of state `j` given state `i`'s, through the edge's linearisation:
-/// `J_j⁻¹ (J_i Σ_i J_iᵀ + Ω⁻¹) J_j⁻ᵀ`, layout `[ρ ω v b_g b_a]`. `None` if `J_j`
-/// is singular.
+/// `J_j⁻¹ (J_i Σ_i J_iᵀ + Ω⁻¹) J_j⁻ᵀ`, layout `[ρ ω v b_g b_a]`. `None` only if
+/// a finite `J_j` is singular; a non-finite input or result gives a
+/// non-finite covariance, so a diverged state is not read as a missing one.
 ///
 /// The residual `r(x_i, x_j)` is zero up to its noise `n ~ N(0, Ω⁻¹)`, so to
 /// first order `J_i δx_i + J_j δx_j = n`. `Ω⁻¹` is the preintegration's own
@@ -228,8 +229,10 @@ pub fn propagate_state_covariance(
     gravity: &Vec3F64,
     t_bc: Option<&Pose3d>,
 ) -> Option<Mat15F64> {
-    let (_, j_i, j_j) = residual_and_jacobians(state_i, state_j, preintegrated, gravity, t_bc);
-    let j_j_inverse = j_j.try_inverse()?;
+    let finite = |m: &Mat15F64| m.iter().all(|v| v.is_finite());
+    let non_finite = Mat15F64::from_element(f64::NAN);
+    let (residual, j_i, j_j) =
+        residual_and_jacobians(state_i, state_j, preintegrated, gravity, t_bc);
     let mut noise = Mat15F64::zeros();
     noise
         .fixed_view_mut::<9, 9>(0, 0)
@@ -237,10 +240,23 @@ pub fn propagate_state_covariance(
     noise
         .fixed_view_mut::<6, 6>(9, 9)
         .copy_from(&preintegrated.bias_covariance);
+    if !(residual.iter().all(|v| v.is_finite())
+        && finite(&j_i)
+        && finite(&j_j)
+        && finite(covariance_i)
+        && finite(&noise))
+    {
+        return Some(non_finite);
+    }
+    let j_j_inverse = j_j.try_inverse()?;
     let propagated =
         j_j_inverse * (j_i * covariance_i * j_i.transpose() + noise) * j_j_inverse.transpose();
     let symmetric = (propagated + propagated.transpose()) * 0.5;
-    symmetric.iter().all(|v| v.is_finite()).then_some(symmetric)
+    Some(if finite(&symmetric) {
+        symmetric
+    } else {
+        non_finite
+    })
 }
 
 #[cfg(test)]
@@ -336,6 +352,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A window integrated from a NaN accel sample is not a missing
+    /// covariance but a diverged one: it propagates to a non-finite matrix.
+    #[test]
+    fn a_non_finite_window_propagates_to_a_non_finite_covariance() {
+        let calib = ImuCalib {
+            gyro_noise: 1.7e-4,
+            accel_noise: 2.0e-3,
+            gyro_bias_noise: 1.9e-5,
+            accel_bias_noise: 3.0e-3,
+        };
+        let mut window = PreintegratedImu::new(ImuBias::default(), calib);
+        for accel_z in [9.81, f64::NAN, 9.81] {
+            let sample = ImuMeasurement {
+                timestamp: 0.0,
+                gyro: Vec3F64::ZERO,
+                accel: Vec3F64::new(0.0, 0.0, accel_z),
+            };
+            window.integrate(&sample, 0.005);
+        }
+        let pose = Pose3d::IDENTITY;
+        let state = NavState {
+            pose_cw: &pose,
+            velocity: Vec3F64::ZERO,
+            bias: ImuBias::default(),
+        };
+        let propagated = propagate_state_covariance(
+            state,
+            &(Mat15F64::identity() * 1e-4),
+            state,
+            &window,
+            &Vec3F64::new(0.0, 0.0, -9.81),
+            None,
+        );
+        assert!(
+            propagated.is_some_and(|c| c.iter().any(|v| !v.is_finite())),
+            "{propagated:?}"
+        );
     }
 
     /// A 5 s constant-velocity coast with EuRoC noise. The
