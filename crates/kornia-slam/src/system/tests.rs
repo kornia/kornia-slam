@@ -1163,7 +1163,8 @@ mod pose_gate {
         system.state.imu_initialized = true;
         system.state.imu_init_timestamp_sec = Some(-10.0);
         let last_kf = system.state.last_keyframe_idx.unwrap();
-        system.estimator.newest_marginal = Some((last_kf, Mat15F64::identity() * 1e-12));
+        let epoch = system.map.lock().unwrap().world_epoch();
+        system.estimator.newest_marginal = Some((last_kf, epoch, Mat15F64::identity() * 1e-12));
         for _ in 0..50 {
             system.estimator.innovation_scale.push(5.348);
         }
@@ -1202,7 +1203,8 @@ mod pose_gate {
         assert_eq!(counters.pose_innovation_unavailable, 1);
 
         let last_kf = system.state.last_keyframe_idx.unwrap();
-        system.estimator.newest_marginal = Some((last_kf, Mat15F64::identity() * 1e-12));
+        let epoch = system.map.lock().unwrap().world_epoch();
+        system.estimator.newest_marginal = Some((last_kf, epoch, Mat15F64::identity() * 1e-12));
         process(&mut system, 7);
         assert_eq!(system.run_counters().pose_innovation_rejects, 1);
     }
@@ -1391,6 +1393,33 @@ mod pose_gate {
         process(&mut twin, 6);
         assert_eq!(twin.run_counters().pose_innovation_rejects, 1);
         assert_eq!(estimators(&system), estimators(&twin));
+    }
+
+    /// A map change of world (here an identity pose-graph writeback, which
+    /// advances the epoch as a loop correction does) leaves the marginal in
+    /// the old world: it is no longer propagated, until VI-BA reports anew.
+    #[test]
+    fn a_marginal_from_another_world_is_not_propagated() {
+        let mut system = sliding_stereo_inertial(15);
+        for idx in 0..6 {
+            process(&mut system, idx);
+        }
+        trust_a_tiny_covariance(&mut system);
+        let pose = system.state.pose_world_to_cam;
+        assert!(system.predicted_covariance(stamp(6), &pose).is_some());
+        {
+            let mut map = system.map.lock().unwrap();
+            let (indices, poses): (Vec<usize>, Vec<Pose3d>) = map
+                .keyframes()
+                .iter()
+                .map(|kf| (kf.frame.idx, kf.frame.pose_world_to_cam))
+                .unzip();
+            map.apply_pose_graph_correction(&indices, &poses, &poses)
+                .unwrap();
+        }
+        assert!(system.predicted_covariance(stamp(6), &pose).is_none());
+        trust_a_tiny_covariance(&mut system);
+        assert!(system.predicted_covariance(stamp(6), &pose).is_some());
     }
 
     /// Frame 6 of A fails in the tracker (its with-prediction inlier bar is

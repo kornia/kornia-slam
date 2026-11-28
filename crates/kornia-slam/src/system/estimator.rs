@@ -37,8 +37,9 @@ const ORB_SCALE_FACTOR: f64 = 1.2;
 /// Estimator state carried across frames.
 #[derive(Debug, Default)]
 pub(super) struct EstimatorState {
-    /// The newest keyframe's id and marginal covariance from VI-BA.
-    pub(super) newest_marginal: Option<(usize, Mat15F64)>,
+    /// The newest keyframe's id, the world epoch it was solved in and its
+    /// marginal covariance from VI-BA.
+    pub(super) newest_marginal: Option<(usize, u64, Mat15F64)>,
     /// The covariance trust of the frame at the timestamp it was taken for.
     pub(super) trust: Option<(f64, ImuTrust)>,
     /// The NIS consistency of frames the pose gate accepted.
@@ -207,19 +208,23 @@ impl SlamSystem {
 
     /// The newest marginal propagated along the keyframe IMU chain to the last
     /// keyframe, then through this frame's window to `predicted_pose`. `None`
-    /// when no IMU edge chain links them.
+    /// when no IMU edge chain links them, or the map has changed world since
+    /// the marginal was solved.
     pub(super) fn predicted_covariance(
         &self,
         timestamp_sec: f64,
         predicted_pose: &Pose3d,
     ) -> Option<Mat15F64> {
-        let (marginal_kf, marginal) = self.estimator.newest_marginal?;
+        let (marginal_kf, marginal_epoch, marginal) = self.estimator.newest_marginal?;
         let last_kf = self.state.last_keyframe_idx?;
         let last_kf_sec = self.inertial.last_keyframe_timestamp_sec?;
         let gravity = self.inertial.gravity_world;
         let t_bc = self.rig.camera_to_body();
         let (mut covariance, last) = {
             let map = self.map.lock().ok()?;
+            if map.world_epoch() != marginal_epoch {
+                return None;
+            }
             let mut edges: HashMap<usize, &ImuFactor> =
                 HashMap::with_capacity(map.imu_factors().len());
             for edge in map.imu_factors() {

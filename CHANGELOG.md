@@ -31,7 +31,10 @@ Behaviour changes on the default path:
   sum to the deferred frames.
   When the ORB extraction a refused flow frame needs fails, the frame's innovation and
   pose-inertial tallies and the covariance trust are restored with its velocity and bias, so
-  the retry counts once. Local BA then also computes the newest keyframe's marginal: one more
+  the retry counts once.
+  The VI-BA marginal is kept with the world epoch its merge wrote into; after a loop correction,
+  an inertial alignment or a map reset it is not propagated (the gate fails open) until the next
+  VI-BA reports one. Local BA then also computes the newest keyframe's marginal: one more
   undamped system build and dense Cholesky per VI-BA (about +5 ms at 5 keyframes on the unit
   fixture). **Not scored on a dataset**: the expected refusal rate is about 1 in 1000 judged frames
   on a consistent sequence; `Observe` and `Disabled` remain selectable.
@@ -68,7 +71,8 @@ run header prints them only when they differ from the defaults. New configuratio
 PoseInertialWithLockFreeFlow}` and `MapProjectionRejectReason::{RotationGap, TranslationGap}`.
 `kornia-factors` gains `preintegration::propagate_state_covariance` and
 `reprojection::residual_and_pose_jacobian`; `ViBaParams::newest_marginal` and
-`ViBaResult::newest_marginal` are new.
+`ViBaResult::newest_marginal` are new, and `LocalBaMergeResult` gains `newest_marginal` and
+`world_epoch`.
 
 **Loop closing solves through a pose graph and can run in the background.**
 Accepted loops are solved on a pose graph of the map's keyframes, built at each

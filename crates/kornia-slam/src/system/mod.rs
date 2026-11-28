@@ -772,8 +772,8 @@ impl SlamSystem {
             self.refresh_track_positions();
         }
         for result in results {
-            if let Some(marginal) = result.newest_marginal {
-                self.estimator.newest_marginal = Some(marginal);
+            if let Some((kf_idx, marginal)) = result.newest_marginal {
+                self.estimator.newest_marginal = Some((kf_idx, result.world_epoch, marginal));
             }
             if !result.keyframe_corrections.is_empty() {
                 self.estimator.map_changed = true;

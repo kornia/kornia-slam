@@ -560,6 +560,9 @@ pub struct LocalBaMergeResult {
     /// The newest keyframe's id and marginal covariance, layout
     /// `[ρ ω v b_g b_a]`, when the solve was asked for it.
     pub newest_marginal: Option<(usize, Mat15F64)>,
+    /// The map's world epoch the merge wrote into: the world
+    /// `newest_marginal` is expressed in.
+    pub world_epoch: u64,
 }
 
 impl<D: Descriptor> Map<D> {
@@ -616,6 +619,7 @@ impl<D: Descriptor> Map<D> {
 
         let mut result = LocalBaMergeResult {
             newest_marginal: update.newest_marginal,
+            world_epoch: self.world_epoch,
             ..LocalBaMergeResult::default()
         };
         // Which estimates to publish is decided against the capture baseline;
