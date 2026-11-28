@@ -19,6 +19,7 @@ pub use config::{
     KltRetry, KltRig, LoopClosingExecution, LoopClosingMode, MAX_FLOW_THREADS, MAX_KLT_WINDOW,
     MappingConfig, OrbFrontendConfig, OrbSlamPipeline, OrbTuning, PipelineDefinition,
     SYSTEM_CONFIG_VERSION, SensorSelection, StereoCloseDepth, SystemConfig, TrackRefill,
+    TrackingLossConfig,
 };
 #[cfg(feature = "serde")]
 pub use file::LoadError;
@@ -142,7 +143,7 @@ pub struct SlamSystem {
     tracker: Tracker,
     two_view_init_config: TwoViewInitConfig,
     keyframe_policy: KeyframePolicy,
-    tracking_loss_recovery: TrackingLossRecoveryPolicy,
+    tracking_loss_grace: TrackingLossRecoveryPolicy,
     // mThDepth (metres): back-project close stereo points at each keyframe when set
     stereo_close_depth: Option<f64>,
     debug: bool,
@@ -250,7 +251,7 @@ impl SlamSystem {
             tracker,
             two_view_init_config: settings.two_view_init,
             keyframe_policy: settings.keyframe_policy,
-            tracking_loss_recovery: settings.tracking_loss_recovery,
+            tracking_loss_grace: settings.tracking_loss_grace,
             stereo_close_depth: settings.stereo_close_depth_m,
             debug: false,
             debug_messages: Vec::new(),
@@ -1482,7 +1483,7 @@ impl SlamSystem {
             *status = TrackingStatus::Tracked;
             return None;
         }
-        let policy = &self.tracking_loss_recovery;
+        let policy = &self.tracking_loss_grace;
 
         let lost_since = *self.state.lost_since_sec.get_or_insert(timestamp_sec);
         let recently_lost_for = timestamp_sec - lost_since;
@@ -1998,7 +1999,7 @@ impl SlamSystem {
 
     /// Whether the IMU has been initialized long enough to coast on.
     fn imu_confident(&self, timestamp_sec: f64) -> bool {
-        let min_confidence_sec = self.tracking_loss_recovery.min_imu_confidence_sec;
+        let min_confidence_sec = self.tracking_loss_grace.min_imu_confidence_sec;
         self.state.imu_initialized
             && self
                 .state
@@ -2062,7 +2063,7 @@ impl SlamSystem {
     fn keyframe_due_while_lost(&self, timestamp_sec: f64) -> bool {
         self.inertial
             .last_keyframe_timestamp_sec
-            .is_some_and(|t| self.tracking_loss_recovery.keyframe_due(timestamp_sec - t))
+            .is_some_and(|t| self.tracking_loss_grace.keyframe_due(timestamp_sec - t))
     }
 
     fn try_insert_keyframe(

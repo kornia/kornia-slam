@@ -36,7 +36,7 @@ pub(crate) struct SystemSettings {
     pub two_view_init: TwoViewInitConfig,
     pub map_projection: MapProjectionConfig,
     pub keyframe_policy: KeyframePolicy,
-    pub tracking_loss_recovery: TrackingLossRecoveryPolicy,
+    pub tracking_loss_grace: TrackingLossRecoveryPolicy,
     pub local_mapping: LocalMappingMode,
     /// Metric baseline of the rectified pair under [`CameraSelection::Stereo`];
     /// `None` for every other selection, whatever the rig could offer.
@@ -136,7 +136,7 @@ impl SystemConfig {
             two_view_init: tuning.initialization.clone(),
             map_projection: tuning.map_projection.clone(),
             keyframe_policy: orb.keyframes,
-            tracking_loss_recovery: tuning.loss_recovery,
+            tracking_loss_grace: orb.tracking_loss.grace,
             local_mapping: orb.mapping.execution,
             stereo_baseline_m,
             multi_camera,

@@ -671,6 +671,55 @@ fn invalid_setting(config: &SystemConfig) -> Option<String> {
 }
 
 #[test]
+fn tracking_loss_defaults_reproduce_the_base() {
+    let PipelineDefinition::OrbSlam(orb) = SystemConfig::default().pipeline;
+    let grace = orb.tracking_loss.grace;
+    assert_eq!(grace.min_keyframes_for_grace, 10);
+    assert_eq!(grace.timeout_imu_sec, 5.0);
+    assert_eq!(grace.timeout_visual_sec, 0.5);
+    assert_eq!(grace.min_imu_confidence_sec, 2.0);
+    assert_eq!(grace.keyframe_interval_while_lost_sec, 0.2);
+    assert!(
+        !SystemConfig::default()
+            .to_string()
+            .contains("tracking loss")
+    );
+}
+
+#[test]
+fn negative_or_nan_grace_settings_are_refused_by_name() {
+    type Field = fn(&mut TrackingLossRecoveryPolicy) -> &mut f64;
+    let fields: [(&str, Field); 4] = [
+        ("timeout_imu_sec", |g| &mut g.timeout_imu_sec),
+        ("timeout_visual_sec", |g| &mut g.timeout_visual_sec),
+        ("min_imu_confidence_sec", |g| &mut g.min_imu_confidence_sec),
+        ("keyframe_interval_while_lost_sec", |g| {
+            &mut g.keyframe_interval_while_lost_sec
+        }),
+    ];
+    for (name, field) in fields {
+        for value in [-1.0, f64::NAN, f64::INFINITY] {
+            let mut config = SystemConfig::default();
+            *field(&mut orb_mut(&mut config).tracking_loss.grace) = value;
+            assert_eq!(
+                invalid_setting(&config),
+                Some(format!("tracking_loss.grace.{name}")),
+                "{value}"
+            );
+        }
+    }
+    let mut config = SystemConfig::default();
+    orb_mut(&mut config)
+        .tracking_loss
+        .grace
+        .keyframe_interval_while_lost_sec = 0.0;
+    assert_eq!(
+        invalid_setting(&config).as_deref(),
+        Some("tracking_loss.grace.keyframe_interval_while_lost_sec")
+    );
+}
+
+#[test]
 fn settings_are_range_checked() {
     let mut config = SystemConfig::default();
     let orb = orb_mut(&mut config);
@@ -894,14 +943,14 @@ mod runtime_settings {
         orb.mapping.execution = LocalMappingMode::Synchronous;
         orb.tuning.initialization.acceptance_config.min_inliers = 40;
         orb.tuning.map_projection.pnp.min_inliers = 12;
-        orb.tuning.loss_recovery.timeout_imu_sec = 2.0;
+        orb.tracking_loss.grace.timeout_imu_sec = 2.0;
 
         let slam = config.settings(&rig());
         assert_eq!(slam.keyframe_policy, orb_keyframes(&config));
         assert_eq!(slam.local_mapping, LocalMappingMode::Synchronous);
         assert_eq!(slam.two_view_init.acceptance_config.min_inliers, 40);
         assert_eq!(slam.map_projection.pnp.min_inliers, 12);
-        assert_eq!(slam.tracking_loss_recovery.timeout_imu_sec, 2.0);
+        assert_eq!(slam.tracking_loss_grace.timeout_imu_sec, 2.0);
         assert_eq!(config.orb_detector().n_keypoints, 3000);
     }
 
@@ -1218,12 +1267,38 @@ mod ron_files {
             "tuning"
         ));
         let mut config = SystemConfig::default();
-        orb_mut(&mut config).tuning.loss_recovery.timeout_imu_sec = 9.0;
+        orb_mut(&mut config).tuning.map_projection.pnp.min_inliers = 99;
         let reloaded = parse(&ron(&config)).unwrap();
         assert_eq!(
-            orb(&reloaded).tuning.loss_recovery.timeout_imu_sec,
-            OrbTuning::default().loss_recovery.timeout_imu_sec
+            orb(&reloaded).tuning.map_projection.pnp.min_inliers,
+            OrbTuning::default().map_projection.pnp.min_inliers
         );
+    }
+
+    #[test]
+    fn tracking_loss_grace_parses_from_ron() {
+        let config = parse(
+            "(version: 1, pipeline: OrbSlam((tracking_loss: (grace: (timeout_imu_sec: 3.0, min_keyframes_for_grace: 4)))))",
+        )
+        .unwrap();
+        let grace = orb(&config).tracking_loss.grace;
+        assert_eq!(grace.timeout_imu_sec, 3.0);
+        assert_eq!(grace.min_keyframes_for_grace, 4);
+        assert_eq!(
+            grace.timeout_visual_sec,
+            TrackingLossRecoveryPolicy::default().timeout_visual_sec
+        );
+        let reloaded = parse(&ron(&config)).unwrap();
+        assert_eq!(orb(&reloaded).tracking_loss, orb(&config).tracking_loss);
+        assert!(rejects_field(
+            "(version: 1, pipeline: OrbSlam((tracking_loss: (grace: (timeout_sec: 1.0)))))",
+            "timeout_sec"
+        ));
+        assert!(matches!(
+            parse("(version: 1, pipeline: OrbSlam((tracking_loss: (grace: (timeout_imu_sec: -1.0)))))"),
+            Err(LoadError::Invalid(ConfigError::InvalidSetting { setting, .. }))
+                if setting == "tracking_loss.grace.timeout_imu_sec"
+        ));
     }
 
     #[test]

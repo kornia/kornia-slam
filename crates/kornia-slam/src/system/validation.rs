@@ -5,7 +5,7 @@ use super::config::{
     CameraSelection, FlowPose, ForwardBackward, FrontendConfig, GyroGuess, KltRetry, KltRig,
     LoopClosingMode, MAX_FLOW_THREADS, MAX_KLT_WINDOW, OrbFrontendConfig, OrbSlamPipeline,
     OrbTuning, PipelineDefinition, SYSTEM_CONFIG_VERSION, SensorSelection, StereoCloseDepth,
-    SystemConfig, TrackRefill,
+    SystemConfig, TrackRefill, TrackingLossConfig,
 };
 use crate::initialization::two_view::TwoViewInitConfig;
 use crate::loop_closure::{
@@ -92,6 +92,7 @@ impl OrbSlamPipeline {
         }
         validate_keyframes(&self.keyframes, sensors.imu)?;
         validate_loop_closing(&self.loop_closing, sensors)?;
+        validate_tracking_loss(&self.tracking_loss)?;
         validate_tuning(&self.tuning, self.loop_closing.is_enabled())
     }
 }
@@ -348,10 +349,12 @@ fn validate_tracking(tuning: &OrbTuning) -> Result<(), ConfigError> {
         at("geometric_filter_threshold_px"),
         projection.geometric_filter_threshold_px,
         POSITIVE,
-    )?;
+    )
+}
 
-    let recovery = &tuning.loss_recovery;
-    let at = |field| format!("tuning.loss_recovery.{field}");
+fn validate_tracking_loss(config: &TrackingLossConfig) -> Result<(), ConfigError> {
+    let recovery = &config.grace;
+    let at = |field| format!("tracking_loss.grace.{field}");
     check(
         at("timeout_imu_sec"),
         recovery.timeout_imu_sec,

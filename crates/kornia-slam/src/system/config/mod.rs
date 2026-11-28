@@ -85,6 +85,7 @@ pub struct OrbSlamPipeline {
     pub keyframes: KeyframePolicy,
     pub mapping: MappingConfig,
     pub loop_closing: LoopClosingMode,
+    pub tracking_loss: TrackingLossConfig,
     /// Algorithm tuning, set from Rust only: configuration files always use the
     /// defaults.
     #[cfg_attr(feature = "serde", serde(skip))]
@@ -335,6 +336,15 @@ impl StereoCloseDepth {
     }
 }
 
+/// What the system does while tracking is lost.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
+pub struct TrackingLossConfig {
+    /// How long tracking coasts before the map is reset.
+    pub grace: TrackingLossRecoveryPolicy,
+}
+
 /// Local mapping (keyframe insertion, culling and local BA / VI-BA).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -444,7 +454,6 @@ pub struct OrbTuning {
     /// triangulation settings that keyframe growth shares with it.
     pub initialization: TwoViewInitConfig,
     pub map_projection: MapProjectionConfig,
-    pub loss_recovery: TrackingLossRecoveryPolicy,
     /// Used when loop closing is enabled.
     pub loop_correction: LoopClosingConfig,
 }
@@ -514,6 +523,19 @@ impl fmt::Display for SystemConfig {
         match k.max_interval_sec {
             Some(secs) => writeln!(f, ", at most {secs} s apart")?,
             None => writeln!(f)?,
+        }
+        let grace = &orb.tracking_loss.grace;
+        if *grace != TrackingLossRecoveryPolicy::default() {
+            writeln!(
+                f,
+                "  tracking loss: grace {} s with the IMU, {} s without, after {} keyframes; \
+                 IMU trusted after {} s; a keyframe every {} s while lost",
+                grace.timeout_imu_sec,
+                grace.timeout_visual_sec,
+                grace.min_keyframes_for_grace,
+                grace.min_imu_confidence_sec,
+                grace.keyframe_interval_while_lost_sec,
+            )?;
         }
         let execution = match orb.mapping.execution {
             LocalMappingMode::Synchronous => "synchronous",
