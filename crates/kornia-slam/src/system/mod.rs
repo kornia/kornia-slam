@@ -13,6 +13,7 @@ mod file;
 mod flow_counters;
 mod innovation;
 mod input;
+mod recovery;
 mod state;
 mod validation;
 
@@ -29,10 +30,12 @@ pub use counters::RunCounters;
 pub use file::LoadError;
 pub use flow_counters::FlowCounters;
 pub use input::ProcessError;
+pub use recovery::{RecoveryConfig, SeedPlacement};
 pub use state::{TrackingResult, TrackingStatus};
 pub use validation::ConfigError;
 
 use crate::frontend::{FrontendObservation, OrbFrontend};
+use recovery::{BridgeAnchor, RunawayDetector, TiltMonitor};
 use state::{SystemMode, SystemState};
 
 use crate::tracking::{
@@ -41,7 +44,7 @@ use crate::tracking::{
 
 use crate::tracking::flow_tracker::{FlowStepInput, RigFlow, RigFlowCamera, RigFlowSettings};
 use crate::tracking::local_map::{LocalMapSelectionConfig, select_local_map_points};
-use crate::tracking::motion::{InertialPrediction, predict_pose};
+use crate::tracking::motion::{InertialPrediction, body_to_world, predict_pose};
 use crate::tracking::optical_flow::{FlowSurvivor, LkKernel};
 use crate::tracking::parallax::median_parallax_px_with;
 use crate::tracking::pose_estimation::Estimate;
@@ -59,12 +62,12 @@ use crate::inertial::{
     AppliedInitialization, ImuInitResult, InertialState, viba0_accel_bias_prior,
 };
 use crate::initialization::bootstrap::{
-    self, BootstrapDecision, MIN_KEYPOINTS_FOR_BOOTSTRAP, MIN_STEREO_POINTS, MIN_VALID_POINTS,
-    TooFewStereoPoints, evaluate_bootstrap,
+    self, BootstrapDecision, MIN_KEYPOINTS_FOR_BOOTSTRAP, MIN_VALID_POINTS, TooFewStereoPoints,
+    evaluate_bootstrap,
 };
 use crate::initialization::two_view::TwoViewInitConfig;
 use crate::loop_closure::{
-    LoopCloser, LoopClosingContext, LoopClosingOutcome, LoopClosureEvent, LoopTiming,
+    KeyframeGap, LoopCloser, LoopClosingContext, LoopClosingOutcome, LoopClosureEvent, LoopTiming,
 };
 use crate::mapping::keyframe_mapping::{self, KeyframeGrowthResult, KeyframeInsertion};
 use crate::mapping::map::{
@@ -74,7 +77,7 @@ use crate::mapping::{KeyframeJob, LocalMapping};
 use build::{FlowSettings, SystemSettings};
 use kornia_3d::camera::PinholeCamera;
 use kornia_3d::pose::Pose3d;
-use kornia_algebra::{Mat3F64, Vec3F64};
+use kornia_algebra::{Mat3F64, Mat9F64, Vec3F64};
 use kornia_image::Image;
 use kornia_sensors::SensorRig;
 use kornia_sensors::imu::ImuMeasurement;
@@ -170,6 +173,22 @@ pub struct SlamSystem {
     two_view_init_config: TwoViewInitConfig,
     keyframe_policy: KeyframePolicy,
     tracking_loss_grace: TrackingLossRecoveryPolicy,
+    recovery: RecoveryConfig,
+    /// Fed only while `recovery.keep_inertial`: a kept give-up reads it.
+    runaway: RunawayDetector,
+    tilt: TiltMonitor,
+    /// World epoch `runaway` and `tilt` were recorded in.
+    recovery_world_epoch: u64,
+    /// The current re-seed holds its translation at the last tracked
+    /// position; the attitude still follows the gyro.
+    reseed_held: bool,
+    /// Start of the current re-seed's IMU-only stretch: the bridge anchor, or
+    /// the give-up when there is none.
+    reseed_coast_from_sec: f64,
+    /// Angle, radians, the current re-seed was levelled by; 0 when it was not.
+    reseed_level_rad: f64,
+    /// When the pose a held re-seed sits at was last tracked.
+    reseed_tracked_sec: f64,
     tracking_config: TrackingConfig,
     pose_gate: PoseGate,
     estimator: estimator::EstimatorState,
@@ -269,7 +288,9 @@ impl SlamSystem {
         {
             tracker = tracker.with_rig_flow(Arc::clone(geometry), flow.threads);
         }
-        let map = Arc::new(Mutex::new(Map::new()));
+        let map = Map::new();
+        let recovery_world_epoch = map.world_epoch();
+        let map = Arc::new(Mutex::new(map));
         let local_mapping =
             LocalMapping::new(settings.local_mapping, Arc::clone(&map), camera.clone());
         let map_publication_gate = local_mapping.publication_gate();
@@ -282,6 +303,17 @@ impl SlamSystem {
             two_view_init_config: settings.two_view_init,
             keyframe_policy: settings.keyframe_policy,
             tracking_loss_grace: settings.tracking_loss_grace,
+            recovery: settings.recovery,
+            runaway: RunawayDetector::new(
+                recovery::RUNAWAY_WINDOW_SEC,
+                recovery::MAX_COAST_SPEED_MPS,
+            ),
+            tilt: TiltMonitor::default(),
+            recovery_world_epoch,
+            reseed_held: false,
+            reseed_coast_from_sec: 0.0,
+            reseed_level_rad: 0.0,
+            reseed_tracked_sec: 0.0,
             tracking_config: settings.tracking,
             pose_gate: settings.pose_gate,
             estimator: estimator::EstimatorState::default(),
@@ -906,6 +938,12 @@ impl SlamSystem {
         // Stereo frames carry metric per-keypoint depth, so we can build a
         // metric map from a single keyframe (ORB-SLAM3's StereoInitialization)
         // instead of waiting for two-view parallax.
+        // A re-seed starts only from stereo; a frame without keypoints (no
+        // depth, so not metric) must still coast and keep the bridge's samples.
+        if self.state.reseeding() {
+            self.coast_while_reseeding(curr_frame.idx, timestamp_sec);
+            return self.bootstrap_stereo(curr_frame, timestamp_sec);
+        }
         if curr_frame.is_metric() {
             return self.bootstrap_stereo(curr_frame, timestamp_sec);
         }
@@ -917,24 +955,34 @@ impl SlamSystem {
         // The map will start at this frame or a later one, so older samples
         // can never enter an edge; a failed attempt (too few stereo points,
         // as in the dark) must not keep them, or the buffer grows for as
-        // long as bootstrap keeps failing.
-        self.prune_imu_before(timestamp_sec);
+        // long as bootstrap keeps failing. A pending bridge keeps its own.
+        let bridge_anchor = self.live_bridge_anchor(timestamp_sec);
+        self.prune_imu_before(bridge_anchor.map_or(timestamp_sec, |anchor| anchor.timestamp_sec));
         // Build the new map in the current odometry frame (identity at start,
         // or the recovery pose after a tracking loss).
         curr_frame.pose_world_to_cam = self.state.pose_world_to_cam;
         let curr_idx = curr_frame.idx;
+        let mut keyframe = Keyframe::from_frame(curr_frame);
+        // A kept inertial state only needs a few points to start the map;
+        // keyframes at the inertial poses grow it.
+        let min_points = if self.state.reseeding() {
+            keyframe.velocity_world = self.state.velocity_world;
+            keyframe.imu_bias = self.inertial.bias;
+            self.recovery.min_seed_points
+        } else {
+            self.recovery.min_cold_start_points
+        };
 
-        let insertion =
-            match bootstrap::stereo_initial_map(Keyframe::from_frame(curr_frame), &self.camera) {
-                Ok(insertion) => insertion,
-                Err(TooFewStereoPoints { found }) => {
-                    self.dbg(format!(
-                        "[bootstrap_stereo] frame={curr_idx} skip: only {found} stereo points \
-                     (need >= {MIN_STEREO_POINTS})"
-                    ));
-                    return self.frame_result(TrackingStatus::Skipped);
-                }
-            };
+        let insertion = match bootstrap::stereo_initial_map(keyframe, &self.camera, min_points) {
+            Ok(insertion) => insertion,
+            Err(TooFewStereoPoints { found }) => {
+                self.dbg(format!(
+                    "[bootstrap_stereo] frame={curr_idx} skip: only {found} stereo points \
+                     (need >= {min_points})"
+                ));
+                return self.frame_result(TrackingStatus::Skipped);
+            }
+        };
 
         // The keyframe and its seeds are published together; tracker state is
         // adopted below only once that succeeded.
@@ -952,6 +1000,13 @@ impl SlamSystem {
         self.dbg(format!(
             "[bootstrap_stereo] frame={curr_idx} metric map created with {added} points",
         ));
+        let bridged =
+            bridge_anchor.and_then(|anchor| self.publish_bridge(anchor, curr_idx, timestamp_sec));
+        if self.state.reseeding() {
+            let gap = bridged.unwrap_or_else(|| self.unbridged_reseed_gap(timestamp_sec));
+            self.note_graph_gap(curr_idx, gap);
+        }
+        self.state.bridge_anchor = None;
 
         self.state.velocity = None;
         // The map is already metric (stereo baseline), but gravity, velocities,
@@ -1143,7 +1198,10 @@ impl SlamSystem {
     fn finish_bootstrap(&mut self, kf_idx: usize, timestamp_sec: f64) {
         self.state.current_keyframe_idx = Some(kf_idx);
         self.state.last_keyframe_idx = Some(kf_idx);
-        self.state.mode = if self.rig.camera_to_body().is_some() {
+        // A map re-seeded with the inertial state kept tracks inertially at once.
+        self.state.mode = if self.state.imu_initialized {
+            SystemMode::Tracking
+        } else if self.rig.camera_to_body().is_some() {
             self.inertial.schedule.start(kf_idx, timestamp_sec);
             SystemMode::ImuInit
         } else {
@@ -1345,28 +1403,8 @@ impl SlamSystem {
             self.inertial.bias = kf.imu_bias;
         }
 
-        // Preintegration is prepared here: the system owns bias and the sample
-        // buffer. The motion model chooses between it and the visual model.
-        let preintegrated = (self.state.imu_initialized && prev_timestamp > 0.0).then(|| {
-            self.inertial
-                .preintegrate_window(self.rig.imu_noise(), prev_timestamp, timestamp_sec)
-                .0
-        });
-        let (candidate_pose, predicted_velocity) = predict_pose(
-            pose_before,
-            self.state.velocity,
-            self.state.velocity_world,
-            preintegrated
-                .as_ref()
-                .map(|preintegrated| InertialPrediction {
-                    preintegrated,
-                    camera_to_body: self.rig.camera_to_body(),
-                    gravity_world: self.inertial.gravity_world,
-                }),
-        );
-        if let Some(velocity_world) = predicted_velocity {
-            self.state.velocity_world = velocity_world; // propagate for next frame
-        }
+        let (candidate_pose, predicted_velocity) =
+            self.predict_frame_pose(pose_before, prev_timestamp, timestamp_sec);
         self.update_imu_trust(
             frame_idx,
             timestamp_sec,
@@ -1548,6 +1586,7 @@ impl SlamSystem {
             }
         }
 
+        self.record_frame_pose(prev_timestamp, timestamp_sec);
         if status == TrackingStatus::Skipped {
             // Only a tracked flow frame is left unextracted, so a rejected
             // frame has its ORB frame already; this extracts only if a later
@@ -1569,6 +1608,40 @@ impl SlamSystem {
             self.prune_imu_before(kf_ts.min(timestamp_sec));
         }
         Ok(self.frame_result(status))
+    }
+
+    /// The motion model's pose at `timestamp_sec` from `pose_before` at
+    /// `prev_timestamp`, advancing the world velocity when the IMU predicted;
+    /// that velocity is returned with it.
+    fn predict_frame_pose(
+        &mut self,
+        pose_before: Pose3d,
+        prev_timestamp: f64,
+        timestamp_sec: f64,
+    ) -> (Pose3d, Option<Vec3F64>) {
+        // Preintegration is prepared here: the system owns bias and the sample
+        // buffer. The motion model chooses between it and the visual model.
+        let preintegrated = (self.state.imu_initialized && prev_timestamp > 0.0).then(|| {
+            self.inertial
+                .preintegrate_window(self.rig.imu_noise(), prev_timestamp, timestamp_sec)
+                .0
+        });
+        let (candidate_pose, predicted_velocity) = predict_pose(
+            pose_before,
+            self.state.velocity,
+            self.state.velocity_world,
+            preintegrated
+                .as_ref()
+                .map(|preintegrated| InertialPrediction {
+                    preintegrated,
+                    camera_to_body: self.rig.camera_to_body(),
+                    gravity_world: self.inertial.gravity_world,
+                }),
+        );
+        if let Some(velocity_world) = predicted_velocity {
+            self.state.velocity_world = velocity_world; // propagate for next frame
+        }
+        (candidate_pose, predicted_velocity)
     }
 
     /// Settles the tracks once the frame's pose is accepted or refused: an ORB
@@ -1690,7 +1763,11 @@ impl SlamSystem {
         }
         let policy = &self.tracking_loss_grace;
 
-        let lost_since = self.state.mark_lost(timestamp_sec, pose_before);
+        let lost_since = self.state.mark_lost(
+            timestamp_sec,
+            pose_before,
+            self.state.last_frame_timestamp_sec,
+        );
         let recently_lost_for = timestamp_sec - lost_since;
 
         let imu_confident = self.imu_confident(timestamp_sec);
@@ -1704,19 +1781,301 @@ impl SlamSystem {
                 frame.idx, recently_lost_for, map_established,
             ));
             self.tracker.reset_tracks();
-            self.state.reset();
+            if self.give_up(&frame, recently_lost_for) {
+                // This frame's coast is already in the seed.
+                self.state.last_frame_timestamp_sec = timestamp_sec;
+            }
             return Some(self.bootstrap_step(frame, timestamp_sec));
         }
-        if imu_confident
-            && self.keyframe_due_while_lost(timestamp_sec)
-            && self.insert_keyframe(&frame, timestamp_sec, &[])
-        {
+        let due = imu_confident && self.keyframe_due_while_lost(timestamp_sec);
+        if due && self.recovery.keep_inertial && self.runaway.runaway() {
+            self.dbg(format!(
+                "[lost] frame={} runaway at {:.1} m/s: no keyframe at the coasted pose",
+                frame.idx,
+                self.runaway.speed_mps().unwrap_or(f64::NAN)
+            ));
+        } else if due && self.insert_keyframe(&frame, timestamp_sec, &[]) {
             self.dbg(format!(
                 "[lost] frame={} keyframe inserted at the inertial prediction",
                 frame.idx
             ));
         }
         None
+    }
+
+    /// Adds this frame's pose over `[t0, t1]` to the runaway and tilt checks;
+    /// only while the inertial state may be kept, the one reader of both.
+    fn record_frame_pose(&mut self, t0: f64, t1: f64) {
+        if !self.recovery.keep_inertial {
+            return;
+        }
+        self.forget_recovery_history_of_a_moved_world();
+        let pose = self.state.pose_world_to_cam;
+        self.runaway.record(t1, pose.camera_centre());
+        self.record_tilt(&pose, t0, t1);
+    }
+
+    /// Drops the runaway and tilt history once a loop or inertial correction
+    /// moved the world it was recorded in: a moved centre reads as speed, and
+    /// the force was rotated into the old world.
+    fn forget_recovery_history_of_a_moved_world(&mut self) {
+        let Some(epoch) = self.map.lock().ok().map(|map| map.world_epoch()) else {
+            return;
+        };
+        if epoch != self.recovery_world_epoch {
+            self.runaway.clear();
+            self.tilt.clear();
+            self.recovery_world_epoch = epoch;
+        }
+    }
+
+    /// Adds the IMU window `[t0, t1]` of a frame at `pose_world_to_cam` to the
+    /// tilt check; only while the inertial state may be kept.
+    fn record_tilt(&mut self, pose_world_to_cam: &Pose3d, t0: f64, t1: f64) {
+        if !(self.recovery.keep_inertial && self.state.imu_initialized && t0 > 0.0) {
+            return;
+        }
+        let Some(stats) = self.inertial.window_stats(t0, t1) else {
+            return;
+        };
+        let body = body_to_world(pose_world_to_cam, self.rig.camera_to_body());
+        self.tilt
+            .record(t1, &stats, self.inertial.bias.accel, &body.rotation);
+    }
+
+    /// Ends the map tracking was lost in. By default, and for a capture that
+    /// is not metric or a map not inertially initialized, everything starts over
+    /// ([`SystemState::reset`]). With `reseed.keep_inertial` the inertial
+    /// state is kept, and the next map starts at the coasted pose when the
+    /// coast `lost_for_sec` long is plausible (by its average and over the
+    /// runaway window) and no bias was reset, with an IMU bridge from the
+    /// last keyframe; otherwise at the last tracked position, at rest. Either
+    /// way the seed takes the gyro's attitude, levelled when the measured
+    /// specific force reads gravity alone and is tilted past
+    /// [`recovery::MAX_TILT_DEG`]. Under
+    /// [`SeedPlacement::Held`] the seed is always held. A give-up before VIBA2
+    /// starts cold. Returns whether the inertial state was kept.
+    fn give_up(&mut self, frame: &Frame, lost_for_sec: f64) -> bool {
+        let held = self.recovery.seed == SeedPlacement::Held;
+        // The capture decides whether the map is metric: a give-up frame without
+        // keypoints has no depth and reads monocular.
+        let metric_capture = self.stereo_baseline_m.is_some() || self.multi_camera;
+        let keep = self.recovery.keep_inertial && self.state.imu_initialized && metric_capture;
+        // Gravity is kept only once VIBA2 has refined it (ORB-SLAM3
+        // `Tracking.cc:2149` resets before it): a kept seed spends VIBA2.
+        let refused = keep && self.inertial.schedule.recently_initialized();
+        if !keep || refused {
+            self.runaway.clear();
+            self.state.reset();
+            return false;
+        }
+        self.forget_recovery_history_of_a_moved_world();
+        let coasted = self.state.pose_world_to_cam;
+        let before = self.state.pose_before_loss.unwrap_or(coasted);
+        let give_up_sec = self.state.lost_since_sec.unwrap_or(0.0) + lost_for_sec;
+        // The last tracked pose is a frame older than the loss.
+        let coast_sec = self
+            .state
+            .pose_before_loss_sec
+            .map_or(lost_for_sec, |before_sec| give_up_sec - before_sec);
+        // A coast integrated with a bias the reset throws away is no seed, and
+        // a bridge preintegrated at the zeroed bias would contradict it.
+        let bias_reset = self.reset_bias_outside_the_envelope();
+        let plausible = !held
+            && bias_reset.is_empty()
+            && !self.runaway.runaway()
+            && recovery::coast_is_plausible(
+                &before,
+                &coasted,
+                coast_sec,
+                recovery::MAX_COAST_SPEED_MPS,
+            );
+        if !plausible {
+            self.runaway.clear();
+        }
+        // The attitude is the gyro's in both cases: only the translation of
+        // an implausible coast is untrusted.
+        let (mut seed, mut velocity_world, mut anchor) = if plausible {
+            let anchor = self
+                .state
+                .last_keyframe_idx
+                .zip(self.inertial.last_keyframe_timestamp_sec)
+                .map(|(kf_idx, timestamp_sec)| BridgeAnchor {
+                    kf_idx,
+                    timestamp_sec,
+                });
+            (coasted, self.state.velocity_world, anchor)
+        } else {
+            (recovery::held_at(&coasted, &before), Vec3F64::ZERO, None)
+        };
+        let gravity_world = self.inertial.gravity_world;
+        let measured_up = self.tilt.measured_up();
+        let tilt = measured_up.map_or(f64::NAN, |up| recovery::tilt_deg(up, gravity_world));
+        // A sustained acceleration turns the mean force too, but lengthens it.
+        let relevel = tilt > recovery::MAX_TILT_DEG
+            && self
+                .tilt
+                .mean_force()
+                .is_some_and(|force| recovery::reads_gravity(force, gravity_world));
+        if let Some(up) = measured_up.filter(|_| relevel) {
+            seed = recovery::leveled(&seed, up, gravity_world);
+            velocity_world = Vec3F64::ZERO;
+            anchor = None;
+            self.tilt.clear();
+        }
+        let travelled = (coasted.camera_centre() - before.camera_centre()).length();
+        self.dbg(format!(
+            "[recover] frame={} inertial state kept; seed at the {} pose (coast {travelled:.2} m \
+             in {lost_for_sec:.2} s), bridge from {:?} tilt={tilt:.1}{}{bias_reset}",
+            frame.idx,
+            if plausible { "coasted" } else { "last tracked" },
+            anchor.map(|anchor| anchor.kf_idx),
+            if relevel { " levelled" } else { "" },
+        ));
+        self.reseed_held = !plausible;
+        self.reseed_tracked_sec = give_up_sec - coast_sec;
+        self.reseed_level_rad = if relevel { tilt.to_radians() } else { 0.0 };
+        self.reseed_coast_from_sec = anchor.map_or(give_up_sec, |anchor| anchor.timestamp_sec);
+        // No refinement re-aligns the world after a re-seed.
+        self.inertial.schedule.close();
+        self.state
+            .reset_after_loss_keeping_inertial(seed, velocity_world, anchor);
+        true
+    }
+
+    /// Zeroes a bias a re-seed should not carry into the next map; returns
+    /// what it zeroed, for the debug line.
+    fn reset_bias_outside_the_envelope(&mut self) -> String {
+        let bias = &mut self.inertial.bias;
+        let mut reset = String::new();
+        if bias.accel.length() > recovery::MAX_ACCEL_BIAS {
+            reset.push_str(&format!(" bias reset ba={:.3}", bias.accel.length()));
+            bias.accel = Vec3F64::ZERO;
+        }
+        if bias.gyro.length() > recovery::MAX_GYRO_BIAS {
+            reset.push_str(&format!(" bias reset bg={:.3}", bias.gyro.length()));
+            bias.gyro = Vec3F64::ZERO;
+        }
+        reset
+    }
+
+    /// Carries the pose over a frame of a stalled re-seed on the kept inertial
+    /// state, so the map starts where the camera is. A runaway, or a stall
+    /// past [`recovery::MAX_BRIDGE_SEC`], holds the translation at rest
+    /// instead and drops the bridge; the attitude keeps following the gyro
+    /// either way. Returns whether the pose was carried on an inertial
+    /// prediction.
+    fn coast_while_reseeding(&mut self, frame_idx: usize, timestamp_sec: f64) -> bool {
+        self.forget_recovery_history_of_a_moved_world();
+        let pose_before = self.state.pose_world_to_cam;
+        let prev_timestamp = self.state.last_frame_timestamp_sec;
+        let (coasted, inertial) =
+            self.predict_frame_pose(pose_before, prev_timestamp, timestamp_sec);
+        self.record_tilt(&coasted, prev_timestamp, timestamp_sec);
+        self.state.last_frame_timestamp_sec = timestamp_sec;
+        if !self.reseed_held {
+            self.runaway.record(timestamp_sec, coasted.camera_centre());
+            let starved = timestamp_sec - self.reseed_coast_from_sec > recovery::MAX_BRIDGE_SEC;
+            if !self.runaway.runaway() && !starved {
+                self.state.pose_world_to_cam = coasted;
+                return inertial.is_some();
+            }
+            self.dbg(if starved {
+                format!(
+                    "[recover] frame={frame_idx} re-seed starved past {:.1}s: translation held",
+                    recovery::MAX_BRIDGE_SEC
+                )
+            } else {
+                format!(
+                    "[recover] frame={frame_idx} runaway at {:.1} m/s while re-seeding: held at rest",
+                    self.runaway.speed_mps().unwrap_or(f64::NAN)
+                )
+            });
+            self.runaway.clear();
+            self.reseed_held = true;
+            self.state.bridge_anchor = None;
+        }
+        self.state.velocity_world = Vec3F64::ZERO;
+        self.state.pose_world_to_cam = recovery::held_at(&coasted, &pose_before);
+        false
+    }
+
+    /// The pending bridge anchor, dropped once the gap outgrows
+    /// [`recovery::MAX_BRIDGE_SEC`]: preintegration over a longer coast says
+    /// nothing.
+    fn live_bridge_anchor(&mut self, timestamp_sec: f64) -> Option<BridgeAnchor> {
+        if self
+            .state
+            .bridge_anchor
+            .is_some_and(|anchor| timestamp_sec - anchor.timestamp_sec > recovery::MAX_BRIDGE_SEC)
+        {
+            self.state.bridge_anchor = None;
+        }
+        self.state.bridge_anchor
+    }
+
+    /// Publishes the IMU edge from the last keyframe before a give-up to the
+    /// next map's first, with the covariance inflated for the coast, and
+    /// returns the pose-graph gap at its position and rotation sigmas.
+    fn publish_bridge(
+        &mut self,
+        anchor: BridgeAnchor,
+        kf_idx: usize,
+        timestamp_sec: f64,
+    ) -> Option<KeyframeGap> {
+        let noise =
+            recovery::inflated_noise(self.rig.imu_noise(), recovery::BRIDGE_COVARIANCE_SCALE);
+        let edge = self.inertial.keyframe_edge(
+            noise,
+            anchor.kf_idx,
+            kf_idx,
+            anchor.timestamp_sec,
+            timestamp_sec,
+        )?;
+        let gap = bridge_gap(
+            &edge.preintegrated.covariance,
+            timestamp_sec - anchor.timestamp_sec,
+        );
+        let published = self.map.lock().unwrap().apply_insertion(MapInsertion {
+            imu_factors: vec![edge],
+            ..Default::default()
+        });
+        let message = match &published {
+            Ok(_) => format!(
+                "[recover] frame={kf_idx} bridged from kf={} over {:.2}s",
+                anchor.kf_idx,
+                timestamp_sec - anchor.timestamp_sec
+            ),
+            Err(error) => format!("[recover] frame={kf_idx} bridge rejected: {error}"),
+        };
+        self.dbg(message);
+        published.ok().map(|_| gap)
+    }
+
+    /// A re-seed without a bridge (held, levelled or starved) is placed only to
+    /// within the coast speed over the time since the last keyframe, or for a
+    /// held one since its pose was last tracked (a coast keyframe is later),
+    /// and turned to within the gyro's white noise and largest kept bias over
+    /// it, or the levelling angle when larger.
+    fn unbridged_reseed_gap(&self, timestamp_sec: f64) -> KeyframeGap {
+        let since_sec = if self.reseed_held {
+            Some(self.reseed_tracked_sec)
+        } else {
+            self.inertial.last_keyframe_timestamp_sec
+        };
+        let gap_sec = since_sec.map_or(0.0, |t| (timestamp_sec - t).max(0.0));
+        let gyro_noise = self.rig.imu_noise().gyro_noise;
+        KeyframeGap::Reseeded {
+            sigma_m: recovery::MAX_COAST_SPEED_MPS * gap_sec,
+            sigma_rad: (gyro_noise * gap_sec.sqrt() + recovery::MAX_GYRO_BIAS * gap_sec)
+                .max(self.reseed_level_rad),
+        }
+    }
+
+    fn note_graph_gap(&mut self, kf_idx: usize, gap: KeyframeGap) {
+        if let Some(loop_closer) = self.loop_closer.as_mut() {
+            loop_closer.note_keyframe_gap(kf_idx, gap);
+        }
     }
 
     /// Visibility bookkeeping over the local map only (mirrors ORB-SLAM3,
@@ -2283,10 +2642,17 @@ impl SlamSystem {
             "[reloc] frame={} against kf={} inliers={}",
             frame.idx, found.keyframe_idx, found.estimate.inliers
         ));
-        self.state.pose_world_to_cam = found.estimate.pose;
-        self.state.current_keyframe_idx = Some(found.keyframe_idx);
-        self.state.velocity = None;
+        self.adopt_relocalized_pose(found.estimate.pose, found.keyframe_idx);
         true
+    }
+
+    /// Resumes tracking at `pose`, relocalized against `keyframe_idx`. The
+    /// world did not move, but the jump to `pose` is no speed.
+    fn adopt_relocalized_pose(&mut self, pose: Pose3d, keyframe_idx: usize) {
+        self.runaway.clear();
+        self.state.pose_world_to_cam = pose;
+        self.state.current_keyframe_idx = Some(keyframe_idx);
+        self.state.velocity = None;
     }
 
     /// Whether to extend the map from this frame while coasting on the IMU:
@@ -2502,10 +2868,13 @@ impl SlamSystem {
                         scale,
                         gyro_bias: bg,
                         ..
-                    }) => self.dbg(format!(
-                        "[imu_init] {stage} accepted: scale_correction={scale:.4} gyro_bias=({:.4},{:.4},{:.4})",
-                        bg.x, bg.y, bg.z
-                    )),
+                    }) => {
+                        self.inertial.schedule.accept(refinement);
+                        self.dbg(format!(
+                            "[imu_init] {stage} accepted: scale_correction={scale:.4} gyro_bias=({:.4},{:.4},{:.4})",
+                            bg.x, bg.y, bg.z
+                        ));
+                    }
                     Err(error) => {
                         self.dbg(format!("[imu_init] {stage} alignment refused: {error}"));
                     }
@@ -2596,6 +2965,8 @@ impl SlamSystem {
             self.state.correct_pose_before_loss(before, after, 1.0);
         }
         if let Some((corrected_tracking_pose, corrected_velocity)) = outcome.tracking_correction {
+            // The corrected centre is no speed, whether or not the epoch moved with it.
+            self.runaway.clear();
             self.state.pose_world_to_cam = corrected_tracking_pose;
             self.state.velocity_world = corrected_velocity;
             self.refresh_track_positions();
@@ -2615,6 +2986,29 @@ impl SlamSystem {
             }
         }
         self.loop_closure_events.extend(outcome.events);
+    }
+}
+
+/// A bridged re-seed's gap over `gap_sec`: the one-sigma bounds of the
+/// preintegrated position and rotation blocks (navigation order rot, vel, pos),
+/// largest axis. Each adds what the covariance leaves out: the position, the
+/// anchor velocity error over the gap and half the accel bias error over its
+/// square; the rotation, the gyro bias error over the gap.
+fn bridge_gap(covariance: &Mat9F64, gap_sec: f64) -> KeyframeGap {
+    let sigma = |base: usize| {
+        covariance
+            .fixed_view::<3, 3>(base, base)
+            .into_owned()
+            .symmetric_eigenvalues()
+            .max()
+            .max(0.0)
+            .sqrt()
+    };
+    let anchor_m = recovery::BRIDGE_VELOCITY_SIGMA_MPS * gap_sec
+        + 0.5 * recovery::BRIDGE_ACCEL_BIAS_SIGMA * gap_sec * gap_sec;
+    KeyframeGap::Reseeded {
+        sigma_m: sigma(6) + anchor_m,
+        sigma_rad: sigma(0) + recovery::BRIDGE_GYRO_BIAS_SIGMA * gap_sec,
     }
 }
 

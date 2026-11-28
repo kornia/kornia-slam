@@ -8,6 +8,7 @@ use crate::initialization::two_view::TwoViewRejectReason;
 use crate::pose_conversion::{
     apply_reference_pose_correction, apply_scaled_reference_pose_correction,
 };
+use crate::system::recovery::BridgeAnchor;
 use kornia_algebra::Vec3F64;
 
 /// Status of processing one frame.
@@ -64,6 +65,11 @@ pub(crate) struct SystemState {
     /// the reference moves on to coast keyframes, and `pose_before_loss`
     /// moves with this one's corrections instead.
     pub loss_anchor_kf: Option<usize>,
+    /// Timestamp of `pose_before_loss`: the frame before the loss began.
+    pub pose_before_loss_sec: Option<f64>,
+    /// The keyframe the next map's first keyframe is bridged from by an IMU
+    /// edge, after a give-up that kept the inertial state.
+    pub bridge_anchor: Option<BridgeAnchor>,
     /// Consecutive descriptor-starved two-view attempts against the stored
     /// bootstrap reference.
     pub bootstrap_low_match_rejections: usize,
@@ -93,6 +99,8 @@ impl SystemState {
             lost_since_sec: None,
             pose_before_loss: None,
             loss_anchor_kf: None,
+            pose_before_loss_sec: None,
+            bridge_anchor: None,
             bootstrap_low_match_rejections: 0,
             bootstrap_frame: None,
             imu_initialized: false,
@@ -110,6 +118,8 @@ impl SystemState {
         self.lost_since_sec = None;
         self.pose_before_loss = None;
         self.loss_anchor_kf = None;
+        self.pose_before_loss_sec = None;
+        self.bridge_anchor = None;
         self.bootstrap_low_match_rejections = 0;
         self.bootstrap_frame = None;
         // The new map starts at an unknown monocular scale, so the metric
@@ -120,12 +130,18 @@ impl SystemState {
     }
 
     /// Starts the lost clock at the first failed frame of a run, remembering
-    /// `pose_before` (that frame's starting pose, the last tracked one) and
-    /// the reference keyframe it was tracked against; returns when the run
-    /// began.
-    pub(crate) fn mark_lost(&mut self, timestamp_sec: f64, pose_before: Pose3d) -> f64 {
+    /// `pose_before` (that frame's starting pose, the last tracked one, at
+    /// `prev_timestamp_sec`) and the reference keyframe it was tracked
+    /// against; returns when the run began.
+    pub(crate) fn mark_lost(
+        &mut self,
+        timestamp_sec: f64,
+        pose_before: Pose3d,
+        prev_timestamp_sec: f64,
+    ) -> f64 {
         if self.lost_since_sec.is_none() {
             self.pose_before_loss = Some(pose_before);
+            self.pose_before_loss_sec = Some(prev_timestamp_sec);
             self.loss_anchor_kf = self.current_keyframe_idx;
         }
         *self.lost_since_sec.get_or_insert(timestamp_sec)
@@ -150,7 +166,32 @@ impl SystemState {
     pub(crate) fn mark_tracked(&mut self) {
         self.lost_since_sec = None;
         self.pose_before_loss = None;
+        self.pose_before_loss_sec = None;
         self.loss_anchor_kf = None;
+    }
+
+    /// [`Self::reset`] after giving up on a loss of a metric inertial map,
+    /// keeping the inertial initialization: the next map starts at `seed`
+    /// with `velocity_world`, in the same gravity-aligned metric world.
+    pub(crate) fn reset_after_loss_keeping_inertial(
+        &mut self,
+        seed: Pose3d,
+        velocity_world: Vec3F64,
+        bridge_anchor: Option<BridgeAnchor>,
+    ) {
+        let imu_init_timestamp_sec = self.imu_init_timestamp_sec;
+        self.reset();
+        self.imu_initialized = true;
+        self.imu_init_timestamp_sec = imu_init_timestamp_sec;
+        self.velocity_world = velocity_world;
+        self.pose_world_to_cam = seed;
+        self.bridge_anchor = bridge_anchor;
+    }
+
+    /// Whether the map is being re-seeded after a give-up with the inertial
+    /// state kept (a cold start has no inertial state yet).
+    pub(crate) fn reseeding(&self) -> bool {
+        self.mode == SystemMode::Bootstrap && self.imu_initialized
     }
 
     /// Counts a rejected two-view attempt against the bootstrap reference and

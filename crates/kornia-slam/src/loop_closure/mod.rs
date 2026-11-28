@@ -13,7 +13,9 @@ mod sparse_pgo;
 mod verification;
 mod worker;
 
-pub(crate) use closer::{LoopCloser, LoopClosingContext, LoopClosingOutcome, LoopTiming};
+pub(crate) use closer::{
+    KeyframeGap, LoopCloser, LoopClosingContext, LoopClosingOutcome, LoopTiming,
+};
 pub use closer::{
     LoopClosingConfig, LoopClosureEvent, LoopGraphInformation, LoopGraphSettings,
     OdometryRandomWalk,
@@ -21,8 +23,8 @@ pub use closer::{
 pub use episode::{LoopEpisodeConfig, LoopEpisodeDecision, LoopEpisodeTracker};
 pub use fusion::{LoopFusionConfig, LoopFusionStats, fuse_verified_loop};
 use graph::{
-    GateDecision, GraphManifold, LoopGate, LoopMeasurement, LoopProposal, OdometryConsistencyGate,
-    PoseGraph, PoseGraphConfig, PoseGraphError, TemporalConsistencyGate,
+    GateDecision, GraphManifold, KeyframeLink, LoopGate, LoopMeasurement, LoopProposal,
+    OdometryConsistencyGate, PoseGraph, PoseGraphConfig, PoseGraphError, TemporalConsistencyGate,
 };
 pub use odometry_gate::{DriftModel, LoopOdometryGate, LoopTemporalConsistency};
 use odometry_gate::{LoopCorrection, TemporalDecision};
@@ -33,7 +35,7 @@ pub use verification::{
 pub(crate) use worker::LoopSolver;
 
 #[cfg(test)]
-use closer::{keyframe_poses, solve_in_graph};
+use closer::{gap_link, keyframe_poses, snapshot_graph_config, solve_in_graph};
 #[cfg(test)]
 use pose_graph::{max_gravity_alignment_error, pose_graph_cost};
 #[cfg(test)]

@@ -7,7 +7,7 @@
 //! reaching into it.
 
 use crate::features::RBrief;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use kornia_3d::camera::PinholeCamera;
@@ -20,11 +20,11 @@ use crate::loop_closure::place_recognition::{BowEncoder, Candidate, KeyFrameData
 use crate::loop_closure::pose_graph::{max_gravity_alignment_error, unusable_reason};
 use crate::loop_closure::worker::{LoopSolveJob, LoopSolveOutcome, LoopSolver, WorkerStopped};
 use crate::loop_closure::{
-    GateDecision, GraphManifold, InertialPgoContext, LoopCorrection, LoopEpisodeConfig,
-    LoopEpisodeDecision, LoopEpisodeTracker, LoopFusionConfig, LoopGate, LoopMeasurement,
-    LoopOdometryGate, LoopProposal, LoopTemporalConsistency, LoopVerificationConfig,
-    OdometryConsistencyGate, PgoConfig, PgoError, PgoResult, PoseGraph, PoseGraphConfig,
-    PoseGraphError, TemporalConsistencyGate, VerifiedLoopEdge, fuse_verified_loop,
+    GateDecision, GraphManifold, InertialPgoContext, KeyframeLink, LoopCorrection,
+    LoopEpisodeConfig, LoopEpisodeDecision, LoopEpisodeTracker, LoopFusionConfig, LoopGate,
+    LoopMeasurement, LoopOdometryGate, LoopProposal, LoopTemporalConsistency,
+    LoopVerificationConfig, OdometryConsistencyGate, PgoConfig, PgoError, PgoResult, PoseGraph,
+    PoseGraphConfig, PoseGraphError, TemporalConsistencyGate, VerifiedLoopEdge, fuse_verified_loop,
     verify_loop_candidate,
 };
 use crate::mapping::Map;
@@ -222,6 +222,12 @@ impl<D: Descriptor> LoopCloser<D> {
         }
     }
 
+    /// Records how keyframe `kf_idx` joins the keyframe before it in the pose graph, when
+    /// tracked odometry does not join them.
+    pub(crate) fn note_keyframe_gap(&mut self, kf_idx: usize, gap: KeyframeGap) {
+        self.acceptance.gaps.insert(kf_idx, gap);
+    }
+
     /// Keyframes of `map` that look like the given descriptors, best first,
     /// for relocalization. The database outlives map resets, so entries of
     /// keyframes no longer in the map are skipped.
@@ -350,6 +356,14 @@ impl<D: Descriptor> LoopCloser<D> {
         self.acceptance.verified_loops.len()
     }
 
+    pub(crate) fn gaps_for_test(&self) -> &HashMap<usize, KeyframeGap> {
+        &self.acceptance.gaps
+    }
+
+    pub(crate) fn forget_departed_loops_for_test(&mut self, map: &Map<D>) {
+        self.acceptance.forget_departed_loops(map);
+    }
+
     /// What the closer does with a loop the episode tracker made ready, inline or queued.
     pub(crate) fn handle_accepted_for_test(
         &mut self,
@@ -394,6 +408,8 @@ struct LoopAcceptance<D: Descriptor> {
     temporal_gate: TemporalConsistencyGate,
     verified_loops: Vec<VerifiedLoopEdge>,
     verified_loop_pairs: HashSet<(usize, usize)>,
+    /// Keyframes joined across a gap in tracked odometry; a culled one's gap moves to the next.
+    gaps: HashMap<usize, KeyframeGap>,
     solver: LoopSolver<D>,
     /// Accepted loops waiting for a background solve; each reports `Accepted` at its writeback.
     queued: Vec<VerifiedLoopEdge>,
@@ -424,6 +440,7 @@ impl<D: Descriptor> LoopAcceptance<D> {
             temporal_gate,
             verified_loops: Vec::new(),
             verified_loop_pairs: HashSet::new(),
+            gaps: HashMap::new(),
             solver: LoopSolver::Synchronous,
             queued: Vec::new(),
             in_flight: Vec::new(),
@@ -548,13 +565,38 @@ impl<D: Descriptor> LoopAcceptance<D> {
 
     /// Drops the loops whose keyframes left the map, as a reset or a keyframe removal leaves
     /// them: a graph built from the map has no node for them, so they would refuse every later
-    /// solve.
+    /// solve. A departed keyframe's gap moves to the next live keyframe, whose edge now spans it.
     fn forget_departed_loops(&mut self, map: &Map<D>) {
         let live = |kf: usize| map.get_keyframe(kf).is_some();
         self.verified_loops
             .retain(|edge| live(edge.query_kf_idx) && live(edge.candidate_kf_idx));
         self.verified_loop_pairs
             .retain(|&(a, b)| live(a) && live(b));
+        if self.gaps.keys().all(|&kf| live(kf)) {
+            return;
+        }
+        let departed: Vec<(usize, KeyframeGap)> = self
+            .gaps
+            .iter()
+            .filter(|&(&kf, _)| !live(kf))
+            .map(|(&kf, &gap)| (kf, gap))
+            .collect();
+        self.gaps.retain(|&kf, _| live(kf));
+        for (kf, gap) in departed {
+            // Keyframe indices grow in map order; past the last keyframe nothing spans the gap.
+            let Some(next) = map
+                .keyframes()
+                .iter()
+                .map(|keyframe| keyframe.frame.idx)
+                .find(|&idx| idx > kf)
+            else {
+                continue;
+            };
+            self.gaps
+                .entry(next)
+                .and_modify(|kept| *kept = kept.widest(gap))
+                .or_insert(gap);
+        }
     }
 
     /// Remembers an accepted loop, so its pair is never verified again and its edge joins every
@@ -627,6 +669,7 @@ impl<D: Descriptor> LoopAcceptance<D> {
         LoopSolveJob {
             world_epoch: map.world_epoch(),
             keyframe_poses: keyframe_poses(map),
+            gaps: self.gaps.clone(),
             loops,
             optimizer: self.config.optimizer.clone(),
             settings: self.config.graph,
@@ -1135,13 +1178,14 @@ pub(super) fn keyframe_poses<D: Descriptor>(map: &Map<D>) -> Vec<(usize, Pose3d)
         .collect()
 }
 
-/// Builds the pose graph of `keyframes` (map order, world-to-camera), adds `loops` (the last is
-/// the new one) and solves. A loop whose keyframe is not among `keyframes` is refused, as
-/// [`optimize_pose_graph`] refuses it.
+/// Builds the pose graph of `keyframes` (map order, world-to-camera), each joined across its
+/// entry in `gaps` as the gap says, adds `loops` (the last is the new one) and solves. A loop
+/// whose keyframe is not among `keyframes` is refused, as [`optimize_pose_graph`] refuses it.
 ///
 /// [`optimize_pose_graph`]: crate::loop_closure::optimize_pose_graph
 pub(super) fn solve_in_graph(
     keyframes: &[(usize, Pose3d)],
+    gaps: &HashMap<usize, KeyframeGap>,
     loops: &[VerifiedLoopEdge],
     config: &PgoConfig,
     settings: LoopGraphSettings,
@@ -1157,7 +1201,11 @@ pub(super) fn solve_in_graph(
     }
     let mut graph = PoseGraph::new(snapshot_graph_config(config, information, inertial));
     for &(kf, pose) in keyframes {
-        graph.add_keyframe(kf, pose).map_err(solver)?;
+        match gaps.get(&kf) {
+            Some(gap) => graph.add_linked_keyframe(kf, pose, gap_link(gap)),
+            None => graph.add_keyframe(kf, pose),
+        }
+        .map_err(solver)?;
     }
     let (sigma_m, sigma_rad) = loop_sigmas(config, information);
     let measured = loops.iter().map(|edge| {
@@ -1197,6 +1245,40 @@ pub(super) fn solve_in_graph(
     })
 }
 
+/// How a keyframe joins the one before it in map order when tracked odometry does not.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum KeyframeGap {
+    /// Re-seeded after a loss at a pose this uncertain relative to the keyframe before it; the
+    /// edge keeps at least the drift sigmas.
+    Reseeded { sigma_m: f64, sigma_rad: f64 },
+}
+
+impl KeyframeGap {
+    /// The larger of each sigma of `self` and `other`.
+    fn widest(self, other: Self) -> Self {
+        let (
+            Self::Reseeded { sigma_m, sigma_rad },
+            Self::Reseeded {
+                sigma_m: m,
+                sigma_rad: r,
+            },
+        ) = (self, other);
+        Self::Reseeded {
+            sigma_m: sigma_m.max(m),
+            sigma_rad: sigma_rad.max(r),
+        }
+    }
+}
+
+/// The edge `gap` makes into its keyframe.
+pub(super) fn gap_link(gap: &KeyframeGap) -> KeyframeLink {
+    match *gap {
+        KeyframeGap::Reseeded { sigma_m, sigma_rad } => {
+            KeyframeLink::Bridged { sigma_m, sigma_rad }
+        }
+    }
+}
+
 /// The loop edges' `(sigma_m, sigma_rad)` at `information`.
 fn loop_sigmas(config: &PgoConfig, information: LoopGraphInformation) -> (f64, f64) {
     match information {
@@ -1213,7 +1295,7 @@ fn loop_sigmas(config: &PgoConfig, information: LoopGraphInformation) -> (f64, f
 }
 
 /// Scalar weights put `sigma = 1 / w = 1` on odometry edges; `Drift` makes them its random walk.
-fn snapshot_graph_config(
+pub(super) fn snapshot_graph_config(
     config: &PgoConfig,
     information: LoopGraphInformation,
     inertial: Option<InertialPgoContext>,

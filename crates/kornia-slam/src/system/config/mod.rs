@@ -13,6 +13,8 @@ use crate::tracking::pose_estimation::map_projection::MapProjectionConfig;
 use crate::tracking::pose_gate::PoseGate;
 use crate::tracking::{KeyframePolicy, TrackingLossRecoveryPolicy};
 
+use super::recovery::RecoveryConfig;
+
 /// Schema version of [`SystemConfig`] this crate reads and writes.
 pub const SYSTEM_CONFIG_VERSION: u32 = 1;
 
@@ -346,6 +348,8 @@ impl StereoCloseDepth {
 pub struct TrackingLossConfig {
     /// How long tracking coasts before the map is reset.
     pub grace: TrackingLossRecoveryPolicy,
+    /// How the map is re-seeded after a give-up.
+    pub reseed: RecoveryConfig,
     /// Whether a tracked pose that disagrees with the inertial prediction is
     /// rejected; a reject coasts, as any other.
     pub pose_gate: PoseGate,
@@ -585,6 +589,21 @@ impl fmt::Display for SystemConfig {
                 grace.min_keyframes_for_grace,
                 grace.min_imu_confidence_sec,
                 grace.keyframe_interval_while_lost_sec,
+            )?;
+        }
+        let reseed = &orb.tracking_loss.reseed;
+        if *reseed != RecoveryConfig::default() {
+            writeln!(
+                f,
+                "  re-seed: inertial state {}, seed {:?}, {} stereo points ({} cold)",
+                if reseed.keep_inertial {
+                    "kept"
+                } else {
+                    "reset"
+                },
+                reseed.seed,
+                reseed.min_seed_points,
+                reseed.min_cold_start_points,
             )?;
         }
         if orb.tracking_loss.pose_gate != PoseGate::default() {

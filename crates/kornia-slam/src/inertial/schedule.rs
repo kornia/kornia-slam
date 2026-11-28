@@ -13,6 +13,8 @@ pub(crate) struct InertialInitSchedule {
     // `GetIniertialBA1()`/`GetIniertialBA2()` latches.
     viba1_done: bool,
     viba2_done: bool,
+    /// VIBA2's solve was applied, not only attempted.
+    viba2_accepted: bool,
 }
 
 /// A progressive re-solve over the initialization window, with relaxed priors.
@@ -53,6 +55,7 @@ impl InertialInitSchedule {
         self.window_start_sec = Some(timestamp_sec);
         self.viba1_done = false;
         self.viba2_done = false;
+        self.viba2_accepted = false;
     }
 
     pub(crate) fn start_kf_idx(&self) -> Option<usize> {
@@ -83,6 +86,25 @@ impl InertialInitSchedule {
             Some(Refinement::Viba2)
         } else {
             None
+        }
+    }
+
+    /// Whether the window is open and no accepted VIBA2 has refined it; a
+    /// rejected one is spent but refined nothing.
+    pub(crate) fn recently_initialized(&self) -> bool {
+        self.start_kf_idx.is_some() && !self.viba2_accepted
+    }
+
+    /// Spends both refinements: nothing re-aligns the world any more.
+    pub(crate) fn close(&mut self) {
+        self.viba1_done = true;
+        self.viba2_done = true;
+    }
+
+    /// Records that a refinement's solve was applied to the map.
+    pub(crate) fn accept(&mut self, refinement: Refinement) {
+        if refinement == Refinement::Viba2 {
+            self.viba2_accepted = true;
         }
     }
 
@@ -177,6 +199,28 @@ mod tests {
         schedule.start(0, 0.0);
         assert_eq!(schedule.due_refinement(49.9), Some(Refinement::Viba1));
         assert_eq!(schedule.due_refinement(50.0), None);
+    }
+
+    #[test]
+    fn recently_initialized_lasts_until_viba2() {
+        let mut schedule = InertialInitSchedule::default();
+        assert!(!schedule.recently_initialized(), "no window yet");
+        schedule.start(7, 100.0);
+        assert!(schedule.recently_initialized());
+        schedule.complete(Refinement::Viba1);
+        assert!(schedule.recently_initialized());
+        schedule.complete(Refinement::Viba2);
+        assert!(
+            schedule.recently_initialized(),
+            "a rejected VIBA2 refined nothing"
+        );
+        schedule.accept(Refinement::Viba2);
+        assert!(!schedule.recently_initialized());
+        schedule.start(40, 200.0);
+        assert!(schedule.recently_initialized(), "a new window re-arms it");
+        schedule.close();
+        assert!(schedule.recently_initialized(), "closing refines nothing");
+        assert!(schedule.due_refinement(260.0).is_none());
     }
 
     /// A new window re-arms both refinements but keeps the retry throttle.

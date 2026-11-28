@@ -1,7 +1,10 @@
+use std::collections::HashMap;
+
 use super::*;
 use crate::Frame;
 use crate::features::{Features, RBrief};
 use crate::loop_closure::fusion_plan::{FusionOp, FusionSnapshot, apply_fusion};
+use crate::loop_closure::graph::{Edge, EdgeKind};
 use crate::loop_closure::sparse_pgo::{Se3Manifold, sparse_pose_graph_optimize};
 use crate::mapping::map::{Keyframe, LandmarkSeed, Map, ObservationKey};
 use crate::pose_conversion::pose_to_se3;
@@ -810,6 +813,7 @@ fn optimize_through_graph(
 ) -> Result<PgoResult, PgoError> {
     solve_in_graph(
         &keyframe_poses(map),
+        &HashMap::new(),
         verified_loops,
         config,
         LoopGraphSettings { information },
@@ -2164,4 +2168,99 @@ fn fusion_writeback_rechecks_the_live_descriptor() {
 
     assert_eq!((applied.linked, applied.merged), (0, 0));
     assert_eq!(applied.stale, ops.len());
+}
+
+/// Keyframes 0-14 one metre apart on the x axis, world-to-camera.
+fn keyframes_on_a_line() -> Vec<(usize, Pose3d)> {
+    (0..15)
+        .map(|kf| {
+            (
+                kf,
+                Pose3d::new(Mat3F64::IDENTITY, Vec3F64::new(-(kf as f64), 0.0, 0.0)),
+            )
+        })
+        .collect()
+}
+
+/// The edge into keyframe `kf` of the graph `solve_in_graph` builds from `keyframes` and `gaps`.
+fn edge_into(keyframes: &[(usize, Pose3d)], gaps: &HashMap<usize, KeyframeGap>, kf: usize) -> Edge {
+    let information = machine_hall_drift();
+    let mut graph = PoseGraph::new(snapshot_graph_config(
+        &PgoConfig::default(),
+        information,
+        None,
+    ));
+    for &(idx, pose) in keyframes {
+        match gaps.get(&idx) {
+            Some(gap) => graph.add_linked_keyframe(idx, pose, gap_link(gap)),
+            None => graph.add_keyframe(idx, pose),
+        }
+        .unwrap();
+    }
+    let to = graph.node_of_keyframe(kf).unwrap();
+    *graph.edges().find(|edge| edge.to == to).unwrap()
+}
+
+/// A re-seed carried across a loss keeps its odometry edge at the gap's sigmas, never below the
+/// drift ones. Before, the edge had the drift sigmas of an ordinary keyframe step.
+#[test]
+fn a_reseeded_keyframe_edge_takes_the_gap_sigmas() {
+    let keyframes = keyframes_on_a_line();
+    let drift = edge_into(&keyframes, &HashMap::new(), 10);
+    let gaps = HashMap::from([(
+        10,
+        KeyframeGap::Reseeded {
+            sigma_m: 2.0,
+            sigma_rad: 0.0,
+        },
+    )]);
+    let edge = edge_into(&keyframes, &gaps, 10);
+    assert_eq!(edge.kind, EdgeKind::Odometry);
+    assert_eq!(edge.measurement, drift.measurement);
+    assert!(drift.sigma_m < 2.0);
+    assert_eq!((edge.sigma_m, edge.sigma_rad), (2.0, drift.sigma_rad));
+    assert_eq!(
+        edge_into(&keyframes, &gaps, 11),
+        edge_into(&keyframes, &HashMap::new(), 11),
+        "only the gap's own edge changes"
+    );
+}
+
+/// The gaps follow the map: a gap whose keyframe left it moves to the next live keyframe, whose
+/// edge now spans it, keeping the larger of each sigma; past the last keyframe it is dropped.
+#[test]
+fn a_gap_of_a_removed_keyframe_moves_to_the_next_live_one() {
+    let (mut closer, mut map) = closing_fixture(closing_config(), false);
+    let pose = map.get_keyframe(10).unwrap().frame.pose_world_to_cam;
+    for kf in [11, 12] {
+        map.insert_keyframe(Keyframe::from_frame(frame(kf, pose, &[], Vec::new())))
+            .unwrap();
+    }
+    let gap = |sigma_m, sigma_rad| KeyframeGap::Reseeded { sigma_m, sigma_rad };
+    closer.note_keyframe_gap(10, gap(1.0, 0.1));
+    closer.note_keyframe_gap(11, gap(0.5, 0.3));
+    closer.note_keyframe_gap(9_999, gap(1.0, 0.1));
+    closer.forget_departed_loops_for_test(&map);
+    assert_eq!(
+        closer.gaps_for_test(),
+        &HashMap::from([(10, gap(1.0, 0.1)), (11, gap(0.5, 0.3))])
+    );
+
+    map.remove_keyframe(10).unwrap();
+    closer.forget_departed_loops_for_test(&map);
+    assert_eq!(
+        closer.gaps_for_test(),
+        &HashMap::from([(11, gap(1.0, 0.3))])
+    );
+
+    map.remove_keyframe(11).unwrap();
+    closer.forget_departed_loops_for_test(&map);
+    assert_eq!(
+        closer.gaps_for_test(),
+        &HashMap::from([(12, gap(1.0, 0.3))])
+    );
+
+    map.remove_keyframe(12).unwrap();
+    closer.forget_departed_loops_for_test(&map);
+    assert!(closer.gaps_for_test().is_empty());
 }

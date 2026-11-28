@@ -104,6 +104,7 @@ pub(crate) struct TooFewStereoPoints {
 pub(crate) fn stereo_initial_map(
     keyframe: Keyframe,
     camera: &PinholeCamera,
+    min_points: usize,
 ) -> Result<MapInsertion, TooFewStereoPoints> {
     let (landmarks, observations) = if keyframe.frame.is_rig() {
         rig_seeds(&keyframe.frame, f64::INFINITY, &[])
@@ -113,7 +114,7 @@ pub(crate) fn stereo_initial_map(
             Vec::new(),
         )
     };
-    if landmarks.len() < MIN_STEREO_POINTS {
+    if landmarks.len() < min_points {
         return Err(TooFewStereoPoints {
             found: landmarks.len(),
         });
@@ -428,12 +429,14 @@ mod tests {
     #[test]
     fn a_stereo_frame_needs_enough_valid_depths_to_seed_a_map() {
         let too_few = stereo_frame(1, MIN_STEREO_POINTS - 1);
-        let error = stereo_initial_map(Keyframe::from_frame(too_few), &camera()).unwrap_err();
+        let error = stereo_initial_map(Keyframe::from_frame(too_few), &camera(), MIN_STEREO_POINTS)
+            .unwrap_err();
         assert_eq!(error.found, MIN_STEREO_POINTS - 1);
 
         let insertion = stereo_initial_map(
             Keyframe::from_frame(stereo_frame(1, MIN_STEREO_POINTS)),
             &camera(),
+            MIN_STEREO_POINTS,
         )
         .unwrap();
         assert_eq!(insertion.keyframes.len(), 1);

@@ -12,6 +12,8 @@ pub use initialization::{
     AlignedTrackingState, ImuInitConfig, ImuInitResult, ImuInitializer, ImuWindowStats,
     StationaryInitError,
 };
+#[cfg(test)]
+pub(crate) use schedule::Refinement;
 pub(crate) use schedule::{InertialInitSchedule, viba0_accel_bias_prior};
 
 use std::collections::VecDeque;
@@ -24,7 +26,7 @@ use kornia_sensors::imu::{GRAVITY_MAGNITUDE, ImuBias, ImuCalib, ImuMeasurement, 
 /// Longest span of IMU samples kept while no keyframe prunes them, well beyond
 /// the gap between keyframes. Also how far ahead of the latest image a sample
 /// may be before it is taken for a clock glitch.
-const MAX_BUFFERED_SEC: f64 = 30.0;
+pub(crate) const MAX_BUFFERED_SEC: f64 = 30.0;
 
 pub(crate) struct InertialState {
     pub(crate) bias: ImuBias,
@@ -102,6 +104,11 @@ impl InertialState {
         self.pending_samples.len()
     }
 
+    #[cfg(test)]
+    pub(crate) fn first_sample_sec(&self) -> Option<f64> {
+        self.pending_samples.front().map(|m| m.timestamp)
+    }
+
     /// Integrates the inclusive window `[t0, t1]` without consuming the
     /// measurements: frame prediction and keyframe edges need overlapping
     /// windows. The returned sample copy is what the published `ImuFactor` keeps
@@ -121,6 +128,16 @@ impl InertialState {
             .collect();
         let pre = PreintegratedImu::from_measurements(self.bias, noise, &samples, t0, t1);
         (pre, samples)
+    }
+
+    /// Mean and spread of the buffered samples in the inclusive window
+    /// `[t0, t1]`, or `None` for fewer than two.
+    pub(crate) fn window_stats(&self, t0: f64, t1: f64) -> Option<ImuWindowStats> {
+        ImuWindowStats::from_samples(
+            self.pending_samples
+                .iter()
+                .filter(|m| m.timestamp >= t0 && m.timestamp <= t1),
+        )
     }
 
     /// The IMU edge between two keyframes, carrying its raw samples for later
