@@ -190,7 +190,6 @@ mod tests {
         assert_eq!(schedule.due_refinement(50.0), None);
     }
 
-    /// A new window re-arms both refinements but keeps the retry throttle.
     #[test]
     fn recently_initialized_lasts_until_viba2() {
         let mut schedule = InertialInitSchedule::default();
@@ -208,6 +207,7 @@ mod tests {
         assert!(schedule.due_refinement(260.0).is_none());
     }
 
+    /// A new window re-arms both refinements but keeps the retry throttle.
     #[test]
     fn starting_a_window_rearms_refinements_but_not_the_retry_throttle() {
         let mut schedule = InertialInitSchedule::default();

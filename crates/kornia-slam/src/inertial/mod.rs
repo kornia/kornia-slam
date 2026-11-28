@@ -123,8 +123,6 @@ impl InertialState {
         (pre, samples)
     }
 
-    /// The IMU edge between two keyframes, carrying its raw samples for later
-    /// repropagation, or `None` when the window holds no time.
     /// Mean and spread of the buffered samples in the inclusive window
     /// `[t0, t1]`, or `None` for fewer than two.
     pub(crate) fn window_stats(&self, t0: f64, t1: f64) -> Option<ImuWindowStats> {
@@ -135,6 +133,8 @@ impl InertialState {
         )
     }
 
+    /// The IMU edge between two keyframes, carrying its raw samples for later
+    /// repropagation, or `None` when the window holds no time.
     pub(crate) fn keyframe_edge(
         &self,
         noise: ImuCalib,

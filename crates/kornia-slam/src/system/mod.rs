@@ -2921,7 +2921,6 @@ impl SlamSystem {
     }
 }
 
-/// The `[loop-time]` and `[loop-apply]` fields of one loop-closure outcome.
 /// A bridged re-seed's gap: the one-sigma bounds of the preintegrated position
 /// and rotation blocks (navigation order rot, vel, pos), largest axis.
 fn bridge_gap(covariance: &Mat9F64) -> KeyframeGap {
@@ -2940,6 +2939,7 @@ fn bridge_gap(covariance: &Mat9F64) -> KeyframeGap {
     }
 }
 
+/// The `[loop-time]` and `[loop-apply]` fields of one loop-closure outcome.
 fn format_loop_timing(outcome: &LoopClosingOutcome) -> String {
     let t: &LoopTiming = &outcome.timing;
     let ms = |d: Duration| d.as_secs_f64() * 1000.0;
