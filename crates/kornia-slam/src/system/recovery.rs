@@ -70,6 +70,14 @@ const RUNAWAY_MAX_SAMPLES: usize = 1000;
 /// Factor on the covariance of the IMU edge that bridges a give-up: the
 /// coast it spans had no visual support.
 pub(crate) const BRIDGE_COVARIANCE_SCALE: f64 = 100.0;
+/// One-sigma error, m/s, of the anchor keyframe's velocity a bridge starts
+/// from: a VI-BA velocity on a tracked map, which the preintegrated covariance
+/// does not hold.
+pub(crate) const BRIDGE_VELOCITY_SIGMA_MPS: f64 = 0.1;
+/// One-sigma error, m/s^2, of the accelerometer bias a bridge is integrated
+/// at: EuRoC ground-truth biases stay under 0.2, so a kept estimate is at
+/// least that close.
+pub(crate) const BRIDGE_ACCEL_BIAS_SIGMA: f64 = 0.2;
 /// Longest gap, seconds, a bridge edge spans; within the IMU buffer, or the
 /// edge would be integrated from a truncated one.
 pub(crate) const MAX_BRIDGE_SEC: f64 = 10.0;

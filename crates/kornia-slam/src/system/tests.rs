@@ -1997,7 +1997,8 @@ mod recovery_after_loss {
         let replayed = bridge.repreintegrate(bridge.preintegrated.bias);
         assert_eq!(replayed.covariance, bridge.preintegrated.covariance);
         // The graph gap is the largest one-sigma axis of the position and rotation blocks,
-        // between the largest variance and the trace.
+        // between the largest variance and the trace; the position adds the anchor velocity
+        // and accel bias errors over the 5 s coast, 0.1 * 5 + 0.5 * 0.2 * 25 = 3 m.
         let covariance = &bridge.preintegrated.covariance;
         let bounds = |base: usize| {
             let diagonal = (base..base + 3).map(|i| covariance[(i, i)]);
@@ -2009,7 +2010,10 @@ mod recovery_after_loss {
         let Some(KeyframeGap::Reseeded { sigma_m, sigma_rad }) = gap else {
             panic!("a published bridge gives a re-seed gap, got {gap:?}");
         };
-        for (sigma, (low, high)) in [(sigma_m, bounds(6)), (sigma_rad, bounds(0))] {
+        let anchor_terms = recovery::BRIDGE_VELOCITY_SIGMA_MPS * 5.0
+            + 0.5 * recovery::BRIDGE_ACCEL_BIAS_SIGMA * 25.0;
+        assert!((anchor_terms - 3.0).abs() < 1e-12);
+        for (sigma, (low, high)) in [(sigma_m - anchor_terms, bounds(6)), (sigma_rad, bounds(0))] {
             assert!(
                 low - 1e-12 <= sigma && sigma <= high + 1e-12,
                 "{sigma} outside [{low}, {high}]"

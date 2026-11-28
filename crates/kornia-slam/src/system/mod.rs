@@ -1997,7 +1997,10 @@ impl SlamSystem {
             anchor.timestamp_sec,
             timestamp_sec,
         )?;
-        let gap = bridge_gap(&edge.preintegrated.covariance);
+        let gap = bridge_gap(
+            &edge.preintegrated.covariance,
+            timestamp_sec - anchor.timestamp_sec,
+        );
         let published = self.map.lock().unwrap().apply_insertion(MapInsertion {
             imu_factors: vec![edge],
             ..Default::default()
@@ -2936,9 +2939,11 @@ impl SlamSystem {
     }
 }
 
-/// A bridged re-seed's gap: the one-sigma bounds of the preintegrated position
-/// and rotation blocks (navigation order rot, vel, pos), largest axis.
-fn bridge_gap(covariance: &Mat9F64) -> KeyframeGap {
+/// A bridged re-seed's gap over `gap_sec`: the one-sigma bounds of the
+/// preintegrated position and rotation blocks (navigation order rot, vel, pos),
+/// largest axis. The position adds what the covariance leaves out, the anchor
+/// velocity error over the gap and half the accel bias error over its square.
+fn bridge_gap(covariance: &Mat9F64, gap_sec: f64) -> KeyframeGap {
     let sigma = |base: usize| {
         covariance
             .fixed_view::<3, 3>(base, base)
@@ -2948,8 +2953,10 @@ fn bridge_gap(covariance: &Mat9F64) -> KeyframeGap {
             .max(0.0)
             .sqrt()
     };
+    let anchor_m = recovery::BRIDGE_VELOCITY_SIGMA_MPS * gap_sec
+        + 0.5 * recovery::BRIDGE_ACCEL_BIAS_SIGMA * gap_sec * gap_sec;
     KeyframeGap::Reseeded {
-        sigma_m: sigma(6),
+        sigma_m: sigma(6) + anchor_m,
         sigma_rad: sigma(0),
     }
 }
