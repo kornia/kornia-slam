@@ -68,7 +68,7 @@ Opt-in (defaults unchanged, not scored on a dataset):
   last keyframe at 100x covariance, when the coast averaged under 4 m/s over the gap and over the
   last 10 s; otherwise at the last tracked camera centre with the gyro attitude, at rest,
   unbridged. A seed tilted more than 10 deg from the measured specific force is levelled about
-  its centre, and a bias outside 0.5 m/s² or 0.3 rad/s is zeroed. `seed: Held` always holds
+  its centre, and a bias outside 0.5 m/s² or 0.3 rad/s is zeroed and holds the seed unbridged. `seed: Held` always holds
   the seed, and keeps the inertial state only after VIBA2. `min_seed_points` and
   `min_cold_start_points` (both 50 by default) set the stereo points a re-seed and a cold
   start need. With the default `keep_inertial: false` a give-up resets as before.

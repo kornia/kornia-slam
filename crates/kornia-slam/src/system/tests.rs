@@ -2253,6 +2253,30 @@ mod recovery_after_loss {
         assert_eq!(system.inertial.bias.gyro, Vec3F64::new(0.01, 0.0, 0.0));
     }
 
+    /// The coast was integrated with the bias a reset throws away, so its
+    /// translation and the bridge preintegrated at the zeroed bias disagree by
+    /// 1/2 * 0.8 * 5^2 = 10 m: the seed is held at the last tracked centre.
+    #[test]
+    fn a_bias_reset_holds_the_seed_without_a_bridge() {
+        for (accel, gyro) in [(0.8, 0.0), (0.0, 0.4)] {
+            let mut system = kept(7.0);
+            system.inertial.bias.accel = Vec3F64::new(accel, 0.0, 0.0);
+            system.inertial.bias.gyro = Vec3F64::new(gyro, 0.0, 0.0);
+
+            assert!(system.give_up(&stereo_frame(140), 5.0));
+
+            let state = &system.state;
+            let centre = state.pose_world_to_cam.camera_centre();
+            assert!(
+                (centre - Vec3F64::new(1.0, 0.0, 0.0)).length() < 1e-9,
+                "{centre:?}"
+            );
+            assert_eq!(state.velocity_world, Vec3F64::ZERO);
+            assert_eq!(state.bridge_anchor, None);
+            assert!(system.reseed_held);
+        }
+    }
+
     #[test]
     fn a_kept_reseed_spends_the_refinements_of_the_first_map() {
         let mut system = kept(7.0);

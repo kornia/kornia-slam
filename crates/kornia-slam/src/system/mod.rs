@@ -1822,10 +1822,10 @@ impl SlamSystem {
     /// ([`SystemState::reset`]). With `reseed.keep_inertial` the inertial
     /// state is kept, and the next map starts at the coasted pose when the
     /// coast `lost_for_sec` long is plausible (by its average and over the
-    /// runaway window), with an IMU bridge from the last keyframe; otherwise
-    /// at the last tracked position, at rest. Either way the seed takes the
-    /// gyro's attitude, levelled when the measured specific force is tilted
-    /// past [`recovery::MAX_TILT_DEG`]. Under [`SeedPlacement::Held`] the seed
+    /// runaway window) and no bias was reset, with an IMU bridge from the
+    /// last keyframe; otherwise at the last tracked position, at rest. Either
+    /// way the seed takes the gyro's attitude, levelled when the measured
+    /// specific force is tilted past [`recovery::MAX_TILT_DEG`]. Under [`SeedPlacement::Held`] the seed
     /// is always held, and only after VIBA2. Returns whether the inertial
     /// state was kept.
     fn give_up(&mut self, frame: &Frame, lost_for_sec: f64) -> bool {
@@ -1846,7 +1846,11 @@ impl SlamSystem {
             .state
             .pose_before_loss_sec
             .map_or(lost_for_sec, |before_sec| give_up_sec - before_sec);
+        // A coast integrated with a bias the reset throws away is no seed, and
+        // a bridge preintegrated at the zeroed bias would contradict it.
+        let bias_reset = self.reset_bias_outside_the_envelope();
         let plausible = !held
+            && bias_reset.is_empty()
             && !self.runaway.runaway()
             && recovery::coast_is_plausible(
                 &before,
@@ -1882,7 +1886,6 @@ impl SlamSystem {
             anchor = None;
             self.tilt.clear();
         }
-        let bias_reset = self.reset_bias_outside_the_envelope();
         let travelled = (coasted.camera_centre() - before.camera_centre()).length();
         self.dbg(format!(
             "[recover] frame={} inertial state kept; seed at the {} pose (coast {travelled:.2} m \
