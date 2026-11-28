@@ -17,7 +17,6 @@ use crate::loop_closure::{
 use crate::tracking::KeyframePolicy;
 use crate::tracking::optical_flow::LkKernel;
 use crate::tracking::pose_estimation::map_projection::ProjectionMatchConfig;
-use crate::tracking::pose_gate::PoseGate;
 
 /// A system configuration that cannot be built or does not fit its source.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -108,7 +107,7 @@ impl OrbSlamPipeline {
         }
         validate_keyframes(&self.keyframes, sensors.imu)?;
         validate_loop_closing(&self.loop_closing, sensors)?;
-        validate_tracking_loss(&self.tracking_loss, sensors.imu)?;
+        validate_tracking_loss(&self.tracking_loss)?;
         validate_estimator(&self.tracking, sensors.imu)?;
         match &self.frontend {
             FrontendConfig::Orb(orb) => validate_lock_free_flow(orb, &self.tracking)?,
@@ -410,13 +409,7 @@ fn validate_lock_free_flow(
     Ok(())
 }
 
-fn validate_tracking_loss(config: &TrackingLossConfig, imu: bool) -> Result<(), ConfigError> {
-    // The innovation gate checks against the propagated IMU covariance.
-    if config.pose_gate != PoseGate::Disabled && !imu {
-        return Err(ConfigError::InertialKnobWithoutImu(
-            "tracking_loss.pose_gate",
-        ));
-    }
+fn validate_tracking_loss(config: &TrackingLossConfig) -> Result<(), ConfigError> {
     let recovery = &config.grace;
     let at = |field| format!("tracking_loss.grace.{field}");
     check(

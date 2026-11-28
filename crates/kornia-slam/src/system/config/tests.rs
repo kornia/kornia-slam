@@ -784,22 +784,29 @@ fn the_pose_inertial_solve_needs_the_imu_and_its_bar_needs_the_solve() {
 }
 
 #[test]
-fn the_innovation_pose_gate_needs_the_imu() {
-    use crate::tracking::pose_gate::{InnovationGate, PoseGate};
-    let with = |imu: bool| {
-        let mut config = SystemConfig::default();
-        config.sensors.imu = imu;
-        orb_mut(&mut config).tracking_loss.pose_gate =
-            PoseGate::Innovation(InnovationGate::default());
-        config.validate()
-    };
-    assert_eq!(with(true), Ok(()));
+fn the_default_gate_rejects() {
+    use crate::tracking::pose_gate::{InnovationGate, InnovationMode, PoseGate};
+    let PipelineDefinition::OrbSlam(orb) = SystemConfig::default().pipeline;
     assert_eq!(
-        with(false),
-        Err(ConfigError::InertialKnobWithoutImu(
-            "tracking_loss.pose_gate"
-        ))
+        orb.tracking_loss.pose_gate,
+        PoseGate::Innovation(InnovationGate {
+            mode: InnovationMode::Reject
+        })
     );
+    assert_eq!(InnovationMode::default(), InnovationMode::Reject);
+    assert!(!SystemConfig::default().to_string().contains("pose gate"));
+}
+
+#[test]
+fn the_innovation_pose_gate_is_inert_without_the_imu() {
+    use crate::tracking::pose_gate::{InnovationGate, InnovationMode, PoseGate};
+    for mode in [InnovationMode::Observe, InnovationMode::Reject] {
+        let mut config = SystemConfig::default();
+        config.sensors.imu = false;
+        orb_mut(&mut config).tracking_loss.pose_gate =
+            PoseGate::Innovation(InnovationGate { mode });
+        assert_eq!(config.validate(), Ok(()));
+    }
 }
 
 #[test]
@@ -1367,6 +1374,17 @@ mod ron_files {
         assert_eq!(
             orb(&config).tracking.imu_trust,
             crate::inertial::trust::ImuTrustMode::Covariance { search_sigmas: 3.0 }
+        );
+    }
+
+    #[test]
+    fn the_default_gate_round_trips_through_ron() {
+        let default = SystemConfig::default();
+        let reloaded = parse(&ron(&default)).unwrap();
+        assert_eq!(orb(&reloaded).tracking_loss, orb(&default).tracking_loss);
+        assert_eq!(
+            orb(&parse("(version: 1)").unwrap()).tracking_loss,
+            orb(&default).tracking_loss
         );
     }
 

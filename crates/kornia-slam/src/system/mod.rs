@@ -2198,12 +2198,12 @@ impl SlamSystem {
     }
 
     /// Whether local BA reports the newest keyframe's marginal: the covariance
-    /// trust reads it.
+    /// trust and the innovation gate read it.
     fn wants_newest_marginal(&self) -> bool {
         matches!(
             self.tracking_config.imu_trust,
             ImuTrustMode::Covariance { .. }
-        )
+        ) || (self.rig.imu.is_some() && self.pose_gate.innovation().is_some())
     }
 
     /// How far the inertial prediction at `timestamp_sec` can be trusted.

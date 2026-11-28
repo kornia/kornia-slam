@@ -1182,6 +1182,56 @@ mod pose_gate {
         )
     }
 
+    /// The scale needs 50 accepted frames: with 49 the frame a tiny
+    /// covariance would refuse is taken and feeds the scale, and the next one
+    /// is refused.
+    #[test]
+    fn nothing_is_refused_before_50_accepted_frames() {
+        let mut system = sliding_stereo_inertial(15);
+        for idx in 0..6 {
+            process(&mut system, idx);
+        }
+        trust_a_tiny_covariance(&mut system);
+        system.estimator.innovation_scale = Default::default();
+        for _ in 0..49 {
+            system.estimator.innovation_scale.push(5.348);
+        }
+        assert_ne!(process(&mut system, 6).status, TrackingStatus::Skipped);
+        let counters = system.run_counters();
+        assert_eq!(counters.pose_innovation_rejects, 0);
+        assert_eq!(counters.pose_innovation_unavailable, 1);
+
+        let last_kf = system.state.last_keyframe_idx.unwrap();
+        system.estimator.newest_marginal = Some((last_kf, Mat15F64::identity() * 1e-12));
+        process(&mut system, 7);
+        assert_eq!(system.run_counters().pose_innovation_rejects, 1);
+    }
+
+    /// Without an IMU there is no inertial prediction to judge against: the
+    /// default gate and `Disabled` track the stereo slide bit for bit.
+    #[test]
+    fn the_default_gate_changes_nothing_without_an_imu() {
+        let build = |gate: PoseGate| {
+            let mut config = config(CameraSelection::Stereo, false, LoopClosingMode::Disabled);
+            let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
+            orb.tracking_loss.pose_gate = gate;
+            SlamSystem::build(
+                config,
+                SensorRig::rectified_stereo(camera(), IMAGE_SIZE, 0.11),
+            )
+            .unwrap()
+        };
+        let (mut gated, mut disabled) = (build(PoseGate::default()), build(PoseGate::Disabled));
+        for idx in 0..40 {
+            let (left, right) = (textured(idx), textured(idx + 8));
+            let a = gated.process_stereo(stamp(idx), &left, &right).unwrap();
+            let b = disabled.process_stereo(stamp(idx), &left, &right).unwrap();
+            // Debug prints every f64 in full, so equal text is equal bits.
+            assert_eq!(format!("{a:?}"), format!("{b:?}"), "frame {idx}");
+        }
+        assert_eq!(gated.run_counters(), RunCounters::default());
+    }
+
     /// Frame 6 of A fails in the tracker (its with-prediction inlier bar is
     /// out of reach); frame 6 of B is tracked, then refused by the gate. B
     /// must leave what A leaves: the refused frame is a coasted frame.

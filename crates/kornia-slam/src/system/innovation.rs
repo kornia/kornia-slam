@@ -370,10 +370,15 @@ mod tests {
     /// 3 s at rest under gravity from a VI-BA-like marginal: 0.2 m/s
     /// velocity, 1 deg tilt, 0.05 m/s² accel bias.
     fn coast_covariance(seconds: f64) -> SMatF64<6, 6> {
+        coast_covariance_from(seconds, 1f64.to_radians())
+    }
+
+    /// [`coast_covariance`] from a marginal with rotation sigma `sigma_rad`.
+    fn coast_covariance_from(seconds: f64, sigma_rad: f64) -> SMatF64<6, 6> {
         let mut marginal = Mat15F64::zeros();
         for d in 0..3 {
             marginal[(d, d)] = 0.02f64.powi(2);
-            marginal[(d + 3, d + 3)] = 1f64.to_radians().powi(2);
+            marginal[(d + 3, d + 3)] = sigma_rad.powi(2);
             marginal[(d + 6, d + 6)] = 0.2f64.powi(2);
             marginal[(d + 9, d + 9)] = 1e-3f64.powi(2);
             marginal[(d + 12, d + 12)] = 0.05f64.powi(2);
@@ -440,6 +445,73 @@ mod tests {
         let short = coast_covariance(0.05);
         let long = coast_covariance(3.0);
         assert!(long[(0, 0)] > 100.0 * short[(0, 0)]);
+    }
+
+    /// Poses drawn from `S` itself are consistent: at `c = 1` about 0.1 % of
+    /// them are past the 99.9 % bound.
+    #[test]
+    fn the_refused_fraction_of_consistent_poses_is_near_one_in_a_thousand() {
+        let prediction = at(Vec3F64::new(1.0, -2.0, 0.5));
+        let p_pred = tracking_covariance();
+        let information = information_at(&prediction, 20);
+        let s = p_pred + information.cholesky().unwrap().inverse();
+        let l = s.cholesky().unwrap().l();
+        let mut normal = Normal(0x2545_f491_4f6c_dd1d);
+        let draws = 20_000;
+        let refused = (0..draws)
+            .filter(|_| {
+                let z = SVecF64::<6>::from_fn(|_, _| normal.sample());
+                let pose = exp(&prediction, &(l * z));
+                let nis6 = innovation(&prediction, &pose, &p_pred, &information)
+                    .unwrap()
+                    .nis6;
+                InnovationGate::is_over(nis6, 1.0)
+            })
+            .count();
+        let fraction = refused as f64 / draws as f64;
+        assert!((0.0005..=0.002).contains(&fraction), "{fraction}");
+    }
+
+    /// The largest rotation about x the gate takes after a `seconds` coast,
+    /// from a marginal with a 0.01 deg rotation sigma: the gyro-bias doubt
+    /// (1e-3 rad/s) dominates the growth, the white gyro noise adds about
+    /// 0.02 deg in 3 s.
+    fn rotation_bound(seconds: f64, information: &SMatF64<6, 6>) -> f64 {
+        let s = coast_covariance_from(seconds, 0.01f64.to_radians())
+            + information.cholesky().unwrap().inverse();
+        let s_inverse = s.cholesky().unwrap().inverse();
+        (CHI2_6_999 / s_inverse[(3, 3)]).sqrt()
+    }
+
+    /// At 20 inliers the pose's own rotation spread dominates and the bound
+    /// widens only 1.9x in 3 s (0.0092 to 0.0173 rad); at 100 the coast's
+    /// gyro-bias doubt does.
+    #[test]
+    fn the_rotation_bound_widens_with_the_coast() {
+        let prediction = Pose3d::IDENTITY;
+        let few = information_at(&prediction, 20);
+        assert!(rotation_bound(3.0, &few) > 1.5 * rotation_bound(0.05, &few));
+        let information = information_at(&prediction, 100);
+        let (short, long) = (
+            rotation_bound(0.05, &information),
+            rotation_bound(3.0, &information),
+        );
+        assert!(
+            long > 2.0 * short,
+            "{short} rad at 0.05 s, {long} rad at 3 s"
+        );
+        let gap = exp(
+            &prediction,
+            &SVecF64::<6>::new(0.0, 0.0, 0.0, 0.5 * long, 0.0, 0.0),
+        );
+        let judged = |seconds: f64| {
+            let p_pred = coast_covariance_from(seconds, 0.01f64.to_radians());
+            innovation(&prediction, &gap, &p_pred, &information)
+                .unwrap()
+                .nis6
+        };
+        assert!(InnovationGate::is_over(judged(0.05), 1.0));
+        assert!(!InnovationGate::is_over(judged(3.0), 1.0));
     }
 
     #[test]

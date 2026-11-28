@@ -12,14 +12,20 @@ use kornia_3d::pose::Pose3d;
 use kornia_algebra::{SMatF64, SVecF64};
 
 /// Whether a tracked pose that disagrees with the inertial prediction is
-/// rejected; `Disabled` accepts on inliers alone.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+/// rejected; `Disabled` accepts on inliers alone. The default rejects; without
+/// an IMU nothing is judged.
+#[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum PoseGate {
-    #[default]
     Disabled,
     /// The pose against the IMU-propagated covariance.
     Innovation(InnovationGate),
+}
+
+impl Default for PoseGate {
+    fn default() -> Self {
+        Self::Innovation(InnovationGate::default())
+    }
 }
 
 /// The innovation test of a tracked pose: `δ = Log(T_pred⁻¹ T)` against
@@ -35,8 +41,8 @@ pub struct InnovationGate {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum InnovationMode {
-    #[default]
     Observe,
+    #[default]
     Reject,
 }
 
@@ -125,12 +131,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_innovation_variant_observes_by_default() {
-        let gate = PoseGate::Innovation(InnovationGate::default());
-        assert!(gate.innovation().is_some());
-        assert_eq!(PoseGate::default(), PoseGate::Disabled);
-        assert!(PoseGate::default().innovation().is_none());
-        assert_eq!(InnovationGate::default().mode, InnovationMode::Observe);
+    fn the_innovation_variant_rejects_by_default() {
+        assert!(PoseGate::default().innovation().is_some());
+        assert!(PoseGate::Disabled.innovation().is_none());
+        assert_eq!(InnovationGate::default().mode, InnovationMode::Reject);
         assert!(!InnovationGate::is_over(CHI2_6_999, 1.0));
         assert!(InnovationGate::is_over(CHI2_6_999 * 1.01, 1.0));
         assert!(!InnovationGate::is_over(CHI2_6_999 * 1.9, 2.0));
