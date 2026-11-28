@@ -9,7 +9,7 @@ use kornia_3d::pose::Pose3d;
 use kornia_algebra::{Mat15F64, SMatF64, Vec2F64, Vec3F64};
 use kornia_factors::inertial::NavState;
 use kornia_factors::inertial::preintegration::propagate_state_covariance;
-use kornia_sensors::imu::ImuBias;
+use kornia_sensors::imu::{ImuBias, PreintegratedImu};
 
 use crate::Frame;
 use crate::inertial::trust::{ImuTrust, ImuTrustMode};
@@ -223,9 +223,28 @@ impl SlamSystem {
         timestamp_sec: f64,
         predicted_pose: &Pose3d,
     ) -> Option<Mat15F64> {
+        self.covariance_over(&self.keyframe_window(timestamp_sec)?, predicted_pose)
+    }
+
+    /// The IMU window from the last keyframe to `timestamp_sec`, the one the
+    /// keyframe-anchored prediction and its covariance both integrate.
+    pub(super) fn keyframe_window(&self, timestamp_sec: f64) -> Option<PreintegratedImu> {
+        let last_kf_sec = self.inertial.last_keyframe_timestamp_sec?;
+        let (preintegrated, _) =
+            self.inertial
+                .preintegrate_window(self.rig.imu_noise(), last_kf_sec, timestamp_sec);
+        Some(preintegrated)
+    }
+
+    /// [`Self::predicted_covariance`] over an already integrated keyframe
+    /// `window`.
+    pub(super) fn covariance_over(
+        &self,
+        window: &PreintegratedImu,
+        predicted_pose: &Pose3d,
+    ) -> Option<Mat15F64> {
         let (marginal_kf, marginal_epoch, marginal) = self.estimator.newest_marginal?;
         let last_kf = self.state.last_keyframe_idx?;
-        let last_kf_sec = self.inertial.last_keyframe_timestamp_sec?;
         let gravity = self.inertial.gravity_world;
         let t_bc = self.rig.camera_to_body();
         let (mut covariance, last) = {
@@ -271,10 +290,7 @@ impl SlamSystem {
             }
             (current_idx == last_kf).then_some((covariance, current))?
         };
-        let (preintegrated, _) =
-            self.inertial
-                .preintegrate_window(self.rig.imu_noise(), last_kf_sec, timestamp_sec);
-        if preintegrated.dt > 0.0 {
+        if window.dt > 0.0 {
             let frame = NavState {
                 pose_cw: predicted_pose,
                 velocity: self.state.velocity_world,
@@ -284,7 +300,7 @@ impl SlamSystem {
                 last.nav_state(),
                 &covariance,
                 frame,
-                &preintegrated,
+                window,
                 &gravity,
                 t_bc.as_ref(),
             )?;
@@ -293,24 +309,20 @@ impl SlamSystem {
     }
 
     /// This frame's pose predicted from the last keyframe's pose and velocity
-    /// over `[t_kf, timestamp_sec]`: the mean [`Self::predicted_covariance`]
-    /// describes, not the previous frame's prediction, which already holds
-    /// the visual poses since the keyframe.
-    pub(super) fn keyframe_prediction(&self, timestamp_sec: f64) -> Option<Pose3d> {
-        let last_kf_sec = self.inertial.last_keyframe_timestamp_sec?;
+    /// over the keyframe `window` ([`Self::keyframe_window`]): the mean
+    /// [`Self::covariance_over`] describes, not the previous frame's
+    /// prediction, which already holds the visual poses since the keyframe.
+    pub(super) fn keyframe_prediction(&self, window: &PreintegratedImu) -> Option<Pose3d> {
         let keyframe = {
             let map = self.map.lock().ok()?;
             KeyframeNav::of(map.get_keyframe(self.state.last_keyframe_idx?)?)
         };
-        let (preintegrated, _) =
-            self.inertial
-                .preintegrate_window(self.rig.imu_noise(), last_kf_sec, timestamp_sec);
         let (pose, _) = predict_pose(
             keyframe.pose_cw,
             None,
             keyframe.velocity,
             Some(InertialPrediction {
-                preintegrated: &preintegrated,
+                preintegrated: window,
                 camera_to_body: self.rig.camera_to_body(),
                 gravity_world: self.inertial.gravity_world,
             }),

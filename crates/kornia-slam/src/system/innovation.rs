@@ -222,13 +222,12 @@ impl SlamSystem {
         if !self.state.imu_initialized {
             return (None, inliers);
         }
-        let measured = self
-            .keyframe_prediction(timestamp_sec)
-            .and_then(|prediction| {
-                let covariance = self.predicted_covariance(timestamp_sec, &prediction)?;
-                let p_pred: SMatF64<6, 6> = covariance.fixed_view::<6, 6>(0, 0).into_owned();
-                innovation(&prediction, &estimate.pose, &p_pred, &information)
-            });
+        let measured = self.keyframe_window(timestamp_sec).and_then(|window| {
+            let prediction = self.keyframe_prediction(&window)?;
+            let covariance = self.covariance_over(&window, &prediction)?;
+            let p_pred: SMatF64<6, 6> = covariance.fixed_view::<6, 6>(0, 0).into_owned();
+            innovation(&prediction, &estimate.pose, &p_pred, &information)
+        });
         (measured, inliers)
     }
 
