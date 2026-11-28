@@ -2552,7 +2552,9 @@ impl SlamSystem {
                     timestamp_sec - last_ts,
                 )
             });
-        interval_elapsed || self.keyframe_policy.should_insert_with(evidence)
+        let mut asks = self.keyframe_policy.asks(evidence);
+        asks.bound |= interval_elapsed;
+        asks.any()
     }
 
     /// Whether the IMU prediction is trusted enough to coast on.
