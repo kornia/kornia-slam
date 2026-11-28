@@ -79,6 +79,9 @@ pub(crate) const BRIDGE_VELOCITY_SIGMA_MPS: f64 = 0.1;
 /// at: EuRoC ground-truth biases stay under 0.2, so a kept estimate is at
 /// least that close.
 pub(crate) const BRIDGE_ACCEL_BIAS_SIGMA: f64 = 0.2;
+/// One-sigma error, rad/s, of the gyroscope bias a bridge is integrated at,
+/// by the same rule: EuRoC ground-truth gyro biases stay under 0.08.
+pub(crate) const BRIDGE_GYRO_BIAS_SIGMA: f64 = 0.08;
 /// Longest gap, seconds, a bridge edge spans; within the IMU buffer, or the
 /// edge would be integrated from a truncated one.
 pub(crate) const MAX_BRIDGE_SEC: f64 = 10.0;

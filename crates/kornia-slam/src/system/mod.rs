@@ -2975,8 +2975,9 @@ impl SlamSystem {
 
 /// A bridged re-seed's gap over `gap_sec`: the one-sigma bounds of the
 /// preintegrated position and rotation blocks (navigation order rot, vel, pos),
-/// largest axis. The position adds what the covariance leaves out, the anchor
-/// velocity error over the gap and half the accel bias error over its square.
+/// largest axis. Each adds what the covariance leaves out: the position, the
+/// anchor velocity error over the gap and half the accel bias error over its
+/// square; the rotation, the gyro bias error over the gap.
 fn bridge_gap(covariance: &Mat9F64, gap_sec: f64) -> KeyframeGap {
     let sigma = |base: usize| {
         covariance
@@ -2991,7 +2992,7 @@ fn bridge_gap(covariance: &Mat9F64, gap_sec: f64) -> KeyframeGap {
         + 0.5 * recovery::BRIDGE_ACCEL_BIAS_SIGMA * gap_sec * gap_sec;
     KeyframeGap::Reseeded {
         sigma_m: sigma(6) + anchor_m,
-        sigma_rad: sigma(0),
+        sigma_rad: sigma(0) + recovery::BRIDGE_GYRO_BIAS_SIGMA * gap_sec,
     }
 }
 

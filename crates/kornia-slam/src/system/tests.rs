@@ -2107,7 +2107,13 @@ mod recovery_after_loss {
         let anchor_terms = recovery::BRIDGE_VELOCITY_SIGMA_MPS * 5.0
             + 0.5 * recovery::BRIDGE_ACCEL_BIAS_SIGMA * 25.0;
         assert!((anchor_terms - 3.0).abs() < 1e-12);
-        for (sigma, (low, high)) in [(sigma_m - anchor_terms, bounds(6)), (sigma_rad, bounds(0))] {
+        // The rotation adds the gyro bias error over the coast, 0.08 * 5 = 0.4 rad.
+        let gyro_bias_term = recovery::BRIDGE_GYRO_BIAS_SIGMA * 5.0;
+        assert!((gyro_bias_term - 0.4).abs() < 1e-12);
+        for (sigma, (low, high)) in [
+            (sigma_m - anchor_terms, bounds(6)),
+            (sigma_rad - gyro_bias_term, bounds(0)),
+        ] {
             assert!(
                 low - 1e-12 <= sigma && sigma <= high + 1e-12,
                 "{sigma} outside [{low}, {high}]"
