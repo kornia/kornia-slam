@@ -118,7 +118,7 @@ impl StillnessState {
             && self.closed_by.is_none()
             && let Some(run) = self.run.as_mut().filter(|r| r.is_open())
         {
-            run.carry_to(idx);
+            run.carry_to(idx, t);
             self.counters.runs_carried += 1;
             return RunStart::Carried;
         }
