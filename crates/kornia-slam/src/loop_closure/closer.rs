@@ -566,7 +566,8 @@ impl<D: Descriptor> LoopAcceptance<D> {
     /// Drops the loops whose keyframes left the map, as a reset or a keyframe removal leaves
     /// them: a graph built from the map has no node for them, so they would refuse every later
     /// solve. A departed keyframe's gap moves to the next live keyframe, whose edge now spans it,
-    /// and a relocalization whose found keyframe departed points at a live neighbour of it.
+    /// and a relocalization whose found keyframe departed points at a live neighbour of it, or
+    /// with none becomes a re-seed at the jump's sigmas.
     fn forget_departed_loops(&mut self, map: &Map<D>) {
         let live = |kf: usize| map.get_keyframe(kf).is_some();
         self.verified_loops
@@ -574,7 +575,7 @@ impl<D: Descriptor> LoopAcceptance<D> {
         self.verified_loop_pairs
             .retain(|&(a, b)| live(a) && live(b));
         let found_live = |gap: &KeyframeGap| match *gap {
-            KeyframeGap::Relocalized { found_kf } => live(found_kf),
+            KeyframeGap::Relocalized { found_kf, .. } => live(found_kf),
             KeyframeGap::Reseeded { .. } => true,
         };
         if self
@@ -612,19 +613,22 @@ impl<D: Descriptor> LoopAcceptance<D> {
         // The measurement is rebuilt from map poses at each solve, so any live keyframe older
         // than the gap's own serves: the nearest one before the departed keyframe, else after it.
         let indices = || map.keyframes().iter().map(|keyframe| keyframe.frame.idx);
-        self.gaps.retain(|&kf, gap| {
-            let KeyframeGap::Relocalized { found_kf } = gap else {
-                return true;
+        for (&kf, gap) in self.gaps.iter_mut() {
+            let KeyframeGap::Relocalized { found_kf, .. } = gap else {
+                continue;
             };
             if live(*found_kf) {
-                return true;
+                continue;
             }
             let neighbour = indices()
                 .rev()
                 .find(|&idx| idx < *found_kf)
                 .or_else(|| indices().find(|&idx| idx > *found_kf && idx < kf));
-            neighbour.map(|idx| *found_kf = idx).is_some()
-        });
+            match neighbour {
+                Some(idx) => *found_kf = idx,
+                None => *gap = gap.without_found_keyframe(),
+            }
+        }
     }
 
     /// Remembers an accepted loop, so its pair is never verified again and its edge joins every
@@ -1283,8 +1287,14 @@ pub(crate) enum KeyframeGap {
     /// to the keyframe before it; the edge keeps at least the drift sigmas.
     Reseeded { sigma_m: f64, sigma_rad: f64 },
     /// Relocalized against `found_kf` after a give-up: nothing measured the step from the
-    /// keyframe before, so the keyframe joins `found_kf` by a loop edge instead.
-    Relocalized { found_kf: usize },
+    /// keyframe before, so the keyframe joins `found_kf` by a loop edge instead. The sigmas
+    /// bound the jump from the coasted pose, for an edge from the keyframe before once no
+    /// keyframe can stand in for `found_kf`.
+    Relocalized {
+        found_kf: usize,
+        sigma_m: f64,
+        sigma_rad: f64,
+    },
 }
 
 impl KeyframeGap {
@@ -1306,6 +1316,17 @@ impl KeyframeGap {
             (Self::Relocalized { .. }, Self::Reseeded { .. }) => self,
         }
     }
+
+    /// The gap once no keyframe can stand in for a relocalization's found one: an edge from the
+    /// keyframe before, which measures the jump as motion, so it takes the jump's sigmas.
+    pub(crate) fn without_found_keyframe(self) -> Self {
+        match self {
+            Self::Relocalized {
+                sigma_m, sigma_rad, ..
+            } => Self::Reseeded { sigma_m, sigma_rad },
+            reseeded => reseeded,
+        }
+    }
 }
 
 /// The edge `gap` makes into its keyframe at world-to-camera `pose`, in `graph` as built so far;
@@ -1321,8 +1342,8 @@ pub(super) fn gap_link(
             KeyframeLink::Bridged { sigma_m, sigma_rad }
         }
         // The found keyframe is older, so it has a node unless it left the map since
-        // `forget_departed_loops` re-pointed the gap; a plain edge then keeps the graph connected.
-        KeyframeGap::Relocalized { found_kf } => match graph.node_of_keyframe(found_kf) {
+        // `forget_departed_loops` re-pointed the gap.
+        KeyframeGap::Relocalized { found_kf, .. } => match graph.node_of_keyframe(found_kf) {
             Some(from) => KeyframeLink::Jump {
                 from,
                 measurement: LoopMeasurement {
@@ -1331,10 +1352,7 @@ pub(super) fn gap_link(
                     sigma_rad: loop_sigmas.1,
                 },
             },
-            None => KeyframeLink::Bridged {
-                sigma_m: 0.0,
-                sigma_rad: 0.0,
-            },
+            None => gap_link(graph, &gap.without_found_keyframe(), pose, loop_sigmas),
         },
     }
 }

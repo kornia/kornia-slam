@@ -2265,9 +2265,12 @@ mod recovery_after_loss {
 
         assert_eq!(system.map.lock().unwrap().imu_factors().len(), edges);
         let gaps = system.loop_closer.as_ref().unwrap().gaps_for_test();
-        assert_eq!(
-            gaps.get(&142),
-            Some(&KeyframeGap::Relocalized { found_kf: 40 })
+        assert!(
+            matches!(
+                gaps.get(&142),
+                Some(&KeyframeGap::Relocalized { found_kf: 40, sigma_m, .. }) if sigma_m >= 29.0
+            ),
+            "{gaps:?}"
         );
         assert_eq!(system.segments.of(142), system.segments.of(40));
         assert_eq!(system.segments.latest(), 0);
@@ -2309,9 +2312,13 @@ mod recovery_after_loss {
             (in_camera_after - in_camera_before).length() < 1e-12,
             "{in_camera_before:?} became {in_camera_after:?}"
         );
-        assert_eq!(
-            system.state.relocalization_jump,
-            Some(KeyframeGap::Relocalized { found_kf: 40 })
+        assert!(
+            matches!(
+                system.state.relocalization_jump,
+                Some(KeyframeGap::Relocalized { found_kf: 40, .. })
+            ),
+            "{:?}",
+            system.state.relocalization_jump
         );
     }
 

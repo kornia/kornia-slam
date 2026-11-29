@@ -21,7 +21,8 @@ is kept across the jump. The next keyframe gets no IMU edge from the keyframe be
 closer's pose graph it joins the keyframe it relocalized against by a loop edge at the loop sigmas, with no
 odometry edge across the jump, so a later loop that corrects the given-up segment no longer drags the
 keyframes after the jump with it. When that keyframe leaves the map, the edge starts at its nearest live
-neighbour instead. The keyframe also rejoins the older segment, so a loss before it leaves the segments as
+neighbour instead; with none, the keyframe takes an odometry edge from the keyframe before at sigmas no
+smaller than the jump from the coasted pose (and `relocalization.max_jump_m`) and its rotation. The keyframe also rejoins the older segment, so a loss before it leaves the segments as
 they were. The knob needs `reseed.keep_inertial` and loop closing's vocabulary, and validation refuses it
 without either. It fires only on the give-up frame and the frames of a stalled seed. On the first give-up
 every keyframe is in the segment just lost, so a jump past `max_jump_m` is adopted only from the second

@@ -2283,9 +2283,18 @@ fn two_reseeded_gaps_merge_as_before() {
     // The values the former `widest` gave, in either order.
     assert_eq!(gap(1.0, 0.1).followed_by(gap(0.5, 0.3)), gap(1.0, 0.3));
     assert_eq!(gap(0.5, 0.3).followed_by(gap(1.0, 0.1)), gap(1.0, 0.3));
-    let relocalized = KeyframeGap::Relocalized { found_kf: 3 };
+    let relocalized = relocalized_to(3);
     assert_eq!(gap(1.0, 0.1).followed_by(relocalized), relocalized);
     assert_eq!(relocalized.followed_by(gap(1.0, 0.1)), relocalized);
+}
+
+/// A relocalized gap against `found_kf` after a 30 m jump.
+fn relocalized_to(found_kf: usize) -> KeyframeGap {
+    KeyframeGap::Relocalized {
+        found_kf,
+        sigma_m: 30.0,
+        sigma_rad: 0.1,
+    }
 }
 
 /// Keyframes 0-9 one metre apart, 10-14 a given-up segment drifted 10 m on, then 15 and 16 back
@@ -2306,7 +2315,7 @@ fn jumped_keyframes() -> Vec<(usize, Pose3d)> {
 #[test]
 fn a_lost_relocalization_joins_by_a_loop_edge_not_odometry() {
     let keyframes = jumped_keyframes();
-    let gaps = HashMap::from([(15, KeyframeGap::Relocalized { found_kf: 3 })]);
+    let gaps = HashMap::from([(15, relocalized_to(3))]);
     let graph = graph_of(&keyframes, &gaps);
     let node = |kf| graph.node_of_keyframe(kf).unwrap();
     let into_15: Vec<_> = graph.edges().filter(|edge| edge.to == node(15)).collect();
@@ -2376,10 +2385,7 @@ fn a_loop_on_the_given_up_segment_leaves_the_relocalized_keyframes() {
         sigma_rad: 0.1,
     };
     let odometry = HashMap::from([(10, reseeded)]);
-    let jump = HashMap::from([
-        (10, reseeded),
-        (15, KeyframeGap::Relocalized { found_kf: 3 }),
-    ]);
+    let jump = HashMap::from([(10, reseeded), (15, relocalized_to(3))]);
     let (odometry_15, odometry_12) = moved_by_a_loop_on_the_given_up_segment(&odometry);
     let (jump_15, jump_12) = moved_by_a_loop_on_the_given_up_segment(&jump);
     println!(
@@ -2396,7 +2402,7 @@ fn a_loop_on_the_given_up_segment_leaves_the_relocalized_keyframes() {
 
 /// A relocalized gap's measurement is rebuilt from map poses at each solve, so when its found
 /// keyframe leaves the map it points at the nearest older live keyframe, else the nearest newer
-/// one before its own keyframe; with neither it is dropped.
+/// one before its own keyframe; with neither it becomes a re-seed at the jump's sigmas.
 #[test]
 fn a_relocalized_gap_follows_its_found_keyframe_out_of_the_map() {
     let (mut closer, mut map) = closing_fixture(closing_config(), false);
@@ -2405,7 +2411,7 @@ fn a_relocalized_gap_follows_its_found_keyframe_out_of_the_map() {
         map.insert_keyframe(Keyframe::from_frame(frame(kf, pose, &[], Vec::new())))
             .unwrap();
     }
-    let relocalized = |found_kf| KeyframeGap::Relocalized { found_kf };
+    let relocalized = relocalized_to;
     closer.note_keyframe_gap(13, relocalized(11));
     closer.forget_departed_loops_for_test(&map);
     assert_eq!(
@@ -2441,10 +2447,32 @@ fn a_relocalized_gap_follows_its_found_keyframe_out_of_the_map() {
     closer.note_keyframe_gap(13, relocalized(0));
     map.remove_keyframe(0).unwrap();
     closer.forget_departed_loops_for_test(&map);
+    let degraded = KeyframeGap::Reseeded {
+        sigma_m: 30.0,
+        sigma_rad: 0.1,
+    };
     assert_eq!(
         closer.gaps_for_test(),
-        &HashMap::from([(13, relocalized(10))]),
-        "nothing lies between keyframe 0 and keyframe 10"
+        &HashMap::from([(10, degraded), (13, relocalized(10))]),
+        "nothing lies between keyframe 0 and keyframe 10: a re-seed at the jump's sigmas"
+    );
+}
+
+/// A relocalized gap whose found keyframe has no node makes an odometry edge from the keyframe
+/// before at no less than the jump's sigmas: at walk sigmas it would hold the jump rigid.
+#[test]
+fn a_relocalized_gap_without_its_found_keyframe_bridges_at_the_jump_sigmas() {
+    let keyframes = jumped_keyframes();
+    let gaps = HashMap::from([(15, relocalized_to(99))]);
+    let graph = graph_of(&keyframes, &gaps);
+    let into_15 = graph.node_of_keyframe(15).unwrap();
+    let spanning: Vec<_> = graph.edges().filter(|edge| edge.to == into_15).collect();
+    assert_eq!(spanning.len(), 1, "{spanning:?}");
+    assert_eq!(spanning[0].kind, EdgeKind::Odometry);
+    assert!(
+        spanning[0].sigma_m >= 30.0 && spanning[0].sigma_rad >= 0.1,
+        "{:?}",
+        spanning[0]
     );
 }
 
@@ -2454,7 +2482,7 @@ fn a_relocalized_gap_follows_its_found_keyframe_out_of_the_map() {
 /// afresh several times.
 #[test]
 fn two_departed_relocalized_gaps_keep_the_newer_one() {
-    let relocalized = |found_kf| KeyframeGap::Relocalized { found_kf };
+    let relocalized = relocalized_to;
     for newer_first in [false, true] {
         for _ in 0..16 {
             let (mut closer, mut map) = closing_fixture(closing_config(), false);

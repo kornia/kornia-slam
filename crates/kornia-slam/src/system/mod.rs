@@ -2838,18 +2838,23 @@ impl SlamSystem {
                 &pose,
                 self.state.velocity_world,
             );
+            let turn_rad = SO3F64::from_matrix(
+                &(pose.rotation * self.state.pose_world_to_cam.rotation.transpose()),
+            )
+            .log()
+            .length();
             let jump = if lost {
+                let jump_m =
+                    (pose.camera_centre() - self.state.pose_world_to_cam.camera_centre()).length();
                 KeyframeGap::Relocalized {
                     found_kf: keyframe_idx,
+                    sigma_m: jump_m.max(self.relocalization.max_jump_m),
+                    sigma_rad: turn_rad,
                 }
             } else {
                 KeyframeGap::Reseeded {
                     sigma_m: self.relocalization.max_jump_m,
-                    sigma_rad: SO3F64::from_matrix(
-                        &(pose.rotation * self.state.pose_world_to_cam.rotation.transpose()),
-                    )
-                    .log()
-                    .length(),
+                    sigma_rad: turn_rad,
                 }
             };
             self.state.relocalization_jump = Some(
@@ -2983,7 +2988,7 @@ impl SlamSystem {
         if let Some(gap) = self.state.relocalization_jump.take() {
             // The rejoin is recorded here, not at the relocalized frame: a loss
             // before this keyframe leaves the just-lost segment the latest.
-            if let KeyframeGap::Relocalized { found_kf } = gap {
+            if let KeyframeGap::Relocalized { found_kf, .. } = gap {
                 let found = self.segments.of(found_kf);
                 if found != self.segments.latest() {
                     self.segments.resume(frame.idx, found);
