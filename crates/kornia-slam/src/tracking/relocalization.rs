@@ -21,7 +21,9 @@ use crate::frame::is_finite_xy;
 use crate::mapping::{Keyframe, Map};
 use crate::pose_conversion::{mat3_to_f32, mat3_to_f64, vec3_to_f32, vec3_to_f64};
 use crate::tracking::pose_estimation::pnp::PnpConfig;
-use crate::tracking::pose_estimation::rig_pnp::{RigObservation, solve_rig_pnp};
+use crate::tracking::pose_estimation::rig_pnp::{
+    RigObservation, count_inliers_within, solve_rig_pnp,
+};
 use crate::tracking::pose_estimation::{Estimate, MapProjectionEstimator};
 
 /// Thresholds for relocalization (ORB-SLAM3's values).
@@ -363,7 +365,9 @@ fn rig_ransac_pose<D: Descriptor>(
         return None;
     }
 
-    let observations: Vec<RigObservation> = correspondences
+    // A group past the RANSAC threshold but inside the refine's prior gate
+    // would pull the refine off the hypothesis: only the inliers are refined.
+    let observations: Vec<RigObservation> = inliers
         .iter()
         .map(|&(mp, kp)| {
             let view = frame.secondary_view(kp);
@@ -375,10 +379,19 @@ fn rig_ransac_pose<D: Descriptor>(
             }
         })
         .collect();
-    let pose = result.pose_world_to_rig;
-    // The prior gate is centred on the hypothesis; a refused refinement keeps it.
-    let refined = solve_rig_pnp(&observations, &pose, pnp_config).map_or(pose, |(pose, _)| pose);
-    Some((refined, inliers))
+    let hypothesis = result.pose_world_to_rig;
+    // Both counts at the refine's final threshold: a refinement that keeps
+    // fewer inliers than the hypothesis, or none, leaves the hypothesis.
+    let supported = count_inliers_within(
+        &observations,
+        &hypothesis,
+        pnp_config.final_reproj_threshold_px,
+    );
+    let pose = match solve_rig_pnp(&observations, &hypothesis, pnp_config) {
+        Some((refined, refined_inliers)) if refined_inliers >= supported => refined,
+        _ => hypothesis,
+    };
+    Some((pose, inliers))
 }
 
 /// Unit bearing of an undistorted pixel. `PinholeCamera::unproject` would
@@ -876,6 +889,57 @@ mod tests {
             let error = (found.estimate.pose.translation - truth.translation).length();
             assert!(error < 1e-5, "{solver} {error} m from the truth");
         }
+    }
+
+    /// 60 exact matches and 40 shifted 15 px: past the 4 px RANSAC threshold,
+    /// inside the refine's 25 px prior gate. With one outlier round nothing
+    /// drops the shifted group from the refine, unless the refine sees the
+    /// RANSAC inliers only.
+    #[test]
+    fn the_rig_refine_ignores_a_coherent_outlier_group() {
+        let truth = query_pose();
+        let points: Vec<Vec3F64> = (0..100)
+            .map(|i| {
+                Vec3F64::new(
+                    (i % 10) as f64 * 0.3 - 1.35,
+                    (i / 10) as f64 * 0.22 - 1.0,
+                    4.0 + (i % 7) as f64 * 0.2,
+                )
+            })
+            .collect();
+        let pixels = points
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let [u, v] = pixel_of(&camera(), &truth, p);
+                if i % 5 < 2 { [u + 15.0, v] } else { [u, v] }
+            })
+            .collect();
+        let frame = frame_with(50, truth, pixels, RigFeatures::default());
+        let map = map_of(&points);
+
+        let correspondences: Vec<(usize, usize)> = (0..points.len()).map(|i| (i, i)).collect();
+        let one_round = PnpConfig {
+            outlier_rounds: 1,
+            ..PnpConfig::default()
+        };
+
+        let (pose, inliers) = hypothesis(
+            &frame,
+            map.get_keyframe(0).unwrap(),
+            &map,
+            &camera(),
+            &correspondences,
+            &one_round,
+            &solver_config(RelocalizationSolver::RigAp3p),
+            0,
+        )
+        .unwrap();
+
+        assert!(inliers.len() >= 60, "inliers {}", inliers.len());
+        let error = (pose.translation - truth.translation).length();
+        assert!(error < 1e-3, "{error} m from the truth");
+        assert!(rotation_error(&truth, &pose) < 1e-3);
     }
 
     /// `camera_ranges` naming a camera the rig geometry lacks: no feature is

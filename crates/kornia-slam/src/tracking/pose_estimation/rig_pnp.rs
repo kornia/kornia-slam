@@ -92,11 +92,23 @@ pub fn solve_rig_pnp(
             });
         }
     }
-    let inliers = observations
+    Some((pose, count_inliers(observations, &pose, final_th2)))
+}
+
+/// How many of `observations` reproject within `threshold_px` at `pose`.
+pub(crate) fn count_inliers_within(
+    observations: &[RigObservation<'_>],
+    pose: &Pose3d,
+    threshold_px: f64,
+) -> usize {
+    count_inliers(observations, pose, threshold_px.powi(2))
+}
+
+fn count_inliers(observations: &[RigObservation<'_>], pose: &Pose3d, threshold_sq: f64) -> usize {
+    observations
         .iter()
-        .filter(|o| o.error_sq(&pose).is_some_and(|e| e <= final_th2))
-        .count();
-    Some((pose, inliers))
+        .filter(|o| o.error_sq(pose).is_some_and(|e| e <= threshold_sq))
+        .count()
 }
 
 /// Robustly weighted Levenberg-Marquardt over the pose, from `start`, with a
