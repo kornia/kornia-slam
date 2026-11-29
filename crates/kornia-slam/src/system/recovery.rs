@@ -27,6 +27,11 @@ pub struct RecoveryConfig {
     /// VIBA2 refined it (ORB-SLAM3 `Tracking.cc:2149` resets before it);
     /// otherwise the next map starts from scratch.
     pub keep_inertial: bool,
+    /// Relocalize once lost (after a give-up) even with the IMU kept, against
+    /// any older segment of the map whatever the jump. Tried only on the
+    /// frames of a kept re-seed, up to 5 candidate solves each. Needs loop
+    /// closing's vocabulary and `keep_inertial`.
+    pub relocalize_when_lost: bool,
     /// Fewest stereo points that start a map while the inertial state is
     /// kept; at least 1.
     pub min_seed_points: usize,
@@ -40,6 +45,7 @@ impl Default for RecoveryConfig {
     fn default() -> Self {
         Self {
             keep_inertial: false,
+            relocalize_when_lost: false,
             min_seed_points: crate::initialization::bootstrap::MIN_STEREO_POINTS,
             min_cold_start_points: crate::initialization::bootstrap::MIN_STEREO_POINTS,
             seed: SeedPlacement::CoastedIfPlausible,
@@ -96,6 +102,66 @@ pub(crate) const MAX_ACCEL_BIAS: f64 = 0.5;
 /// Largest gyroscope bias, rad/s, a re-seed keeps; EuRoC ground truth stays
 /// under 0.08.
 pub(crate) const MAX_GYRO_BIAS: f64 = 0.3;
+
+/// A segment of the map: the keyframes from one seed on, a cold start or a
+/// re-seed after a give-up.
+pub(crate) type SegmentId = u32;
+
+/// The segments of the map: a new one begins at each seed, and an older one
+/// resumes after a lost relocalization into it (a light Atlas: one map, one
+/// world, the keyframes tagged by the segment they were built in).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Segments {
+    /// Ascending first keyframes, each with the segment the keyframes from it
+    /// on belong to. One entry per seed or rejoin, 8 bytes each, never sized
+    /// by input.
+    starts: Vec<(usize, SegmentId)>,
+    /// Segments begun so far.
+    begun: SegmentId,
+}
+
+impl Segments {
+    pub(crate) fn begin(&mut self, first_kf_idx: usize) {
+        self.starts.push((first_kf_idx, self.begun));
+        self.begun = self.begun.saturating_add(1);
+    }
+
+    /// Keyframes from `first_kf_idx` on belong to `segment` again.
+    pub(crate) fn resume(&mut self, first_kf_idx: usize, segment: SegmentId) {
+        self.starts.push((first_kf_idx, segment));
+    }
+
+    /// The segment keyframe `kf_idx` belongs to.
+    pub(crate) fn of(&self, kf_idx: usize) -> SegmentId {
+        let after = self.starts.partition_point(|&(start, _)| start <= kf_idx);
+        after.checked_sub(1).map_or(0, |i| self.starts[i].1)
+    }
+
+    /// The newest segment: the one being tracked, or the one just given up.
+    pub(crate) fn latest(&self) -> SegmentId {
+        self.starts.last().map_or(0, |&(_, segment)| segment)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.starts.is_empty()
+    }
+}
+
+/// Whether a relocalization against keyframe `kf_idx`, `jump_m` away from the
+/// motion model, is adopted. Within the latest segment the pose must stay
+/// near the prediction, or a drifted part of the map would teleport the
+/// trajectory. Once lost, an older segment is another map to merge into
+/// (ORB-SLAM3's Atlas): its drift against the coast is unknown, so any jump is.
+pub(crate) fn relocalization_adopted(
+    segments: &Segments,
+    kf_idx: usize,
+    jump_m: f64,
+    max_jump_m: f64,
+    lost: bool,
+) -> bool {
+    jump_m <= max_jump_m || (lost && segments.of(kf_idx) != segments.latest())
+}
 
 /// The keyframe a bridge edge starts from: the last one before a give-up.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -540,6 +606,52 @@ pub(crate) mod tests {
         let held = held_at(&attitude, &position);
         assert_eq!(held.rotation, rigid(attitude).rotation);
         assert!((held.camera_centre() - Vec3F64::new(3.0, 0.0, 0.0)).length() < 1e-12);
+    }
+
+    #[test]
+    fn keyframes_belong_to_the_segment_they_were_seeded_in() {
+        let mut segments = Segments::default();
+        segments.begin(0);
+        segments.begin(131);
+        segments.begin(6866);
+        assert_eq!(
+            [0, 130, 131, 6000, 6866, 9000].map(|kf| segments.of(kf)),
+            [0, 0, 1, 1, 2, 2]
+        );
+        assert_eq!(segments.latest(), 2);
+    }
+
+    /// After a give-up, a relocalization into segment 0 makes the keyframes
+    /// from the next keyframe on segment 0's, not the given-up one's.
+    #[test]
+    fn keyframes_after_a_lost_relocalization_join_the_older_segment() {
+        let mut segments = Segments::default();
+        segments.begin(0);
+        segments.begin(131);
+        segments.resume(140, 0);
+        assert_eq!(
+            [130, 131, 139, 140, 200].map(|kf| segments.of(kf)),
+            [0, 1, 1, 0, 0]
+        );
+        assert_eq!(segments.latest(), 0);
+        segments.begin(300);
+        assert_eq!(
+            (segments.of(300), segments.latest()),
+            (2, 2),
+            "a new seed is new"
+        );
+    }
+
+    #[test]
+    fn a_lost_camera_adopts_any_jump_into_an_older_segment_only() {
+        let mut segments = Segments::default();
+        segments.begin(0);
+        segments.begin(131);
+        let adopted = |kf, jump, lost| relocalization_adopted(&segments, kf, jump, 0.5, lost);
+        assert!(adopted(200, 0.4, false) && adopted(50, 0.4, false));
+        assert!(!adopted(50, 30.0, false), "tracking or recently lost");
+        assert!(!adopted(200, 30.0, true), "the segment just lost");
+        assert!(adopted(50, 30.0, true), "an older segment, once lost");
     }
 
     #[test]

@@ -31,6 +31,9 @@ pub struct RunCounters {
     /// Relocalizations adopted while the IMU was trusted
     /// (`tracking_loss.relocalization.while_lost`).
     pub relocalizations_while_lost: u64,
+    /// Relocalizations adopted on the frames of a kept re-seed
+    /// (`tracking_loss.reseed.relocalize_when_lost`).
+    pub relocalizations_after_give_up: u64,
     /// The still-device detector (`keyframes.stillness`).
     pub stillness: StillnessCounters,
 }

@@ -670,7 +670,7 @@ impl fmt::Display for SystemConfig {
         if *reseed != RecoveryConfig::default() {
             writeln!(
                 f,
-                "  re-seed: inertial state {}, seed {:?}, {} stereo points ({} cold)",
+                "  re-seed: inertial state {}, seed {:?}, {} stereo points ({} cold){}",
                 if reseed.keep_inertial {
                     "kept"
                 } else {
@@ -679,6 +679,11 @@ impl fmt::Display for SystemConfig {
                 reseed.seed,
                 reseed.min_seed_points,
                 reseed.min_cold_start_points,
+                if reseed.relocalize_when_lost {
+                    ", relocalizes when lost"
+                } else {
+                    ""
+                },
             )?;
         }
         if orb.tracking_loss.pose_gate != PoseGate::default() {

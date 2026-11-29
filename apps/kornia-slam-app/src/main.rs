@@ -368,8 +368,9 @@ fn print_loop_closure_events(events: Vec<LoopClosureEvent>) {
 }
 
 /// The `[summary] tracking` line: what the per-frame estimators decided.
-/// `relocalizations_while_lost` only counts with its knob, so it is printed
-/// only when set and a default run's line is unchanged.
+/// `relocalizations_while_lost` and `relocalizations_after_give_up` only count
+/// with their knobs, so each is printed only when set and a default run's line
+/// is unchanged.
 fn tracking_summary(c: &kornia_slam::system::RunCounters) -> String {
     let mut line = format!(
         "[summary] tracking pose_inertial_solves={} pose_inertial_keyframe_anchored={} \
@@ -391,6 +392,12 @@ fn tracking_summary(c: &kornia_slam::system::RunCounters) -> String {
         line += &format!(
             " relocalizations_while_lost={}",
             c.relocalizations_while_lost
+        );
+    }
+    if c.relocalizations_after_give_up > 0 {
+        line += &format!(
+            " relocalizations_after_give_up={}",
+            c.relocalizations_after_give_up
         );
     }
     line
@@ -470,6 +477,11 @@ mod cli_tests {
         assert_eq!(
             tracking_summary(&counters),
             format!("{line} relocalizations_while_lost=3")
+        );
+        counters.relocalizations_after_give_up = 2;
+        assert_eq!(
+            tracking_summary(&counters),
+            format!("{line} relocalizations_while_lost=3 relocalizations_after_give_up=2")
         );
     }
 

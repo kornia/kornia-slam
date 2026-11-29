@@ -60,6 +60,12 @@ pub(crate) enum KeyframeLink {
     /// An odometry edge from the keyframe before at no less than these sigmas: a pose carried
     /// across the gap, such as a coast on the IMU.
     Bridged { sigma_m: f64, sigma_rad: f64 },
+    /// No odometry edge, since nothing measured the jump from the keyframe before: a loop edge
+    /// from `from` instead.
+    Jump {
+        from: NodeId,
+        measurement: LoopMeasurement,
+    },
 }
 
 /// Odometry noise and solver settings.
@@ -152,7 +158,6 @@ impl PoseGraph {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn nodes(&self) -> &[Node] {
         &self.nodes
     }
@@ -199,7 +204,7 @@ impl PoseGraph {
     /// plain odometry edge. The first keyframe ignores `link`.
     ///
     /// # Errors
-    /// The keyframe already has a node.
+    /// The keyframe already has a node, or a jump's `from` names no node.
     pub(crate) fn add_linked_keyframe(
         &mut self,
         keyframe: usize,
@@ -211,26 +216,44 @@ impl PoseGraph {
         }
         let to = NodeId(self.nodes.len());
         if let Some(previous) = self.nodes.last() {
-            let step_m = (pose.camera_centre() - previous.snapshot.camera_centre()).length();
-            let config = &self.config;
-            let KeyframeLink::Bridged {
-                sigma_m: gap_sigma_m,
-                sigma_rad: gap_sigma_rad,
-            } = link;
-            self.odometry.push(Edge {
-                from: NodeId(to.0 - 1),
-                to,
-                measurement: Pose3d::between(&previous.snapshot, &pose),
-                sigma_m: (config.walk_m2_per_m * step_m)
-                    .sqrt()
-                    .max(config.min_sigma_m)
-                    .max(gap_sigma_m),
-                sigma_rad: (config.walk_rad2_per_m * step_m)
-                    .sqrt()
-                    .max(config.min_sigma_rad)
-                    .max(gap_sigma_rad),
-                kind: EdgeKind::Odometry,
-            });
+            match link {
+                KeyframeLink::Bridged {
+                    sigma_m: gap_sigma_m,
+                    sigma_rad: gap_sigma_rad,
+                } => {
+                    let step_m =
+                        (pose.camera_centre() - previous.snapshot.camera_centre()).length();
+                    let config = &self.config;
+                    self.odometry.push(Edge {
+                        from: NodeId(to.0 - 1),
+                        to,
+                        measurement: Pose3d::between(&previous.snapshot, &pose),
+                        sigma_m: (config.walk_m2_per_m * step_m)
+                            .sqrt()
+                            .max(config.min_sigma_m)
+                            .max(gap_sigma_m),
+                        sigma_rad: (config.walk_rad2_per_m * step_m)
+                            .sqrt()
+                            .max(config.min_sigma_rad)
+                            .max(gap_sigma_rad),
+                        kind: EdgeKind::Odometry,
+                    });
+                }
+                KeyframeLink::Jump { from, measurement } => {
+                    if from.0 >= to.0 {
+                        return Err(PoseGraphError::UnknownKeyframe(keyframe));
+                    }
+                    // Appended before any loop, so `add_loop_edges` still solves for its last.
+                    self.loops.push(Edge {
+                        from,
+                        to,
+                        measurement: measurement.candidate_to_query,
+                        sigma_m: measurement.sigma_m,
+                        sigma_rad: measurement.sigma_rad,
+                        kind: EdgeKind::Loop,
+                    });
+                }
+            }
         }
         self.nodes.push(Node {
             keyframe,
