@@ -21,9 +21,10 @@ before the jump. Its world velocity turns with the pose, so the camera-frame vel
 frames, up to the next keyframe, take their velocity and bias from the coast and the last keyframe, not
 from the relocalization keyframe, even when that is the last keyframe, whose stored velocity is from before
 the jump; a local-BA correction of such a reference moves the tracking pose and leaves the velocity. The
-first keyframe after the jump gets no IMU edge from the keyframe before it, which would hold
-the jump rigid: it starts the next edge, and joins the keyframe before it in the loop closer's pose graph at
-no less than `max_jump_m` and the relocalization's rotation. `solver` (`PrimaryEpnp`) picks how hypotheses are drawn. `PrimaryAp3p` uses AP3P on the primary
+first keyframe after the jump gets no IMU edge from the keyframe before it, which would hold the jump rigid:
+it starts the next edge, and joins the keyframe before it in the loop closer's pose graph at no less than
+`max_jump_m` and the relocalization's rotation. `solver` (`PrimaryEpnp`) picks how hypotheses are drawn.
+`PrimaryAp3p` uses AP3P on the primary
 camera: three points per sample, not five, so at one inlier in five, 300 draws hold a clean sample with
 probability 0.91 instead of 0.09. `RigAp3p` matches the features of every rig camera. It draws AP3P on the
 camera with the most matches through `kornia_3d::pnp::rig::ransac_lifted_ap3p`, scores the hypothesis on

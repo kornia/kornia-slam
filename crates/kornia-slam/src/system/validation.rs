@@ -3,10 +3,10 @@ use kornia_sensors::SensorRig;
 
 use super::config::{
     CameraSelection, FlowPose, ForwardBackward, FrontendConfig, GyroGuess, KltFirst, KltRetry,
-    KltRig, LoopClosingMode, MAX_FLOW_THREADS, MAX_KLT_WINDOW, OrbFrontendConfig, OrbSlamPipeline,
-    OrbTuning, PipelineDefinition, PoseInertial, PoseInertialMinInliers, SYSTEM_CONFIG_VERSION,
-    SensorSelection, StereoCloseDepth, SystemConfig, TrackRefill, TrackingConfig,
-    TrackingLossConfig,
+    KltRig, LoopClosingMode, LostRelocalization, MAX_FLOW_THREADS, MAX_KLT_WINDOW,
+    OrbFrontendConfig, OrbSlamPipeline, OrbTuning, PipelineDefinition, PoseInertial,
+    PoseInertialMinInliers, SYSTEM_CONFIG_VERSION, SensorSelection, StereoCloseDepth, SystemConfig,
+    TrackRefill, TrackingConfig, TrackingLossConfig,
 };
 use super::recovery::{RecoveryConfig, SeedPlacement};
 use crate::inertial::trust::ImuTrustMode;
@@ -474,6 +474,8 @@ fn validate_lost_relocalization(
         Some("tracking_loss.relocalization.while_lost")
     } else if relocalization.solver != RelocalizationSolver::PrimaryEpnp {
         Some("tracking_loss.relocalization.solver")
+    } else if relocalization.max_jump_m != LostRelocalization::default().max_jump_m {
+        Some("tracking_loss.relocalization.max_jump_m")
     } else {
         None
     };

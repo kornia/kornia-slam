@@ -708,7 +708,10 @@ fn relocalization_defaults_reproduce_the_base() {
 fn relocalization_knobs_need_loop_closing() {
     use crate::tracking::relocalization::RelocalizationSolver;
     type Knob = (&'static str, fn(&mut OrbSlamPipeline));
-    let knobs: [Knob; 3] = [
+    let knobs: [Knob; 4] = [
+        ("tracking_loss.relocalization.max_jump_m", |orb| {
+            orb.tracking_loss.relocalization.max_jump_m = 0.3;
+        }),
         ("tracking_loss.relocalization.while_lost", |orb| {
             orb.tracking_loss.relocalization.while_lost = true;
         }),
