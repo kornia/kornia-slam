@@ -73,7 +73,8 @@ use crate::loop_closure::{
 };
 use crate::mapping::keyframe_mapping::{self, KeyframeGrowthResult, KeyframeInsertion};
 use crate::mapping::map::{
-    InertialAlignmentError, Keyframe, Map, MapInsertion, MapMutationError, MapPoint,
+    InertialAlignmentError, Keyframe, LocalBaMergeResult, Map, MapInsertion, MapMutationError,
+    MapPoint,
 };
 use crate::mapping::{KeyframeJob, LocalMapping};
 use build::{FlowSettings, SystemSettings};
@@ -814,29 +815,37 @@ impl SlamSystem {
         if !results.is_empty() {
             self.refresh_track_positions();
         }
-        for result in results {
-            if let Some((kf_idx, marginal)) = result.newest_marginal {
-                self.estimator.newest_marginal = Some((kf_idx, result.world_epoch, marginal));
-            }
-            if !result.keyframe_corrections.is_empty() {
-                self.estimator.map_changed = true;
-            }
-            let correction_of = |kf_idx: Option<usize>| {
-                result
-                    .keyframe_corrections
-                    .iter()
-                    .find(|correction| Some(correction.kf_idx) == kf_idx)
-            };
-            if let Some(anchor) = correction_of(self.state.loss_anchor_kf) {
-                self.state
-                    .correct_pose_before_loss(anchor.pose_before, anchor.pose_after, 1.0);
-            }
-            let Some(correction) = correction_of(Some(reference_idx)) else {
-                continue;
-            };
+        for result in &results {
+            self.apply_local_mapping_result(reference_idx, result);
+        }
+    }
 
+    /// One local-BA `result`, tracking against `reference_idx`.
+    fn apply_local_mapping_result(&mut self, reference_idx: usize, result: &LocalBaMergeResult) {
+        if let Some((kf_idx, marginal)) = result.newest_marginal {
+            self.estimator.newest_marginal = Some((kf_idx, result.world_epoch, marginal));
+        }
+        if !result.keyframe_corrections.is_empty() {
+            self.estimator.map_changed = true;
+        }
+        let correction_of = |kf_idx: Option<usize>| {
+            result
+                .keyframe_corrections
+                .iter()
+                .find(|correction| Some(correction.kf_idx) == kf_idx)
+        };
+        if let Some(anchor) = correction_of(self.state.loss_anchor_kf) {
             self.state
-                .correct_tracking_pose(correction.pose_before, correction.pose_after);
+                .correct_pose_before_loss(anchor.pose_before, anchor.pose_after, 1.0);
+        }
+        let Some(correction) = correction_of(Some(reference_idx)) else {
+            return;
+        };
+
+        self.state
+            .correct_tracking_pose(correction.pose_before, correction.pose_after);
+        // A decoupled reference's state is what the refresh keeps out.
+        if !self.reference_decoupled(reference_idx) {
             self.state.velocity_world = correction.velocity_world;
             self.inertial.bias = correction.imu_bias;
         }
@@ -1421,10 +1430,7 @@ impl SlamSystem {
         let Some(kf) = map.get_keyframe(kf_idx) else {
             return;
         };
-        let decoupled = self.relocalization.while_lost
-            && (Some(kf_idx) != self.state.last_keyframe_idx
-                || self.state.relocalization_jump.is_some());
-        if !decoupled {
+        if !self.reference_decoupled(kf_idx) {
             self.state.velocity_world = kf.velocity_world;
             self.inertial.bias = kf.imu_bias;
             return;
@@ -1436,6 +1442,14 @@ impl SlamSystem {
         {
             self.inertial.bias = last.imu_bias;
         }
+    }
+
+    /// Whether the reference `kf_idx` leaves the inertial state to the coast
+    /// and the last keyframe ([`Self::refresh_reference_inertial_state`]).
+    fn reference_decoupled(&self, kf_idx: usize) -> bool {
+        self.relocalization.while_lost
+            && (Some(kf_idx) != self.state.last_keyframe_idx
+                || self.state.relocalization_jump.is_some())
     }
 
     fn tracking_step(

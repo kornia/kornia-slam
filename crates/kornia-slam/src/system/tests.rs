@@ -3204,6 +3204,34 @@ mod relocalization_while_lost {
         assert_eq!(system.inertial.bias.accel, Vec3F64::new(0.5, 0.0, 0.0));
     }
 
+    /// A local-BA correction of keyframe 0 carrying its stale velocity.
+    fn stale_correction() -> crate::mapping::map::LocalBaMergeResult {
+        crate::mapping::map::LocalBaMergeResult {
+            keyframe_corrections: vec![crate::mapping::map::KeyframeBaCorrection {
+                kf_idx: 0,
+                pose_before: Pose3d::IDENTITY,
+                pose_after: Pose3d::IDENTITY,
+                velocity_world: stale(),
+                imu_bias: Default::default(),
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// The correction of a decoupled reference moves the pose only: its
+    /// velocity is the one the refresh keeps out.
+    #[test]
+    fn a_correction_of_a_relocalized_reference_leaves_the_coasted_velocity() {
+        let bits = |v: Vec3F64| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
+        let mut knob = system(|system| system.relocalization.while_lost = true);
+        knob.apply_local_mapping_result(0, &stale_correction());
+        assert_eq!(bits(knob.state.velocity_world), bits(propagated()));
+
+        let mut default = system(|_| {});
+        default.apply_local_mapping_result(0, &stale_correction());
+        assert_eq!(default.state.velocity_world, stale());
+    }
+
     #[test]
     fn a_default_relocalization_leaves_the_world_velocity_alone() {
         let (system, _, velocity) = jumped(|_| {});
