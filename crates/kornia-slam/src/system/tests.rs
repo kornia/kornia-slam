@@ -2113,7 +2113,7 @@ mod recovery_after_loss {
         );
         assert!(kept.tilt.measured_up().is_some());
 
-        kept.adopt_relocalized_pose(centred_at(7.2), 40, 15.0);
+        kept.adopt_relocalized_pose(centred_at(7.2), 40, 15.0, false);
 
         assert!(kept.tilt.measured_up().is_none());
     }
@@ -2154,7 +2154,7 @@ mod recovery_after_loss {
         for while_lost in [false, true] {
             let (mut system, _vocabulary) = with_imu_and_closer("jump-edge");
             system.relocalization.while_lost = while_lost;
-            system.adopt_relocalized_pose(centred_at(1.4), 40, 11.9);
+            system.adopt_relocalized_pose(centred_at(1.4), 40, 11.9, false);
 
             assert!(system.insert_keyframe(&stereo_frame(141), 12.0, &[]));
 
@@ -2173,13 +2173,197 @@ mod recovery_after_loss {
         }
     }
 
+    /// A stereo frame at `pose` seeing 60 points 2 m ahead: enough to seed a map.
+    fn seeding_frame(idx: usize, pose: Pose3d) -> Frame {
+        let points: Vec<Vec3F64> = (0..60)
+            .map(|i| {
+                pose.untransform_point(&Vec3F64::new(
+                    (i % 10) as f64 * 0.1 - 0.45,
+                    (i / 10) as f64 * 0.1 - 0.25,
+                    2.0,
+                ))
+            })
+            .collect();
+        let mut frame = frame_seeing_points(idx, pose, &points);
+        frame.depth = vec![2.0; points.len()];
+        frame
+    }
+
+    /// [`with_imu_and_closer`] given up at frame 140 with the inertial state
+    /// kept and `relocalize_when_lost` as given; keyframe 40 lies in segment 0
+    /// and the map just lost began at keyframe 100 as segment 1.
+    fn given_up_with_closer(
+        name: &str,
+        relocalize_when_lost: bool,
+    ) -> (SlamSystem, SavedVocabulary) {
+        let (mut system, vocabulary) = with_imu_and_closer(name);
+        system.recovery.keep_inertial = true;
+        system.recovery.min_seed_points = 10;
+        system.recovery.relocalize_when_lost = relocalize_when_lost;
+        if relocalize_when_lost {
+            system.segments.begin(0);
+            system.segments.begin(100);
+        }
+        system.state.mark_lost(11.0, centred_at(1.0), 10.95);
+        assert!(system.give_up(&stereo_frame(140), 0.5));
+        assert!(system.state.reseeding());
+        (system, vocabulary)
+    }
+
+    /// The relocalization the seam stands in for: against keyframe 40, 30 m
+    /// from the coast.
+    fn relocalized_far(system: &mut SlamSystem, _: &Frame, timestamp_sec: f64) -> bool {
+        system.adopt_relocalized_pose(centred_at(31.0), 40, timestamp_sec, true);
+        true
+    }
+
+    #[test]
+    fn a_kept_reseed_never_relocalizes_by_default() {
+        let (mut system, _vocabulary) = given_up_with_closer("no-lost-reloc", false);
+        let pose = system.state.pose_world_to_cam;
+
+        let result = system.bootstrap_step_with(seeding_frame(141, pose), 11.6, |_, _, _| {
+            panic!("relocalization tried without the knob")
+        });
+
+        assert_eq!(result.status, TrackingStatus::KeyframeAccepted);
+        assert!(system.segments.is_empty());
+        assert_eq!(system.run_counters().relocalizations_after_give_up, 0);
+    }
+
+    /// The relocalized frame tracks on at once: no seed keyframe, `Tracking`
+    /// against the found keyframe, no keyframe for an IMU edge to start from.
+    #[test]
+    fn a_reseeding_frame_that_relocalizes_tracks_on_without_a_seed() {
+        let (mut system, _vocabulary) = given_up_with_closer("lost-reloc-tracks", true);
+        let pose = system.state.pose_world_to_cam;
+        let keyframes = system.map.lock().unwrap().keyframes().len();
+
+        let result = system.bootstrap_step_with(seeding_frame(141, pose), 11.6, relocalized_far);
+
+        assert_eq!(result.status, TrackingStatus::Tracked);
+        assert_eq!(result.pose_world_to_cam, centred_at(31.0));
+        assert_eq!(system.state.mode, SystemMode::Tracking);
+        assert_eq!(system.state.current_keyframe_idx, Some(40));
+        assert_eq!(system.state.last_keyframe_idx, None);
+        assert_eq!(system.state.bridge_anchor, None);
+        assert_eq!(system.inertial.last_keyframe_timestamp_sec, Some(11.6));
+        assert_eq!(system.map.lock().unwrap().keyframes().len(), keyframes);
+        assert_eq!(system.run_counters().relocalizations_after_give_up, 1);
+    }
+
+    /// The next keyframe has no IMU edge across the jump, joins keyframe 40
+    /// in the pose graph, and rejoins its segment.
+    #[test]
+    fn the_keyframe_after_a_lost_relocalization_joins_the_found_keyframe() {
+        let (mut system, _vocabulary) = given_up_with_closer("lost-reloc-joins", true);
+        let pose = system.state.pose_world_to_cam;
+        system.bootstrap_step_with(seeding_frame(141, pose), 11.6, relocalized_far);
+        let edges = system.map.lock().unwrap().imu_factors().len();
+
+        assert!(system.insert_keyframe(&stereo_frame(142), 11.65, &[]));
+
+        assert_eq!(system.map.lock().unwrap().imu_factors().len(), edges);
+        let gaps = system.loop_closer.as_ref().unwrap().gaps_for_test();
+        assert!(
+            matches!(
+                gaps.get(&142),
+                Some(&KeyframeGap::Relocalized { found_kf: 40, sigma_m, .. }) if sigma_m >= 29.0
+            ),
+            "{gaps:?}"
+        );
+        assert_eq!(system.segments.of(142), system.segments.of(40));
+        assert_eq!(system.segments.latest(), 0);
+        assert_eq!(system.state.relocalization_jump, None);
+    }
+
+    /// A later relocalization while lost measured the pose against its own
+    /// keyframe: the kept gap follows it there, with the wider sigmas, and
+    /// the next keyframe stays in that keyframe's segment.
+    #[test]
+    fn a_later_relocalization_replaces_the_found_keyframe() {
+        let (mut system, _vocabulary) = given_up_with_closer("lost-reloc-later", true);
+        let pose = system.state.pose_world_to_cam;
+        system.bootstrap_step_with(seeding_frame(141, pose), 11.6, relocalized_far);
+        system.relocalization.while_lost = true;
+        system
+            .map
+            .lock()
+            .unwrap()
+            .insert_keyframe(Keyframe::from_frame(frame_seeing_points(
+                120,
+                centred_at(31.0),
+                &[],
+            )))
+            .unwrap();
+
+        system.adopt_relocalized_pose(centred_at(31.2), 120, 11.62, false);
+
+        let jump = system.state.relocalization_jump;
+        assert!(
+            matches!(
+                jump,
+                Some(KeyframeGap::Relocalized { found_kf: 120, sigma_m, .. }) if sigma_m >= 29.0
+            ),
+            "{jump:?}"
+        );
+        assert!(system.insert_keyframe(&stereo_frame(142), 11.65, &[]));
+        assert_eq!(system.segments.of(142), 1);
+        assert_eq!(system.segments.latest(), 1);
+    }
+
+    /// The rejoin is recorded at the first keyframe after the jump: a loss
+    /// before it leaves the just-lost segment the latest, so the older one is
+    /// still older.
+    #[test]
+    fn a_lost_relocalization_that_dies_before_a_keyframe_leaves_the_segments() {
+        let (mut system, _vocabulary) = given_up_with_closer("lost-reloc-dies", true);
+        let pose = system.state.pose_world_to_cam;
+        system.bootstrap_step_with(seeding_frame(141, pose), 11.6, relocalized_far);
+
+        assert_eq!(system.segments.latest(), 1);
+        assert_eq!(system.segments.of(141), 1);
+        assert_ne!(system.segments.of(40), system.segments.latest());
+    }
+
+    /// Gravity, biases and scale are kept, so the camera-frame velocity
+    /// survives a lost relocalization even with `while_lost` off.
+    #[test]
+    fn a_lost_relocalization_keeps_the_camera_frame_velocity() {
+        let mut system = kept(7.0);
+        assert!(!system.relocalization.while_lost);
+        let before = system.state.pose_world_to_cam;
+        let velocity = system.state.velocity_world;
+        let after = Pose3d::new(
+            SO3F64::exp(Vec3F64::new(0.0, 0.0, 90f64.to_radians())).matrix(),
+            Vec3F64::new(0.3, -0.2, 0.1),
+        );
+
+        system.adopt_relocalized_pose(after, 40, 15.0, true);
+
+        let in_camera_before: Vec3F64 = before.rotation * velocity;
+        let in_camera_after: Vec3F64 = after.rotation * system.state.velocity_world;
+        assert!(
+            (in_camera_after - in_camera_before).length() < 1e-12,
+            "{in_camera_before:?} became {in_camera_after:?}"
+        );
+        assert!(
+            matches!(
+                system.state.relocalization_jump,
+                Some(KeyframeGap::Relocalized { found_kf: 40, .. })
+            ),
+            "{:?}",
+            system.state.relocalization_jump
+        );
+    }
+
     /// A relocalization moves the pose without moving the world, and a loop
     /// tracking correction need not arrive with a new epoch: either restarts
     /// the runaway window instead of reading the jump as speed.
     #[test]
     fn a_relocalized_or_loop_corrected_pose_restarts_the_runaway_window() {
         let corrections: [fn(&mut SlamSystem); 2] = [
-            |system| system.adopt_relocalized_pose(centred_at(61.0), 40, 15.0),
+            |system| system.adopt_relocalized_pose(centred_at(61.0), 40, 15.0, false),
             |system| {
                 system.adopt_loop_outcome(LoopClosingOutcome {
                     tracking_correction: Some((centred_at(61.0), Vec3F64::ZERO)),
@@ -2290,7 +2474,9 @@ mod recovery_after_loss {
         covariance[(6, 7)] = 3.0;
         covariance[(7, 6)] = 3.0;
 
-        let KeyframeGap::Reseeded { sigma_m, sigma_rad } = bridge_gap(&covariance, 0.0);
+        let KeyframeGap::Reseeded { sigma_m, sigma_rad } = bridge_gap(&covariance, 0.0) else {
+            unreachable!("a re-seed gap")
+        };
 
         assert!((sigma_m - 7f64.sqrt()).abs() < 1e-12, "{sigma_m}");
         assert!((sigma_rad - 2.0).abs() < 1e-12, "{sigma_rad}");
@@ -2304,7 +2490,9 @@ mod recovery_after_loss {
         let system = kept(7.0);
         let gyro_noise = system.rig.imu_noise().gyro_noise;
         assert_eq!(gyro_noise, 1.6968e-4);
-        let KeyframeGap::Reseeded { sigma_m, sigma_rad } = system.unbridged_reseed_gap(12.5);
+        let KeyframeGap::Reseeded { sigma_m, sigma_rad } = system.unbridged_reseed_gap(12.5) else {
+            unreachable!("a re-seed gap")
+        };
         assert_eq!(sigma_m, recovery::MAX_COAST_SPEED_MPS * 2.5);
         let expected = gyro_noise * 2.5f64.sqrt() + recovery::MAX_GYRO_BIAS * 2.5;
         assert!(
@@ -2322,7 +2510,9 @@ mod recovery_after_loss {
         assert!(system.give_up(&stereo_frame(140), 5.0));
         system.inertial.last_keyframe_timestamp_sec = Some(14.0);
 
-        let KeyframeGap::Reseeded { sigma_m, sigma_rad } = system.unbridged_reseed_gap(15.0);
+        let KeyframeGap::Reseeded { sigma_m, sigma_rad } = system.unbridged_reseed_gap(15.0) else {
+            unreachable!("a re-seed gap")
+        };
 
         let gap_sec = 15.0 - 9.95;
         assert!(
@@ -2355,7 +2545,9 @@ mod recovery_after_loss {
         assert!(system.give_up(&stereo_frame(140), 5.0));
         system.inertial.last_keyframe_timestamp_sec = Some(14.99);
 
-        let KeyframeGap::Reseeded { sigma_rad, .. } = system.unbridged_reseed_gap(15.0);
+        let KeyframeGap::Reseeded { sigma_rad, .. } = system.unbridged_reseed_gap(15.0) else {
+            unreachable!("a re-seed gap")
+        };
 
         assert!(sigma_rad >= 20f64.to_radians() - 1e-6, "{sigma_rad}");
     }
@@ -2780,7 +2972,7 @@ mod recovery_after_loss {
             pose_before,
             t,
             |system, _, t| {
-                system.adopt_relocalized_pose(centred_at(1.2), 40, t);
+                system.adopt_relocalized_pose(centred_at(1.2), 40, t, false);
                 true
             },
         )
@@ -3182,7 +3374,7 @@ mod relocalization_while_lost {
         let before = system.state.pose_world_to_cam;
         let velocity = Vec3F64::new(1.2, -0.4, 0.3);
         system.state.velocity_world = velocity;
-        system.adopt_relocalized_pose(yawed(90.0), 0, 12.0);
+        system.adopt_relocalized_pose(yawed(90.0), 0, 12.0, false);
         (system, before, velocity)
     }
 
@@ -3193,7 +3385,7 @@ mod relocalization_while_lost {
     fn a_relocalization_against_the_last_keyframe_keeps_the_rotated_velocity() {
         let mut system = system(|system| system.relocalization.while_lost = true);
         system.state.current_keyframe_idx = Some(1);
-        system.adopt_relocalized_pose(yawed(90.0), 1, 12.0);
+        system.adopt_relocalized_pose(yawed(90.0), 1, 12.0, false);
         let rotated = system.state.velocity_world;
         assert_ne!(rotated, Vec3F64::new(2.0, 0.0, 0.0));
 

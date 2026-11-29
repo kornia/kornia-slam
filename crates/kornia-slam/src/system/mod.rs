@@ -37,7 +37,7 @@ pub use state::{TrackingResult, TrackingStatus};
 pub use validation::ConfigError;
 
 use crate::frontend::{FrontendObservation, OrbFrontend};
-use recovery::{BridgeAnchor, RunawayDetector, TiltMonitor};
+use recovery::{BridgeAnchor, RunawayDetector, Segments, TiltMonitor};
 use state::{SystemMode, SystemState};
 
 use crate::tracking::{
@@ -193,6 +193,8 @@ pub struct SlamSystem {
     reseed_level_rad: f64,
     /// When the pose a held re-seed sits at was last tracked.
     reseed_tracked_sec: f64,
+    /// The map's segments, kept only with `recovery.relocalize_when_lost`.
+    segments: Segments,
     tracking_config: TrackingConfig,
     pose_gate: PoseGate,
     estimator: estimator::EstimatorState,
@@ -322,6 +324,7 @@ impl SlamSystem {
             reseed_coast_from_sec: 0.0,
             reseed_level_rad: 0.0,
             reseed_tracked_sec: 0.0,
+            segments: Segments::default(),
             tracking_config: settings.tracking,
             pose_gate: settings.pose_gate,
             estimator: estimator::EstimatorState::default(),
@@ -955,6 +958,19 @@ impl SlamSystem {
     }
 
     fn bootstrap_step(&mut self, curr_frame: Frame, timestamp_sec: f64) -> TrackingResult {
+        self.bootstrap_step_with(curr_frame, timestamp_sec, |system, frame, timestamp_sec| {
+            system.relocalize_with(frame, timestamp_sec, true)
+        })
+    }
+
+    /// [`Self::bootstrap_step`] with `relocalize` in place of the lost
+    /// [`Self::relocalize_with`], so a test can relocalize without a vocabulary.
+    fn bootstrap_step_with(
+        &mut self,
+        curr_frame: Frame,
+        timestamp_sec: f64,
+        relocalize: impl FnOnce(&mut Self, &Frame, f64) -> bool,
+    ) -> TrackingResult {
         // Stereo frames carry metric per-keypoint depth, so we can build a
         // metric map from a single keyframe (ORB-SLAM3's StereoInitialization)
         // instead of waiting for two-view parallax.
@@ -962,6 +978,11 @@ impl SlamSystem {
         // depth, so not metric) must still coast and keep the bridge's samples.
         if self.state.reseeding() {
             self.coast_while_reseeding(curr_frame.idx, timestamp_sec);
+            if self.recovery.relocalize_when_lost && relocalize(self, &curr_frame, timestamp_sec) {
+                self.counters.relocalizations_after_give_up += 1;
+                self.resume_after_lost_relocalization(timestamp_sec);
+                return self.frame_result(TrackingStatus::Tracked);
+            }
             return self.bootstrap_stereo(curr_frame, timestamp_sec);
         }
         if curr_frame.is_metric() {
@@ -1216,6 +1237,9 @@ impl SlamSystem {
     /// initialization follows when the camera-to-body extrinsic is known, since
     /// it relates IMU deltas to camera poses; otherwise tracking is visual-only.
     fn finish_bootstrap(&mut self, kf_idx: usize, timestamp_sec: f64) {
+        if self.recovery.relocalize_when_lost {
+            self.segments.begin(kf_idx);
+        }
         self.state.current_keyframe_idx = Some(kf_idx);
         self.state.last_keyframe_idx = Some(kf_idx);
         // A map re-seeded with the inertial state kept tracks inertially at once.
@@ -1228,6 +1252,17 @@ impl SlamSystem {
             SystemMode::Tracking
         };
         self.inertial.last_keyframe_timestamp_sec = Some(timestamp_sec);
+    }
+
+    /// Tracks on from a relocalization found while re-seeding. The pose jumped
+    /// to the map's, so neither the bridge nor an IMU edge from the last
+    /// keyframe holds across it: the next keyframe starts a new chain.
+    fn resume_after_lost_relocalization(&mut self, timestamp_sec: f64) {
+        self.state.mode = SystemMode::Tracking;
+        self.state.last_keyframe_idx = None;
+        self.state.bridge_anchor = None;
+        self.inertial.last_keyframe_timestamp_sec = Some(timestamp_sec);
+        self.reseed_held = false;
     }
 
     fn frame_result(&self, status: TrackingStatus) -> TrackingResult {
@@ -1447,9 +1482,8 @@ impl SlamSystem {
     /// Whether the reference `kf_idx` leaves the inertial state to the coast
     /// and the last keyframe ([`Self::refresh_reference_inertial_state`]).
     fn reference_decoupled(&self, kf_idx: usize) -> bool {
-        self.relocalization.while_lost
-            && (Some(kf_idx) != self.state.last_keyframe_idx
-                || self.state.relocalization_jump.is_some())
+        self.state.relocalization_jump.is_some()
+            || (self.relocalization.while_lost && Some(kf_idx) != self.state.last_keyframe_idx)
     }
 
     fn tracking_step(
@@ -2729,6 +2763,12 @@ impl SlamSystem {
     /// and resumes tracking from it. Needs the loop closer's vocabulary and
     /// keyframe database.
     fn relocalize(&mut self, frame: &Frame, timestamp_sec: f64) -> bool {
+        self.relocalize_with(frame, timestamp_sec, false)
+    }
+
+    /// [`Self::relocalize`]; `lost` after a give-up, when a pose in an older
+    /// segment of the map is adopted whatever the jump.
+    fn relocalize_with(&mut self, frame: &Frame, timestamp_sec: f64, lost: bool) -> bool {
         const MAX_CANDIDATES: usize = 5;
         let Some(loop_closer) = self.loop_closer.as_ref() else {
             return false;
@@ -2739,6 +2779,7 @@ impl SlamSystem {
         let predicted_position = self.state.pose_world_to_cam.camera_centre();
         let max_jump_m = self.relocalization.max_jump_m;
         let mut refused = Vec::new();
+        let segments = &self.segments;
         let found = {
             let map = self.map.lock().unwrap();
             let candidates = loop_closer.relocalization_candidates(
@@ -2749,11 +2790,17 @@ impl SlamSystem {
             self.tracker
                 .relocalize(frame, &candidates, &map, &self.camera, |found| {
                     let jump = (found.estimate.pose.camera_centre() - predicted_position).length();
-                    let near = jump <= max_jump_m;
-                    if !near {
+                    let adopted = recovery::relocalization_adopted(
+                        segments,
+                        found.keyframe_idx,
+                        jump,
+                        max_jump_m,
+                        lost,
+                    );
+                    if !adopted {
                         refused.push((found.keyframe_idx, jump));
                     }
-                    near
+                    adopted
                 })
         };
         for (keyframe_idx, jump) in refused {
@@ -2769,35 +2816,66 @@ impl SlamSystem {
             "[reloc] frame={} against kf={} inliers={}",
             frame.idx, found.keyframe_idx, found.estimate.inliers
         ));
-        self.adopt_relocalized_pose(found.estimate.pose, found.keyframe_idx, timestamp_sec);
+        self.adopt_relocalized_pose(found.estimate.pose, found.keyframe_idx, timestamp_sec, lost);
         true
     }
 
     /// Resumes tracking at `pose`, relocalized against `keyframe_idx` at
     /// `timestamp_sec`. The world did not move, but the jump to `pose` is no
-    /// speed.
-    fn adopt_relocalized_pose(&mut self, pose: Pose3d, keyframe_idx: usize, timestamp_sec: f64) {
+    /// speed. `lost` after a give-up: the next keyframe joins `keyframe_idx`.
+    fn adopt_relocalized_pose(
+        &mut self,
+        pose: Pose3d,
+        keyframe_idx: usize,
+        timestamp_sec: f64,
+        lost: bool,
+    ) {
         // While lost the inertial state is kept, so the camera keeps its
         // camera-frame velocity across the jump.
-        if self.relocalization.while_lost {
+        if self.relocalization.while_lost || lost {
             self.state.velocity_world = recovery::velocity_across_jump(
                 &self.state.pose_world_to_cam,
                 &pose,
                 self.state.velocity_world,
             );
-            let jump = KeyframeGap::Reseeded {
-                sigma_m: self.relocalization.max_jump_m,
-                sigma_rad: SO3F64::from_matrix(
-                    &(pose.rotation * self.state.pose_world_to_cam.rotation.transpose()),
-                )
-                .log()
-                .length(),
+            let turn_rad = SO3F64::from_matrix(
+                &(pose.rotation * self.state.pose_world_to_cam.rotation.transpose()),
+            )
+            .log()
+            .length();
+            let jump = if lost {
+                let jump_m =
+                    (pose.camera_centre() - self.state.pose_world_to_cam.camera_centre()).length();
+                KeyframeGap::Relocalized {
+                    found_kf: keyframe_idx,
+                    sigma_m: jump_m.max(self.relocalization.max_jump_m),
+                    sigma_rad: turn_rad,
+                }
+            } else {
+                KeyframeGap::Reseeded {
+                    sigma_m: self.relocalization.max_jump_m,
+                    sigma_rad: turn_rad,
+                }
             };
-            self.state.relocalization_jump = Some(
-                self.state
-                    .relocalization_jump
-                    .map_or(jump, |kept| kept.widest(jump)),
-            );
+            self.state.relocalization_jump = Some(match (self.state.relocalization_jump, jump) {
+                (None, _) => jump,
+                // The pose is now measured against `keyframe_idx`, not the
+                // kept relocalization's keyframe.
+                (
+                    Some(KeyframeGap::Relocalized {
+                        sigma_m, sigma_rad, ..
+                    }),
+                    KeyframeGap::Reseeded {
+                        sigma_m: m,
+                        sigma_rad: r,
+                    },
+                ) => KeyframeGap::Relocalized {
+                    found_kf: keyframe_idx,
+                    sigma_m: sigma_m.max(m),
+                    sigma_rad: sigma_rad.max(r),
+                },
+                (Some(kept), _) => kept.followed_by(jump),
+            });
         }
         self.runaway.clear();
         // The force was rotated by the attitude before the jump.
@@ -2922,6 +3000,14 @@ impl SlamSystem {
 
         self.inertial.last_keyframe_timestamp_sec = Some(timestamp_sec);
         if let Some(gap) = self.state.relocalization_jump.take() {
+            // The rejoin is recorded here, not at the relocalized frame: a loss
+            // before this keyframe leaves the just-lost segment the latest.
+            if let KeyframeGap::Relocalized { found_kf, .. } = gap {
+                let found = self.segments.of(found_kf);
+                if found != self.segments.latest() {
+                    self.segments.resume(frame.idx, found);
+                }
+            }
             self.note_graph_gap(frame.idx, gap);
         }
 

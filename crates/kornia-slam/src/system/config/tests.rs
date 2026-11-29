@@ -679,6 +679,7 @@ fn tracking_loss_defaults_reproduce_the_base() {
     assert_eq!(grace.timeout_visual_sec, 0.5);
     assert_eq!(grace.min_imu_confidence_sec, 2.0);
     assert_eq!(grace.keyframe_interval_while_lost_sec, 0.2);
+    assert!(!orb.tracking_loss.reseed.relocalize_when_lost);
     assert!(
         !SystemConfig::default()
             .to_string()
@@ -832,6 +833,39 @@ fn a_kept_inertial_state_needs_the_imu_and_a_held_seed_needs_it_kept() {
             Some(format!("tracking_loss.reseed.{name}"))
         );
     }
+}
+
+/// The knob runs only on the frames of a kept re-seed and draws its
+/// candidates from loop closing's keyframe database, so it is refused
+/// without either.
+#[test]
+fn relocalization_when_lost_needs_a_vocabulary_and_a_kept_inertial_state() {
+    let with = |mode: LoopClosingMode, keep: bool| {
+        let mut config = with_loop_closing(mode, sensors(CameraSelection::Stereo, true));
+        let reseed = &mut orb_mut(&mut config).tracking_loss.reseed;
+        reseed.keep_inertial = keep;
+        reseed.relocalize_when_lost = true;
+        config
+    };
+    assert_eq!(with(loop_closing(), true).validate(), Ok(()));
+    assert_eq!(
+        with(LoopClosingMode::Disabled, true).validate(),
+        Err(ConfigError::RelocalizationWithoutVocabulary(
+            "tracking_loss.reseed.relocalize_when_lost"
+        ))
+    );
+    assert_eq!(
+        with(loop_closing(), false).validate(),
+        Err(ConfigError::LostRelocalizationWithoutKeptInertialState)
+    );
+    let header = with(loop_closing(), true).to_string();
+    assert!(
+        header.contains("(50 cold), relocalizes when lost\n"),
+        "{header}"
+    );
+    let mut kept = with(loop_closing(), true);
+    orb_mut(&mut kept).tracking_loss.reseed.relocalize_when_lost = false;
+    assert!(!kept.to_string().contains("relocalizes"));
 }
 
 #[test]
@@ -1640,6 +1674,18 @@ mod ron_files {
         assert_eq!(
             orb(&parse(&ron(&reseed)).unwrap()).tracking_loss.reseed,
             kept
+        );
+        let relocalizing = parse(
+            "(version: 1, sensors: (cameras: Stereo, imu: true), pipeline: OrbSlam((loop_closing: Enabled(vocabulary: \"v.txt\"), tracking_loss: (reseed: (keep_inertial: true, relocalize_when_lost: true)))))",
+        )
+        .unwrap();
+        let reseed = orb(&relocalizing).tracking_loss.reseed;
+        assert!(reseed.keep_inertial && reseed.relocalize_when_lost);
+        assert_eq!(
+            orb(&parse(&ron(&relocalizing)).unwrap())
+                .tracking_loss
+                .reseed,
+            reseed
         );
         assert!(matches!(
             parse("(version: 1, pipeline: OrbSlam((tracking_loss: (grace: (timeout_imu_sec: -1.0)))))"),
