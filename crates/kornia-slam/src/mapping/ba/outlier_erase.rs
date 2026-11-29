@@ -68,6 +68,9 @@ impl OutlierErase {
         let Self::ChiSquare(rule) = self else {
             return false;
         };
+        if !residual.depth_m.is_finite() {
+            return true;
+        }
         if let Some(depth_chi2) = residual.depth_chi2 {
             return !within(residual.reprojection_chi2 + depth_chi2, rule.stereo_chi2);
         }

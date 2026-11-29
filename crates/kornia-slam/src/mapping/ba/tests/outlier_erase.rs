@@ -298,4 +298,12 @@ fn a_non_finite_residual_is_erased() {
     }));
     assert!(rule.is_outlier(&stereo(1.0, f64::NAN, 20.0)));
     assert!(rule.is_outlier(&stereo(f64::NAN, 1.0, 20.0)));
+    assert!(rule.is_outlier(&ObservationResidual {
+        depth_m: f64::INFINITY,
+        ..mono(1.0, 20.0)
+    }));
+    assert!(rule.is_outlier(&ObservationResidual {
+        depth_m: f64::NAN,
+        ..stereo(1.0, 1.0, 20.0)
+    }));
 }
