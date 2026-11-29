@@ -4,8 +4,11 @@
 //! map owns capture and writeback; the local-mapping worker owns scheduling.
 
 pub mod schur;
+pub mod visual_information;
 
+use crate::features::ScalePyramid;
 use crate::mapping::ba::schur::{RigObservationCamera, ViBaKeyframe};
+use crate::mapping::ba::visual_information::VisualInformation;
 use crate::mapping::map::{
     BaSnapshot, BaUpdate, BaUpdateError, BaWindow, Keyframe, LocalBaStats, Map,
 };
@@ -40,6 +43,9 @@ pub struct LocalBaParams {
     pub initial_lambda: f64,
     /// Ask VI-BA for the newest keyframe's marginal covariance.
     pub newest_marginal: bool,
+    /// Reprojection weighting by keypoint octave. Only VI-BA honours it:
+    /// kornia-3d's visual-only solver has no per-observation weight.
+    pub visual_information: VisualInformation,
 }
 
 impl Default for LocalBaParams {
@@ -57,6 +63,7 @@ impl Default for LocalBaParams {
             max_iterations: 50,
             initial_lambda: 1.0,
             newest_marginal: false,
+            visual_information: VisualInformation::Unit,
         }
     }
 }
@@ -442,7 +449,7 @@ pub fn run_local_inertial_ba_with(
         })
         .collect();
 
-    let (observations, observation_views) = window.observations_with_views(
+    let (observations, observation_views, observation_sigma_px) = window.observations_with_views(
         snapshot
             .keyframes()
             .iter()
@@ -450,6 +457,7 @@ pub fn run_local_inertial_ba_with(
             .map(|(kf_idx, kf)| (kf_idx, kf, kf_idx < active_start)),
         camera,
         true,
+        (params.visual_information, snapshot.scale_pyramid()),
     );
     let rig_views = rig_observation_cameras(snapshot.keyframes());
 
@@ -577,6 +585,7 @@ pub fn run_local_inertial_ba_with(
             initial_lambda: params.initial_lambda,
             rig_views: rig_views.clone(),
             observation_views: observation_views.clone(),
+            observation_sigma_px,
             newest_marginal: params.newest_marginal,
             ..ViBaParams::default()
         },
@@ -774,19 +783,23 @@ impl WindowPoints {
         poses: impl IntoIterator<Item = (usize, &'a Keyframe, bool)>,
         camera: &PinholeCamera,
     ) -> Vec<BaObservation> {
-        self.observations_with_views(poses, camera, false).0
+        let unit = (VisualInformation::Unit, ScalePyramid::ORB);
+        self.observations_with_views(poses, camera, false, unit).0
     }
 
     /// Like [`Self::observations`], with every rig camera's observations
-    /// when `all_cameras` is set, and each one's rig camera index.
+    /// when `all_cameras` is set, each one's rig camera index, and each
+    /// one's pixel sigma under `information` (empty when it is unit).
     fn observations_with_views<'a>(
         &self,
         poses: impl IntoIterator<Item = (usize, &'a Keyframe, bool)>,
         camera: &PinholeCamera,
         all_cameras: bool,
-    ) -> (Vec<BaObservation>, Vec<u8>) {
+        (information, pyramid): (VisualInformation, ScalePyramid),
+    ) -> (Vec<BaObservation>, Vec<u8>, Vec<f32>) {
         let mut observations = Vec::new();
         let mut views = Vec::new();
+        let mut sigmas = Vec::new();
         for (pose_idx, kf, fixed_pose) in poses {
             for (desc_idx, mp_opt) in kf.map_point_by_desc_idx.iter().enumerate() {
                 let Some(&point_idx) = mp_opt.and_then(|mp_idx| self.local_of.get(&mp_idx)) else {
@@ -806,10 +819,14 @@ impl WindowPoints {
                     };
                     observations.push(with_stereo_depth(observation, kf, desc_idx));
                     views.push(view as u8);
+                    if !information.is_unit() {
+                        let octave = kf.frame.features.octaves.get(desc_idx).copied();
+                        sigmas.push(information.sigma_px(octave.unwrap_or(0), pyramid));
+                    }
                 }
             }
         }
-        (observations, views)
+        (observations, views, sigmas)
     }
 
     fn write_back(&self, optimized: &[Vec3F64], map_points: &mut [Vec3F64]) {

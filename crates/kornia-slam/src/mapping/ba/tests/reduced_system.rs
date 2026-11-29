@@ -272,3 +272,123 @@ fn a_singular_or_depth_free_point_is_left_out_of_the_marginal() {
     assert!(left_out_of_marginal(&diagonal(1.0, 1.0, 1e-10)));
     assert!(!left_out_of_marginal(&diagonal(1.0, 1.0, 1e-3)));
 }
+
+/// One free pose over fixed points, half of whose observations sit 3 px off
+/// in x.
+fn offset_rows_scene() -> (Vec<Vec3F64>, Vec<BaObservation>, Vec<bool>, PinholeCamera) {
+    let camera = PinholeCamera {
+        fx: 400.0,
+        fy: 400.0,
+        cx: 320.0,
+        cy: 240.0,
+        k1: 0.0,
+        k2: 0.0,
+        p1: 0.0,
+        p2: 0.0,
+    };
+    let (mut points, mut observations, mut coarse) = (Vec::new(), Vec::new(), Vec::new());
+    for ix in -3i32..=3 {
+        for iy in -3i32..=3 {
+            let p = Vec3F64::new(
+                ix as f64 * 0.3,
+                iy as f64 * 0.3,
+                2.0 + (ix + iy).abs() as f64 * 0.5,
+            );
+            let is_coarse = (ix + iy) % 2 != 0;
+            let shift = if is_coarse { 3.0 } else { 0.0 };
+            observations.push(BaObservation {
+                pose_idx: 0,
+                point_idx: points.len(),
+                pixel: [
+                    (camera.fx * p.x / p.z + camera.cx + shift) as f32,
+                    (camera.fy * p.y / p.z + camera.cy) as f32,
+                ],
+                fixed_pose: false,
+                fixed_point: true,
+                depth_meas: None,
+                depth_sigma: 1.0,
+            });
+            points.push(p);
+            coarse.push(is_coarse);
+        }
+    }
+    (points, observations, coarse, camera)
+}
+
+fn solve_one_pose(
+    points: &[Vec3F64],
+    observations: &[BaObservation],
+    camera: &PinholeCamera,
+    observation_sigma_px: Vec<f32>,
+) -> Result<ViBaResult, ViBaError> {
+    let keyframes = [ViBaKeyframe {
+        pose: Pose3d::IDENTITY,
+        velocity: Vec3F64::ZERO,
+        bias: ImuBias::default(),
+        fixed: false,
+    }];
+    let params = ViBaParams {
+        observation_sigma_px,
+        ..ViBaParams::default()
+    };
+    visual_inertial_bundle_adjust(
+        &keyframes,
+        points,
+        observations,
+        &[],
+        &[],
+        &[],
+        camera,
+        &params,
+    )
+}
+
+/// At unit information the pose splits the 3 px between the two halves; at
+/// sigma 4 px for the offset rows it follows the 1 px ones.
+#[test]
+fn observation_sigma_whitens_the_reprojection_rows() {
+    let (points, observations, coarse, camera) = offset_rows_scene();
+    let fine_error_px = |sigmas: Vec<f32>| {
+        let out = solve_one_pose(&points, &observations, &camera, sigmas).unwrap();
+        let pose = out.keyframes[0].pose;
+        let errors: Vec<f64> = observations
+            .iter()
+            .zip(&coarse)
+            .filter(|(_, c)| !**c)
+            .map(|(o, _)| {
+                let pc = pose.transform_point(&points[o.point_idx]);
+                camera.fx * pc.x / pc.z + camera.cx - o.pixel[0] as f64
+            })
+            .collect();
+        (errors.iter().sum::<f64>() / errors.len() as f64).abs()
+    };
+    let unit = fine_error_px(Vec::new());
+    let weighted = fine_error_px(coarse.iter().map(|&c| if c { 4.0 } else { 1.0 }).collect());
+    eprintln!("fine-row mean error: unit {unit:.4} px, weighted {weighted:.4} px");
+    assert!(unit > 1.0, "unit information error {unit} px");
+    assert!(
+        weighted < 0.25 * unit,
+        "weighted {weighted} px, unit {unit} px"
+    );
+    let ones = fine_error_px(vec![1.0; observations.len()]);
+    assert_eq!(ones.to_bits(), unit.to_bits(), "1 px everywhere is unit");
+}
+
+#[test]
+fn observation_sigmas_of_the_wrong_length_or_value_are_refused() {
+    let (points, observations, _, camera) = offset_rows_scene();
+    let n = observations.len();
+    let mut bad: Vec<Vec<f32>> = vec![vec![1.0; n - 1], vec![1.0; n + 1]];
+    for value in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        let mut sigmas = vec![1.0; n];
+        sigmas[n / 2] = value;
+        bad.push(sigmas);
+    }
+    for sigmas in bad {
+        let len = sigmas.len();
+        assert!(matches!(
+            solve_one_pose(&points, &observations, &camera, sigmas),
+            Err(ViBaError::InvalidObservationSigma { len: l, observations: o }) if l == len && o == n
+        ));
+    }
+}

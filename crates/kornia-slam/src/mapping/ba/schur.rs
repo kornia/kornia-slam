@@ -134,6 +134,11 @@ pub enum ViBaError {
     InvalidStationaryFactor(usize),
     #[error("depth_gate_factor {0} is not positive (NaN, zero and negative are refused)")]
     InvalidDepthGateFactor(f64),
+    #[error(
+        "observation_sigma_px holds {len} values for {observations} observations, \
+         or a value that is not finite and positive"
+    )]
+    InvalidObservationSigma { len: usize, observations: usize },
     #[error(transparent)]
     Ba(#[from] BaError),
 }
@@ -242,6 +247,12 @@ pub struct ViBaParams {
     /// `rig_views[k - 1]`. Empty `observation_views` means all primary.
     pub rig_views: Vec<RigObservationCamera>,
     pub observation_views: Vec<u8>,
+    /// Pixel standard deviation of each observation's reprojection residual
+    /// (see [`VisualInformation`](super::visual_information::VisualInformation));
+    /// empty means 1 px for all. The Huber knee applies to the whitened
+    /// residual. A non-empty vector must hold one finite positive value per
+    /// observation ([`ViBaError::InvalidObservationSigma`]).
+    pub observation_sigma_px: Vec<f32>,
     /// Report [`ViBaResult::newest_marginal`]; off, the solve does no extra
     /// work.
     pub newest_marginal: bool,
@@ -329,6 +340,7 @@ impl Default for ViBaParams {
             depth_gate_factor: 10.0,
             rig_views: Vec::new(),
             observation_views: Vec::new(),
+            observation_sigma_px: Vec::new(),
             newest_marginal: false,
         }
     }
@@ -1229,14 +1241,20 @@ fn build_reduced_system(
         let (r_f32, jp_f32, jx_f32) =
             residual_and_jacobians(&obs_pose, point, obs.pixel, obs_camera);
 
-        let r_raw = SVecF64::<2>::from_fn(|i, _| f64::from(r_f32[i]));
+        // Without sigmas no multiply at all, so unit weights keep their bits.
+        let inv_sigma = params
+            .observation_sigma_px
+            .get(o)
+            .map(|&sigma| 1.0 / f64::from(sigma));
+        let whiten = |v: f32| inv_sigma.map_or(f64::from(v), |w| f64::from(v) * w);
+        let r_raw = SVecF64::<2>::from_fn(|i, _| whiten(r_f32[i]));
         let chi2_vis = r_raw.norm_squared();
         *inlier = chi2_vis <= params.huber_reproj_px_sq;
         let (hw_vis, c_vis) = visual_huber(chi2_vis, params.huber_reproj_px_sq);
         cost_vis += c_vis;
         let sqrt_hw_vis = hw_vis.sqrt();
-        let jp = SMatF64::<2, 6>::from_fn(|i, k| f64::from(jp_f32[i * 6 + k]) * sqrt_hw_vis);
-        let jx = SMatF64::<2, 3>::from_fn(|i, k| f64::from(jx_f32[i * 3 + k]) * sqrt_hw_vis);
+        let jp = SMatF64::<2, 6>::from_fn(|i, k| whiten(jp_f32[i * 6 + k]) * sqrt_hw_vis);
+        let jx = SMatF64::<2, 3>::from_fn(|i, k| whiten(jx_f32[i * 3 + k]) * sqrt_hw_vis);
 
         let pli = usize::try_from(kf_local[obs.pose_idx]).ok();
         let xli = usize::try_from(point_local[obs.point_idx]).ok();
@@ -1473,6 +1491,15 @@ pub fn visual_inertial_bundle_adjust(
     // gate every correct one. +inf is the documented "no upper bound".
     if params.depth_gate_factor.is_nan() || params.depth_gate_factor <= 0.0 {
         return Err(ViBaError::InvalidDepthGateFactor(params.depth_gate_factor));
+    }
+    let sigmas = &params.observation_sigma_px;
+    if !sigmas.is_empty()
+        && (sigmas.len() != observations.len() || !sigmas.iter().all(|s| s.is_finite() && *s > 0.0))
+    {
+        return Err(ViBaError::InvalidObservationSigma {
+            len: sigmas.len(),
+            observations: observations.len(),
+        });
     }
 
     let n_kf = keyframes.len();
@@ -1761,7 +1788,10 @@ pub fn visual_inertial_bundle_adjust(
             let (obs_camera, obs_pose) = views.camera_pose(o, camera, &se3s_trial[obs.pose_idx]);
             let (r_f32, _, _) =
                 residual_and_jacobians(&obs_pose, &xyz_trial[obs.point_idx], obs.pixel, obs_camera);
-            let chi2_vis = (r_f32[0] * r_f32[0] + r_f32[1] * r_f32[1]) as f64;
+            let mut chi2_vis = (r_f32[0] * r_f32[0] + r_f32[1] * r_f32[1]) as f64;
+            if let Some(&sigma) = params.observation_sigma_px.get(o) {
+                chi2_vis /= f64::from(sigma).powi(2);
+            }
             new_cost_vis += visual_huber(chi2_vis, params.huber_reproj_px_sq).1;
 
             if let Some(d_meas) = obs.depth_meas.filter(|_| depth_row) {

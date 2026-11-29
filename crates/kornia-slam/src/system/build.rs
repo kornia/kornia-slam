@@ -132,6 +132,7 @@ impl LocalBaConfig {
             max_iterations: self.max_iterations,
             initial_lambda: self.initial_lambda,
             newest_marginal: false,
+            visual_information: self.visual_information,
         }
     }
 }

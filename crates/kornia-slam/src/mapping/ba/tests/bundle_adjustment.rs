@@ -797,3 +797,40 @@ fn a_window_of_every_keyframe_keeps_its_oldest_pose() {
         );
     }
 }
+
+/// `OctaveScaled` reaches the VI-BA rows through the window: octave 0
+/// everywhere gives the unit solve's bits (sigma 1 px), coarse octaves
+/// another solve.
+#[test]
+fn octave_scaled_information_weights_the_inertial_window() {
+    let solve = |map: &Map, visual_information| {
+        let update = run_local_inertial_ba_with(
+            map.ba_snapshot(&local_window(map)),
+            &camera(),
+            None,
+            Vec3F64::ZERO,
+            &[],
+            &[],
+            &LocalBaParams {
+                visual_information,
+                ..LocalBaParams::default()
+            },
+        );
+        merged_fingerprint(map, update)
+    };
+    let mut map = noisy_inertial_fixture();
+    map.edit_keyframes_for_test(|_, kf| {
+        kf.frame.features.octaves = vec![0; kf.frame.features.keypoints_xy.len()];
+    });
+    let unit = solve(&map, VisualInformation::Unit);
+    assert_eq!(solve(&map, VisualInformation::OctaveScaled), unit);
+    map.edit_keyframes_for_test(|_, kf| {
+        for (i, octave) in kf.frame.features.octaves.iter_mut().enumerate() {
+            *octave = (i % 4) as u8;
+        }
+    });
+    // The map state, octaves included, is in the fingerprint: compare
+    // within the coarse map.
+    let coarse_unit = solve(&map, VisualInformation::Unit);
+    assert_ne!(solve(&map, VisualInformation::OctaveScaled), coarse_unit);
+}

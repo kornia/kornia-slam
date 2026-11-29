@@ -10,6 +10,7 @@ use crate::initialization::two_view::TwoViewInitConfig;
 use crate::loop_closure::{LoopClosingConfig, LoopGraphInformation, LoopGraphSettings};
 use crate::mapping::LocalMappingMode;
 use crate::mapping::ba::LocalBaParams;
+use crate::mapping::ba::visual_information::VisualInformation;
 use crate::tracking::optical_flow::LkKernel;
 use crate::tracking::pose_estimation::map_projection::MapProjectionConfig;
 use crate::tracking::pose_gate::PoseGate;
@@ -454,6 +455,8 @@ pub struct LocalBaConfig {
     /// Levenberg-Marquardt damping a VI-BA solve starts from. Basalt starts
     /// every solve at 1e-4 (`vio_config.cpp:78`).
     pub initial_lambda: f64,
+    /// Reprojection weight by keypoint octave; VI-BA only.
+    pub visual_information: VisualInformation,
 }
 
 /// Cap of `mapping.local_ba.active_keyframes`: the reduced system is
@@ -467,6 +470,7 @@ impl Default for LocalBaConfig {
             active_keyframes: params.active_keyframes,
             max_iterations: params.max_iterations,
             initial_lambda: params.initial_lambda,
+            visual_information: params.visual_information,
         }
     }
 }
@@ -708,8 +712,8 @@ impl fmt::Display for SystemConfig {
         if *ba != LocalBaConfig::default() {
             writeln!(
                 f,
-                "  local BA: {} active keyframes, {} iterations from lambda {}",
-                ba.active_keyframes, ba.max_iterations, ba.initial_lambda,
+                "  local BA: {} active keyframes, {} iterations from lambda {}, visual information {:?}",
+                ba.active_keyframes, ba.max_iterations, ba.initial_lambda, ba.visual_information,
             )?;
         }
         if let LoopClosingMode::Enabled {

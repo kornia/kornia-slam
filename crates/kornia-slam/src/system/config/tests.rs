@@ -710,13 +710,19 @@ fn local_ba_defaults_reproduce_main() {
         active_keyframes: 10,
         max_iterations: 10,
         initial_lambda: 1e-4,
+        ..LocalBaConfig::default()
     };
     assert!(
-        set.to_string()
-            .contains("  local BA: 10 active keyframes, 10 iterations from lambda 0.0001\n"),
+        set.to_string().contains(
+            "  local BA: 10 active keyframes, 10 iterations from lambda 0.0001, visual information Unit\n"
+        ),
         "{set}"
     );
     assert!(set.validate().is_ok());
+    assert_eq!(
+        LocalBaConfig::default().visual_information,
+        crate::mapping::ba::visual_information::VisualInformation::Unit
+    );
 }
 
 /// The reduced system is `15 · active` square: an `active_keyframes` of 0
@@ -1728,12 +1734,16 @@ mod ron_files {
     #[test]
     fn local_ba_parses_from_ron() {
         let config = parse(
-            "(version: 1, pipeline: OrbSlam((mapping: (local_ba: (active_keyframes: 10, initial_lambda: 0.0001)))))",
+            "(version: 1, pipeline: OrbSlam((mapping: (local_ba: (active_keyframes: 10, initial_lambda: 0.0001, visual_information: OctaveScaled)))))",
         )
         .unwrap();
         let local_ba = orb(&config).mapping.local_ba;
         assert_eq!(local_ba.active_keyframes, 10);
         assert_eq!(local_ba.initial_lambda, 1e-4);
+        assert_eq!(
+            local_ba.visual_information,
+            crate::mapping::ba::visual_information::VisualInformation::OctaveScaled
+        );
         assert_eq!(
             local_ba.max_iterations,
             LocalBaConfig::default().max_iterations
