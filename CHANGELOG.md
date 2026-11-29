@@ -94,7 +94,8 @@ holds three states, each off when `None` (the default; the plain solver runs, un
 `camera_rotation` (camera 0's IMU-camera rotation offset, which enters the IMU residual as
 `T_bc · Exp(−θ)`, so keyframe poses stay in the camera frame; each other camera's offset to camera 0),
 `camera_focal` (each camera's focal scale) and `gyro_intrinsics` (the symmetric correction
-`ω ← (I + S) ω`, applied by re-integrating each IMU edge from its raw samples). Their columns border the
+`ω ← (I + S) ω`, applied by re-integrating each IMU edge from its raw samples; a window with an edge without samples
+leaves the gyro state out, counted in `LocalBaStats::calibration_edges_without_samples`). Their columns border the
 reduced keyframe system, the landmarks eliminated as before. Each state has a value prior to the factory
 value (`value_sigma_deg`, `value_sigma`, `sigma`) and the camera states a step prior to the estimate the
 solve starts from (`step_sigma_deg`, `step_sigma`), so the estimate is a filter across windows; every
@@ -120,7 +121,8 @@ it was). `MappingConfig` gains `local_ba` and is no longer `Eq`. `ViBaParams` ga
 `LocalBaConfig` gain `outlier_erase`, `boundary` and `large_window`, `ViBaParams` also gains `boundary`
 and `prior`, `KeyframeJob` gains `tracked_inliers`, `LocalBaMergeResult` gains `erase`, and `ViBaError` gains
 `InvalidObservationSigma` and `CalibrationBorder`. `LocalBaParams` and `LocalBaConfig` also gain
-`online_calibration`, `LocalBaStats` gains `calibration_gated` and `calibration_columns`, and
+`online_calibration`, `LocalBaStats` gains `calibration_gated`, `calibration_columns` and
+`calibration_edges_without_samples`, and
 `MarginalPrior` gains `calibration`; a struct literal must set the new fields or use `..Default::default()`.
 
 **After a give-up, a re-seeding frame can relocalize into an older part of the map (opt-in, not scored).**

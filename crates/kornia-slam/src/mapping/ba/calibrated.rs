@@ -43,6 +43,9 @@ pub(crate) struct CalibratedOutcome {
     pub(crate) gated: bool,
     /// Columns the states added to the reduced system.
     pub(crate) columns: usize,
+    /// With the gyro state on, IMU edges without raw samples; any holds the
+    /// gyro state out of the solve.
+    pub(crate) edges_without_samples: usize,
 }
 
 /// [`visual_inertial_bundle_adjust`] with the calibration states of `input`:
@@ -439,6 +442,7 @@ fn solve_calibrated(
             next,
             gated,
             columns: n_cal,
+            edges_without_samples: solve.edges_without_samples,
         },
     ))
 }
@@ -610,6 +614,7 @@ struct CalibratedSolve<'a> {
     free_keyframes: usize,
     /// The map edge of each IMU edge of the solve.
     map_edges: &'a [&'a MapImuFactor],
+    edges_without_samples: usize,
 }
 
 impl<'a> CalibratedSolve<'a> {
@@ -619,7 +624,25 @@ impl<'a> CalibratedSolve<'a> {
         params: &ViBaParams,
         input: &'a OnlineCalibrationInput<'a>,
     ) -> Self {
-        let layout = Layout::online(&input.config, 1 + params.rig_views.len());
+        // An edge without samples keeps `ω_m − b` beside its neighbours'
+        // `(I + S) ω_m − b`: the gyro state stays out, every edge as stored.
+        let edges_without_samples = if input.config.gyro_intrinsics.is_some() {
+            input
+                .map_edges
+                .iter()
+                .filter(|edge| edge.raw_samples.is_empty())
+                .count()
+        } else {
+            0
+        };
+        let config = OnlineCalibrationConfig {
+            gyro_intrinsics: input
+                .config
+                .gyro_intrinsics
+                .filter(|_| edges_without_samples == 0),
+            ..input.config
+        };
+        let layout = Layout::online(&config, 1 + params.rig_views.len());
         let oldest_free_speed = kf_local
             .iter()
             .position(|&l| l >= 0)
@@ -629,10 +652,11 @@ impl<'a> CalibratedSolve<'a> {
             previous: input.start.start(&layout),
             free: gate_open(oldest_free_speed, free_keyframes, input.active_keyframes),
             layout,
-            config: input.config,
+            config,
             oldest_free_speed,
             free_keyframes,
             map_edges: &input.map_edges,
+            edges_without_samples,
         }
     }
 

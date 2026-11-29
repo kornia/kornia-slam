@@ -749,6 +749,31 @@ fn only_the_gyro_reintegrates() {
     }
 }
 
+/// An edge without raw samples cannot be re-integrated, so it would keep
+/// `ω_m − b` beside its neighbours' `(I + S) ω_m − b`: the solve leaves the
+/// gyro state out (no column, every edge as stored) and counts the edge;
+/// the carried gyro estimate is kept for the next solve.
+#[test]
+fn an_edge_without_samples_holds_the_gyro_state() {
+    let mut window = window(&Truth::default());
+    let config = config(true, false, true);
+    let layout = Layout::online(&config, 1);
+    let carried = OnlineCalibrationState::default().advanced(
+        &config,
+        &layout,
+        &Calibration {
+            values: vec![0.0, 0.0, 0.0, 1e-3, 0.0, 0.0, 0.0, 0.0, 0.0],
+        },
+        false,
+    );
+    window.map_edges[2].raw_samples.clear();
+    let (_, outcome) = calibrated(&window, config, &carried, ACTIVE);
+    assert!(!outcome.gated);
+    assert_eq!((outcome.columns, outcome.edges_without_samples), (3, 1));
+    let gyro = |state: &OnlineCalibrationState| state.start(&layout).gyro(&layout);
+    assert_eq!(gyro(&outcome.next), gyro(&carried));
+}
+
 /// With fixed landmarks nothing is eliminated, so the calibration rows of
 /// the system's right-hand side are minus the derivative of the solve's
 /// cost (data at an offset from the truth, every residual a Huber inlier).

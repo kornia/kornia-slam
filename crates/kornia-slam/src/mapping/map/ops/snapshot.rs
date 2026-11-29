@@ -120,6 +120,9 @@ pub struct LocalBaStats {
     pub calibration_gated: bool,
     /// Columns the online calibration states added to the reduced system.
     pub calibration_columns: usize,
+    /// With the gyro state on, window IMU edges without raw samples; any
+    /// holds the gyro state out of the solve.
+    pub calibration_edges_without_samples: usize,
 }
 
 impl<D> BaUpdate<D> {

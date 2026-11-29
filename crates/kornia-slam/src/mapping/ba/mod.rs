@@ -974,6 +974,9 @@ fn run_local_inertial_ba_inner(
         points_rejected,
         calibration_gated: outcome.as_ref().is_some_and(|outcome| outcome.gated),
         calibration_columns: outcome.as_ref().map_or(0, |outcome| outcome.columns),
+        calibration_edges_without_samples: outcome
+            .as_ref()
+            .map_or(0, |outcome| outcome.edges_without_samples),
     });
     update.online_calibration = outcome.map(|outcome| outcome.next);
     update
