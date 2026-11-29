@@ -25,7 +25,7 @@ probability 0.91 instead of 0.09. `RigAp3p` matches the features of every rig ca
 camera with the most matches through `kornia_3d::pnp::rig::ransac_lifted_ap3p`, scores the hypothesis on
 the rays of every camera, and refines it by rig PnP on its RANSAC inliers, keeping the refined pose only when
 it keeps at least as many inliers within the refine's final threshold, so a frame whose primary camera sees
-too little can still relocalize. `max_jump_m` (`0.5`) is the farthest a relocalized pose may lie from the coasted one. It
+too little can still relocalize. Its ray residuals assume square pixels (`fx` scales both axes). `max_jump_m` (`0.5`) is the farthest a relocalized pose may lie from the coasted one. It
 replaces the constant `RELOCALIZATION_MAX_JUMP_M`, and is the only check on an adopted pose. Each
 non-default knob needs loop closing's vocabulary, and the config header prints a `relocalization` line
 only when one is set. `RunCounters::relocalizations_while_lost` counts adoptions made while the IMU was

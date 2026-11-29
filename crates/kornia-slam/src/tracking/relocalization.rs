@@ -342,6 +342,8 @@ fn rig_ransac_pose<D: Descriptor>(
                 ray,
                 axis,
                 point_world: map.map_points()[mp].position,
+                // `RayMatch` takes one scale: square pixels (fx = fy to
+                // within calibration) are assumed.
                 pixel_scale: pinhole.fx,
             }
         })
