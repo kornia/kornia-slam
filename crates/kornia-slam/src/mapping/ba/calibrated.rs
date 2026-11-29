@@ -170,9 +170,10 @@ fn solve_calibrated(
         &point_free,
         params.depth_gate_factor,
     );
-    let (mut depth_on, depth_rows_gated) =
+    let (mut depth_on, mut depth_rows_gated) =
         depth_gate(keyframes, &xyz, observations, params.depth_gate_factor);
-    if solve.layout.camera_states() {
+    if solve.drops_depth_rows() {
+        depth_rows_gated += depth_on.iter().filter(|&&on| on).count();
         depth_on.fill(false);
     }
     let prior = prior_slot(params, imu_edges, &kf_local).zip(params.prior.as_ref());
@@ -612,6 +613,12 @@ impl<'a> CalibratedSolve<'a> {
             free_keyframes,
             map_edges: &input.map_edges,
         }
+    }
+
+    /// The stereo depth rows stay out: the focal state is estimated. A gated
+    /// solve estimates nothing, so its depth rows stay as the plain solve's.
+    fn drops_depth_rows(&self) -> bool {
+        self.free && self.layout.focal_states()
     }
 
     /// Columns the states add to the reduced system: none while gated.

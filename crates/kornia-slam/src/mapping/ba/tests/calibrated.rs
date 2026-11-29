@@ -562,16 +562,9 @@ fn online_gyro_scale_corrects_the_window_rate() {
     );
 }
 
-/// A stereo depth is measured under the factory calibration: with the focal
-/// `(1 + s) f`, `f·B/d` reads `z / (1 + s)`. With a camera state on, those
-/// rows would pull it back to the factory value, so they stay out.
-#[test]
-fn stereo_depths_do_not_hold_the_focal_at_the_factory_value() {
-    let focal = 0.005;
-    let mut window = window(&Truth {
-        focal,
-        ..Truth::default()
-    });
+/// Each observation gets the stereo depth `f·B/d` of a camera whose focal is
+/// `1 + focal` times the factory one: `z / (1 + focal)`.
+fn with_stereo_depths(window: &mut Scene, focal: f64) {
     for o in &mut window.observations {
         let z = window.keyframes[o.pose_idx]
             .pose
@@ -581,7 +574,21 @@ fn stereo_depths_do_not_hold_the_focal_at_the_factory_value() {
         // A quarter pixel of disparity on a 0.1 m baseline.
         o.depth_sigma = (0.25 * z * z / (window.camera.fx * 0.1)) as f32;
     }
-    let (_, values, layout) = solve_window(&window, config(false, true, false), false);
+}
+
+/// A stereo depth is measured under the factory calibration: with the focal
+/// `(1 + s) f`, `f·B/d` reads `z / (1 + s)`. With the focal state estimated,
+/// those rows would pull it back to the factory value, so they stay out and
+/// count as gated.
+#[test]
+fn stereo_depths_do_not_hold_the_focal_at_the_factory_value() {
+    let focal = 0.005;
+    let mut window = window(&Truth {
+        focal,
+        ..Truth::default()
+    });
+    with_stereo_depths(&mut window, focal);
+    let (result, values, layout) = solve_window(&window, config(false, true, false), false);
     let estimate = values.values[layout.focal(0).unwrap()];
     assert!(
         (estimate - focal).abs() <= 1e-4,
@@ -589,6 +596,29 @@ fn stereo_depths_do_not_hold_the_focal_at_the_factory_value() {
         focal * 1e2,
         estimate * 1e2
     );
+    assert_eq!(result.depth_rows_gated, window.observations.len());
+}
+
+/// Camera 0's rotation offset is on the IMU side and the gyro state in the
+/// preintegration: neither moves a camera-0 depth, so the depth rows stay.
+#[test]
+fn stereo_depths_stay_without_the_focal_state() {
+    let mut window = window(&Truth::default());
+    with_stereo_depths(&mut window, 0.0);
+    window.params.report_residuals = true;
+    for (rotation, gyro) in [(true, false), (false, true)] {
+        let (result, _, _) = solve_window(&window, config(rotation, false, gyro), false);
+        let rows = result
+            .residuals
+            .iter()
+            .filter(|r| r.as_ref().is_some_and(|r| r.depth_chi2.is_some()))
+            .count();
+        assert_eq!(
+            (rows, result.depth_rows_gated),
+            (window.observations.len(), 0),
+            "rotation {rotation}, gyro {gyro}"
+        );
+    }
 }
 
 /// Below 0.2 m/s on the oldest free keyframe, or one free keyframe short of
@@ -803,8 +833,8 @@ fn a_rig_beyond_the_camera_index_is_refused() {
 
 /// With the gate closed and the carried calibration at the factory value,
 /// the calibrated solve applies nothing: with a marginal prior on the
-/// boundary keyframe it solves as the plain solve does with that prior (the
-/// prior's own edge left out, its constant out of the cost).
+/// boundary keyframe and stereo depth rows it solves as the plain solve does
+/// with them (the prior's own edge left out, its constant out of the cost).
 #[test]
 fn a_gated_factory_solve_with_a_prior_is_the_plain_solve() {
     use crate::mapping::ba::marginalization::{FrozenPoseSigma, marginalize_frozen};
@@ -827,6 +857,8 @@ fn a_gated_factory_solve_with_a_prior_is_the_plain_solve() {
         kf.pose.translation.x += 0.004 * k as f64;
         kf.velocity.y += 0.02;
     }
+    // Exact stereo depths: the plain solve keeps their rows, so must a gated one.
+    with_stereo_depths(&mut window, 0.0);
     window.params.boundary = BoundaryPrior::Marginal(sigma);
     window.params.prior = Some(prior);
     let plain = visual_inertial_bundle_adjust(
@@ -859,4 +891,5 @@ fn a_gated_factory_solve_with_a_prior_is_the_plain_solve() {
         assert!((a.velocity - b.velocity).length() < 1e-12);
     }
     assert!((gated.final_cost - plain.final_cost).abs() <= 1e-9 * plain.final_cost.max(1.0));
+    assert_eq!(gated.depth_rows_gated, plain.depth_rows_gated);
 }

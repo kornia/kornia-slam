@@ -99,12 +99,13 @@ impl Layout {
         self.gyro
     }
 
-    /// A rotation or focal state is on: a stereo depth, measured under the
-    /// factory calibration, is then no measurement of the calibrated camera
-    /// (`f·B/d` reads `z / (1 + s)` under the focal `(1 + s) f`), and its row
-    /// would pull the state back to the factory value.
-    pub(crate) fn camera_states(&self) -> bool {
-        self.rotation.is_some() || self.focal.is_some()
+    /// A focal state is on: a stereo depth, measured under the factory focal,
+    /// is then no measurement of the calibrated camera (`f·B/d` reads
+    /// `z / (1 + s)` under the focal `(1 + s) f`). The rotation offsets move
+    /// no camera-0 depth: camera 0's is on the IMU side, and Stereo has no
+    /// secondary camera.
+    pub(crate) fn focal_states(&self) -> bool {
+        self.focal.is_some()
     }
 
     /// The IMU edges are re-integrated from their raw samples only for the

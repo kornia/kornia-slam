@@ -100,8 +100,9 @@ value (`value_sigma_deg`, `value_sigma`, `sigma`) and the camera states a step p
 solve starts from (`step_sigma_deg`, `step_sigma`), so the estimate is a filter across windows; every
 sigma must be finite and positive. The states are estimated only when the oldest free keyframe moves at
 0.2 m/s or faster and the window holds `active_keyframes` free keyframes (VINS-Fusion's gate); otherwise
-the carried estimate enters as constants. With a camera state on, stereo depth rows stay out of the
-solve, since a depth measured under the factory focal would pull the focal back. The estimate lives on
+the carried estimate enters as constants. While the focal state is estimated, stereo depth rows stay out
+of the solve (counted in `depth_rows_gated`), since a depth measured under the factory focal would pull
+the focal back; the rotation and gyro states and a gated solve keep them. The estimate lives on
 the local-mapping worker and is kept only when the solve's merge is accepted; it is not fed back to
 tracking. With `boundary: Marginal` the boundary prior is formed under the calibration the solve reads
 the edge at. Needs an IMU. No clock-offset state: it needs midpoint re-integration, which is not in
