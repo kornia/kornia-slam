@@ -2857,11 +2857,25 @@ impl SlamSystem {
                     sigma_rad: turn_rad,
                 }
             };
-            self.state.relocalization_jump = Some(
-                self.state
-                    .relocalization_jump
-                    .map_or(jump, |kept| kept.followed_by(jump)),
-            );
+            self.state.relocalization_jump = Some(match (self.state.relocalization_jump, jump) {
+                (None, _) => jump,
+                // The pose is now measured against `keyframe_idx`, not the
+                // kept relocalization's keyframe.
+                (
+                    Some(KeyframeGap::Relocalized {
+                        sigma_m, sigma_rad, ..
+                    }),
+                    KeyframeGap::Reseeded {
+                        sigma_m: m,
+                        sigma_rad: r,
+                    },
+                ) => KeyframeGap::Relocalized {
+                    found_kf: keyframe_idx,
+                    sigma_m: sigma_m.max(m),
+                    sigma_rad: sigma_rad.max(r),
+                },
+                (Some(kept), _) => kept.followed_by(jump),
+            });
         }
         self.runaway.clear();
         // The force was rotated by the attitude before the jump.

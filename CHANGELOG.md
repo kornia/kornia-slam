@@ -24,7 +24,8 @@ keyframes after the jump with it. When that keyframe leaves the map, the edge st
 keyframe of its own odometry chain instead (newer first, never across a re-seed or an earlier rejoin); with
 none, the keyframe takes an odometry edge from the keyframe before at sigmas no
 smaller than the jump from the coasted pose (and `relocalization.max_jump_m`) and its rotation. The keyframe also rejoins the older segment, so a loss before it leaves the segments as
-they were. The knob needs `reseed.keep_inertial` and loop closing's vocabulary, and validation refuses it
+they were. A `while_lost` relocalization adopted before that keyframe moves the loop edge, and the rejoin,
+to the keyframe it relocalized against. The knob needs `reseed.keep_inertial` and loop closing's vocabulary, and validation refuses it
 without either. It fires only on the give-up frame and the frames of a stalled seed. On the first give-up
 every keyframe is in the segment just lost, so a jump past `max_jump_m` is adopted only from the second
 give-up on. Each tried frame costs up to 5 candidate solves. A false relocalization moves the trajectory by

@@ -2277,6 +2277,41 @@ mod recovery_after_loss {
         assert_eq!(system.state.relocalization_jump, None);
     }
 
+    /// A later relocalization while lost measured the pose against its own
+    /// keyframe: the kept gap follows it there, with the wider sigmas, and
+    /// the next keyframe stays in that keyframe's segment.
+    #[test]
+    fn a_later_relocalization_replaces_the_found_keyframe() {
+        let (mut system, _vocabulary) = given_up_with_closer("lost-reloc-later", true);
+        let pose = system.state.pose_world_to_cam;
+        system.bootstrap_step_with(seeding_frame(141, pose), 11.6, relocalized_far);
+        system.relocalization.while_lost = true;
+        system
+            .map
+            .lock()
+            .unwrap()
+            .insert_keyframe(Keyframe::from_frame(frame_seeing_points(
+                120,
+                centred_at(31.0),
+                &[],
+            )))
+            .unwrap();
+
+        system.adopt_relocalized_pose(centred_at(31.2), 120, 11.62, false);
+
+        let jump = system.state.relocalization_jump;
+        assert!(
+            matches!(
+                jump,
+                Some(KeyframeGap::Relocalized { found_kf: 120, sigma_m, .. }) if sigma_m >= 29.0
+            ),
+            "{jump:?}"
+        );
+        assert!(system.insert_keyframe(&stereo_frame(142), 11.65, &[]));
+        assert_eq!(system.segments.of(142), 1);
+        assert_eq!(system.segments.latest(), 1);
+    }
+
     /// The rejoin is recorded at the first keyframe after the jump: a loss
     /// before it leaves the just-lost segment the latest, so the older one is
     /// still older.
