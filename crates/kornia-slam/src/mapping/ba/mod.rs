@@ -58,6 +58,28 @@ pub struct LocalBaParams {
     pub outlier_erase: OutlierErase,
     /// What stands between the frozen past and the window; VI-BA only.
     pub boundary: BoundaryPrior,
+    /// The window a strongly tracked keyframe solves in; VI-BA only.
+    pub large_window: LargeWindow,
+}
+
+/// ORB-SLAM3's larger window when tracking is strong (`LocalMapping.cc:148`,
+/// `Optimizer.cc:2389-2393`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum LargeWindow {
+    #[default]
+    Off,
+    /// Used for a keyframe tracked with more than `min_tracked_inliers`
+    /// inliers. ORB-SLAM3: 100 (75 monocular), 25 keyframes, 4 iterations,
+    /// initial λ 1e-2. That λ is not ORB-SLAM3's damping here: g2o adds
+    /// `λ·I`, this solver `λ·diag(H)`, so 1e-2 damps every DOF by 1 %, orders
+    /// of magnitude more; about 1e-6 is nearer g2o's.
+    Enabled {
+        min_tracked_inliers: usize,
+        active_keyframes: usize,
+        max_iterations: usize,
+        initial_lambda: f64,
+    },
 }
 
 impl Default for LocalBaParams {
@@ -78,6 +100,37 @@ impl Default for LocalBaParams {
             visual_information: VisualInformation::Unit,
             outlier_erase: OutlierErase::Off,
             boundary: BoundaryPrior::ScaledEdge,
+            large_window: LargeWindow::Off,
+        }
+    }
+}
+
+impl LocalBaParams {
+    /// Whether a keyframe tracked with `tracked_inliers` PnP inliers solves
+    /// in the large window (ORB-SLAM3's strict `bLarge`, `LocalMapping.cc:148`).
+    pub(crate) fn large_window_applies(&self, tracked_inliers: usize) -> bool {
+        matches!(
+            self.large_window,
+            LargeWindow::Enabled { min_tracked_inliers, .. } if tracked_inliers > min_tracked_inliers
+        )
+    }
+
+    /// These settings with the large window's size, iteration cap and
+    /// initial damping (`Optimizer.cc:2389-2393, 2513-2517`).
+    pub(crate) fn large(&self) -> Self {
+        match self.large_window {
+            LargeWindow::Enabled {
+                active_keyframes,
+                max_iterations,
+                initial_lambda,
+                ..
+            } => Self {
+                active_keyframes,
+                max_iterations,
+                initial_lambda,
+                ..*self
+            },
+            LargeWindow::Off => *self,
         }
     }
 }

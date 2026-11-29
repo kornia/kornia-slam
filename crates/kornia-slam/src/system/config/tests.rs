@@ -822,6 +822,59 @@ fn the_marginal_boundary_is_named_in_the_header_and_range_checked() {
     }
 }
 
+/// The large window is off by default and out of the header; on, it is
+/// named, its `active_keyframes` capped as the window's and not below it.
+#[test]
+fn the_large_window_is_named_in_the_header_and_range_checked() {
+    use crate::mapping::ba::LargeWindow;
+    assert_eq!(LocalBaConfig::default().large_window, LargeWindow::Off);
+    let enabled = |active_keyframes, max_iterations, initial_lambda| LargeWindow::Enabled {
+        min_tracked_inliers: 100,
+        active_keyframes,
+        max_iterations,
+        initial_lambda,
+    };
+    let with = |large_window| {
+        let mut config = SystemConfig::default();
+        orb_mut(&mut config).mapping.local_ba.large_window = large_window;
+        config
+    };
+    assert!(!with(LargeWindow::Off).to_string().contains("large window"));
+    let on = with(enabled(25, 4, 1e-2));
+    assert_eq!(on.validate(), Ok(()));
+    assert!(
+        on.to_string().contains(
+            "  local BA large window: Enabled { min_tracked_inliers: 100, active_keyframes: 25,"
+        ),
+        "{on}"
+    );
+    assert_eq!(
+        with(enabled(MAX_ACTIVE_KEYFRAMES, 4, 1e-2)).validate(),
+        Ok(())
+    );
+    let refused = |large_window| match with(large_window).validate() {
+        Err(ConfigError::InvalidSetting { setting, .. }) => setting,
+        other => panic!("{large_window:?}: {other:?}"),
+    };
+    // Below the default window's 3, zero, above the cap.
+    for active in [2, 0, MAX_ACTIVE_KEYFRAMES + 1, usize::MAX] {
+        assert_eq!(
+            refused(enabled(active, 4, 1e-2)),
+            "mapping.local_ba.large_window.active_keyframes"
+        );
+    }
+    assert_eq!(
+        refused(enabled(25, 0, 1e-2)),
+        "mapping.local_ba.large_window.max_iterations"
+    );
+    for lambda in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert_eq!(
+            refused(enabled(25, 4, lambda)),
+            "mapping.local_ba.large_window.initial_lambda"
+        );
+    }
+}
+
 /// The erase is off by default and out of the header; on, it is named, needs
 /// an IMU, and its thresholds are range checked.
 #[test]
@@ -1901,6 +1954,28 @@ mod ron_files {
                 frozen_pose_sigma_m: 0.01,
                 frozen_pose_sigma_rad: 0.001,
             })
+        );
+        assert_eq!(
+            orb(&parse(&ron(&config)).unwrap()).mapping,
+            orb(&config).mapping
+        );
+    }
+
+    #[test]
+    fn the_large_window_parses_from_ron() {
+        use crate::mapping::ba::LargeWindow;
+        let config = parse(
+            "(version: 1, sensors: (cameras: Stereo, imu: true), pipeline: OrbSlam((mapping: (local_ba: (large_window: Enabled(min_tracked_inliers: 100, active_keyframes: 25, max_iterations: 4, initial_lambda: 0.01))))))",
+        )
+        .unwrap();
+        assert_eq!(
+            orb(&config).mapping.local_ba.large_window,
+            LargeWindow::Enabled {
+                min_tracked_inliers: 100,
+                active_keyframes: 25,
+                max_iterations: 4,
+                initial_lambda: 0.01,
+            }
         );
         assert_eq!(
             orb(&parse(&ron(&config)).unwrap()).mapping,

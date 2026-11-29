@@ -9,10 +9,10 @@ use crate::inertial::trust::ImuTrustMode;
 use crate::initialization::two_view::TwoViewInitConfig;
 use crate::loop_closure::{LoopClosingConfig, LoopGraphInformation, LoopGraphSettings};
 use crate::mapping::LocalMappingMode;
-use crate::mapping::ba::LocalBaParams;
 use crate::mapping::ba::marginalization::BoundaryPrior;
 use crate::mapping::ba::outlier_erase::OutlierErase;
 use crate::mapping::ba::visual_information::VisualInformation;
+use crate::mapping::ba::{LargeWindow, LocalBaParams};
 use crate::tracking::optical_flow::LkKernel;
 use crate::tracking::pose_estimation::map_projection::MapProjectionConfig;
 use crate::tracking::pose_gate::PoseGate;
@@ -468,6 +468,10 @@ pub struct LocalBaConfig {
     /// prior on its oldest active keyframe, instead of ORB-SLAM3's 1e-2-scaled
     /// boundary edge. Needs an IMU.
     pub boundary: BoundaryPrior,
+    /// ORB-SLAM3's larger VI-BA window for a keyframe tracked with more than
+    /// `min_tracked_inliers` PnP inliers. Its `active_keyframes` is at most
+    /// [`MAX_ACTIVE_KEYFRAMES`] and not below the window's own.
+    pub large_window: LargeWindow,
 }
 
 /// Cap of `mapping.local_ba.active_keyframes`: the reduced system is
@@ -484,6 +488,7 @@ impl Default for LocalBaConfig {
             visual_information: params.visual_information,
             outlier_erase: params.outlier_erase,
             boundary: params.boundary,
+            large_window: params.large_window,
         }
     }
 }
@@ -739,6 +744,9 @@ impl fmt::Display for SystemConfig {
         }
         if ba.boundary != BoundaryPrior::default() {
             writeln!(f, "  local BA boundary: {:?}", ba.boundary)?;
+        }
+        if ba.large_window != LargeWindow::default() {
+            writeln!(f, "  local BA large window: {:?}", ba.large_window)?;
         }
         if let LoopClosingMode::Enabled {
             vocabulary,

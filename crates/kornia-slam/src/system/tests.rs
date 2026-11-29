@@ -906,7 +906,7 @@ mod windowed_flow {
             "the tracks hold the old positions"
         );
         let frame = frame_seeing_points(4, Pose3d::IDENTITY, &[]);
-        assert!(system.insert_keyframe(&frame, 0.2, &[]));
+        assert!(system.insert_keyframe(&frame, 0.2, 0, &[]));
         // Mapping ran too, so the landmarks are where the map now holds them.
         let in_map: Vec<Option<Vec3F64>> = system.with_map_points(|mps| {
             mps.iter()
@@ -2024,7 +2024,7 @@ mod recovery_after_loss {
                 .enumerate()
                 .map(|(i, &id)| (id, i))
                 .collect();
-            assert!(system.insert_keyframe(&frame, 15.05 + 0.05 * k, &matches));
+            assert!(system.insert_keyframe(&frame, 15.05 + 0.05 * k, 0, &matches));
         }
 
         let map = system.map.lock().unwrap();
@@ -2235,7 +2235,7 @@ mod recovery_after_loss {
             system.relocalization.while_lost = while_lost;
             system.adopt_relocalized_pose(centred_at(1.4), 40, 11.9, false);
 
-            assert!(system.insert_keyframe(&stereo_frame(141), 12.0, &[]));
+            assert!(system.insert_keyframe(&stereo_frame(141), 12.0, 0, &[]));
 
             let edges = system.map.lock().unwrap().imu_factors().len();
             let gaps = system.loop_closer.as_ref().unwrap().gaps_for_test().clone();
@@ -2340,7 +2340,7 @@ mod recovery_after_loss {
         system.bootstrap_step_with(seeding_frame(141, pose), 11.6, relocalized_far);
         let edges = system.map.lock().unwrap().imu_factors().len();
 
-        assert!(system.insert_keyframe(&stereo_frame(142), 11.65, &[]));
+        assert!(system.insert_keyframe(&stereo_frame(142), 11.65, 0, &[]));
 
         assert_eq!(system.map.lock().unwrap().imu_factors().len(), edges);
         let gaps = system.loop_closer.as_ref().unwrap().gaps_for_test();
@@ -2386,7 +2386,7 @@ mod recovery_after_loss {
             ),
             "{jump:?}"
         );
-        assert!(system.insert_keyframe(&stereo_frame(142), 11.65, &[]));
+        assert!(system.insert_keyframe(&stereo_frame(142), 11.65, 0, &[]));
         assert_eq!(system.segments.of(142), 1);
         assert_eq!(system.segments.latest(), 1);
     }

@@ -16,6 +16,7 @@ use crate::loop_closure::{
     LoopClosingConfig, LoopGraphInformation, LoopOdometryGate, LoopTemporalConsistency,
     OdometryRandomWalk,
 };
+use crate::mapping::ba::LargeWindow;
 use crate::mapping::ba::marginalization::BoundaryPrior;
 use crate::mapping::ba::outlier_erase::OutlierErase;
 use crate::tracking::KeyframePolicy;
@@ -354,6 +355,30 @@ fn validate_local_ba(config: &LocalBaConfig) -> Result<(), ConfigError> {
     if let BoundaryPrior::Marginal(sigma) = config.boundary {
         check(at("boundary"), sigma.frozen_pose_sigma_m, POSITIVE)?;
         check(at("boundary"), sigma.frozen_pose_sigma_rad, POSITIVE)?;
+    }
+    if let LargeWindow::Enabled {
+        active_keyframes,
+        max_iterations,
+        initial_lambda,
+        ..
+    } = config.large_window
+    {
+        // The large reduced system is `15 · active` square, as the window's.
+        let active = at("large_window.active_keyframes");
+        check(active.clone(), active_keyframes as f64, ACTIVE_KEYFRAMES)?;
+        if active_keyframes < config.active_keyframes {
+            return Err(ConfigError::InvalidSetting {
+                setting: active,
+                value: active_keyframes as f64,
+                requirement: "at least mapping.local_ba.active_keyframes",
+            });
+        }
+        check(
+            at("large_window.max_iterations"),
+            max_iterations as f64,
+            AT_LEAST_ONE,
+        )?;
+        check(at("large_window.initial_lambda"), initial_lambda, POSITIVE)?;
     }
     if let OutlierErase::ChiSquare(rule) = config.outlier_erase {
         check(at("outlier_erase"), rule.reprojection_chi2, POSITIVE)?;
