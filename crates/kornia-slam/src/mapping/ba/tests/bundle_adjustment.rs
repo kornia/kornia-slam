@@ -1153,3 +1153,32 @@ fn the_large_window_applies_above_its_inlier_threshold() {
     );
     assert_eq!(LocalBaParams::default().large(), LocalBaParams::default());
 }
+
+/// Beside the boundary edge 90 -> 30, a second IMU edge runs from a fixed
+/// keyframe into the window (10 -> 120). The prior stands in for the
+/// boundary edge only, so the second edge still enters the solve.
+#[test]
+fn the_prior_replaces_only_its_own_boundary_edge() {
+    let mut map = noisy_inertial_fixture();
+    map.apply_ba_update(marginal_solve(&map, &marginal_params(3)))
+        .unwrap();
+    assert_eq!(
+        map.full_ba_snapshot().marginal_prior().map(|p| p.frame_idx),
+        Some(30)
+    );
+    let mut bridged = map.clone();
+    bridged
+        .apply_insertion(MapInsertion {
+            imu_factors: vec![sampled_imu_edge(10, 120)],
+            ..Default::default()
+        })
+        .unwrap();
+    let plain = marginal_solve(&map, &marginal_params(3));
+    let with_edge = marginal_solve(&bridged, &marginal_params(3));
+    assert!(matches!(plain.next_prior, Some(ref p) if p.frame_idx == 30));
+    assert!(matches!(with_edge.next_prior, Some(ref p) if p.frame_idx == 30));
+    assert_ne!(
+        format!("{:?}", plain.keyframes),
+        format!("{:?}", with_edge.keyframes)
+    );
+}

@@ -660,9 +660,13 @@ pub fn run_local_inertial_ba_with(
         boundary: params.boundary,
         ..ViBaParams::default()
     };
+    // The edge into the oldest active keyframe, as the solver's prior slot.
     let boundary = imu_edges
         .iter()
-        .position(|e| e.from_idx < active_start && e.to_idx >= active_start);
+        .enumerate()
+        .filter(|(_, e)| e.from_idx < active_start && e.to_idx >= active_start)
+        .min_by_key(|(_, e)| e.to_idx)
+        .map(|(i, _)| i);
     if let (BoundaryPrior::Marginal(sigma), Some(e)) = (params.boundary, boundary) {
         vi_params.prior =
             match carried_prior(snapshot, &vi_keyframes, &imu_edges[e], &vi_params, sigma) {

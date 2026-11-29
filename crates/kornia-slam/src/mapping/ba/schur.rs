@@ -1182,16 +1182,24 @@ fn is_boundary_edge(edge: &ImuFactor, kf_local: &[i64]) -> bool {
     kf_local[edge.from_idx] < 0 && kf_local[edge.to_idx] >= 0
 }
 
-/// The keyframe slot a marginal prior replaces the boundary edge on: the
-/// boundary edge's free endpoint, when `Marginal` is asked for with a prior.
+/// The keyframe slot a marginal prior replaces the boundary edge on, when
+/// `Marginal` is asked for with a prior: the free endpoint of the boundary
+/// edge into the oldest active keyframe. Another edge from a fixed keyframe
+/// into the window is independent information and stays.
 fn prior_slot(params: &ViBaParams, imu_edges: &[ImuFactor], kf_local: &[i64]) -> Option<usize> {
     if !matches!(params.boundary, BoundaryPrior::Marginal(_)) || params.prior.is_none() {
         return None;
     }
     imu_edges
         .iter()
-        .find(|edge| is_boundary_edge(edge, kf_local))
+        .filter(|edge| is_boundary_edge(edge, kf_local))
         .map(|edge| edge.to_idx)
+        .min()
+}
+
+/// Whether `edge` is the boundary edge the prior on `slot` stands in for.
+fn replaced_by_prior(edge: &ImuFactor, kf_local: &[i64], slot: Option<usize>) -> bool {
+    slot == Some(edge.to_idx) && is_boundary_edge(edge, kf_local)
 }
 
 /// What a build of the reduced system reads and never changes.
@@ -1265,7 +1273,7 @@ fn build_reduced_system(
     } = *inputs;
     let SystemState { kfs, se3s, xyz } = *state;
     let (n_kf, n_pts) = (kfs.len(), xyz.len());
-    let skip_edge = |edge: &ImuFactor| prior.is_some() && is_boundary_edge(edge, kf_local);
+    let skip_edge = |edge: &ImuFactor| replaced_by_prior(edge, kf_local, prior.map(|(i, _)| i));
 
     // ── 1. Schur blocks for visual residuals ─────────────────────────
     // The blocks of bundle_adjust_schur_with_priors, but A is 6×6 (pose
@@ -1665,7 +1673,7 @@ pub fn visual_inertial_bundle_adjust(
     let (depth_on, depth_rows_gated) =
         depth_gate(keyframes, &xyz, observations, params.depth_gate_factor);
     let prior = prior_slot(params, imu_edges, &kf_local).zip(params.prior.as_ref());
-    let skip_edge = |edge: &ImuFactor| prior.is_some() && is_boundary_edge(edge, &kf_local);
+    let skip_edge = |edge: &ImuFactor| replaced_by_prior(edge, &kf_local, prior.map(|(i, _)| i));
 
     let mut lambda = params.initial_lambda;
     let mut iters_done = 0usize;
