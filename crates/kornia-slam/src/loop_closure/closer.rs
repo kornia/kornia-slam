@@ -1298,22 +1298,35 @@ pub(crate) enum KeyframeGap {
 }
 
 impl KeyframeGap {
-    /// The gap of a keyframe whose edge spans `self` and then the newer `later`: two re-seeds
-    /// keep the larger of each sigma, and a relocalization measured the pose after both.
+    /// The gap of a keyframe whose edge spans `self` and then the newer `later`, never less
+    /// uncertain than either: a later relocalization keeps its found keyframe, a later re-seed
+    /// leaves the pose as uncertain as itself, and each sigma is the larger of the two.
     pub(crate) fn followed_by(self, later: Self) -> Self {
-        match (self, later) {
-            (
-                Self::Reseeded { sigma_m, sigma_rad },
-                Self::Reseeded {
-                    sigma_m: m,
-                    sigma_rad: r,
-                },
-            ) => Self::Reseeded {
+        let (m, r) = self.sigmas();
+        match later {
+            Self::Reseeded { sigma_m, sigma_rad } => Self::Reseeded {
                 sigma_m: sigma_m.max(m),
                 sigma_rad: sigma_rad.max(r),
             },
-            (_, Self::Relocalized { .. }) => later,
-            (Self::Relocalized { .. }, Self::Reseeded { .. }) => self,
+            Self::Relocalized {
+                found_kf,
+                sigma_m,
+                sigma_rad,
+            } => Self::Relocalized {
+                found_kf,
+                sigma_m: sigma_m.max(m),
+                sigma_rad: sigma_rad.max(r),
+            },
+        }
+    }
+
+    /// The `(sigma_m, sigma_rad)` the gap bounds its jump by.
+    fn sigmas(self) -> (f64, f64) {
+        match self {
+            Self::Reseeded { sigma_m, sigma_rad }
+            | Self::Relocalized {
+                sigma_m, sigma_rad, ..
+            } => (sigma_m, sigma_rad),
         }
     }
 

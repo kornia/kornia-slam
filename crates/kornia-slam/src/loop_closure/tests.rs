@@ -2283,9 +2283,21 @@ fn two_reseeded_gaps_merge_as_before() {
     // The values the former `widest` gave, in either order.
     assert_eq!(gap(1.0, 0.1).followed_by(gap(0.5, 0.3)), gap(1.0, 0.3));
     assert_eq!(gap(0.5, 0.3).followed_by(gap(1.0, 0.1)), gap(1.0, 0.3));
-    let relocalized = relocalized_to(3);
-    assert_eq!(gap(1.0, 0.1).followed_by(relocalized), relocalized);
-    assert_eq!(relocalized.followed_by(gap(1.0, 0.1)), relocalized);
+    let relocalized = |sigma_m, sigma_rad| KeyframeGap::Relocalized {
+        found_kf: 3,
+        sigma_m,
+        sigma_rad,
+    };
+    // Neither input's uncertainty is lost: a later relocalization keeps its found keyframe, and
+    // a later re-seed's pose is as uncertain as the re-seed.
+    assert_eq!(
+        gap(40.0, 0.1).followed_by(relocalized(30.0, 0.2)),
+        relocalized(40.0, 0.2)
+    );
+    assert_eq!(
+        relocalized(30.0, 0.1).followed_by(gap(1.0, 0.3)),
+        gap(30.0, 0.3)
+    );
 }
 
 /// A relocalized gap against `found_kf` after a 30 m jump.
@@ -2552,4 +2564,78 @@ fn a_relocalized_gap_stays_in_its_found_keyframes_segment() {
             closer.gaps_for_test()
         );
     }
+}
+
+/// An earlier wider gap merged into a later relocalization keeps its sigmas when that
+/// relocalization's chain is culled and the gap degrades: keyframe 11 relocalized after a 40 m
+/// jump, 13 after a 0.5 m one against 12, and 11 and 12 leave the map.
+#[test]
+fn a_degraded_merge_keeps_the_earlier_wider_jump() {
+    let (mut closer, mut map) = closing_fixture(closing_config(), false);
+    let pose = map.get_keyframe(10).unwrap().frame.pose_world_to_cam;
+    for kf in [11, 12, 13] {
+        map.insert_keyframe(Keyframe::from_frame(frame(kf, pose, &[], Vec::new())))
+            .unwrap();
+    }
+    let relocalized = |found_kf, sigma_m, sigma_rad| KeyframeGap::Relocalized {
+        found_kf,
+        sigma_m,
+        sigma_rad,
+    };
+    closer.note_keyframe_gap(11, relocalized(10, 40.0, 0.4));
+    closer.note_keyframe_gap(13, relocalized(12, 0.5, 0.01));
+    map.remove_keyframe(11).unwrap();
+    map.remove_keyframe(12).unwrap();
+    closer.forget_departed_loops_for_test(&map);
+    assert_eq!(
+        closer.gaps_for_test(),
+        &HashMap::from([(
+            13,
+            KeyframeGap::Reseeded {
+                sigma_m: 40.0,
+                sigma_rad: 0.4
+            }
+        )])
+    );
+}
+
+/// A culled relocalized keyframe followed by a culled re-seed: the next live keyframe's pose is
+/// as uncertain as the re-seed, so it takes an edge from the keyframe before at the wider of
+/// each sigma, not a loop edge to the old found keyframe.
+#[test]
+fn a_relocalization_then_a_reseed_both_culled_keep_the_reseed() {
+    let (mut closer, mut map) = closing_fixture(closing_config(), false);
+    let pose = map.get_keyframe(10).unwrap().frame.pose_world_to_cam;
+    for kf in [11, 12, 13] {
+        map.insert_keyframe(Keyframe::from_frame(frame(kf, pose, &[], Vec::new())))
+            .unwrap();
+    }
+    closer.note_keyframe_gap(
+        11,
+        KeyframeGap::Relocalized {
+            found_kf: 0,
+            sigma_m: 5.0,
+            sigma_rad: 0.3,
+        },
+    );
+    closer.note_keyframe_gap(
+        12,
+        KeyframeGap::Reseeded {
+            sigma_m: 20.0,
+            sigma_rad: 0.2,
+        },
+    );
+    map.remove_keyframe(11).unwrap();
+    map.remove_keyframe(12).unwrap();
+    closer.forget_departed_loops_for_test(&map);
+    assert_eq!(
+        closer.gaps_for_test(),
+        &HashMap::from([(
+            13,
+            KeyframeGap::Reseeded {
+                sigma_m: 20.0,
+                sigma_rad: 0.3
+            }
+        )])
+    );
 }
