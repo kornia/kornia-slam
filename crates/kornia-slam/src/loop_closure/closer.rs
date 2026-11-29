@@ -593,7 +593,7 @@ impl<D: Descriptor> LoopAcceptance<D> {
             .collect();
         // Newest first, so a gap already moved to `next` is always the newer one it follows:
         // the map iterates in no order.
-        departed.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        departed.sort_unstable_by_key(|&(kf, _)| std::cmp::Reverse(kf));
         // Chain bounds as noted: a culled segment start moves its gap into its own chain. One
         // entry per gap, which the map already holds.
         let mut chain_starts: Vec<usize> = self.gaps.keys().copied().collect();
