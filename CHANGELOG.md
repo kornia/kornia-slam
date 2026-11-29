@@ -10,6 +10,42 @@ written for users of the `kornia-slam` and `kornia-sensors` crates and the
 
 ## [Unreleased]
 
+**Default change: the local VI-BA always keeps one keyframe fixed (not scored on datasets).** A
+visual-inertial problem has a 4-DOF gauge, translation and yaw about gravity. When a local VI-BA window
+held every keyframe of its snapshot, all of them were free and only the Levenberg-Marquardt damping held
+that gauge, so the whole window could drift. The oldest snapshot keyframe now stays fixed, as in
+ORB-SLAM3 (`Nd = min(KFs - 2, maxOpt)`). A snapshot reaches this only when it holds at most
+`mapping.local_ba.active_keyframes` keyframes: no active keyframe has an IMU edge to an older one, and no
+older keyframe observes a landmark of the window. On a default inertial run that needs a broken IMU chain
+and no covisibility with the map before it. It also applies to the first windows after a held or
+unbridged `tracking_loss.reseed.keep_inertial` re-seed: the seed keyframe, at velocity zero by
+construction, is now fixed, as in ORB-SLAM3. The visual-only local BA is unchanged.
+
+**Local BA settings in the configuration file.** `mapping.local_ba` holds `active_keyframes` (3),
+`max_iterations` (50) and `initial_lambda` (1.0): the window's active keyframes, and the VI-BA iteration cap
+and initial damping. The defaults are the previous constants, so default solves are unchanged bit for bit.
+`active_keyframes` must be in 1..=100 (the reduced system is `15 · active_keyframes` square, 18 MB at 100),
+`max_iterations` at least 1, and `initial_lambda` finite and positive. The config header prints a
+`local BA` line only when one is set. Library users pass `&mapping::ba::LocalBaParams` to
+`run_local_ba_with` and `run_local_inertial_ba_with`, and select the window with
+`local_window_of(&map, params.active_keyframes, neighbors)`; the old functions use the defaults.
+
+**Octave-weighted reprojection residuals (opt-in, not scored).** `mapping.local_ba.visual_information`
+(`Unit` by default, unchanged bit for bit) set to `OctaveScaled` weights each VI-BA reprojection residual by
+the pixel sigma of its keypoint's octave, `factor^octave` px from the map's `ScalePyramid` (ORB-SLAM3's
+`invSigma2`). Unit weights over-trust a keypoint found at a coarse level by `factor^(2·octave)`, 12.8 times
+at octave 7 for 1.2. The Huber knee then applies to the whitened residual. The visual-only local BA has no
+per-observation weight and ignores the setting. It has no effect on keyframes taken from an optical-flow
+frame: their features carry octave 0, or none, and weigh 1 px. `ViBaParams::observation_sigma_px` carries
+the sigmas; a non-empty vector of the wrong length, or with a value that is not finite or below
+`MIN_OBSERVATION_SIGMA_PX` (1e-3 px), returns `ViBaError::InvalidObservationSigma` before the solve
+allocates anything.
+
+Breaking: `KeyframeJob` replaces `newest_marginal` with `local_ba: LocalBaParams` (whose `newest_marginal`
+it was). `MappingConfig` gains `local_ba` and is no longer `Eq`. `ViBaParams` gains
+`observation_sigma_px`, and `ViBaError` gains `InvalidObservationSigma`; a struct literal must set the new
+fields or use `..Default::default()`.
+
 **After a give-up, a re-seeding frame can relocalize into an older part of the map (opt-in, not scored).**
 `tracking_loss.reseed.relocalize_when_lost` (`false` by default, unchanged bit for bit) makes each frame of
 a re-seed that keeps the inertial state try relocalization before it seeds a new map. A pose against a

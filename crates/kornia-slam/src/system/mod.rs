@@ -21,11 +21,11 @@ mod validation;
 pub use build::BuildError;
 pub use config::{
     CameraSelection, FlowPose, ForwardBackward, FrontendConfig, GyroGuess, KltFirst, KltPrediction,
-    KltRetry, KltRig, LoopClosingExecution, LoopClosingMode, LostRelocalization, MAX_FLOW_THREADS,
-    MAX_KLT_WINDOW, MappingConfig, OrbFrontendConfig, OrbSlamPipeline, OrbTuning,
-    PipelineDefinition, PoseInertial, PoseInertialMinInliers, SYSTEM_CONFIG_VERSION,
-    SensorSelection, StereoCloseDepth, SystemConfig, TrackRefill, TrackingConfig,
-    TrackingLossConfig,
+    KltRetry, KltRig, LocalBaConfig, LoopClosingExecution, LoopClosingMode, LostRelocalization,
+    MAX_ACTIVE_KEYFRAMES, MAX_FLOW_THREADS, MAX_KLT_WINDOW, MappingConfig, OrbFrontendConfig,
+    OrbSlamPipeline, OrbTuning, PipelineDefinition, PoseInertial, PoseInertialMinInliers,
+    SYSTEM_CONFIG_VERSION, SensorSelection, StereoCloseDepth, SystemConfig, TrackRefill,
+    TrackingConfig, TrackingLossConfig,
 };
 pub use counters::{RunCounters, StillnessCounters};
 #[cfg(feature = "serde")]
@@ -71,6 +71,7 @@ use crate::initialization::two_view::TwoViewInitConfig;
 use crate::loop_closure::{
     KeyframeGap, LoopCloser, LoopClosingContext, LoopClosingOutcome, LoopClosureEvent, LoopTiming,
 };
+use crate::mapping::ba::LocalBaParams;
 use crate::mapping::keyframe_mapping::{self, KeyframeGrowthResult, KeyframeInsertion};
 use crate::mapping::map::{
     InertialAlignmentError, Keyframe, LocalBaMergeResult, Map, MapInsertion, MapMutationError,
@@ -208,6 +209,7 @@ pub struct SlamSystem {
     // IMU estimates, sample buffer and the inertial-initialization schedule
     inertial: InertialState,
     local_mapping: LocalMapping,
+    local_ba: LocalBaParams,
     // Place recognition for every keyframe, and loop closing when configured.
     loop_closer: Option<LoopCloser>,
     loop_closure_events: Vec<LoopClosureEvent>,
@@ -334,6 +336,7 @@ impl SlamSystem {
             map,
             map_publication_gate,
             local_mapping,
+            local_ba: settings.local_ba,
             state: SystemState::new(),
             inertial: InertialState::new(),
             loop_closer,
@@ -1427,12 +1430,7 @@ impl SlamSystem {
         // try_insert_keyframe), they don't gate resuming tracking.
         self.state.mode = SystemMode::Tracking;
         self.state.imu_init_timestamp_sec = Some(timestamp_sec);
-        if !self.local_mapping.submit(KeyframeJob {
-            imu_initialized: true,
-            imu_t_bc: self.rig.camera_to_body(),
-            gravity_world: self.inertial.gravity_world,
-            newest_marginal: self.wants_newest_marginal(),
-        }) {
+        if !self.local_mapping.submit(self.keyframe_job(true)) {
             self.dbg("[local_mapping] worker is unavailable".into());
         }
         self.apply_local_mapping_results();
@@ -2724,6 +2722,19 @@ impl SlamSystem {
         self.imu_trust(timestamp_sec).trusted
     }
 
+    /// The local-mapping job for the newest keyframe.
+    fn keyframe_job(&self, imu_initialized: bool) -> KeyframeJob {
+        KeyframeJob {
+            imu_initialized,
+            imu_t_bc: self.rig.camera_to_body(),
+            gravity_world: self.inertial.gravity_world,
+            local_ba: LocalBaParams {
+                newest_marginal: self.wants_newest_marginal(),
+                ..self.local_ba
+            },
+        }
+    }
+
     /// Whether local BA reports the newest keyframe's marginal: the covariance
     /// trust and the innovation gate read it.
     fn wants_newest_marginal(&self) -> bool {
@@ -3043,12 +3054,10 @@ impl SlamSystem {
             self.refine_inertial_init(timestamp_sec);
         }
 
-        if !self.local_mapping.submit(KeyframeJob {
-            imu_initialized,
-            imu_t_bc: self.rig.camera_to_body(),
-            gravity_world: self.inertial.gravity_world,
-            newest_marginal: self.wants_newest_marginal(),
-        }) {
+        if !self
+            .local_mapping
+            .submit(self.keyframe_job(imu_initialized))
+        {
             self.dbg("[local_mapping] worker is unavailable".into());
         }
         // Synchronous mode has a completed correction available immediately;
@@ -3223,12 +3232,7 @@ impl SlamSystem {
         if outcome.pgo_applied {
             self.tracker.reset_tracks();
             if self.state.imu_initialized {
-                if !self.local_mapping.submit(KeyframeJob {
-                    imu_initialized: true,
-                    imu_t_bc: self.rig.camera_to_body(),
-                    gravity_world: self.inertial.gravity_world,
-                    newest_marginal: self.wants_newest_marginal(),
-                }) {
+                if !self.local_mapping.submit(self.keyframe_job(true)) {
                     self.dbg("[local_mapping] worker is unavailable after PGO".into());
                 }
                 self.apply_local_mapping_results();

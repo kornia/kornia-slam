@@ -6,6 +6,9 @@ use kornia_3d::camera::PinholeCamera;
 use kornia_3d::pose::Pose3d;
 use kornia_algebra::Vec3F64;
 
+use crate::mapping::ba::{
+    LocalBaParams, local_window_of, run_local_ba_with, run_local_inertial_ba_with,
+};
 use crate::mapping::map::{BaSnapshot, BaUpdate, BaUpdateError, LocalBaMergeResult, Map};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -36,27 +39,26 @@ pub struct KeyframeJob {
     pub imu_initialized: bool,
     pub imu_t_bc: Option<Pose3d>,
     pub gravity_world: Vec3F64,
-    /// Ask the inertial solve for the newest keyframe's marginal covariance.
-    pub newest_marginal: bool,
+    pub local_ba: LocalBaParams,
 }
 
-fn capture_local_window(map: &Map) -> BaSnapshot {
-    map.ba_snapshot(&super::ba::local_window(map))
+fn capture_local_window(map: &Map, job: &KeyframeJob) -> BaSnapshot {
+    map.ba_snapshot(&local_window_of(map, job.local_ba.active_keyframes, []))
 }
 
 fn solve_snapshot(snapshot: BaSnapshot, camera: &PinholeCamera, job: &KeyframeJob) -> BaUpdate {
     if job.imu_initialized {
-        super::ba::run_local_inertial_ba(
+        run_local_inertial_ba_with(
             snapshot,
             camera,
             job.imu_t_bc,
             job.gravity_world,
             &[],
             &[],
-            job.newest_marginal,
+            &job.local_ba,
         )
     } else {
-        super::ba::run_local_ba(snapshot, camera)
+        run_local_ba_with(snapshot, camera, &job.local_ba)
     }
 }
 
@@ -126,6 +128,7 @@ impl LocalMapping {
             } => {
                 let snapshot = capture_local_window(
                     &map.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
+                    &job,
                 );
                 let update = solve_snapshot(snapshot, camera, &job);
                 // Cull under the same lock as the merge, so a completed result
@@ -247,6 +250,7 @@ impl LocalMappingHandle {
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
                         capture_local_window(
                             &map.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
+                            &job,
                         )
                     };
 
@@ -330,7 +334,10 @@ mod tests {
     use kornia_3d::camera::PinholeCamera;
     use kornia_algebra::Vec3F64;
 
-    use super::{BaUpdateError, KeyframeJob, LocalMapping, LocalMappingBackend, LocalMappingMode};
+    use super::{
+        BaUpdateError, KeyframeJob, LocalBaParams, LocalMapping, LocalMappingBackend,
+        LocalMappingMode,
+    };
     use crate::mapping::map::{InertialAlignment, KeyframeVelocity, Map};
     use kornia_algebra::SO3F64;
     use kornia_sensors::imu::ImuBias;
@@ -353,7 +360,7 @@ mod tests {
             imu_initialized: false,
             imu_t_bc: None,
             gravity_world: Vec3F64::ZERO,
-            newest_marginal: false,
+            local_ba: LocalBaParams::default(),
         }
     }
 

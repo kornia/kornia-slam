@@ -3,10 +3,11 @@ use kornia_sensors::SensorRig;
 
 use super::config::{
     CameraSelection, FlowPose, ForwardBackward, FrontendConfig, GyroGuess, KltFirst, KltRetry,
-    KltRig, LoopClosingMode, LostRelocalization, MAX_FLOW_THREADS, MAX_KLT_WINDOW,
-    OrbFrontendConfig, OrbSlamPipeline, OrbTuning, PipelineDefinition, PoseInertial,
-    PoseInertialMinInliers, SYSTEM_CONFIG_VERSION, SensorSelection, StereoCloseDepth, SystemConfig,
-    TrackRefill, TrackingConfig, TrackingLossConfig,
+    KltRig, LocalBaConfig, LoopClosingMode, LostRelocalization, MAX_ACTIVE_KEYFRAMES,
+    MAX_FLOW_THREADS, MAX_KLT_WINDOW, OrbFrontendConfig, OrbSlamPipeline, OrbTuning,
+    PipelineDefinition, PoseInertial, PoseInertialMinInliers, SYSTEM_CONFIG_VERSION,
+    SensorSelection, StereoCloseDepth, SystemConfig, TrackRefill, TrackingConfig,
+    TrackingLossConfig,
 };
 use super::recovery::{RecoveryConfig, SeedPlacement};
 use crate::inertial::trust::ImuTrustMode;
@@ -121,6 +122,7 @@ impl OrbSlamPipeline {
             }
         }
         validate_keyframes(&self.keyframes, sensors.imu)?;
+        validate_local_ba(&self.mapping.local_ba)?;
         validate_loop_closing(&self.loop_closing, sensors)?;
         validate_tracking_loss(&self.tracking_loss)?;
         validate_lost_relocalization(&self.tracking_loss, &self.loop_closing)?;
@@ -322,6 +324,21 @@ fn validate_keyframes(policy: &KeyframePolicy, imu: bool) -> Result<(), ConfigEr
         return Err(ConfigError::UnboundedInertialKeyframes);
     }
     Ok(())
+}
+
+fn validate_local_ba(config: &LocalBaConfig) -> Result<(), ConfigError> {
+    let at = |field| format!("mapping.local_ba.{field}");
+    check(
+        at("active_keyframes"),
+        config.active_keyframes as f64,
+        ACTIVE_KEYFRAMES,
+    )?;
+    check(
+        at("max_iterations"),
+        config.max_iterations as f64,
+        AT_LEAST_ONE,
+    )?;
+    check(at("initial_lambda"), config.initial_lambda, POSITIVE)
 }
 
 fn validate_initialization(config: &TwoViewInitConfig) -> Result<(), ConfigError> {
@@ -752,6 +769,9 @@ const SOLVER_POSITIVE: Requirement = Requirement(
 );
 const NON_NEGATIVE: Requirement = Requirement("finite and >= 0", |v| v >= 0.0);
 const AT_LEAST_ONE: Requirement = Requirement("finite and >= 1", |v| v >= 1.0);
+const ACTIVE_KEYFRAMES: Requirement = Requirement("in [1, 100]", |v| {
+    (1.0..=MAX_ACTIVE_KEYFRAMES as f64).contains(&v)
+});
 const UNIT_INTERVAL: Requirement = Requirement("in [0, 1]", |v| (0.0..=1.0).contains(&v));
 const OPEN_UNIT: Requirement = Requirement("in (0, 1)", |v| v > 0.0 && v < 1.0);
 const OPEN_UNIT_UPPER: Requirement = Requirement("in (0, 1]", |v| v > 0.0 && v <= 1.0);

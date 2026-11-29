@@ -22,6 +22,11 @@ fn camera() -> PinholeCamera {
 /// Noncontiguous, unsorted frame IDs, a retired landmark slot, and an older
 /// landmark outside the active window make index/selection mistakes observable.
 fn fixture() -> Map {
+    fixture_of(&KF_IDS)
+}
+
+/// [`fixture`] over keyframes `ids`, inserted in that order.
+fn fixture_of(ids: &[usize]) -> Map {
     let points: Vec<_> = (0..12)
         .map(|i| {
             Vec3F64::new(
@@ -32,7 +37,7 @@ fn fixture() -> Map {
         })
         .collect();
     let mut map = Map::new();
-    for (slot, id) in KF_IDS.into_iter().enumerate() {
+    for (slot, &id) in ids.iter().enumerate() {
         let mut frame = test_frame(id, vec![[0; 32]; 14]);
         let tx = -0.2 * slot as f64;
         for (feature, point) in points.iter().enumerate() {
@@ -51,7 +56,7 @@ fn fixture() -> Map {
         position,
         color: [0; 3],
         reference: ObservationKey {
-            keyframe_idx: KF_IDS[0],
+            keyframe_idx: ids[0],
             feature_idx,
         },
     };
@@ -63,7 +68,7 @@ fn fixture() -> Map {
         let id = map
             .insert_landmark(seed(feature, point + Vec3F64::new(0.02, -0.01, 0.04)))
             .unwrap();
-        for kf in &KF_IDS[1..] {
+        for kf in &ids[1..] {
             map.link_observation(*kf, feature, id).unwrap();
         }
     }
@@ -622,4 +627,210 @@ fn local_inertial_ba_reports_its_solve() {
             .solve_stats()
             .is_none()
     );
+}
+
+/// FNV-1a over `bytes`.
+fn fnv1a(hash: u64, bytes: impl IntoIterator<Item = u8>) -> u64 {
+    bytes.into_iter().fold(hash, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// The merged map state (`Debug` of `f64` round-trips, so the text holds
+/// every bit) and the bits of the newest marginal, hashed.
+fn merged_fingerprint(map: &Map, update: BaUpdate) -> u64 {
+    let mut map = map.clone();
+    let merged = map.apply_ba_update(update).unwrap();
+    let hash = fnv1a(
+        0xcbf2_9ce4_8422_2325,
+        map.state_fingerprint_for_test().into_bytes(),
+    );
+    match merged.newest_marginal {
+        Some((kf_idx, marginal)) => fnv1a(
+            hash,
+            (kf_idx as u64).to_le_bytes().into_iter().chain(
+                (0..15)
+                    .flat_map(|r| (0..15).map(move |c| (r, c)))
+                    .flat_map(|(r, c)| marginal[(r, c)].to_bits().to_le_bytes()),
+            ),
+        ),
+        None => hash,
+    }
+}
+
+/// A 0.1 s IMU edge of 20 still samples, at a consumer MEMS's noise. The
+/// two-sample [`imu_edge`] is so stiff that the undamped system at the
+/// solution is not positive definite, which leaves no newest marginal.
+fn sampled_imu_edge(prev: usize, curr: usize) -> ImuFactor {
+    let calib = ImuCalib {
+        gyro_noise: 1.2e-4,
+        accel_noise: 1.9e-3,
+        gyro_bias_noise: 2e-6,
+        accel_bias_noise: 4e-5,
+    };
+    let samples: Vec<ImuMeasurement> = (0..=20)
+        .map(|k| ImuMeasurement {
+            timestamp: k as f64 * 0.005,
+            gyro: Vec3F64::ZERO,
+            accel: Vec3F64::ZERO,
+        })
+        .collect();
+    ImuFactor {
+        prev_kf_idx: prev,
+        curr_kf_idx: curr,
+        preintegrated: PreintegratedImu::from_measurements(
+            ImuBias::default(),
+            calib,
+            &samples,
+            0.0,
+            0.1,
+        ),
+        raw_samples: samples,
+        t0: 0.0,
+        t1: 0.1,
+        bias_walk_extra_s: 0.0,
+    }
+}
+
+/// Six keyframes on an IMU chain, with deterministic pose, velocity and
+/// bias noise: the local window holds three active keyframes and fixed
+/// context.
+fn noisy_inertial_fixture() -> Map {
+    noisy_inertial_fixture_of(&[80, 10, 90, 30, 120, 60])
+}
+
+/// [`noisy_inertial_fixture`] over keyframes `ids`.
+fn noisy_inertial_fixture_of(ids: &[usize]) -> Map {
+    let mut map = fixture_of(ids);
+    map.edit_keyframes_for_test(|slot, kf| {
+        let s = slot as f64;
+        kf.frame.pose_world_to_cam.translation.x += 0.01 * ((slot * 7 % 5) as f64 - 2.0);
+        kf.frame.pose_world_to_cam.translation.z += 0.004 * ((slot * 3 % 4) as f64 - 1.5);
+        kf.velocity_world = Vec3F64::new(2.0 + 0.05 * s, 0.03 * s, -0.01);
+        kf.imu_bias.accel.x = 0.05;
+        kf.imu_bias.gyro.z = 0.001 * s;
+    });
+    map.apply_insertion(MapInsertion {
+        imu_factors: ids
+            .windows(2)
+            .map(|w| sampled_imu_edge(w[0], w[1]))
+            .collect(),
+        ..Default::default()
+    })
+    .unwrap();
+    map
+}
+
+/// The default local solves, pinned on the base before any local-BA setting
+/// existed: a settings refactor, a factor swap or a new opt-in weight that
+/// changes one bit of the default path fails here.
+#[test]
+fn default_local_solves_match_their_golden_fingerprints() {
+    let visual = fixture();
+    let visual_update = run_local_ba(visual.ba_snapshot(&local_window(&visual)), &camera());
+    let inertial = noisy_inertial_fixture();
+    let solve = |newest_marginal| {
+        run_local_inertial_ba(
+            inertial.ba_snapshot(&local_window(&inertial)),
+            &camera(),
+            None,
+            Vec3F64::ZERO,
+            &[],
+            &[],
+            newest_marginal,
+        )
+    };
+    // Fixed context in both windows: a solve with every keyframe free is
+    // not on this path.
+    assert_eq!(
+        visual.ba_snapshot(&local_window(&visual)).keyframes().len(),
+        5
+    );
+    assert_eq!(
+        inertial
+            .ba_snapshot(&local_window(&inertial))
+            .keyframes()
+            .len(),
+        6
+    );
+    let (plain, marginal) = (solve(false), solve(true));
+    assert!(plain.solve_stats().is_some_and(|s| s.iterations > 0));
+    assert!(marginal.newest_marginal.is_some());
+    assert_eq!(
+        (
+            merged_fingerprint(&visual, visual_update),
+            merged_fingerprint(&inertial, plain),
+            merged_fingerprint(&inertial, marginal),
+        ),
+        (
+            0x7079_99de_7635_af4a,
+            0x246d_ce69_82ce_a9c1,
+            0x3710_e132_316f_9a6f
+        )
+    );
+}
+
+/// A VI window holding every keyframe has a 4-DOF gauge (translation, yaw)
+/// that only damping would hold: the oldest keyframe stays fixed (ORB-SLAM3
+/// `Nd = min(KFs - 2, maxOpt)`), and the others still move.
+#[test]
+fn a_window_of_every_keyframe_keeps_its_oldest_pose() {
+    let map = noisy_inertial_fixture_of(&[80, 10, 90]);
+    let snapshot = map.ba_snapshot(&local_window(&map));
+    assert_eq!(snapshot.keyframes().len(), 3, "no fixed context");
+    let update = run_local_inertial_ba(snapshot, &camera(), None, Vec3F64::ZERO, &[], &[], false);
+    assert!(update.solve_stats().is_some_and(|s| s.iterations > 0));
+    let mut solved = map.clone();
+    solved.apply_ba_update(update).unwrap();
+    let state = |map: &Map, id| {
+        let kf = map.get_keyframe(id).unwrap();
+        format!(
+            "{:?} {:?} {:?}",
+            kf.frame.pose_world_to_cam, kf.velocity_world, kf.imu_bias
+        )
+    };
+    assert_eq!(state(&solved, 80), state(&map, 80));
+    for id in [10, 90] {
+        assert_ne!(
+            solved.get_keyframe(id).unwrap().frame.pose_world_to_cam,
+            map.get_keyframe(id).unwrap().frame.pose_world_to_cam
+        );
+    }
+}
+
+/// `OctaveScaled` reaches the VI-BA rows through the window: octave 0
+/// everywhere gives the unit solve's bits (sigma 1 px), coarse octaves
+/// another solve.
+#[test]
+fn octave_scaled_information_weights_the_inertial_window() {
+    let solve = |map: &Map, visual_information| {
+        let update = run_local_inertial_ba_with(
+            map.ba_snapshot(&local_window(map)),
+            &camera(),
+            None,
+            Vec3F64::ZERO,
+            &[],
+            &[],
+            &LocalBaParams {
+                visual_information,
+                ..LocalBaParams::default()
+            },
+        );
+        merged_fingerprint(map, update)
+    };
+    let mut map = noisy_inertial_fixture();
+    map.edit_keyframes_for_test(|_, kf| {
+        kf.frame.features.octaves = vec![0; kf.frame.features.keypoints_xy.len()];
+    });
+    let unit = solve(&map, VisualInformation::Unit);
+    assert_eq!(solve(&map, VisualInformation::OctaveScaled), unit);
+    map.edit_keyframes_for_test(|_, kf| {
+        for (i, octave) in kf.frame.features.octaves.iter_mut().enumerate() {
+            *octave = (i % 4) as u8;
+        }
+    });
+    // The map state, octaves included, is in the fingerprint: compare
+    // within the coarse map.
+    let coarse_unit = solve(&map, VisualInformation::Unit);
+    assert_ne!(solve(&map, VisualInformation::OctaveScaled), coarse_unit);
 }

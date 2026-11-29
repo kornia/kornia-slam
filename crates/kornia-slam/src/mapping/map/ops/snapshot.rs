@@ -5,6 +5,7 @@
 
 use crate::features::Descriptor;
 use crate::features::RBrief;
+use crate::features::ScalePyramid;
 use crate::mapping::map::{ImuFactor, Keyframe, Map, MapPoint};
 use kornia_3d::pose::Pose3d;
 use kornia_algebra::{Mat15F64, Vec3F64};
@@ -32,6 +33,7 @@ pub struct BaSnapshot<D = RBrief> {
     pub(super) map_points: Vec<MapPoint<D>>,
     pub(super) imu_factors: Vec<ImuFactor>,
     pub(super) world_epoch: u64,
+    pub(super) scale_pyramid: ScalePyramid,
 }
 
 /// Estimated quantities for a captured keyframe; identity stays in the snapshot.
@@ -131,6 +133,11 @@ impl<D> BaSnapshot<D> {
         &self.imu_factors
     }
 
+    /// The pyramid the captured keyframes' octaves index.
+    pub fn scale_pyramid(&self) -> ScalePyramid {
+        self.scale_pyramid
+    }
+
     /// Starts an unchanged numeric result, including the original IMU edges.
     /// Solvers replace estimates in this result without changing their inputs.
     pub(crate) fn into_update(self) -> BaUpdate<D> {
@@ -192,6 +199,7 @@ impl<D: Descriptor> Map<D> {
             map_points,
             imu_factors,
             world_epoch: self.world_epoch,
+            scale_pyramid: self.scale_pyramid,
         }
     }
 

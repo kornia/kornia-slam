@@ -1968,6 +1968,85 @@ mod recovery_after_loss {
             .collect()
     }
 
+    /// A held re-seed starts its map at the seed keyframe, at velocity zero,
+    /// with no IMU edge and no landmark shared with an older keyframe. Its
+    /// first local windows hold every keyframe of the new map: the seed
+    /// keyframe stays fixed as the gauge anchor (ORB-SLAM3 keeps one fixed),
+    /// and the two keyframes after it are solved.
+    #[test]
+    fn a_held_reseed_keeps_its_seed_keyframe_fixed() {
+        let mut system = held(7.0);
+        system.inertial.latest_image_timestamp_sec = Some(15.0);
+        system.process_imu(&level_samples(14.0, 400, Vec3F64::ZERO));
+        assert!(system.give_up(&stereo_frame(140), 5.0));
+        let seed_pose = system.state.pose_world_to_cam;
+        let booted = system.bootstrap_step(seeding_frame(141, seed_pose), 15.05);
+        assert_eq!(booted.status, TrackingStatus::KeyframeAccepted);
+
+        let state = |system: &SlamSystem, idx| {
+            let map = system.map.lock().unwrap();
+            let kf = map.get_keyframe(idx).expect("keyframe");
+            format!(
+                "{:?} {:?} {:?}",
+                kf.frame.pose_world_to_cam, kf.velocity_world, kf.imu_bias
+            )
+        };
+        let (landmarks, positions): (Vec<usize>, Vec<Vec3F64>) = {
+            let map = system.map.lock().unwrap();
+            let seed = map.get_keyframe(141).expect("seed keyframe");
+            assert_eq!(seed.velocity_world, Vec3F64::ZERO, "held seeds rest");
+            seed.map_point_by_desc_idx
+                .iter()
+                .flatten()
+                .map(|&id| (id, map.map_points()[id].position))
+                .unzip()
+        };
+        assert!(landmarks.len() >= 10, "{} landmarks", landmarks.len());
+        let seeded = state(&system, 141);
+
+        for (k, idx) in [(1.0, 142), (2.0, 143)] {
+            let truth = Pose3d::new(
+                seed_pose.rotation,
+                seed_pose.translation - Vec3F64::new(0.02 * k, 0.0, 0.0),
+            );
+            let mut frame = frame_seeing_points(idx, truth, &positions);
+            frame.depth = positions
+                .iter()
+                .map(|p| truth.transform_point(p).z as f32)
+                .collect();
+            // Start off the truth, so the solve has something to move.
+            system.state.pose_world_to_cam = Pose3d::new(
+                truth.rotation,
+                truth.translation + Vec3F64::new(0.0, 0.01, 0.0),
+            );
+            let matches: Vec<(usize, usize)> = landmarks
+                .iter()
+                .enumerate()
+                .map(|(i, &id)| (id, i))
+                .collect();
+            assert!(system.insert_keyframe(&frame, 15.05 + 0.05 * k, &matches));
+        }
+
+        let map = system.map.lock().unwrap();
+        assert_eq!(map.keyframes().len(), 3, "a new map of three keyframes");
+        assert_eq!(map.imu_factors().len(), 2, "no edge into the seed");
+        drop(map);
+        assert_eq!(state(&system, 141), seeded);
+        let newest = system
+            .map
+            .lock()
+            .unwrap()
+            .get_keyframe(143)
+            .unwrap()
+            .frame
+            .pose_world_to_cam;
+        assert_ne!(
+            newest.translation.y,
+            seed_pose.translation.y + 0.01,
+            "solved"
+        );
+    }
+
     #[test]
     fn a_plausible_coast_seeds_the_next_map_there_and_keeps_the_inertial_state() {
         let mut system = kept(7.0);

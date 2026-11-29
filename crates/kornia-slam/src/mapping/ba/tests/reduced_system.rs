@@ -272,3 +272,191 @@ fn a_singular_or_depth_free_point_is_left_out_of_the_marginal() {
     assert!(left_out_of_marginal(&diagonal(1.0, 1.0, 1e-10)));
     assert!(!left_out_of_marginal(&diagonal(1.0, 1.0, 1e-3)));
 }
+
+/// One free pose over fixed points, half of whose observations sit 3 px off
+/// in x.
+fn offset_rows_scene() -> (Vec<Vec3F64>, Vec<BaObservation>, Vec<bool>, PinholeCamera) {
+    let camera = PinholeCamera {
+        fx: 400.0,
+        fy: 400.0,
+        cx: 320.0,
+        cy: 240.0,
+        k1: 0.0,
+        k2: 0.0,
+        p1: 0.0,
+        p2: 0.0,
+    };
+    let (mut points, mut observations, mut coarse) = (Vec::new(), Vec::new(), Vec::new());
+    for ix in -3i32..=3 {
+        for iy in -3i32..=3 {
+            let p = Vec3F64::new(
+                ix as f64 * 0.3,
+                iy as f64 * 0.3,
+                2.0 + (ix + iy).abs() as f64 * 0.5,
+            );
+            let is_coarse = (ix + iy) % 2 != 0;
+            let shift = if is_coarse { 3.0 } else { 0.0 };
+            observations.push(BaObservation {
+                pose_idx: 0,
+                point_idx: points.len(),
+                pixel: [
+                    (camera.fx * p.x / p.z + camera.cx + shift) as f32,
+                    (camera.fy * p.y / p.z + camera.cy) as f32,
+                ],
+                fixed_pose: false,
+                fixed_point: true,
+                depth_meas: None,
+                depth_sigma: 1.0,
+            });
+            points.push(p);
+            coarse.push(is_coarse);
+        }
+    }
+    (points, observations, coarse, camera)
+}
+
+fn solve_one_pose(
+    points: &[Vec3F64],
+    observations: &[BaObservation],
+    camera: &PinholeCamera,
+    observation_sigma_px: Vec<f32>,
+) -> Result<ViBaResult, ViBaError> {
+    let keyframes = [ViBaKeyframe {
+        pose: Pose3d::IDENTITY,
+        velocity: Vec3F64::ZERO,
+        bias: ImuBias::default(),
+        fixed: false,
+    }];
+    let params = ViBaParams {
+        observation_sigma_px,
+        ..ViBaParams::default()
+    };
+    visual_inertial_bundle_adjust(
+        &keyframes,
+        points,
+        observations,
+        &[],
+        &[],
+        &[],
+        camera,
+        &params,
+    )
+}
+
+/// At unit information the pose splits the 3 px between the two halves; at
+/// sigma 4 px for the offset rows it follows the 1 px ones.
+#[test]
+fn observation_sigma_whitens_the_reprojection_rows() {
+    let (points, observations, coarse, camera) = offset_rows_scene();
+    let fine_error_px = |sigmas: Vec<f32>| {
+        let out = solve_one_pose(&points, &observations, &camera, sigmas).unwrap();
+        let pose = out.keyframes[0].pose;
+        let errors: Vec<f64> = observations
+            .iter()
+            .zip(&coarse)
+            .filter(|(_, c)| !**c)
+            .map(|(o, _)| {
+                let pc = pose.transform_point(&points[o.point_idx]);
+                camera.fx * pc.x / pc.z + camera.cx - o.pixel[0] as f64
+            })
+            .collect();
+        (errors.iter().sum::<f64>() / errors.len() as f64).abs()
+    };
+    let unit = fine_error_px(Vec::new());
+    let weighted = fine_error_px(coarse.iter().map(|&c| if c { 4.0 } else { 1.0 }).collect());
+    eprintln!("fine-row mean error: unit {unit:.4} px, weighted {weighted:.4} px");
+    assert!(unit > 1.0, "unit information error {unit} px");
+    assert!(
+        weighted < 0.25 * unit,
+        "weighted {weighted} px, unit {unit} px"
+    );
+    let ones = fine_error_px(vec![1.0; observations.len()]);
+    assert_eq!(ones.to_bits(), unit.to_bits(), "1 px everywhere is unit");
+}
+
+#[test]
+fn observation_sigmas_of_the_wrong_length_or_value_are_refused() {
+    let (points, observations, _, camera) = offset_rows_scene();
+    let n = observations.len();
+    let mut bad: Vec<Vec<f32>> = vec![vec![1.0; n - 1], vec![1.0; n + 1]];
+    for value in [0.0, -1.0, f32::NAN, f32::INFINITY, 1e-4, 1e-30] {
+        let mut sigmas = vec![1.0; n];
+        sigmas[n / 2] = value;
+        bad.push(sigmas);
+    }
+    for sigmas in bad {
+        let len = sigmas.len();
+        assert!(matches!(
+            solve_one_pose(&points, &observations, &camera, sigmas),
+            Err(ViBaError::InvalidObservationSigma { len: l, observations: o }) if l == len && o == n
+        ));
+    }
+    let mut smallest = vec![1.0; n];
+    smallest[n / 2] = MIN_OBSERVATION_SIGMA_PX;
+    assert!(solve_one_pose(&points, &observations, &camera, smallest).is_ok());
+}
+
+/// With one sigma `s` on every reprojection row and every other weight (IMU
+/// information, the accel-bias prior, both Huber knees) divided by `s²`, the
+/// whole cost is the unit cost over `s²`. Levenberg-Marquardt here is scale
+/// invariant (Marquardt damping, relative stop), so the solution is the unit
+/// one and the newest marginal is `s²` times the unit marginal. A row or
+/// block left at unit weight (a free point's `jx`, its C block, the
+/// residual) breaks one of the two.
+#[test]
+fn whitening_every_row_by_one_sigma_scales_the_marginal_by_its_square() {
+    use crate::features::ScalePyramid;
+    use crate::mapping::ba::visual_information::VisualInformation;
+    let mut window = cruise_window(5);
+    for observation in &mut window.observations {
+        observation.depth_meas = None;
+    }
+    let sigma_f32 = VisualInformation::OctaveScaled.sigma_px(2, ScalePyramid::ORB);
+    let s2 = f64::from(sigma_f32).powi(2);
+    let unit_params = ViBaParams {
+        newest_marginal: true,
+        ..ViBaParams::default()
+    };
+    let whitened_params = ViBaParams {
+        observation_sigma_px: vec![sigma_f32; window.observations.len()],
+        imu_weight: unit_params.imu_weight / s2,
+        accel_bias_prior_weight: unit_params.accel_bias_prior_weight / s2,
+        huber_imu_chi2: unit_params.huber_imu_chi2 / s2,
+        huber_reproj_px_sq: unit_params.huber_reproj_px_sq / s2,
+        ..unit_params.clone()
+    };
+    let unit = solve(&window, &unit_params);
+    let whitened = solve(&window, &whitened_params);
+    let close = |a: f64, b: f64| (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1e-12);
+    assert_eq!(unit.iterations, whitened.iterations);
+    assert!(
+        window.observations.iter().all(|o| !o.fixed_point),
+        "free points"
+    );
+    for (u, w) in unit.points.iter().zip(&whitened.points) {
+        for (a, b) in [(u.x, w.x), (u.y, w.y), (u.z, w.z)] {
+            assert!(close(a, b), "point {a} vs {b}");
+        }
+    }
+    for (u, w) in unit.keyframes.iter().zip(&whitened.keyframes) {
+        let (a, b) = (u.pose.translation, w.pose.translation);
+        for (a, b) in [(a.x, b.x), (a.y, b.y), (a.z, b.z)] {
+            assert!(close(a, b), "translation {a} vs {b}");
+        }
+    }
+    let (u, w) = (
+        unit.newest_marginal.expect("unit marginal"),
+        whitened.newest_marginal.expect("whitened marginal"),
+    );
+    let worst = u
+        .iter()
+        .zip(w.iter())
+        .map(|(u, w)| (w - s2 * u).abs() / (s2 * u).abs().max(1e-30))
+        .filter(|r| r.is_finite())
+        .fold(0.0f64, f64::max);
+    let diagonal_worst = (0..15)
+        .map(|d| (w[(d, d)] / (s2 * u[(d, d)]) - 1.0).abs())
+        .fold(0.0f64, f64::max);
+    eprintln!("marginal ratio error: diagonal {diagonal_worst:.3e}, any entry {worst:.3e}");
+    assert!(diagonal_worst < 1e-9, "diagonal {diagonal_worst:e}");
+}
