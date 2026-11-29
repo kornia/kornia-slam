@@ -2712,6 +2712,27 @@ mod stillness {
         (0..grid().len()).map(|i| (i, i)).collect()
     }
 
+    /// `insert_keyframe`'s bookkeeping for frame `idx` at `t`: the map gains
+    /// the keyframe, observing the grid landmarks of `matches`, and it becomes
+    /// the tracking reference and the last keyframe.
+    fn insert_synthetic_keyframe(
+        system: &mut SlamSystem,
+        idx: usize,
+        t: f64,
+        matches: &[(usize, usize)],
+    ) {
+        let mut map = system.map.lock().unwrap();
+        let frame = frame_seeing_points(idx, Pose3d::IDENTITY, &grid());
+        map.insert_keyframe(Keyframe::from_frame(frame)).unwrap();
+        for &(landmark, feature) in matches {
+            map.link_observation(idx, feature, landmark).unwrap();
+        }
+        drop(map);
+        system.inertial.last_keyframe_timestamp_sec = Some(t);
+        system.state.current_keyframe_idx = Some(idx);
+        system.state.last_keyframe_idx = Some(idx);
+    }
+
     /// Runs `frames`, each seeing the grid where keyframe 0 saw it, and
     /// returns the frames a keyframe was due on; `last` is the last one.
     fn keyframes(
@@ -2743,7 +2764,7 @@ mod stillness {
             if system.keyframe_due(&steady(idx, *last), image, t) {
                 due.push(idx);
                 *last = idx;
-                system.inertial.last_keyframe_timestamp_sec = Some(t);
+                insert_synthetic_keyframe(system, idx, t, &matches);
             }
         }
         due
@@ -2802,9 +2823,10 @@ mod stillness {
             system.inertial.latest_image_timestamp_sec = Some(t);
             system.advance_stillness(t);
             let due = system.keyframe_due_while_lost(t);
+            // A lost keyframe is inserted at the coasted pose with no matches.
             if due && !system.withhold_lost_keyframe(idx, t, due) {
                 lost.push(idx);
-                system.inertial.last_keyframe_timestamp_sec = Some(t);
+                insert_synthetic_keyframe(system, idx, t, &[]);
             }
             system.prune_imu_after_frame(t);
         }
@@ -2835,7 +2857,10 @@ mod stillness {
         let mut off = system(Stillness::Off);
         assert!(keyframes(&mut gated, 1..21, &mut 0).is_empty());
         keyframes(&mut off, 1..21, &mut 0);
+        // Back to keyframe 0, where the gated run's last keyframe still is.
         off.inertial.last_keyframe_timestamp_sec = Some(stamp(0));
+        off.state.last_keyframe_idx = Some(0);
+        off.state.current_keyframe_idx = Some(0);
         let lost = lost_keyframes(&mut gated, 21..141, 1);
         assert_eq!(lost.first(), Some(&21));
         assert_eq!(lost, lost_keyframes(&mut off, 21..141, 1));
