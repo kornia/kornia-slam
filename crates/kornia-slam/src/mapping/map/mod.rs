@@ -65,6 +65,7 @@ use crate::mapping::ba::marginalization::MarginalPrior;
 pub use imu_factor::ImuFactor;
 pub use keyframe::Keyframe;
 pub use map_point::{LandmarkObservation, MapPoint, ObservationKey};
+pub(crate) use ops::PriorUpdate;
 pub use ops::{
     BaSnapshot, BaUpdate, BaUpdateError, BaWindow, GraphCorrectionResult, InertialAlignment,
     InertialAlignmentError, KeyframeBaCorrection, KeyframePoseChange, KeyframeVelocity,

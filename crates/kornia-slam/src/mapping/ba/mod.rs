@@ -19,6 +19,7 @@ use crate::mapping::ba::schur::{RigObservationCamera, ViBaKeyframe, ViBaParams, 
 use crate::mapping::ba::visual_information::VisualInformation;
 use crate::mapping::map::{
     BaSnapshot, BaUpdate, BaUpdateError, BaWindow, Keyframe, LocalBaStats, Map, ObservationKey,
+    PriorUpdate,
 };
 use crate::pose_conversion::rigid;
 use kornia_3d::ba::{BaObservation, BaParams};
@@ -740,27 +741,36 @@ pub fn run_local_inertial_ba_with(
     update.newest_marginal = vi_result
         .newest_marginal
         .map(|marginal| (newest_idx, marginal));
-    if let (BoundaryPrior::Marginal(sigma), Some(e)) = (params.boundary, boundary) {
+    if let BoundaryPrior::Marginal(sigma) = params.boundary {
         // A solve that fell back starts the chain from its own result, at
         // the state the merge writes.
-        update.next_prior = vi_params.prior.take().or_else(|| {
-            let edge = &imu_edges[e];
-            let (from, to) = (edge.from_idx, edge.to_idx);
-            let next = ViBaKeyframe {
-                pose: update.keyframes[to].pose_world_to_cam,
-                ..vi_result.keyframes[to].clone()
-            };
-            marginalize_frozen(
-                None,
-                &vi_result.keyframes[from],
-                &next,
-                edge,
-                &vi_params,
-                sigma,
-            )
-            .ok()
-            .map(|prior| stamped(prior, snapshot, to))
+        let next = boundary.and_then(|e| {
+            vi_params.prior.take().or_else(|| {
+                let edge = &imu_edges[e];
+                let (from, to) = (edge.from_idx, edge.to_idx);
+                let next = ViBaKeyframe {
+                    pose: update.keyframes[to].pose_world_to_cam,
+                    ..vi_result.keyframes[to].clone()
+                };
+                marginalize_frozen(
+                    None,
+                    &vi_result.keyframes[from],
+                    &next,
+                    edge,
+                    &vi_params,
+                    sigma,
+                )
+                .ok()
+                .map(|prior| stamped(prior, snapshot, to))
+            })
         });
+        update.prior_update = match next {
+            Some(prior) => PriorUpdate::Set(prior),
+            // A stored prior on a keyframe this solve freed describes
+            // states it moved.
+            None if prior_in_active_set(snapshot, active_start) => PriorUpdate::Clear,
+            None => PriorUpdate::Keep,
+        };
     }
     update.solve_stats = Some(LocalBaStats {
         initial_cost: vi_result.initial_cost,
@@ -871,6 +881,16 @@ fn carried_prior<D>(
         chained = Some(prior);
     }
     eliminate(chained.as_ref().unwrap_or(stored), from, to, edge)
+}
+
+/// Whether the snapshot's stored prior sits on a keyframe at or after
+/// `active_start`, one the solve frees.
+fn prior_in_active_set<D>(snapshot: &BaSnapshot<D>, active_start: usize) -> bool {
+    snapshot.marginal_prior().is_some_and(|prior| {
+        snapshot.keyframes()[active_start..]
+            .iter()
+            .any(|kf| kf.frame.idx == prior.frame_idx)
+    })
 }
 
 /// `prior` as the prior on snapshot slot `slot`, in the snapshot's epoch.

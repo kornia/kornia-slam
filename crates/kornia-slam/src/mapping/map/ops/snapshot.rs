@@ -66,9 +66,20 @@ pub struct BaUpdate<D = RBrief> {
     /// accepted merge; empty unless the solve was asked to test them.
     pub(crate) outlier_links: Vec<OutlierLink>,
     pub(crate) erase_tested: ErasedTested,
-    /// The marginal prior to store once this update merges; `None` leaves
-    /// the map's prior as it is.
-    pub(crate) next_prior: Option<MarginalPrior>,
+    /// What the merge does with the map's marginal prior.
+    pub(crate) prior_update: PriorUpdate,
+}
+
+/// What merging a local solve does with the map's marginal prior.
+#[derive(Debug, Clone, Default)]
+pub(crate) enum PriorUpdate {
+    /// Leave it as it is.
+    #[default]
+    Keep,
+    /// Store this one.
+    Set(MarginalPrior),
+    /// Drop it: it sits on a keyframe the solve freed and moved.
+    Clear,
 }
 
 /// What a local solve did, for the caller to log; set by
@@ -182,7 +193,7 @@ impl<D> BaSnapshot<D> {
             newest_marginal: None,
             outlier_links: Vec::new(),
             erase_tested: ErasedTested::default(),
-            next_prior: None,
+            prior_update: PriorUpdate::Keep,
         }
     }
 }
