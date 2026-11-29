@@ -26,9 +26,9 @@ construction, is now fixed, as in ORB-SLAM3. The visual-only local BA is unchang
 and initial damping. The defaults are the previous constants, so default solves are unchanged bit for bit.
 `active_keyframes` must be in 1..=100 (the reduced system is `15 · active_keyframes` square, 18 MB at 100),
 `max_iterations` at least 1, and `initial_lambda` finite and positive. The config header prints a
-`local BA` line only when one is set. Library users pass `mapping::ba::LocalBaParams` to
-`run_local_ba_with`, `run_local_inertial_ba_with` and `local_window_of`; the old functions use its
-defaults.
+`local BA` line only when one is set. Library users pass `&mapping::ba::LocalBaParams` to
+`run_local_ba_with` and `run_local_inertial_ba_with`, and select the window with
+`local_window_of(&map, params.active_keyframes, neighbors)`; the old functions use the defaults.
 
 **Octave-weighted reprojection residuals (opt-in, not scored).** `mapping.local_ba.visual_information`
 (`Unit` by default, unchanged bit for bit) set to `OctaveScaled` weights each VI-BA reprojection residual by
