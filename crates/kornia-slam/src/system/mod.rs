@@ -21,10 +21,11 @@ mod validation;
 pub use build::BuildError;
 pub use config::{
     CameraSelection, FlowPose, ForwardBackward, FrontendConfig, GyroGuess, KltFirst, KltPrediction,
-    KltRetry, KltRig, LoopClosingExecution, LoopClosingMode, MAX_FLOW_THREADS, MAX_KLT_WINDOW,
-    MappingConfig, OrbFrontendConfig, OrbSlamPipeline, OrbTuning, PipelineDefinition, PoseInertial,
-    PoseInertialMinInliers, SYSTEM_CONFIG_VERSION, SensorSelection, StereoCloseDepth, SystemConfig,
-    TrackRefill, TrackingConfig, TrackingLossConfig,
+    KltRetry, KltRig, LoopClosingExecution, LoopClosingMode, LostRelocalization, MAX_FLOW_THREADS,
+    MAX_KLT_WINDOW, MappingConfig, OrbFrontendConfig, OrbSlamPipeline, OrbTuning,
+    PipelineDefinition, PoseInertial, PoseInertialMinInliers, SYSTEM_CONFIG_VERSION,
+    SensorSelection, StereoCloseDepth, SystemConfig, TrackRefill, TrackingConfig,
+    TrackingLossConfig,
 };
 pub use counters::{RunCounters, StillnessCounters};
 #[cfg(feature = "serde")]
@@ -175,6 +176,7 @@ pub struct SlamSystem {
     keyframe_policy: KeyframePolicy,
     tracking_loss_grace: TrackingLossRecoveryPolicy,
     recovery: RecoveryConfig,
+    relocalization: LostRelocalization,
     /// Fed only while `recovery.keep_inertial`: a kept give-up reads it.
     runaway: RunawayDetector,
     tilt: TiltMonitor,
@@ -307,6 +309,7 @@ impl SlamSystem {
             keyframe_policy: settings.keyframe_policy,
             tracking_loss_grace: settings.tracking_loss_grace,
             recovery: settings.recovery,
+            relocalization: settings.relocalization,
             runaway: RunawayDetector::new(
                 recovery::RUNAWAY_WINDOW_SEC,
                 recovery::MAX_COAST_SPEED_MPS,
@@ -2651,6 +2654,7 @@ impl SlamSystem {
         // part of the map that has drifted from here; adopting it would
         // teleport the trajectory.
         let predicted_position = self.state.pose_world_to_cam.camera_centre();
+        let max_jump_m = self.relocalization.max_jump_m;
         let mut refused = Vec::new();
         let found = {
             let map = self.map.lock().unwrap();
@@ -2662,7 +2666,7 @@ impl SlamSystem {
             self.tracker
                 .relocalize(frame, &candidates, &map, &self.camera, |found| {
                     let jump = (found.estimate.pose.camera_centre() - predicted_position).length();
-                    let near = jump <= RELOCALIZATION_MAX_JUMP_M;
+                    let near = jump <= max_jump_m;
                     if !near {
                         refused.push((found.keyframe_idx, jump));
                     }
@@ -3075,10 +3079,6 @@ fn format_loop_timing(outcome: &LoopClosingOutcome) -> String {
         t.fusion_stale,
     )
 }
-
-/// Largest distance, in metres, between the motion-model pose and a
-/// relocalized one that is adopted.
-const RELOCALIZATION_MAX_JUMP_M: f64 = 0.5;
 
 /// Low-match two-view rejections a monocular bootstrap reference survives.
 const MAX_LOW_MATCH_REJECTIONS: usize = 10;
