@@ -1000,3 +1000,59 @@ fn a_gated_factory_rotation_solve_without_extrinsic_is_the_plain_solve() {
     }
     assert_eq!(gated.final_cost, plain.final_cost);
 }
+
+/// A trial's secondary camera is turned by the trial's offset: a free
+/// landmark the offset step puts behind that camera is held, and the flip
+/// that remains refuses the step, as a flip from keyframe motion does.
+#[test]
+fn the_trial_cheirality_reads_the_trial_offsets() {
+    let window = window(&Truth {
+        secondary: Some((secondary_extrinsic(), Vec3F64::ZERO)),
+        ..Truth::default()
+    });
+    let layout = Layout::online(&config(true, false, false), 2);
+    let start = OnlineCalibrationState::default();
+    let input = input(&window, config(true, false, false), &start, ACTIVE);
+    let solve = CalibratedSolve::new(
+        &window.keyframes,
+        &kf_local(&window),
+        &window.params,
+        &input,
+    );
+    let mut current = Applied::new(&window.params, &window.camera);
+    solve.apply(
+        &window.params,
+        &window.camera,
+        &Calibration::zero(&layout),
+        &mut current,
+    );
+    let mut turned = Calibration::zero(&layout);
+    turned.values[layout.rotation(1).unwrap() + 1] = 3.0;
+    let mut trial = current.clone();
+    solve.apply(&window.params, &window.camera, &turned, &mut trial);
+
+    let kf = &window.keyframes[1];
+    let in_secondary = Vec3F64::new(0.0, 0.0, 2.0);
+    let point = secondary_extrinsic()
+        .compose(&kf.pose)
+        .untransform_point(&in_secondary);
+    let observations = [BaObservation {
+        pose_idx: 1,
+        point_idx: 0,
+        ..Default::default()
+    }];
+    current.params.observation_views = vec![1];
+    trial.params.observation_views = vec![1];
+    let before = [point];
+    let mut after = [point + Vec3F64::new(1e-6, 0.0, 0.0)];
+    let outcome = trial_cheirality(
+        &observations,
+        (&current, &trial),
+        (&[true], &[0]),
+        (&window.keyframes, &before),
+        &window.keyframes,
+        &mut after,
+    );
+    assert_eq!((outcome.points_held, outcome.refuse), (1, true));
+    assert_eq!(after, before);
+}

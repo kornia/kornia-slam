@@ -268,11 +268,23 @@ fn solve_calibrated(
             }
         }
 
-        let cheirality = enforce_cheirality(
+        let calib_trial = if n_cal > 0 {
+            calib.retracted(&d_full[cal_base..])
+        } else {
+            calib.clone()
+        };
+        if !calib_trial.is_admissible(&solve.layout) {
+            lambda *= 10.0;
+            if lambda > 1e10 {
+                break;
+            }
+            continue;
+        }
+        solve.apply(params, camera, &calib_trial, &mut trial);
+        let cheirality = trial_cheirality(
             observations,
-            ObservationViews::new(&current.params),
-            &vis_inlier,
-            &point_local,
+            (&current, &trial),
+            (&vis_inlier, &point_local),
             (&kfs, &xyz),
             &kfs_trial,
             &mut xyz_trial,
@@ -286,20 +298,7 @@ fn solve_calibrated(
             }
             continue;
         }
-        let calib_trial = if n_cal > 0 {
-            calib.retracted(&d_full[cal_base..])
-        } else {
-            calib.clone()
-        };
-        if !calib_trial.is_admissible(&solve.layout) {
-            lambda *= 10.0;
-            if lambda > 1e10 {
-                break;
-            }
-            continue;
-        }
         let cal_edges_trial = solve.reintegrated_edges(imu_edges, &kfs_trial, &calib_trial);
-        solve.apply(params, camera, &calib_trial, &mut trial);
         let trial_state = SystemState {
             kfs: &kfs_trial,
             se3s: &se3s_trial,
@@ -474,6 +473,30 @@ pub(crate) fn boundary_under_calibration(
         stamp: CalibrationStamp::of(&solve.layout, values),
         reintegrates: solve.layout.imu_reintegrates(),
     }
+}
+
+/// [`enforce_cheirality`] with each state under its own calibration: the
+/// trial's secondary cameras are turned by the trial's offsets, so a flip
+/// the offset step causes is seen.
+fn trial_cheirality(
+    observations: &[BaObservation],
+    (current, trial): (&Applied, &Applied),
+    links: (&[bool], &[i64]),
+    before: (&[ViBaKeyframe], &[Vec3F64]),
+    after_kfs: &[ViBaKeyframe],
+    after_xyz: &mut [Vec3F64],
+) -> CheiralityOutcome {
+    enforce_cheirality_across(
+        observations,
+        (
+            ObservationViews::new(&current.params),
+            ObservationViews::new(&trial.params),
+        ),
+        links,
+        before,
+        after_kfs,
+        after_xyz,
+    )
 }
 
 /// Slot of each free keyframe among the free ones, `-1` for a fixed one, as
