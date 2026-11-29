@@ -392,3 +392,68 @@ fn observation_sigmas_of_the_wrong_length_or_value_are_refused() {
         ));
     }
 }
+
+/// With one sigma `s` on every reprojection row and every other weight (IMU
+/// information, the accel-bias prior, both Huber knees) divided by `s²`, the
+/// whole cost is the unit cost over `s²`. Levenberg-Marquardt here is scale
+/// invariant (Marquardt damping, relative stop), so the solution is the unit
+/// one and the newest marginal is `s²` times the unit marginal. A row or
+/// block left at unit weight (a free point's `jx`, its C block, the
+/// residual) breaks one of the two.
+#[test]
+fn whitening_every_row_by_one_sigma_scales_the_marginal_by_its_square() {
+    use crate::features::ScalePyramid;
+    use crate::mapping::ba::visual_information::VisualInformation;
+    let mut window = cruise_window(5);
+    for observation in &mut window.observations {
+        observation.depth_meas = None;
+    }
+    let sigma_f32 = VisualInformation::OctaveScaled.sigma_px(2, ScalePyramid::ORB);
+    let s2 = f64::from(sigma_f32).powi(2);
+    let unit_params = ViBaParams {
+        newest_marginal: true,
+        ..ViBaParams::default()
+    };
+    let whitened_params = ViBaParams {
+        observation_sigma_px: vec![sigma_f32; window.observations.len()],
+        imu_weight: unit_params.imu_weight / s2,
+        accel_bias_prior_weight: unit_params.accel_bias_prior_weight / s2,
+        huber_imu_chi2: unit_params.huber_imu_chi2 / s2,
+        huber_reproj_px_sq: unit_params.huber_reproj_px_sq / s2,
+        ..unit_params.clone()
+    };
+    let unit = solve(&window, &unit_params);
+    let whitened = solve(&window, &whitened_params);
+    let close = |a: f64, b: f64| (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1e-12);
+    assert_eq!(unit.iterations, whitened.iterations);
+    assert!(
+        window.observations.iter().all(|o| !o.fixed_point),
+        "free points"
+    );
+    for (u, w) in unit.points.iter().zip(&whitened.points) {
+        for (a, b) in [(u.x, w.x), (u.y, w.y), (u.z, w.z)] {
+            assert!(close(a, b), "point {a} vs {b}");
+        }
+    }
+    for (u, w) in unit.keyframes.iter().zip(&whitened.keyframes) {
+        let (a, b) = (u.pose.translation, w.pose.translation);
+        for (a, b) in [(a.x, b.x), (a.y, b.y), (a.z, b.z)] {
+            assert!(close(a, b), "translation {a} vs {b}");
+        }
+    }
+    let (u, w) = (
+        unit.newest_marginal.expect("unit marginal"),
+        whitened.newest_marginal.expect("whitened marginal"),
+    );
+    let worst = u
+        .iter()
+        .zip(w.iter())
+        .map(|(u, w)| (w - s2 * u).abs() / (s2 * u).abs().max(1e-30))
+        .filter(|r| r.is_finite())
+        .fold(0.0f64, f64::max);
+    let diagonal_worst = (0..15)
+        .map(|d| (w[(d, d)] / (s2 * u[(d, d)]) - 1.0).abs())
+        .fold(0.0f64, f64::max);
+    eprintln!("marginal ratio error: diagonal {diagonal_worst:.3e}, any entry {worst:.3e}");
+    assert!(diagonal_worst < 1e-9, "diagonal {diagonal_worst:e}");
+}
