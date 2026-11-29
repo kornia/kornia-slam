@@ -2097,13 +2097,89 @@ mod recovery_after_loss {
         assert!(kept.tilt.measured_up().is_none());
     }
 
+    /// The tilt history holds force rotated by the attitude before the jump;
+    /// a relocalization drops it, as it drops the runaway window.
+    #[test]
+    fn a_relocalization_clears_the_tilt_history() {
+        let mut kept = kept(7.0);
+        let level =
+            crate::inertial::ImuWindowStats::from_samples(&level_samples(14.0, 200, Vec3F64::ZERO))
+                .unwrap();
+        kept.tilt.record(
+            15.0,
+            &level,
+            Vec3F64::ZERO,
+            &kornia_algebra::Mat3F64::IDENTITY,
+        );
+        assert!(kept.tilt.measured_up().is_some());
+
+        kept.adopt_relocalized_pose(centred_at(7.2), 40, 15.0);
+
+        assert!(kept.tilt.measured_up().is_none());
+    }
+
+    /// The kept system with keyframe 40 at t = 10 s in its map, 2 s of IMU
+    /// samples, and loop closing on: it notes pose-graph gaps.
+    fn with_imu_and_closer(name: &str) -> (SlamSystem, SavedVocabulary) {
+        let vocabulary = saved_vocabulary(name);
+        let mut system = lost_metric_system(1.0, |orb| {
+            orb.loop_closing = LoopClosingMode::Enabled {
+                vocabulary: vocabulary.0.clone(),
+                graph: LoopGraphSettings::default(),
+                execution: LoopClosingExecution::default(),
+            };
+        });
+        system.state.mark_tracked();
+        system.state.pose_world_to_cam = centred_at(1.0);
+        system.inertial.latest_image_timestamp_sec = Some(12.0);
+        system.process_imu(&level_samples(10.0, 400, Vec3F64::ZERO));
+        system
+            .map
+            .lock()
+            .unwrap()
+            .insert_keyframe(Keyframe::from_frame(frame_seeing_points(
+                40,
+                centred_at(1.0),
+                &[],
+            )))
+            .unwrap();
+        (system, vocabulary)
+    }
+
+    /// The first keyframe after a `while_lost` jump starts a fresh IMU edge
+    /// and joins the keyframe before it in the pose graph at no less than
+    /// `max_jump_m`; without the knob the edge stays and no gap is noted.
+    #[test]
+    fn the_first_keyframe_after_a_relocalization_jump_has_no_imu_edge_across_it() {
+        for while_lost in [false, true] {
+            let (mut system, _vocabulary) = with_imu_and_closer("jump-edge");
+            system.relocalization.while_lost = while_lost;
+            system.adopt_relocalized_pose(centred_at(1.4), 40, 11.9);
+
+            assert!(system.insert_keyframe(&stereo_frame(141), 12.0, &[]));
+
+            let edges = system.map.lock().unwrap().imu_factors().len();
+            let gaps = system.loop_closer.as_ref().unwrap().gaps_for_test().clone();
+            if !while_lost {
+                assert_eq!(edges, 1, "the default keeps the edge 40 -> 141");
+                assert!(gaps.is_empty());
+                continue;
+            }
+            assert_eq!(edges, 0);
+            let Some(&KeyframeGap::Reseeded { sigma_m, .. }) = gaps.get(&141) else {
+                panic!("a gap at 141, got {gaps:?}");
+            };
+            assert!(sigma_m >= system.relocalization.max_jump_m, "{sigma_m}");
+        }
+    }
+
     /// A relocalization moves the pose without moving the world, and a loop
     /// tracking correction need not arrive with a new epoch: either restarts
     /// the runaway window instead of reading the jump as speed.
     #[test]
     fn a_relocalized_or_loop_corrected_pose_restarts_the_runaway_window() {
         let corrections: [fn(&mut SlamSystem); 2] = [
-            |system| system.adopt_relocalized_pose(centred_at(61.0), 40),
+            |system| system.adopt_relocalized_pose(centred_at(61.0), 40, 15.0),
             |system| {
                 system.adopt_loop_outcome(LoopClosingOutcome {
                     tracking_correction: Some((centred_at(61.0), Vec3F64::ZERO)),
@@ -2668,6 +2744,77 @@ mod recovery_after_loss {
         assert_eq!(system.state.mode, SystemMode::Tracking);
         assert_eq!(system.map.lock().unwrap().world_epoch(), epoch);
     }
+
+    /// The kept system tracked at `centred_at(1.0)` on a trusted IMU, its map
+    /// past `min_keyframes_for_grace`, relocalizing on every lost frame.
+    fn relocalizing_while_lost() -> SlamSystem {
+        let mut system = kept(1.0);
+        system.state.mark_tracked();
+        system.state.pose_world_to_cam = centred_at(1.0);
+        system.relocalization.while_lost = true;
+        let mut map = system.map.lock().unwrap();
+        for idx in 29..41 {
+            map.insert_keyframe(Keyframe::from_frame(frame_seeing_points(
+                idx,
+                centred_at(1.0),
+                &[],
+            )))
+            .unwrap();
+        }
+        drop(map);
+        assert!(system.imu_confident(10.0));
+        system
+    }
+
+    /// A frame the gate refused, relocalized: as `tracking_step` hands it over.
+    fn refused_then_relocalized(
+        system: &mut SlamSystem,
+        idx: usize,
+        t: f64,
+    ) -> Option<TrackingResult> {
+        let mut status = TrackingStatus::Skipped;
+        let pose_before = system.state.pose_world_to_cam;
+        system.recover_or_coast_with(
+            &mut status,
+            stereo_frame(idx),
+            pose_before,
+            t,
+            |system, _, t| {
+                system.adopt_relocalized_pose(centred_at(1.2), 40, t);
+                true
+            },
+        )
+    }
+
+    /// Every frame refused by the gate and relocalized: the lost clock keeps
+    /// running from the first refusal, so the run gives up when the 5 s grace
+    /// ends and the inertial state is kept for the re-seed.
+    #[test]
+    fn a_refused_frame_relocalized_on_every_frame_gives_up_after_the_grace() {
+        let mut system = relocalizing_while_lost();
+        let mut gave_up = None;
+        for k in 0..140 {
+            let t = 10.0 + 0.05 * k as f64;
+            if refused_then_relocalized(&mut system, 141 + k, t).is_some() {
+                gave_up = Some(t);
+                break;
+            }
+            assert_eq!(system.state.lost_since_sec, Some(10.0), "at {t}");
+        }
+        let t = gave_up.expect("the run gives up within the grace period");
+        assert!((t - 15.0).abs() < 1e-9, "gave up at {t}");
+        assert!(system.state.reseeding(), "the inertial state is kept");
+    }
+
+    /// A tracked frame after the relocalization ends the lost run.
+    #[test]
+    fn a_tracked_frame_after_a_relocalization_ends_the_lost_run() {
+        let mut system = relocalizing_while_lost();
+        assert!(refused_then_relocalized(&mut system, 141, 10.0).is_none());
+        assert_eq!(system.state.lost_since_sec, Some(10.0));
+        system.state.mark_tracked();
+        assert_eq!(system.state.lost_since_sec, None);
+    }
 }
 
 /// `keyframes.stillness` on a stereo-inertial rig at rest: the keyframe
@@ -2712,6 +2859,27 @@ mod stillness {
         (0..grid().len()).map(|i| (i, i)).collect()
     }
 
+    /// `insert_keyframe`'s bookkeeping for frame `idx` at `t`: the map gains
+    /// the keyframe, observing the grid landmarks of `matches`, and it becomes
+    /// the tracking reference and the last keyframe.
+    fn insert_synthetic_keyframe(
+        system: &mut SlamSystem,
+        idx: usize,
+        t: f64,
+        matches: &[(usize, usize)],
+    ) {
+        let mut map = system.map.lock().unwrap();
+        let frame = frame_seeing_points(idx, Pose3d::IDENTITY, &grid());
+        map.insert_keyframe(Keyframe::from_frame(frame)).unwrap();
+        for &(landmark, feature) in matches {
+            map.link_observation(idx, feature, landmark).unwrap();
+        }
+        drop(map);
+        system.inertial.last_keyframe_timestamp_sec = Some(t);
+        system.state.current_keyframe_idx = Some(idx);
+        system.state.last_keyframe_idx = Some(idx);
+    }
+
     /// Runs `frames`, each seeing the grid where keyframe 0 saw it, and
     /// returns the frames a keyframe was due on; `last` is the last one.
     fn keyframes(
@@ -2743,7 +2911,7 @@ mod stillness {
             if system.keyframe_due(&steady(idx, *last), image, t) {
                 due.push(idx);
                 *last = idx;
-                system.inertial.last_keyframe_timestamp_sec = Some(t);
+                insert_synthetic_keyframe(system, idx, t, &matches);
             }
         }
         due
@@ -2802,9 +2970,10 @@ mod stillness {
             system.inertial.latest_image_timestamp_sec = Some(t);
             system.advance_stillness(t);
             let due = system.keyframe_due_while_lost(t);
+            // A lost keyframe is inserted at the coasted pose with no matches.
             if due && !system.withhold_lost_keyframe(idx, t, due) {
                 lost.push(idx);
-                system.inertial.last_keyframe_timestamp_sec = Some(t);
+                insert_synthetic_keyframe(system, idx, t, &[]);
             }
             system.prune_imu_after_frame(t);
         }
@@ -2835,7 +3004,10 @@ mod stillness {
         let mut off = system(Stillness::Off);
         assert!(keyframes(&mut gated, 1..21, &mut 0).is_empty());
         keyframes(&mut off, 1..21, &mut 0);
+        // Back to keyframe 0, where the gated run's last keyframe still is.
         off.inertial.last_keyframe_timestamp_sec = Some(stamp(0));
+        off.state.last_keyframe_idx = Some(0);
+        off.state.current_keyframe_idx = Some(0);
         let lost = lost_keyframes(&mut gated, 21..141, 1);
         assert_eq!(lost.first(), Some(&21));
         assert_eq!(lost, lost_keyframes(&mut off, 21..141, 1));
@@ -2931,5 +3103,177 @@ mod stillness {
         assert!(!off.withhold_lost_keyframe(21, stamp(21), true));
         assert_eq!(off.run_counters(), RunCounters::default());
         assert_eq!(off.stillness.unjudged_from(), None);
+    }
+}
+
+mod relocalization_while_lost {
+    use super::*;
+    use crate::tracking::parallax::tests::{frame_seeing_points, map_with_keyframe_at};
+    use kornia_algebra::SO3F64;
+
+    fn stale() -> Vec3F64 {
+        Vec3F64::new(-5.0, 0.0, 0.0)
+    }
+
+    fn propagated() -> Vec3F64 {
+        Vec3F64::new(1.0, 0.0, 0.0)
+    }
+
+    /// A monocular-inertial system whose last keyframe is 1 and whose
+    /// tracking reference is the older keyframe 0, as after a relocalization,
+    /// with a stale velocity and bias on keyframe 0. The knob is set after the
+    /// build: relocalization needs a vocabulary.
+    fn system(configure: impl FnOnce(&mut SlamSystem)) -> SlamSystem {
+        let config = config(CameraSelection::Mono, true, LoopClosingMode::Disabled);
+        let rig = SensorRig::mono(camera(), IMAGE_SIZE).with_imu(Pose3d::IDENTITY);
+        let mut system = SlamSystem::build(config, rig).unwrap();
+        configure(&mut system);
+        let mut map = map_with_keyframe_at(Pose3d::IDENTITY);
+        map.insert_keyframe(Keyframe::from_frame(frame_seeing_points(
+            1,
+            Pose3d::IDENTITY,
+            &[],
+        )))
+        .unwrap();
+        map.edit_keyframes_for_test(|_, kf| {
+            if kf.frame.idx == 0 {
+                kf.velocity_world = stale();
+                kf.imu_bias.accel = Vec3F64::new(1.0, 0.0, 0.0);
+            } else {
+                kf.velocity_world = Vec3F64::new(2.0, 0.0, 0.0);
+                kf.imu_bias.accel = Vec3F64::new(0.5, 0.0, 0.0);
+            }
+        });
+        *system.map.lock().unwrap() = map;
+        system.state.imu_initialized = true;
+        system.state.current_keyframe_idx = Some(0);
+        system.state.last_keyframe_idx = Some(1);
+        system.state.velocity_world = propagated();
+        system
+    }
+
+    /// The relocalization candidate is the reference; its velocity and bias
+    /// can be minutes old, so the coasted velocity stays, with the last
+    /// keyframe's bias.
+    #[test]
+    fn a_relocalized_reference_leaves_the_inertial_state_to_the_last_keyframe() {
+        let mut system = system(|system| system.relocalization.while_lost = true);
+        system.refresh_reference_inertial_state();
+        assert_eq!(system.state.velocity_world, propagated());
+        assert_eq!(system.inertial.bias.accel, Vec3F64::new(0.5, 0.0, 0.0));
+    }
+
+    /// Without the knob the reference's state is copied, as before.
+    #[test]
+    fn without_the_knobs_the_reference_state_is_copied() {
+        let mut system = system(|_| {});
+        system.refresh_reference_inertial_state();
+        assert_eq!(system.state.velocity_world, stale());
+        assert_eq!(system.inertial.bias.accel, Vec3F64::new(1.0, 0.0, 0.0));
+    }
+
+    fn yawed(deg: f64) -> Pose3d {
+        let rotation = SO3F64::exp(Vec3F64::new(0.0, 0.0, deg.to_radians())).matrix();
+        Pose3d::new(rotation, Vec3F64::new(0.3, -0.2, 0.1))
+    }
+
+    fn jumped(configure: impl FnOnce(&mut SlamSystem)) -> (SlamSystem, Pose3d, Vec3F64) {
+        let mut system = system(configure);
+        let before = system.state.pose_world_to_cam;
+        let velocity = Vec3F64::new(1.2, -0.4, 0.3);
+        system.state.velocity_world = velocity;
+        system.adopt_relocalized_pose(yawed(90.0), 0, 12.0);
+        (system, before, velocity)
+    }
+
+    /// Relocalized against the last keyframe itself: its stored velocity is
+    /// the one before the jump, so the rotated state velocity stays until the
+    /// next keyframe.
+    #[test]
+    fn a_relocalization_against_the_last_keyframe_keeps_the_rotated_velocity() {
+        let mut system = system(|system| system.relocalization.while_lost = true);
+        system.state.current_keyframe_idx = Some(1);
+        system.adopt_relocalized_pose(yawed(90.0), 1, 12.0);
+        let rotated = system.state.velocity_world;
+        assert_ne!(rotated, Vec3F64::new(2.0, 0.0, 0.0));
+
+        system.refresh_reference_inertial_state();
+
+        let bits = |v: Vec3F64| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
+        assert_eq!(bits(system.state.velocity_world), bits(rotated));
+        assert_eq!(system.inertial.bias.accel, Vec3F64::new(0.5, 0.0, 0.0));
+    }
+
+    /// A local-BA correction of keyframe 0 carrying its stale velocity.
+    fn stale_correction() -> crate::mapping::map::LocalBaMergeResult {
+        crate::mapping::map::LocalBaMergeResult {
+            keyframe_corrections: vec![crate::mapping::map::KeyframeBaCorrection {
+                kf_idx: 0,
+                pose_before: Pose3d::IDENTITY,
+                pose_after: Pose3d::IDENTITY,
+                velocity_world: stale(),
+                imu_bias: Default::default(),
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// The correction of a decoupled reference moves the pose only: its
+    /// velocity is the one the refresh keeps out.
+    #[test]
+    fn a_correction_of_a_relocalized_reference_leaves_the_coasted_velocity() {
+        let bits = |v: Vec3F64| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
+        let mut knob = system(|system| system.relocalization.while_lost = true);
+        knob.apply_local_mapping_result(0, &stale_correction());
+        assert_eq!(bits(knob.state.velocity_world), bits(propagated()));
+
+        let mut default = system(|_| {});
+        default.apply_local_mapping_result(0, &stale_correction());
+        assert_eq!(default.state.velocity_world, stale());
+    }
+
+    #[test]
+    fn a_default_relocalization_leaves_the_world_velocity_alone() {
+        let (system, _, velocity) = jumped(|_| {});
+        let bits = |v: Vec3F64| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
+        assert_eq!(bits(system.state.velocity_world), bits(velocity));
+        assert_eq!(system.estimator.last_relocalization_sec, Some(12.0));
+        assert_eq!(system.state.current_keyframe_idx, Some(0));
+    }
+
+    /// `R_after v_after = R_before v_before`: the jump moves the world
+    /// frame's estimate of the camera, not the camera's motion.
+    #[test]
+    fn the_camera_frame_velocity_survives_a_relocalization_jump() {
+        let (system, before, velocity) = jumped(|system| system.relocalization.while_lost = true);
+        let after = system.state.pose_world_to_cam;
+        assert_eq!(after.rotation, yawed(90.0).rotation);
+        let in_camera_before: Vec3F64 = before.rotation * velocity;
+        let in_camera_after: Vec3F64 = after.rotation * system.state.velocity_world;
+        assert!(
+            (in_camera_after - in_camera_before).length() < 1e-12,
+            "{in_camera_before:?} became {in_camera_after:?}"
+        );
+    }
+
+    /// The base coasts on a trusted IMU instead of relocalizing.
+    #[test]
+    fn a_trusted_imu_skips_relocalization_by_default() {
+        let trusted = |configure: fn(&mut SlamSystem)| {
+            let mut system = system(configure);
+            system.state.imu_init_timestamp_sec = Some(0.0);
+            assert!(system.imu_confident(10.0));
+            assert!(system.relocalization_due(0.5), "untrusted at 0.5 s");
+            system.relocalization_due(10.0)
+        };
+        assert!(!trusted(|_| {}));
+        assert!(trusted(|system| system.relocalization.while_lost = true));
+    }
+
+    #[test]
+    fn relocalizations_while_lost_counts_nothing_by_default() {
+        let system = system(|_| {});
+        assert_eq!(system.run_counters().relocalizations_while_lost, 0);
+        assert_eq!(system.run_counters(), RunCounters::default());
     }
 }

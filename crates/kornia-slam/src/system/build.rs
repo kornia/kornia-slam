@@ -3,8 +3,8 @@ use kornia_sensors::SensorRig;
 
 use super::config::{
     CameraSelection, FlowPose, ForwardBackward, FrontendConfig, GyroGuess, KltRetry, KltRig,
-    LoopClosingExecution, LoopClosingMode, OrbFrontendConfig, OrbSlamPipeline, PipelineDefinition,
-    SensorSelection, SystemConfig, TrackRefill, TrackingConfig,
+    LoopClosingExecution, LoopClosingMode, LostRelocalization, OrbFrontendConfig, OrbSlamPipeline,
+    PipelineDefinition, SensorSelection, SystemConfig, TrackRefill, TrackingConfig,
 };
 use super::validation::ConfigError;
 use crate::initialization::two_view::TwoViewInitConfig;
@@ -41,6 +41,7 @@ pub(crate) struct SystemSettings {
     pub keyframe_policy: KeyframePolicy,
     pub tracking_loss_grace: TrackingLossRecoveryPolicy,
     pub recovery: RecoveryConfig,
+    pub relocalization: LostRelocalization,
     pub tracking: TrackingConfig,
     pub pose_gate: PoseGate,
     pub local_mapping: LocalMappingMode,
@@ -144,6 +145,7 @@ impl SystemConfig {
             keyframe_policy: orb.keyframes,
             tracking_loss_grace: orb.tracking_loss.grace,
             recovery: orb.tracking_loss.reseed,
+            relocalization: orb.tracking_loss.relocalization,
             tracking: orb.tracking,
             pose_gate: orb.tracking_loss.pose_gate,
             local_mapping: orb.mapping.execution,

@@ -12,6 +12,7 @@ use crate::mapping::LocalMappingMode;
 use crate::tracking::optical_flow::LkKernel;
 use crate::tracking::pose_estimation::map_projection::MapProjectionConfig;
 use crate::tracking::pose_gate::PoseGate;
+use crate::tracking::relocalization::RelocalizationSolver;
 use crate::tracking::{KeyframePolicy, TrackingLossRecoveryPolicy};
 
 use super::recovery::RecoveryConfig;
@@ -355,6 +356,30 @@ pub struct TrackingLossConfig {
     /// Whether a tracked pose that disagrees with the inertial prediction is
     /// rejected; a reject coasts, as any other.
     pub pose_gate: PoseGate,
+    pub relocalization: LostRelocalization,
+}
+
+/// When relocalization runs while tracking is lost, and how.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
+pub struct LostRelocalization {
+    /// Relocalize on every lost frame, also while the IMU is trusted;
+    /// otherwise only while it is not. Needs loop closing's vocabulary.
+    pub while_lost: bool,
+    pub solver: RelocalizationSolver,
+    /// Farthest a relocalized pose may lie from the coasted one, metres.
+    pub max_jump_m: f64,
+}
+
+impl Default for LostRelocalization {
+    fn default() -> Self {
+        Self {
+            while_lost: false,
+            solver: RelocalizationSolver::PrimaryEpnp,
+            max_jump_m: 0.5,
+        }
+    }
 }
 
 /// Per-frame tracking estimators. The defaults are the behaviour before these
@@ -624,6 +649,20 @@ impl fmt::Display for SystemConfig {
                 }
                 PoseGate::Disabled => writeln!(f, "  pose gate: disabled")?,
             }
+        }
+        let relocalization = &orb.tracking_loss.relocalization;
+        if *relocalization != LostRelocalization::default() {
+            writeln!(
+                f,
+                "  relocalization: {}, {:?}, at most {} m from the coasted pose",
+                if relocalization.while_lost {
+                    "on every lost frame"
+                } else {
+                    "while the IMU is not trusted"
+                },
+                relocalization.solver,
+                relocalization.max_jump_m,
+            )?;
         }
         let execution = match orb.mapping.execution {
             LocalMappingMode::Synchronous => "synchronous",

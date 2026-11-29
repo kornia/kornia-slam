@@ -3,10 +3,10 @@ use kornia_sensors::SensorRig;
 
 use super::config::{
     CameraSelection, FlowPose, ForwardBackward, FrontendConfig, GyroGuess, KltFirst, KltRetry,
-    KltRig, LoopClosingMode, MAX_FLOW_THREADS, MAX_KLT_WINDOW, OrbFrontendConfig, OrbSlamPipeline,
-    OrbTuning, PipelineDefinition, PoseInertial, PoseInertialMinInliers, SYSTEM_CONFIG_VERSION,
-    SensorSelection, StereoCloseDepth, SystemConfig, TrackRefill, TrackingConfig,
-    TrackingLossConfig,
+    KltRig, LoopClosingMode, LostRelocalization, MAX_FLOW_THREADS, MAX_KLT_WINDOW,
+    OrbFrontendConfig, OrbSlamPipeline, OrbTuning, PipelineDefinition, PoseInertial,
+    PoseInertialMinInliers, SYSTEM_CONFIG_VERSION, SensorSelection, StereoCloseDepth, SystemConfig,
+    TrackRefill, TrackingConfig, TrackingLossConfig,
 };
 use super::recovery::{RecoveryConfig, SeedPlacement};
 use crate::inertial::trust::ImuTrustMode;
@@ -18,6 +18,7 @@ use crate::loop_closure::{
 use crate::tracking::KeyframePolicy;
 use crate::tracking::optical_flow::LkKernel;
 use crate::tracking::pose_estimation::map_projection::ProjectionMatchConfig;
+use crate::tracking::relocalization::RelocalizationSolver;
 
 /// A system configuration that cannot be built or does not fit its source.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -77,6 +78,8 @@ pub enum ConfigError {
         knob: &'static str,
         needs: &'static str,
     },
+    #[error("{0} needs loop closing's vocabulary: enable loop_closing")]
+    RelocalizationWithoutVocabulary(&'static str),
     #[error("frontend.flow_threads {threads} needs 1, {cameras} or {} threads on this rig", cameras + 1)]
     FlowThreadsForRig { threads: usize, cameras: usize },
 }
@@ -115,6 +118,7 @@ impl OrbSlamPipeline {
         validate_keyframes(&self.keyframes, sensors.imu)?;
         validate_loop_closing(&self.loop_closing, sensors)?;
         validate_tracking_loss(&self.tracking_loss)?;
+        validate_lost_relocalization(&self.tracking_loss, &self.loop_closing)?;
         validate_recovery(&self.tracking_loss.reseed, sensors.imu)?;
         validate_estimator(&self.tracking, sensors.imu)?;
         match &self.frontend {
@@ -450,6 +454,34 @@ fn validate_tracking_loss(config: &TrackingLossConfig) -> Result<(), ConfigError
         recovery.keyframe_interval_while_lost_sec,
         POSITIVE,
     )
+}
+
+/// Each relocalization knob is inert without the loop closer's vocabulary.
+fn validate_lost_relocalization(
+    tracking_loss: &TrackingLossConfig,
+    loop_closing: &LoopClosingMode,
+) -> Result<(), ConfigError> {
+    let relocalization = &tracking_loss.relocalization;
+    check(
+        "tracking_loss.relocalization.max_jump_m",
+        relocalization.max_jump_m,
+        POSITIVE,
+    )?;
+    if loop_closing.is_enabled() {
+        return Ok(());
+    }
+    let inert = if relocalization.while_lost {
+        Some("tracking_loss.relocalization.while_lost")
+    } else if relocalization.solver != RelocalizationSolver::PrimaryEpnp {
+        Some("tracking_loss.relocalization.solver")
+    } else if relocalization.max_jump_m != LostRelocalization::default().max_jump_m {
+        Some("tracking_loss.relocalization.max_jump_m")
+    } else {
+        None
+    };
+    inert.map_or(Ok(()), |knob| {
+        Err(ConfigError::RelocalizationWithoutVocabulary(knob))
+    })
 }
 
 /// A kept inertial state needs the IMU.

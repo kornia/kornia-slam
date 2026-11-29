@@ -28,6 +28,9 @@ pub struct RunCounters {
     pub pose_innovation_unavailable: u64,
     /// Largest consistency scale `c`, in thousandths.
     pub pose_innovation_scale_milli_max: u64,
+    /// Relocalizations adopted while the IMU was trusted
+    /// (`tracking_loss.relocalization.while_lost`).
+    pub relocalizations_while_lost: u64,
     /// The still-device detector (`keyframes.stillness`).
     pub stillness: StillnessCounters,
 }

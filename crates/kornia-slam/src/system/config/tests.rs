@@ -686,6 +686,73 @@ fn tracking_loss_defaults_reproduce_the_base() {
     );
 }
 
+/// The literals the base used before the knobs existed: relocalization only
+/// while the IMU is not trusted, EPnP, and `RELOCALIZATION_MAX_JUMP_M`.
+#[test]
+fn relocalization_defaults_reproduce_the_base() {
+    use crate::tracking::relocalization::{RelocalizationConfig, RelocalizationSolver};
+    let PipelineDefinition::OrbSlam(orb) = SystemConfig::default().pipeline;
+    let relocalization = orb.tracking_loss.relocalization;
+    assert!(!relocalization.while_lost);
+    assert_eq!(relocalization.solver, RelocalizationSolver::PrimaryEpnp);
+    assert_eq!(relocalization.max_jump_m, 0.5);
+    assert_eq!(
+        RelocalizationConfig::default().solver,
+        RelocalizationSolver::PrimaryEpnp
+    );
+    let header = SystemConfig::default().to_string();
+    assert!(!header.contains("relocalization"), "{header}");
+}
+
+#[test]
+fn relocalization_knobs_need_loop_closing() {
+    use crate::tracking::relocalization::RelocalizationSolver;
+    type Knob = (&'static str, fn(&mut OrbSlamPipeline));
+    let knobs: [Knob; 4] = [
+        ("tracking_loss.relocalization.max_jump_m", |orb| {
+            orb.tracking_loss.relocalization.max_jump_m = 0.3;
+        }),
+        ("tracking_loss.relocalization.while_lost", |orb| {
+            orb.tracking_loss.relocalization.while_lost = true;
+        }),
+        ("tracking_loss.relocalization.solver", |orb| {
+            orb.tracking_loss.relocalization.solver = RelocalizationSolver::RigAp3p;
+        }),
+        ("tracking_loss.relocalization.solver", |orb| {
+            orb.tracking_loss.relocalization.solver = RelocalizationSolver::PrimaryAp3p;
+        }),
+    ];
+    let stereo = sensors(CameraSelection::Stereo, false);
+    for (knob, set) in knobs {
+        let mut without = with_loop_closing(LoopClosingMode::Disabled, stereo);
+        set(orb_mut(&mut without));
+        assert_eq!(
+            without.validate(),
+            Err(ConfigError::RelocalizationWithoutVocabulary(knob))
+        );
+        let mut with = with_loop_closing(loop_closing(), stereo);
+        set(orb_mut(&mut with));
+        assert_eq!(with.validate(), Ok(()), "{knob}");
+        assert!(with.to_string().contains("  relocalization: "), "{knob}");
+    }
+    for mode in [LoopClosingMode::Disabled, loop_closing()] {
+        assert_eq!(with_loop_closing(mode, stereo).validate(), Ok(()));
+    }
+}
+
+#[test]
+fn the_relocalization_jump_bound_must_be_positive() {
+    for bad in [f64::NAN, 0.0, -1.0, f64::INFINITY] {
+        let mut config = SystemConfig::default();
+        orb_mut(&mut config).tracking_loss.relocalization.max_jump_m = bad;
+        assert_eq!(
+            invalid_setting(&config).as_deref(),
+            Some("tracking_loss.relocalization.max_jump_m"),
+            "{bad}"
+        );
+    }
+}
+
 #[test]
 fn keyframes_stillness_defaults_to_off() {
     assert_eq!(KeyframePolicy::default().stillness, Stillness::Off);
@@ -1461,6 +1528,31 @@ mod ron_files {
         let reloaded = parse(&ron(&config)).unwrap();
         assert_eq!(orb(&reloaded).keyframes.stillness, Stillness::Gate);
         assert_eq!(ron(&reloaded), ron(&config));
+    }
+
+    #[test]
+    fn tracking_loss_relocalization_reads_from_a_file() {
+        use crate::tracking::relocalization::RelocalizationSolver;
+        assert_eq!(
+            orb(&parse(EXPLICIT_DEFAULTS).unwrap())
+                .tracking_loss
+                .relocalization,
+            LostRelocalization::default()
+        );
+        let config = parse(
+            "(version: 1, sensors: (cameras: Stereo), pipeline: OrbSlam((loop_closing: Enabled(vocabulary: \"v.txt\"), tracking_loss: (relocalization: (while_lost: true, solver: RigAp3p, max_jump_m: 0.3)))))",
+        )
+        .unwrap();
+        let relocalization = orb(&config).tracking_loss.relocalization;
+        assert!(relocalization.while_lost);
+        assert_eq!(relocalization.solver, RelocalizationSolver::RigAp3p);
+        assert_eq!(relocalization.max_jump_m, 0.3);
+        let reloaded = parse(&ron(&config)).unwrap();
+        assert_eq!(orb(&reloaded).tracking_loss.relocalization, relocalization);
+        assert!(rejects_field(
+            "(version: 1, pipeline: OrbSlam((tracking_loss: (relocalization: (max_jump: 0.3)))))",
+            "max_jump"
+        ));
     }
 
     /// Tuning is not part of the file format, so a file cannot set it.

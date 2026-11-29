@@ -167,6 +167,8 @@ pub(crate) struct StillRun {
     sample_period_sec: f64,
     /// `∫(ω - b̂_g) dt` over the judged chunks, rad; only with a known bias.
     rotation: Vec3F64,
+    /// Where `rotation` starts: the run's start, or its latest carry.
+    view_from_sec: f64,
     /// The statistic and threshold of the test that closed the run.
     closing: Option<(f64, f64)>,
 }
@@ -182,6 +184,7 @@ impl StillRun {
             vote: ImuVote::Pending,
             sample_period_sec: 0.0,
             rotation: Vec3F64::ZERO,
+            view_from_sec: start_sec,
             closing: None,
         }
     }
@@ -190,10 +193,12 @@ impl StillRun {
     /// property of the device, and constancy against one reference is
     /// transitive, so the reference and the judged end stay (OpenVINS
     /// `UpdaterZeroVelocity.cpp:93-97, :327-328`). The view rotation restarts
-    /// against the new keyframe, and the vote follows the newest chunk.
-    pub(crate) fn carry_to(&mut self, kf_idx: usize) {
+    /// at `carry_sec`, the new keyframe's stamp, and the vote follows the
+    /// newest chunk.
+    pub(crate) fn carry_to(&mut self, kf_idx: usize, carry_sec: f64) {
         self.kf_idx = kf_idx;
         self.rotation = Vec3F64::ZERO;
+        self.view_from_sec = carry_sec;
         self.vote = match self.newest_quiet {
             None => ImuVote::Pending,
             Some(true) => ImuVote::Quiet,
@@ -262,7 +267,9 @@ impl StillRun {
                 Some((mean, rate)) => {
                     self.sample_period_sec = 1.0 / rate;
                     self.reference_sec.get_or_insert(chunk_end);
-                    self.accept(mean, chunk_end - from, view);
+                    let turned =
+                        view.map(|view| self.view_turn(chunk, from, chunk_end, &mean, view));
+                    self.accept(mean, turned, view);
                 }
                 None => self.close(ImuCloser::Hole, None),
             }
@@ -270,14 +277,36 @@ impl StillRun {
         }
     }
 
-    fn accept(&mut self, mean: ChunkMean, span: f64, view: Option<GyroView>) {
+    /// `∫(ω - b̂_g) dt` over the chunk `(from, chunk_end]`, from the latest
+    /// carry on when the chunk holds it: the turn before it is the previous
+    /// keyframe's.
+    fn view_turn(
+        &self,
+        chunk: &[ImuMeasurement],
+        from: f64,
+        chunk_end: f64,
+        mean: &ChunkMean,
+        view: GyroView,
+    ) -> Vec3F64 {
+        if self.view_from_sec <= from {
+            return (mean.gyro - view.bias) * (chunk_end - from);
+        }
+        let after = &chunk[chunk.partition_point(|m| m.timestamp <= self.view_from_sec)..];
+        if after.is_empty() {
+            return Vec3F64::ZERO;
+        }
+        let gyro = after.iter().fold(Vec3F64::ZERO, |sum, m| sum + m.gyro) / after.len() as f64;
+        (gyro - view.bias) * (chunk_end - self.view_from_sec)
+    }
+
+    fn accept(&mut self, mean: ChunkMean, turned: Option<Vec3F64>, view: Option<GyroView>) {
         self.newest_quiet = Some(mean.quiet);
         let reference = *self.reference.get_or_insert(mean);
         if let Some((closer, stat)) = mean.moved_from(&reference) {
             return self.close(closer, Some((stat, CHI2_3_999)));
         }
-        if let Some(view) = view {
-            self.rotation += (mean.gyro - view.bias) * span;
+        if let (Some(view), Some(turned)) = (view, turned) {
+            self.rotation += turned;
             let rad = self.rotation.length();
             if !within(rad, view.max_rad) {
                 return self.close(ImuCloser::GyroView, Some((rad, view.max_rad)));
@@ -483,7 +512,7 @@ mod tests {
     fn carried_over(samples: &[ImuMeasurement], split: usize) -> StillRun {
         let mut run = StillRun::new(1, 0.0);
         feed(&mut run, &samples[..split], 0);
-        run.carry_to(7);
+        run.carry_to(7, samples[split - 1].timestamp);
         feed(&mut run, samples, split);
         run
     }
@@ -494,7 +523,7 @@ mod tests {
         let mut run = StillRun::new(1, 0.0);
         feed(&mut run, &samples[..550], 0);
         let end = run.end_sec();
-        run.carry_to(7);
+        run.carry_to(7, samples[549].timestamp);
         assert_eq!(run.kf_idx, 7);
         assert_eq!(run.end_sec(), end, "the judged end stays");
         assert!(run.quiet_at(end), "right after the carry");
@@ -544,7 +573,7 @@ mod tests {
         let mut carried = StillRun::new(1, 0.0);
         for second in 0..9 {
             advance(&mut carried, second * 200 + 10..(second + 1) * 200 + 1);
-            carried.carry_to(second + 2);
+            carried.carry_to(second + 2, samples[(second + 1) * 200 - 1].timestamp);
         }
         assert!(carried.is_open(), "{:?}", carried.vote());
         let mut kept = StillRun::new(1, 0.0);
@@ -552,10 +581,41 @@ mod tests {
         assert_eq!(kept.vote(), ImuVote::Moving(ImuCloser::GyroView));
     }
 
+    /// A carry inside a chunk: the rotation before the keyframe is not the
+    /// new keyframe's. 6 mrad/s against a 5.875 mrad bound, chunks ending at
+    /// 0.545, 1.045, 1.545 and 2.045 s, a carry at 0.945 s.
+    #[test]
+    fn the_view_after_a_mid_chunk_carry_starts_at_the_carry() {
+        let bias = Vec3F64::new(0.08, -0.01, 0.02);
+        let turn = |_: f64| (Vec3F64::ZERO, Vec3F64::new(0.0, 0.0, 0.006));
+        let samples = imu(3.0, bias, turn);
+        let view = GyroView {
+            bias,
+            max_rad: 2.35 / 400.0,
+        };
+        let mut run = StillRun::new(1, 0.0);
+        let advance = |run: &mut StillRun, range: std::ops::RangeInclusive<usize>| {
+            for end in range.step_by(10) {
+                run.advance(&samples[..end], &calib(), Some(view));
+            }
+        };
+        advance(&mut run, 10..=190);
+        let (end, reference) = (run.end_sec(), run.reference_sec());
+        run.carry_to(7, samples[189].timestamp);
+        assert_eq!((run.end_sec(), run.reference_sec()), (end, reference));
+        advance(&mut run, 200..=400);
+        assert!(run.is_open(), "{:?} {:?}", run.vote(), run.closing());
+        advance(&mut run, 410..=420);
+        assert_eq!(run.vote(), ImuVote::Moving(ImuCloser::GyroView));
+        let (rad, _) = run.closing().unwrap();
+        // 6 mrad/s from the carry to the end of the chunk that closed it.
+        assert!((rad - 0.006 * (2.045 - 0.945)).abs() < 3e-4, "{rad}");
+    }
+
     #[test]
     fn the_vote_after_a_carry_follows_the_newest_chunk() {
         let mut run = StillRun::new(1, 0.0);
-        run.carry_to(2);
+        run.carry_to(2, 0.0);
         assert_eq!(run.vote(), ImuVote::Pending, "nothing judged yet");
         let w = std::f64::consts::TAU * 38.0;
         // Vibration from 1 s to 2 s only.
@@ -570,11 +630,11 @@ mod tests {
         let samples = imu(4.0, Vec3F64::ZERO, vibrate);
         feed(&mut run, &samples[..400], 0);
         assert_eq!(run.vote(), ImuVote::Unknown);
-        run.carry_to(3);
+        run.carry_to(3, samples[399].timestamp);
         assert_eq!(run.vote(), ImuVote::Unknown, "the newest chunk vibrated");
         feed(&mut run, &samples, 400);
         assert_eq!(run.vote(), ImuVote::Unknown, "Unknown holds within a run");
-        run.carry_to(4);
+        run.carry_to(4, samples.last().unwrap().timestamp);
         assert_eq!(run.vote(), ImuVote::Quiet, "the newest chunk is quiet");
     }
 

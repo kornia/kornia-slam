@@ -207,6 +207,17 @@ pub(crate) fn held_at(attitude: &Pose3d, position: &Pose3d) -> Pose3d {
     ))
 }
 
+/// The world velocity after the camera's world-to-camera pose jumps from
+/// `before` to `after`, with the camera-frame velocity kept:
+/// `R_after v_after = R_before v_before`, as the loop closer rotates it.
+pub(crate) fn velocity_across_jump(
+    before: &Pose3d,
+    after: &Pose3d,
+    velocity_world: Vec3F64,
+) -> Vec3F64 {
+    after.rotation.transpose() * before.rotation * velocity_world
+}
+
 /// Seconds of specific force the tilt check averages: one sample is a
 /// footstep, 2 s of walking averages it out (VINS `initFirstIMUPose` averages
 /// its window too).

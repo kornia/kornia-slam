@@ -368,8 +368,10 @@ fn print_loop_closure_events(events: Vec<LoopClosureEvent>) {
 }
 
 /// The `[summary] tracking` line: what the per-frame estimators decided.
+/// `relocalizations_while_lost` only counts with its knob, so it is printed
+/// only when set and a default run's line is unchanged.
 fn tracking_summary(c: &kornia_slam::system::RunCounters) -> String {
-    format!(
+    let mut line = format!(
         "[summary] tracking pose_inertial_solves={} pose_inertial_keyframe_anchored={} \
          pose_inertial_prior_dropped={} pose_inertial_rejects={} imu_trust_lost={} \
          pose_innovation_judged={} pose_innovation_over={} pose_innovation_rejects={} \
@@ -384,7 +386,14 @@ fn tracking_summary(c: &kornia_slam::system::RunCounters) -> String {
         c.pose_innovation_rejects,
         c.pose_innovation_unavailable,
         c.pose_innovation_scale_milli_max,
-    )
+    );
+    if c.relocalizations_while_lost > 0 {
+        line += &format!(
+            " relocalizations_while_lost={}",
+            c.relocalizations_while_lost
+        );
+    }
+    line
 }
 
 /// The `[summary] stillness` line of a run with `keyframes.stillness` set.
@@ -446,6 +455,22 @@ mod cli_tests {
         let args = parse(&["--config", "r.ron", "--evaluate", "--eval-out", "out"]).unwrap();
         assert!(args.evaluate);
         assert_eq!(args.eval_out, "out");
+    }
+
+    #[test]
+    fn relocalizations_while_lost_print_only_when_counted() {
+        let mut counters = kornia_slam::system::RunCounters::default();
+        counters.pose_innovation_judged = 4;
+        let line = tracking_summary(&counters);
+        assert!(
+            line.ends_with("pose_innovation_scale_milli_max=0"),
+            "{line}"
+        );
+        counters.relocalizations_while_lost = 3;
+        assert_eq!(
+            tracking_summary(&counters),
+            format!("{line} relocalizations_while_lost=3")
+        );
     }
 
     #[test]

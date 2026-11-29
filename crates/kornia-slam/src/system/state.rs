@@ -5,6 +5,7 @@ use kornia_3d::pose::Pose3d;
 use crate::frame::Frame;
 use crate::inertial::AlignedTrackingState;
 use crate::initialization::two_view::TwoViewRejectReason;
+use crate::loop_closure::KeyframeGap;
 use crate::pose_conversion::{
     apply_reference_pose_correction, apply_scaled_reference_pose_correction,
 };
@@ -70,6 +71,10 @@ pub(crate) struct SystemState {
     /// The keyframe the next map's first keyframe is bridged from by an IMU
     /// edge, after a give-up that kept the inertial state.
     pub bridge_anchor: Option<BridgeAnchor>,
+    /// Set by a `while_lost` relocalization until the next keyframe: the gap
+    /// that keyframe joins the one before it at, across the jump, instead of
+    /// an IMU edge.
+    pub relocalization_jump: Option<KeyframeGap>,
     /// Consecutive descriptor-starved two-view attempts against the stored
     /// bootstrap reference.
     pub bootstrap_low_match_rejections: usize,
@@ -101,6 +106,7 @@ impl SystemState {
             loss_anchor_kf: None,
             pose_before_loss_sec: None,
             bridge_anchor: None,
+            relocalization_jump: None,
             bootstrap_low_match_rejections: 0,
             bootstrap_frame: None,
             imu_initialized: false,
@@ -120,6 +126,7 @@ impl SystemState {
         self.loss_anchor_kf = None;
         self.pose_before_loss_sec = None;
         self.bridge_anchor = None;
+        self.relocalization_jump = None;
         self.bootstrap_low_match_rejections = 0;
         self.bootstrap_frame = None;
         // The new map starts at an unknown monocular scale, so the metric
