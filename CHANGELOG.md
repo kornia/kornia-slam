@@ -104,7 +104,8 @@ sigma must be finite and positive. The states are estimated only when the oldest
 the carried estimate enters as constants. While the focal state is estimated, stereo depth rows stay out
 of the solve (counted in `depth_rows_gated`), since a depth measured under the factory focal would pull
 the focal back; the rotation and gyro states and a gated solve keep them. The estimate lives on
-the local-mapping worker and is kept only when the solve's merge is accepted. It stays inside the local
+the local-mapping worker, is kept only when the solve's merge is accepted, and starts again from the
+factory value after a map reset or a give-up re-seed. It stays inside the local
 VI-BA: tracking, IMU initialization, full inertial BA and loop-closure BA keep the factory calibration,
 while the local VI-BA writes the map back under the estimate, so with a state away from the factory value
 the two disagree (a 0.5 % focal is about 1.6 px at 320 px from the centre); sharing the estimate with them
@@ -123,7 +124,7 @@ and `prior`, `KeyframeJob` gains `tracked_inliers`, `LocalBaMergeResult` gains `
 `InvalidObservationSigma` and `CalibrationBorder`. `LocalBaParams` and `LocalBaConfig` also gain
 `online_calibration`, `LocalBaStats` gains `calibration_gated`, `calibration_columns` and
 `calibration_edges_without_samples`, and
-`MarginalPrior` gains `calibration`; a struct literal must set the new fields or use `..Default::default()`.
+`MarginalPrior` gains `calibration` and `KeyframeJob` `map_resets`; a struct literal must set the new fields or use `..Default::default()`.
 
 **After a give-up, a re-seeding frame can relocalize into an older part of the map (opt-in, not scored).**
 `tracking_loss.reseed.relocalize_when_lost` (`false` by default, unchanged bit for bit) makes each frame of

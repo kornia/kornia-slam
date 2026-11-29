@@ -1475,7 +1475,7 @@ fn a_merge_does_not_restore_a_prior_a_removal_cleared() {
     assert!(map.full_ba_snapshot().marginal_prior().is_none());
 }
 
-fn rotation_state() -> OnlineCalibrationConfig {
+pub(crate) fn rotation_state() -> OnlineCalibrationConfig {
     OnlineCalibrationConfig {
         camera_rotation: Some(crate::mapping::ba::online_calibration::RotationSlicePrior {
             step_sigma_deg: 0.05,
@@ -1602,7 +1602,7 @@ fn cruise_edge(k: usize, gravity: Vec3F64, theta: Vec3F64) -> ImuFactor {
 
 /// `count` level keyframes cruising along x at 2 m/s, 0.1 s apart, twelve
 /// landmarks imaged exactly, and IMU edges of a body turned by `theta`.
-fn cruise_map(gravity: Vec3F64, theta: Vec3F64, count: usize) -> Map {
+pub(crate) fn cruise_map(gravity: Vec3F64, theta: Vec3F64, count: usize) -> Map {
     let points: Vec<Vec3F64> = (0..12)
         .map(|i| {
             Vec3F64::new(

@@ -2734,6 +2734,7 @@ impl SlamSystem {
                 ..self.local_ba
             },
             tracked_inliers,
+            map_resets: self.state.map_resets,
         }
     }
 

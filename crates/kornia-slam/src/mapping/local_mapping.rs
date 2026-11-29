@@ -46,6 +46,9 @@ pub struct KeyframeJob {
     /// PnP inliers the keyframe was tracked with, 0 when not tracked; selects
     /// [`LargeWindow`](crate::mapping::ba::LargeWindow).
     pub tracked_inliers: usize,
+    /// Map resets and give-up re-seeds the system has made: a job after one
+    /// starts the online calibration of the new map from the factory value.
+    pub map_resets: u64,
 }
 
 impl KeyframeJob {
@@ -108,7 +111,7 @@ enum LocalMappingBackend {
         results: Mutex<Vec<LocalBaMergeResult>>,
         /// The online calibration the next solve starts from; boxed, as it
         /// dwarfs the asynchronous variant.
-        calibration: Box<Mutex<OnlineCalibrationState>>,
+        calibration: Box<Mutex<CarriedCalibration>>,
     },
     Asynchronous {
         handle: LocalMappingHandle,
@@ -137,6 +140,29 @@ fn merge_and_cull(
     };
     crate::mapping::culling::cull_landmarks(map);
     Ok(merged)
+}
+
+/// The online calibration estimate the worker carries, with the system's
+/// map-reset count of the map it was formed on.
+#[derive(Debug, Default)]
+struct CarriedCalibration {
+    map_resets: u64,
+    estimate: OnlineCalibrationState,
+}
+
+impl CarriedCalibration {
+    /// The estimate `job` starts from: after a reset the estimate of the old
+    /// map would anchor the new one through its step prior, so the factory
+    /// calibration.
+    fn for_job(&mut self, job: &KeyframeJob) -> &OnlineCalibrationState {
+        if job.map_resets != self.map_resets {
+            *self = Self {
+                map_resets: job.map_resets,
+                estimate: OnlineCalibrationState::default(),
+            };
+        }
+        &self.estimate
+    }
 }
 
 /// [`merge_and_cull`], keeping the calibration estimate `update` carries only
@@ -201,14 +227,14 @@ impl LocalMapping {
                 let mut calibration = calibration
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let update = solve_snapshot(snapshot, camera, &job, &calibration);
+                let update = solve_snapshot(snapshot, camera, &job, calibration.for_job(&job));
                 // Cull under the same lock as the merge, so a completed result
                 // is never observable before cleanup. A rejected snapshot culls
                 // nothing.
                 let merged = merge_keeping_calibration(
                     &mut map.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
                     update,
-                    &mut calibration,
+                    &mut calibration.estimate,
                 );
                 if let Ok(result) = merged {
                     results
@@ -297,7 +323,7 @@ impl LocalMappingHandle {
                     pending: Arc::clone(&worker_pending),
                 };
                 // The online calibration the next solve starts from.
-                let mut calibration = OnlineCalibrationState::default();
+                let mut calibration = CarriedCalibration::default();
                 loop {
                     let job = {
                         let mut state = worker_pending
@@ -328,7 +354,7 @@ impl LocalMappingHandle {
                         )
                     };
 
-                    let update = solve_snapshot(snapshot, &camera, &job, &calibration);
+                    let update = solve_snapshot(snapshot, &camera, &job, calibration.for_job(&job));
 
                     // Merge is short and cannot interleave with keyframe publication
                     // or a world-frame transformation. Epoch mismatch rejects stale BA.
@@ -339,7 +365,7 @@ impl LocalMappingHandle {
                         let merged = merge_keeping_calibration(
                             &mut map.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
                             update,
-                            &mut calibration,
+                            &mut calibration.estimate,
                         );
                         merged.is_ok_and(|result| result_sender.send(result).is_err())
                     };
@@ -437,6 +463,7 @@ mod tests {
             gravity_world: Vec3F64::ZERO,
             local_ba: LocalBaParams::default(),
             tracked_inliers: 0,
+            map_resets: 0,
         }
     }
 
@@ -750,6 +777,41 @@ mod tests {
             super::merge_keeping_calibration(&mut map.lock().unwrap(), accepted, &mut calibration);
         assert!(merged.is_ok());
         assert_eq!(calibration, solved);
+    }
+
+    /// The synchronous worker's estimate after each of `jobs`, as `solves()`.
+    fn solves_after(jobs: Vec<KeyframeJob>) -> Vec<usize> {
+        use crate::mapping::ba::tests::cruise_map;
+        let gravity = Vec3F64::new(0.0, 9.81, 0.0);
+        let map = Arc::new(Mutex::new(cruise_map(gravity, Vec3F64::ZERO, 5)));
+        let mapping = LocalMapping::new(LocalMappingMode::Synchronous, map, test_camera());
+        jobs.into_iter()
+            .map(|job| {
+                assert!(mapping.submit(job));
+                let LocalMappingBackend::Synchronous { calibration, .. } = &mapping.backend else {
+                    unreachable!("a synchronous worker");
+                };
+                calibration.lock().unwrap().estimate.solves()
+            })
+            .collect()
+    }
+
+    /// Each job starts from the estimate the previous accepted solve left, and
+    /// a job after a map reset from the factory calibration.
+    #[test]
+    fn the_worker_hands_the_estimate_to_the_next_job_until_a_reset() {
+        use crate::mapping::ba::tests::rotation_state;
+        let job = |map_resets| KeyframeJob {
+            imu_initialized: true,
+            gravity_world: Vec3F64::new(0.0, 9.81, 0.0),
+            local_ba: LocalBaParams {
+                online_calibration: rotation_state(),
+                ..LocalBaParams::default()
+            },
+            map_resets,
+            ..visual_job()
+        };
+        assert_eq!(solves_after(vec![job(0), job(0), job(1)]), [1, 2, 1]);
     }
 
     /// An accepted merge erases the listed links before the cull, and reports

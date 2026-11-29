@@ -80,6 +80,8 @@ pub(crate) struct SystemState {
     pub bootstrap_low_match_rejections: usize,
     pub bootstrap_frame: Option<Frame>,
     pub mode: SystemMode,
+    /// Calls of [`Self::reset`], a give-up re-seed included.
+    pub map_resets: u64,
 }
 
 /// Which stage the system is in.
@@ -113,10 +115,12 @@ impl SystemState {
             imu_init_timestamp_sec: None,
             last_frame_timestamp_sec: 0.0,
             mode: SystemMode::Bootstrap,
+            map_resets: 0,
         }
     }
 
     pub fn reset(&mut self) {
+        self.map_resets += 1;
         self.mode = SystemMode::Bootstrap;
         self.current_keyframe_idx = None;
         self.last_keyframe_idx = None;

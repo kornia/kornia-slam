@@ -1545,4 +1545,4 @@ fn initial_ba_diagnostics(
 
 #[cfg(test)]
 #[path = "tests/bundle_adjustment.rs"]
-mod tests;
+pub(crate) mod tests;
