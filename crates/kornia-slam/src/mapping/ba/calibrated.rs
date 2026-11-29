@@ -664,10 +664,7 @@ impl<'a> CalibratedSolve<'a> {
     /// `values`; the extrinsic itself without that state.
     fn imu_t_bc(&self, values: &Calibration, params: &ViBaParams) -> Option<Pose3d> {
         match self.layout.rotation(0) {
-            Some(at) => Some(imu_t_bc_with_offset(
-                params.imu_t_bc.as_ref(),
-                values.vec3(at),
-            )),
+            Some(at) => imu_t_bc_with_offset(params.imu_t_bc.as_ref(), values.vec3(at)),
             None => params.imu_t_bc,
         }
     }

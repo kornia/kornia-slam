@@ -735,7 +735,7 @@ fn online_imu_side_rotation_keeps_camera_frame() {
     let window = window(&truth);
     let (result, values, layout) = solve_window(&window, config(true, false, false), false);
     let theta = values.vec3(layout.rotation(0).unwrap());
-    let imu_t_bc = imu_t_bc_with_offset(truth.imu_t_bc.as_ref(), theta);
+    let imu_t_bc = imu_t_bc_with_offset(truth.imu_t_bc.as_ref(), theta).unwrap();
     for k in 1..KEYFRAMES {
         let (solved, start) = (&result.keyframes[k].pose, &window.keyframes[k].pose);
         let rotation = angle_deg(&solved.rotation, &start.rotation);
@@ -957,4 +957,46 @@ fn a_gated_factory_solve_with_a_prior_is_the_plain_solve() {
     }
     assert!((gated.final_cost - plain.final_cost).abs() <= 1e-9 * plain.final_cost.max(1.0));
     assert_eq!(gated.depth_rows_gated, plain.depth_rows_gated);
+}
+
+/// At the factory value the rotation state hands the solve the extrinsic it
+/// was given, `None` included, so a gated solve is the plain one bit for bit.
+#[test]
+fn a_gated_factory_rotation_solve_without_extrinsic_is_the_plain_solve() {
+    let mut window = window(&Truth {
+        imu_t_bc: None,
+        ..Truth::default()
+    });
+    for (k, kf) in window.keyframes.iter_mut().enumerate().skip(2) {
+        kf.pose.translation.x += 0.004 * k as f64;
+        kf.velocity.y += 0.02;
+    }
+    let plain = visual_inertial_bundle_adjust(
+        &window.keyframes,
+        &window.points,
+        &window.observations,
+        &window.imu_edges,
+        &[],
+        &[],
+        &window.camera,
+        &window.params,
+    )
+    .unwrap();
+    let (gated, outcome) = calibrated(
+        &window,
+        config(true, false, false),
+        &OnlineCalibrationState::default(),
+        ACTIVE + 1,
+    );
+    assert!(outcome.gated);
+    assert_eq!(gated.iterations, plain.iterations);
+    for (a, b) in gated.keyframes.iter().zip(&plain.keyframes) {
+        assert_eq!(a.pose.rotation, b.pose.rotation);
+        assert_eq!(a.pose.translation, b.pose.translation);
+        assert_eq!(
+            (a.velocity, a.bias.gyro, a.bias.accel),
+            (b.velocity, b.bias.gyro, b.bias.accel)
+        );
+    }
+    assert_eq!(gated.final_cost, plain.final_cost);
 }

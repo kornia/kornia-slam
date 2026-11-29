@@ -227,10 +227,14 @@ pub(crate) fn online_prior_rows(
 /// with the primary camera's rotation offset `θ` applied about the camera
 /// centre, so its translation is unchanged; `None` is the identity extrinsic.
 /// The body pose is then `T_bw = imu_t_bc · Exp(−θ) · T_cw`, `T_cw` the
-/// camera pose tracking estimates.
-pub(crate) fn imu_t_bc_with_offset(imu_t_bc: Option<&Pose3d>, theta: Vec3F64) -> Pose3d {
+/// camera pose tracking estimates. At `θ = 0` the extrinsic as given, so the
+/// solve reads what the plain solve reads.
+pub(crate) fn imu_t_bc_with_offset(imu_t_bc: Option<&Pose3d>, theta: Vec3F64) -> Option<Pose3d> {
+    if theta == Vec3F64::ZERO {
+        return imu_t_bc.copied();
+    }
     let offset = Pose3d::new(SO3F64::exp(theta * -1.0).matrix(), Vec3F64::ZERO);
-    imu_t_bc.unwrap_or(&Pose3d::IDENTITY).compose(&offset)
+    Some(imu_t_bc.unwrap_or(&Pose3d::IDENTITY).compose(&offset))
 }
 
 /// `samples` with the gyro correction applied to each reading.
@@ -353,7 +357,8 @@ mod tests {
         }
     }
 
-    /// The offset turns the extrinsic about the camera centre.
+    /// The offset turns the extrinsic about the camera centre; no offset
+    /// leaves it as given.
     #[test]
     fn the_rotation_offset_keeps_the_extrinsic_translation() {
         let imu_t_bc = Pose3d::new(
@@ -361,16 +366,16 @@ mod tests {
             Vec3F64::new(0.02, -0.01, 0.03),
         );
         let theta = Vec3F64::new(0.01, 0.0, -0.02);
-        let offset = imu_t_bc_with_offset(Some(&imu_t_bc), theta);
+        let offset = imu_t_bc_with_offset(Some(&imu_t_bc), theta).unwrap();
         assert!((offset.translation - imu_t_bc.translation).length() < 1e-15);
         let turned = imu_t_bc.rotation * SO3F64::exp(theta * -1.0).matrix();
         let difference = offset.rotation - turned;
         for c in 0..3 {
             assert!(difference.col(c).length() < 1e-15);
         }
-        assert_eq!(
-            imu_t_bc_with_offset(None, Vec3F64::ZERO).rotation,
-            Pose3d::IDENTITY.rotation
-        );
+        assert!(imu_t_bc_with_offset(None, Vec3F64::ZERO).is_none());
+        let unchanged = imu_t_bc_with_offset(Some(&imu_t_bc), Vec3F64::ZERO).unwrap();
+        assert_eq!(unchanged.rotation, imu_t_bc.rotation);
+        assert_eq!(unchanged.translation, imu_t_bc.translation);
     }
 }
