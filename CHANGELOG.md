@@ -10,6 +10,33 @@ written for users of the `kornia-slam` and `kornia-sensors` crates and the
 
 ## [Unreleased]
 
+**Relocalization can run on every lost frame, and draw its hypotheses on the whole rig (opt-in, not scored).**
+`tracking_loss.relocalization` holds three settings whose defaults are the previous behaviour, unchanged
+bit for bit. `while_lost` (`false`) also tries relocalization while the IMU is trusted. By default a lost
+frame only tries it while the IMU is not trusted, and coasts otherwise. An adopted pose keeps the inertial
+state. Its world velocity turns with the pose, so the camera-frame velocity is unchanged. The next frames
+take their velocity and bias from the coast and the last keyframe, not from the older relocalization
+keyframe. `solver` (`PrimaryEpnp`) picks how hypotheses are drawn. `PrimaryAp3p` uses AP3P on the primary
+camera: three points per sample, not five, so at one inlier in five, 300 draws hold a clean sample with
+probability 0.91 instead of 0.09. `RigAp3p` matches the features of every rig camera. It draws AP3P on the
+camera with the most matches through `kornia_3d::pnp::rig::ransac_lifted_ap3p`, scores the hypothesis on
+the rays of every camera, and refines it by rig PnP, so a frame whose primary camera sees too little can
+still relocalize. `max_jump_m` (`0.5`) is the farthest a relocalized pose may lie from the coasted one. It
+replaces the constant `RELOCALIZATION_MAX_JUMP_M`, and is the only check on an adopted pose. Each
+non-default knob needs loop closing's vocabulary, and the config header prints a `relocalization` line
+only when one is set. `RunCounters::relocalizations_while_lost` counts adoptions made while the IMU was
+trusted. The CLI appends it to the `[summary] tracking` line only when it is not 0.
+
+Breaking: `TrackingLossConfig` gains the public field `relocalization` (`system::LostRelocalization`) and
+`tracking::relocalization::RelocalizationConfig` gains `solver`
+(`tracking::relocalization::RelocalizationSolver`); a struct literal must set them or use
+`..Default::default()`. `ConfigError` gains `RelocalizationWithoutVocabulary`.
+
+**The still-device detector's view check starts at a carried keyframe.** When a run is carried across
+a keyframe inserted on a still frame, the rotation integrated for the gyro view check now starts at
+that keyframe's stamp. Before, the first chunk after the carry also counted the rotation from before
+the keyframe, which could close a still run early (one extra keyframe, never a false "still").
+
 **A still-device detector can hold back keyframes while the rig rests (opt-in, not scored).**
 `keyframes.stillness` (`Off` by default, unchanged bit for bit) runs a detector that judges each
 frame still when no voter says moving and one vouches for rest: the image, or a quiet IMU when the
