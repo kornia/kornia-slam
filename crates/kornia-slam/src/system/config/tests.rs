@@ -1955,6 +1955,14 @@ mod ron_files {
                 frozen_pose_sigma_rad: 0.001,
             })
         );
+        let defaults = parse(
+            "(version: 1, sensors: (cameras: Stereo, imu: true), pipeline: OrbSlam((mapping: (local_ba: (boundary: Marginal(()))))))",
+        )
+        .unwrap();
+        assert_eq!(
+            orb(&defaults).mapping.local_ba.boundary,
+            BoundaryPrior::Marginal(FrozenPoseSigma::default())
+        );
         assert_eq!(
             orb(&parse(&ron(&config)).unwrap()).mapping,
             orb(&config).mapping
