@@ -584,12 +584,15 @@ impl<D: Descriptor> LoopAcceptance<D> {
         {
             return;
         }
-        let departed: Vec<(usize, KeyframeGap)> = self
+        let mut departed: Vec<(usize, KeyframeGap)> = self
             .gaps
             .iter()
             .filter(|&(&kf, _)| !live(kf))
             .map(|(&kf, &gap)| (kf, gap))
             .collect();
+        // Newest first, so a gap already moved to `next` is always the newer one it follows:
+        // the map iterates in no order.
+        departed.sort_unstable_by(|a, b| b.0.cmp(&a.0));
         self.gaps.retain(|&kf, _| live(kf));
         for (kf, gap) in departed {
             // Keyframe indices grow in map order; past the last keyframe nothing spans the gap.

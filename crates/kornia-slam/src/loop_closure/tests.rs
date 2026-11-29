@@ -2447,3 +2447,39 @@ fn a_relocalized_gap_follows_its_found_keyframe_out_of_the_map() {
         "nothing lies between keyframe 0 and keyframe 10"
     );
 }
+
+/// Two culled relocalized keyframes move their gaps to the same live keyframe, and the newer
+/// relocalization measured the pose after both, whichever order the gaps were noted or are
+/// iterated in. A `HashMap` iterates in a random order per instance, so each order is built
+/// afresh several times.
+#[test]
+fn two_departed_relocalized_gaps_keep_the_newer_one() {
+    let relocalized = |found_kf| KeyframeGap::Relocalized { found_kf };
+    for newer_first in [false, true] {
+        for _ in 0..16 {
+            let (mut closer, mut map) = closing_fixture(closing_config(), false);
+            let pose = map.get_keyframe(10).unwrap().frame.pose_world_to_cam;
+            for kf in [11, 12, 13] {
+                map.insert_keyframe(Keyframe::from_frame(frame(kf, pose, &[], Vec::new())))
+                    .unwrap();
+            }
+            let noted = [(11, relocalized(0)), (12, relocalized(10))];
+            let order: Vec<_> = if newer_first {
+                noted.iter().rev().collect()
+            } else {
+                noted.iter().collect()
+            };
+            for &(kf, gap) in order {
+                closer.note_keyframe_gap(kf, gap);
+            }
+            map.remove_keyframe(11).unwrap();
+            map.remove_keyframe(12).unwrap();
+            closer.forget_departed_loops_for_test(&map);
+            assert_eq!(
+                closer.gaps_for_test(),
+                &HashMap::from([(13, relocalized(10))]),
+                "noted newer first: {newer_first}"
+            );
+        }
+    }
+}
