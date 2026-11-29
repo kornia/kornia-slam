@@ -806,21 +806,18 @@ fn run_local_inertial_ba_inner(
     if let (BoundaryPrior::Marginal(sigma), Some(e)) = (params.boundary, boundary) {
         let bias = vi_keyframes[imu_edges[e].from_idx].bias;
         let calibrated = calibrated_boundary(calibration_input.as_ref(), e, bias, &vi_params);
-        let (prior_params, edge, stamp) =
-            read_under(calibrated.as_ref(), (&vi_params, &imu_edges[e], &factory));
+        let reading = BoundaryReading::new(
+            calibrated.as_ref(),
+            BoundaryReading::plain(&vi_params, &imu_edges[e], &factory),
+        );
+        let edge = reading.edge;
         let frame = |slot: usize| snapshot.keyframes()[slot].frame.idx;
         let edge_repropagated = repropagated.contains(&(frame(edge.from_idx), frame(edge.to_idx)));
         stored_prior_outdated = edge_repropagated
             && snapshot
                 .marginal_prior()
                 .is_some_and(|prior| prior.frame_idx == frame(edge.to_idx));
-        let carried = carried_prior(
-            snapshot,
-            &vi_keyframes,
-            (edge, edge_repropagated),
-            (prior_params, stamp),
-            sigma,
-        );
+        let carried = carried_prior(snapshot, &vi_keyframes, reading, edge_repropagated, sigma);
         vi_params.prior = match carried {
             Ok(prior) => Some(prior),
             Err(NoPrior(reason)) => {
@@ -931,8 +928,15 @@ fn run_local_inertial_ba_inner(
                         });
                 let bias = vi_result.keyframes[from].bias;
                 let calibrated = calibrated_boundary(solved_input.as_ref(), e, bias, &vi_params);
-                let (prior_params, edge, stamp) =
-                    read_under(calibrated.as_ref(), (&vi_params, &imu_edges[e], &factory));
+                let BoundaryReading {
+                    params: prior_params,
+                    edge,
+                    calibration: stamp,
+                    ..
+                } = BoundaryReading::new(
+                    calibrated.as_ref(),
+                    BoundaryReading::plain(&vi_params, &imu_edges[e], &factory),
+                );
                 let next = ViBaKeyframe {
                     pose: update.keyframes[to].pose_world_to_cam,
                     ..vi_result.keyframes[to].clone()
@@ -975,23 +979,40 @@ fn run_local_inertial_ba_inner(
     update
 }
 
-/// The boundary edge's parameters, edge and stamp: as `calibrated` reads
-/// them, or the plain solve's.
-fn read_under<'a>(
-    calibrated: Option<&'a schur::CalibratedBoundary>,
-    plain: (
-        &'a ViBaParams,
-        &'a preintegration::ImuFactor,
-        &'a CalibrationStamp,
-    ),
-) -> (
-    &'a ViBaParams,
-    &'a preintegration::ImuFactor,
-    &'a CalibrationStamp,
-) {
-    calibrated.map_or(plain, |boundary| {
-        (&boundary.params, &boundary.edge, &boundary.stamp)
-    })
+/// How a solve reads its boundary edge, for the prior that stands in for it.
+#[derive(Clone, Copy)]
+struct BoundaryReading<'a> {
+    params: &'a ViBaParams,
+    edge: &'a preintegration::ImuFactor,
+    /// The online calibration `params` and `edge` are under.
+    calibration: &'a CalibrationStamp,
+    /// The solve re-integrates its IMU edges from raw samples.
+    reintegrates: bool,
+}
+
+impl<'a> BoundaryReading<'a> {
+    fn plain(
+        params: &'a ViBaParams,
+        edge: &'a preintegration::ImuFactor,
+        factory: &'a CalibrationStamp,
+    ) -> Self {
+        Self {
+            params,
+            edge,
+            calibration: factory,
+            reintegrates: false,
+        }
+    }
+
+    /// As `calibrated` reads the edge, or as the plain solve does.
+    fn new(calibrated: Option<&'a schur::CalibratedBoundary>, plain: Self) -> Self {
+        calibrated.map_or(plain, |boundary| Self {
+            params: &boundary.params,
+            edge: &boundary.edge,
+            calibration: &boundary.stamp,
+            reintegrates: boundary.reintegrates,
+        })
+    }
 }
 
 /// Why a window has no carried boundary prior: the solve falls back to the
@@ -1012,15 +1033,22 @@ struct NoPrior(String);
 /// A prior already on the edge's active keyframe was eliminated over the
 /// edge's old preintegration; when this solve repropagated the edge
 /// (`repropagated`), or reads it under another online calibration than the
-/// prior's (`calibration`, what `params` and `edge` are under), that prior is
-/// not reused.
+/// prior's, that prior is not reused. The walk reads the snapshot's interior
+/// edges as they are, so it is refused when this solve re-integrates its
+/// edges or its calibration is not the prior's: it would mix two models.
 fn carried_prior<D>(
     snapshot: &BaSnapshot<D>,
     keyframes: &[ViBaKeyframe],
-    (edge, repropagated): (&preintegration::ImuFactor, bool),
-    (params, calibration): (&ViBaParams, &CalibrationStamp),
+    reading: BoundaryReading<'_>,
+    repropagated: bool,
     sigma: FrozenPoseSigma,
 ) -> Result<MarginalPrior, NoPrior> {
+    let BoundaryReading {
+        params,
+        edge,
+        calibration,
+        reintegrates,
+    } = reading;
     let (from, to) = (edge.from_idx, edge.to_idx);
     let frame = |slot: usize| snapshot.keyframes()[slot].frame.idx;
     let slot_of = |idx: usize| {
@@ -1090,6 +1118,12 @@ fn carried_prior<D>(
             .map(|prior| stamped(prior, snapshot, next, calibration))
             .map_err(|e| NoPrior(e.to_string()))
         };
+    if slot < from && (reintegrates || stored.calibration != *calibration) {
+        return Err(NoPrior(format!(
+            "no walk from kf {} under another IMU model",
+            stored.frame_idx
+        )));
+    }
     let mut chained: Option<MarginalPrior> = None;
     while slot < from {
         let next_edge = snapshot

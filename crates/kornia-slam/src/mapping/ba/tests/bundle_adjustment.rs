@@ -1720,3 +1720,58 @@ fn a_prior_formed_under_another_calibration_is_not_reused() {
     let formed = next_prior(&other).expect("the fallback prior");
     assert_ne!(formed.rhs, stored.rhs);
 }
+
+/// `map` with a stored prior of unit information on keyframe `slot`, at its
+/// state.
+fn with_unit_prior(mut map: Map, slot: usize) -> Map {
+    let kf = &map.keyframes()[slot];
+    let mut info = [0.0; 225];
+    for d in 0..15 {
+        info[d * 16] = 1.0;
+    }
+    let prior = MarginalPrior {
+        frame_idx: kf.frame.idx,
+        world_epoch: map.world_epoch(),
+        lin_point: ViBaKeyframe {
+            pose: kf.frame.pose_world_to_cam,
+            velocity: kf.velocity_world,
+            bias: kf.imu_bias,
+            fixed: false,
+        },
+        info,
+        rhs: [0.0; 15],
+        constant: 0.0,
+        calibration: Default::default(),
+    };
+    let mut update = map.full_ba_snapshot().into_update();
+    update.prior_update = PriorUpdate::Set(Box::new(prior));
+    map.apply_ba_update(update).unwrap();
+    map
+}
+
+/// A prior two keyframes behind the boundary is walked forward over the
+/// snapshot's interior edges, which are not gyro-corrected: with the gyro
+/// state on that walk would mix the two models, so it is refused and the
+/// solve falls back as it does with no prior. The rotation state alone
+/// still walks.
+#[test]
+fn the_prior_chain_is_not_walked_with_the_gyro_state_on() {
+    let gravity = Vec3F64::new(0.0, 9.81, 0.0);
+    let start = OnlineCalibrationState::default();
+    let gyro = OnlineCalibrationConfig {
+        gyro_intrinsics: Some(
+            crate::mapping::ba::online_calibration::GyroIntrinsicsPrior { sigma: 0.005 },
+        ),
+        ..OnlineCalibrationConfig::default()
+    };
+    for (config, walks) in [(gyro, false), (rotation_state(), true)] {
+        let map = cruise_map(gravity, Vec3F64::ZERO, 5);
+        let fallback = calibrated_marginal_solve(&map, gravity, config, &start);
+        // Exact data: every prior's gradient is zero, its information is not.
+        let fallback = next_prior(&fallback).expect("the fallback prior").info;
+        let map = with_unit_prior(map, 0);
+        let carried = calibrated_marginal_solve(&map, gravity, config, &start);
+        let carried = next_prior(&carried).expect("a prior").info;
+        assert_eq!(carried != fallback, walks, "{config:?}");
+    }
+}

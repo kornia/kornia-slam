@@ -106,7 +106,9 @@ the focal back; the rotation and gyro states and a gated solve keep them. The es
 the local-mapping worker and is kept only when the solve's merge is accepted; it is not fed back to
 tracking. With `boundary: Marginal` the boundary prior is formed under the calibration the solve reads
 the edge at, and stamped with it: a solve under another calibration does not reuse it, as it does not
-reuse one whose edge was repropagated. Needs an IMU. No clock-offset state: it needs midpoint re-integration, which is not in
+reuse one whose edge was repropagated. Nor does it walk a stored prior forward over the snapshot's
+edges while it re-integrates its own (the gyro state) or reads them under another calibration: the walk
+would mix the two models, so the solve falls back. Needs an IMU. No clock-offset state: it needs midpoint re-integration, which is not in
 this release.
 
 Breaking: `KeyframeJob` replaces `newest_marginal` with `local_ba: LocalBaParams` (whose `newest_marginal`

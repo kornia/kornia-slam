@@ -451,6 +451,8 @@ pub(crate) struct CalibratedBoundary {
     pub(crate) edge: ImuFactor,
     /// The calibration a prior formed from them is stamped with.
     pub(crate) stamp: CalibrationStamp,
+    /// The solve re-integrates its IMU edges (the gyro state).
+    pub(crate) reintegrates: bool,
 }
 
 /// `params` and the boundary `edge` (entry `e` of the solve's IMU edges)
@@ -480,6 +482,7 @@ pub(crate) fn boundary_under_calibration(
         },
         edge: ImuFactor::new(edge.from_idx, edge.to_idx, preintegrated),
         stamp: CalibrationStamp::of(&solve.layout, values),
+        reintegrates: solve.layout.imu_reintegrates(),
     }
 }
 
