@@ -24,6 +24,7 @@ use crate::tracking::pose_estimation::pose_inertial::{
 };
 use crate::tracking::pose_gate::ConsistencyScale;
 
+use super::stillness::StillnessState;
 use super::{PoseInertial, PoseInertialMinInliers, RunCounters, SlamSystem};
 
 /// ORB-SLAM3 stays visual for `mMaxFrames` frames after a relocalization
@@ -67,8 +68,9 @@ pub(super) struct PoseInertialCommit {
 }
 
 /// What a frame writes before its deferred extraction can still fail: the
-/// propagated velocity and bias, the estimators' tallies and the covariance
-/// trust. Restored on that failure, so the retry counts once.
+/// propagated velocity and bias, the estimators' tallies, the covariance
+/// trust and the still-device detector. Restored on that failure, so the
+/// retry counts once.
 pub(super) struct FrameRollback {
     velocity_world: Vec3F64,
     bias: ImuBias,
@@ -76,6 +78,7 @@ pub(super) struct FrameRollback {
     trust: Option<(f64, ImuTrust)>,
     trusted_before: bool,
     search_scale_override: Option<f32>,
+    stillness: StillnessState,
 }
 
 /// What the pose-inertial solve of a frame starts from.
@@ -121,6 +124,7 @@ impl SlamSystem {
             trust: self.estimator.trust,
             trusted_before: self.estimator.trusted_before,
             search_scale_override: self.tracker.search_scale_override(),
+            stillness: self.stillness.clone(),
         }
     }
 
@@ -132,6 +136,7 @@ impl SlamSystem {
         self.estimator.trusted_before = point.trusted_before;
         self.tracker
             .set_search_scale_override(point.search_scale_override);
+        self.stillness = point.stillness;
     }
 
     /// Under [`ImuTrustMode::Covariance`], decides this frame's trust from its

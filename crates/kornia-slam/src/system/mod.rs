@@ -15,6 +15,7 @@ mod innovation;
 mod input;
 mod recovery;
 mod state;
+mod stillness;
 mod validation;
 
 pub use build::BuildError;
@@ -25,7 +26,7 @@ pub use config::{
     PoseInertialMinInliers, SYSTEM_CONFIG_VERSION, SensorSelection, StereoCloseDepth, SystemConfig,
     TrackRefill, TrackingConfig, TrackingLossConfig,
 };
-pub use counters::RunCounters;
+pub use counters::{RunCounters, StillnessCounters};
 #[cfg(feature = "serde")]
 pub use file::LoadError;
 pub use flow_counters::FlowCounters;
@@ -46,7 +47,7 @@ use crate::tracking::flow_tracker::{FlowStepInput, RigFlow, RigFlowCamera, RigFl
 use crate::tracking::local_map::{LocalMapSelectionConfig, select_local_map_points};
 use crate::tracking::motion::{InertialPrediction, body_to_world, predict_pose};
 use crate::tracking::optical_flow::{FlowSurvivor, LkKernel};
-use crate::tracking::parallax::median_parallax_px_with;
+use crate::tracking::parallax::{NoiseDisplacement, median_parallax_px_with};
 use crate::tracking::pose_estimation::Estimate;
 use crate::tracking::pose_estimation::map_projection::MapProjectionRejectReason;
 use crate::tracking::pose_gate::{GateReference, PoseGate};
@@ -218,6 +219,8 @@ pub struct SlamSystem {
     klt_min_tracks: Option<usize>,
     flow_counters: FlowCounters,
     counters: RunCounters,
+    /// The still run since the last keyframe (`keyframes.stillness`).
+    stillness: stillness::StillnessState,
     /// `(max_level, max_iter)` of the optical-flow search from a trusted
     /// inertial prediction; `None` searches the full pyramid.
     klt_prediction: Option<(usize, usize)>,
@@ -335,6 +338,7 @@ impl SlamSystem {
             klt_min_tracks: settings.klt_min_tracks,
             flow_counters: FlowCounters::default(),
             counters: RunCounters::default(),
+            stillness: stillness::StillnessState::default(),
             klt_prediction: settings.klt_prediction,
             flow,
             rig_flow,
@@ -626,7 +630,10 @@ impl SlamSystem {
 
     /// Tallies of the per-frame estimators since the system was built.
     pub fn run_counters(&self) -> RunCounters {
-        self.counters
+        RunCounters {
+            stillness: self.stillness.counters,
+            ..self.counters
+        }
     }
 
     /// Tallies of optical-flow-first tracking (`klt_first`) so far.
@@ -1223,6 +1230,20 @@ impl SlamSystem {
         self.inertial.prune_before(t);
     }
 
+    /// Samples older than the last keyframe can't enter any future window
+    /// (the next edge and all per-frame predictions start at or after it),
+    /// except those an open still run has yet to judge.
+    fn prune_imu_after_frame(&mut self, timestamp_sec: f64) {
+        if let Some(kf_ts) = self.inertial.last_keyframe_timestamp_sec {
+            let floor = kf_ts.min(timestamp_sec);
+            let floor = self
+                .stillness
+                .unjudged_from()
+                .map_or(floor, |from| floor.min(from));
+            self.prune_imu_before(floor);
+        }
+    }
+
     /// Tracks the frame, then attempts VIBA0 on accepted keyframes once the
     /// window is ready and a retry is due.
     fn inertial_init_step(
@@ -1402,6 +1423,7 @@ impl SlamSystem {
             self.state.velocity_world = kf.velocity_world;
             self.inertial.bias = kf.imu_bias;
         }
+        self.advance_stillness(timestamp_sec);
 
         let (candidate_pose, predicted_velocity) =
             self.predict_frame_pose(pose_before, prev_timestamp, timestamp_sec);
@@ -1602,11 +1624,7 @@ impl SlamSystem {
             self.state.mark_tracked();
         }
         self.state.last_frame_timestamp_sec = timestamp_sec;
-        // Samples older than the last keyframe can't enter any future window
-        // (the next edge and all per-frame predictions start at or after it).
-        if let Some(kf_ts) = self.inertial.last_keyframe_timestamp_sec {
-            self.prune_imu_before(kf_ts.min(timestamp_sec));
-        }
+        self.prune_imu_after_frame(timestamp_sec);
         Ok(self.frame_result(status))
     }
 
@@ -1788,6 +1806,8 @@ impl SlamSystem {
             return Some(self.bootstrap_step(frame, timestamp_sec));
         }
         let due = imu_confident && self.keyframe_due_while_lost(timestamp_sec);
+        let withheld = self.withhold_lost_keyframe(frame.idx, timestamp_sec, due);
+        let due = due && !withheld;
         if due && self.recovery.keep_inertial && self.runaway.runaway() {
             self.dbg(format!(
                 "[lost] frame={} runaway at {:.1} m/s: no keyframe at the coasted pose",
@@ -2185,7 +2205,8 @@ impl SlamSystem {
             estimate.inliers,
             &estimate.matches,
         );
-        if self.keyframe_due(&evidence, timestamp_sec) {
+        let image = self.image_still_vote(self.tracker.flow_stand_in(), &estimate.matches);
+        if self.keyframe_due(&evidence, image, timestamp_sec) {
             if self.debug {
                 self.dbg(format!(
                     "[klt-first] frame={idx} keyframe due seeded={n_seeded} inliers={}",
@@ -2271,17 +2292,24 @@ impl SlamSystem {
                 return Some(FlowOnly::Refused);
             }
         };
-        let evidence = if windowed {
-            self.seeds_keyframe_evidence(idx, &estimate)
+        // The matches of a windowed frame index the seeds, not a frame's
+        // features, so its image does not vote: only a quiet IMU vouches,
+        // inside a run the image already vouched for.
+        let (evidence, image) = if windowed {
+            (self.seeds_keyframe_evidence(idx, &estimate), None)
         } else {
-            self.flow_keyframe_evidence(
-                self.tracker.flow_stand_in(),
-                &estimate.pose,
-                estimate.inliers,
-                &estimate.matches,
+            let stand_in = self.tracker.flow_stand_in();
+            (
+                self.flow_keyframe_evidence(
+                    stand_in,
+                    &estimate.pose,
+                    estimate.inliers,
+                    &estimate.matches,
+                ),
+                self.image_still_vote(stand_in, &estimate.matches),
             )
         };
-        if self.keyframe_due(&evidence, timestamp_sec) {
+        if self.keyframe_due(&evidence, image, timestamp_sec) {
             if self.debug {
                 self.dbg(format!(
                     "[klt-first] frame={idx} keyframe due seeded={n_seeded} inliers={}",
@@ -2551,8 +2579,14 @@ impl SlamSystem {
     }
 
     /// The policy's decision, or `max_interval_sec` elapsed since the last
-    /// keyframe's timestamp.
-    fn keyframe_due(&self, evidence: &KeyframeEvidence, timestamp_sec: f64) -> bool {
+    /// keyframe's timestamp; with `keyframes.stillness` set, judged by the
+    /// still-device detector, `image` the frame's image vote.
+    fn keyframe_due(
+        &mut self,
+        evidence: &KeyframeEvidence,
+        image: Option<NoiseDisplacement>,
+        timestamp_sec: f64,
+    ) -> bool {
         let interval_elapsed = evidence
             .last_keyframe_idx
             .zip(self.inertial.last_keyframe_timestamp_sec)
@@ -2562,7 +2596,13 @@ impl SlamSystem {
                     timestamp_sec - last_ts,
                 )
             });
-        interval_elapsed || self.keyframe_policy.should_insert_with(evidence)
+        let mut asks = self.keyframe_policy.asks(evidence);
+        asks.bound |= interval_elapsed;
+        if self.keyframe_policy.stillness.observes() {
+            self.still_gated_decision(asks, evidence.curr_idx, image, timestamp_sec)
+        } else {
+            asks.any()
+        }
     }
 
     /// Whether the IMU prediction is trusted enough to coast on.
@@ -2674,7 +2714,8 @@ impl SlamSystem {
         matches: &[(usize, usize)],
     ) -> bool {
         let evidence = self.keyframe_evidence(frame, pose, tracked_inliers, matches);
-        if !self.keyframe_due(&evidence, timestamp_sec) {
+        let image = self.image_still_vote(frame, matches);
+        if !self.keyframe_due(&evidence, image, timestamp_sec) {
             return false;
         }
         self.insert_keyframe(frame, timestamp_sec, matches)

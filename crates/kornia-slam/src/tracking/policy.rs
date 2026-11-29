@@ -34,6 +34,44 @@ pub struct KeyframePolicy {
     /// bound. `SlamSystem` applies it from the frame timestamps;
     /// [`Self::should_insert_with`] does not see time.
     pub max_interval_sec: Option<f64>,
+    /// What a still device does to the bound asks; `Off` by default.
+    pub stillness: Stillness,
+}
+
+/// How keyframes are handled while the device is still: no voter says
+/// moving and the image or a quiet IMU vouches for rest.
+///
+/// A quiet IMU cannot tell rest from constant velocity, so it vouches only
+/// once the inertial state is initialized and inside a run the image
+/// already vouched for since the last keyframe (or before a keyframe
+/// inserted while still). The image vote assumes 1 px of keypoint noise and
+/// is not taken on windowed-flow (`klt_first` seed) frames, so a run of
+/// those alone is never still.
+/// Without an IMU, `Gate` lets no bound ask through while the image says
+/// still: the heartbeat bounds an IMU edge, and there is none.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum Stillness {
+    /// No detector.
+    #[default]
+    Off,
+    /// The detector runs and counts; no decision changes.
+    Observe,
+    /// Bound asks (frame, time and lost-interval keyframes) are withheld
+    /// while still, up to a heartbeat; quality asks still insert.
+    Gate,
+}
+
+impl Stillness {
+    /// Whether the detector runs.
+    pub fn observes(self) -> bool {
+        self != Self::Off
+    }
+
+    /// Whether still frames change keyframe decisions.
+    pub fn gates(self) -> bool {
+        self == Self::Gate
+    }
 }
 
 impl Default for KeyframePolicy {
@@ -44,6 +82,7 @@ impl Default for KeyframePolicy {
             ref_ratio: 0.6,
             min_parallax_px: None,
             max_interval_sec: None,
+            stillness: Stillness::Off,
         }
     }
 }
@@ -96,6 +135,21 @@ impl KeyframeEvidence {
     }
 }
 
+/// Why the policy asks for a keyframe: a `bound` ask comes from elapsed
+/// frames or time alone, a `quality` ask from what the tracker measured.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KeyframeAsks {
+    pub bound: bool,
+    pub quality: bool,
+}
+
+impl KeyframeAsks {
+    /// Whether either ask holds.
+    pub fn any(self) -> bool {
+        self.bound || self.quality
+    }
+}
+
 /// Fewest tracked inliers for which a low reference ratio still earns a
 /// keyframe (ORB-SLAM3's `mnMatchesInliers > 15`): below it the keyframe
 /// would hold too little to be worth adding.
@@ -128,22 +182,35 @@ impl KeyframePolicy {
     /// tracked ratio against the reference falls below `ref_ratio`; and, if
     /// `min_parallax_px` is set, when the measured parallax reaches it.
     pub fn should_insert_with(&self, evidence: &KeyframeEvidence) -> bool {
-        let Some(last_kf_idx) = evidence.last_keyframe_idx else {
-            return true;
-        };
+        self.asks(evidence).any()
+    }
 
+    /// [`Self::should_insert_with`] split into its bound and quality asks.
+    /// The first keyframe is a quality ask.
+    pub fn asks(&self, evidence: &KeyframeEvidence) -> KeyframeAsks {
+        let Some(last_kf_idx) = evidence.last_keyframe_idx else {
+            return KeyframeAsks {
+                bound: false,
+                quality: true,
+            };
+        };
         let frames_since_last_kf = evidence.curr_idx.saturating_sub(last_kf_idx);
         if frames_since_last_kf < self.min_frames_between {
-            return false;
+            return KeyframeAsks::default();
         }
-        if frames_since_last_kf >= self.max_frames_between {
-            return true;
+        KeyframeAsks {
+            bound: frames_since_last_kf >= self.max_frames_between,
+            quality: self.quality_due(evidence),
         }
+    }
 
+    /// Whether what the tracker measured earns a keyframe on its own, past
+    /// `min_frames_between`: an empty reference, the reference ratio, or
+    /// parallax.
+    fn quality_due(&self, evidence: &KeyframeEvidence) -> bool {
         if evidence.n_ref_map_points == 0 {
             return true;
         }
-
         let weak_threshold = (evidence.n_ref_map_points as f64 * self.ref_ratio) as usize;
         if evidence.tracked_inliers >= MIN_INLIERS_FOR_RATIO_INSERT
             && evidence.tracked_inliers < weak_threshold
@@ -298,6 +365,96 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Verbatim copy of the decision before it was split into asks.
+    fn base_should_insert_with(policy: &KeyframePolicy, evidence: &KeyframeEvidence) -> bool {
+        let Some(last_kf_idx) = evidence.last_keyframe_idx else {
+            return true;
+        };
+
+        let frames_since_last_kf = evidence.curr_idx.saturating_sub(last_kf_idx);
+        if frames_since_last_kf < policy.min_frames_between {
+            return false;
+        }
+        if frames_since_last_kf >= policy.max_frames_between {
+            return true;
+        }
+
+        if evidence.n_ref_map_points == 0 {
+            return true;
+        }
+
+        let weak_threshold = (evidence.n_ref_map_points as f64 * policy.ref_ratio) as usize;
+        if evidence.tracked_inliers >= MIN_INLIERS_FOR_RATIO_INSERT
+            && evidence.tracked_inliers < weak_threshold
+        {
+            return true;
+        }
+
+        matches!(
+            (policy.min_parallax_px, evidence.median_parallax_px),
+            (Some(threshold), Some(parallax)) if parallax >= threshold
+        )
+    }
+
+    #[test]
+    fn asks_any_equals_the_base_decision() {
+        let bounds = [
+            (2, 8),
+            (0, 8),
+            (0, 0),
+            (10, 4),
+            (2, usize::MAX),
+            (0, usize::MAX),
+        ];
+        for ((min_frames_between, max_frames_between), min_parallax_px) in bounds
+            .into_iter()
+            .flat_map(|b| [(b, None), (b, Some(10.0))])
+        {
+            let policy = KeyframePolicy {
+                min_frames_between,
+                max_frames_between,
+                min_parallax_px,
+                ..KeyframePolicy::default()
+            };
+            let mut cases = vec![KeyframeEvidence {
+                last_keyframe_idx: None,
+                ..evidence(0, 0, 0)
+            }];
+            for frames in 0..=12 {
+                for inliers in [0, 14, 15, 16, 59, 60, 100] {
+                    for n_ref in [0, 100] {
+                        for parallax in [None, Some(5.0), Some(10.0), Some(20.0)] {
+                            cases.push(
+                                evidence(frames, inliers, n_ref).with_median_parallax_px(parallax),
+                            );
+                        }
+                    }
+                }
+            }
+            for e in cases {
+                let expected = base_should_insert_with(&policy, &e);
+                assert_eq!(policy.should_insert_with(&e), expected, "{policy:?} {e:?}");
+                assert_eq!(policy.asks(&e).any(), expected, "{policy:?} {e:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn asks_split_into_bound_and_quality() {
+        let policy = KeyframePolicy::default();
+        let ask = |bound, quality| KeyframeAsks { bound, quality };
+        assert_eq!(policy.asks(&evidence(8, 80, 100)), ask(true, false));
+        assert_eq!(policy.asks(&evidence(8, 50, 100)), ask(true, true));
+        assert_eq!(policy.asks(&evidence(4, 50, 100)), ask(false, true));
+        assert_eq!(policy.asks(&evidence(4, 50, 0)), ask(false, true));
+        assert_eq!(policy.asks(&evidence(2, 50, 0)), ask(false, false));
+        let first = KeyframeEvidence {
+            last_keyframe_idx: None,
+            ..evidence(0, 0, 0)
+        };
+        assert_eq!(policy.asks(&first), ask(false, true));
     }
 
     #[test]
