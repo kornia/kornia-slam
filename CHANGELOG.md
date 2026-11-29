@@ -44,7 +44,7 @@ allocates anything.
 **Local VI-BA outlier erase (opt-in, not scored).** `mapping.local_ba.outlier_erase` (`Off` by default,
 unchanged bit for bit) set to `ChiSquare(())` unlinks, after an accepted VI-BA merge, each window observation
 whose residual at the solution fails ORB-SLAM3's 95 % χ² test (`LocalInertialBA`): 5.991 for a reprojection
-row, 1.5 times that for a landmark nearer than 10 m, 7.815 with a stereo depth row, and any landmark behind
+row, 1.5 times that for a landmark nearer than 10 m along the camera axis, 7.815 with a stereo depth row, and any landmark behind
 its camera. A landmark left with a weighted view count of 2 or less (a stereo view counts 2) is retired. The
 thresholds bound a χ² whitened by the keypoint's octave sigma, so the test always whitens by it: with
 `visual_information: Unit` the solve's residual in px² is divided by `factor^(2·octave)`; tested raw, a

@@ -37,7 +37,8 @@ pub struct ChiSquareErase {
     pub stereo_chi2: f64,
     /// Factor on `reprojection_chi2` for a landmark nearer than `close_range_m`.
     pub close_factor: f64,
-    /// Range from the observing camera, metres.
+    /// Depth along the observing camera's axis, metres (ORB-SLAM3's
+    /// `mTrackDepth`, `Optimizer.cc:2862`).
     pub close_range_m: f64,
 }
 
@@ -59,24 +60,36 @@ impl OutlierErase {
 
     /// Whether the observation is erased, `residual` whitened by its
     /// keypoint's octave sigma. Stereo rows get no close factor and no
-    /// depth-sign test, as ORB-SLAM3's (`Optimizer.cc:2879`).
+    /// depth-sign test, as ORB-SLAM3's (`Optimizer.cc:2879`). A non-finite
+    /// χ² or depth is erased: the tests are written as inlier tests, which
+    /// NaN fails.
     pub fn is_outlier(&self, residual: &ObservationResidual) -> bool {
         let Self::ChiSquare(rule) = self else {
             return false;
         };
         if let Some(depth_chi2) = residual.depth_chi2 {
-            return residual.reprojection_chi2 + depth_chi2 > rule.stereo_chi2;
+            return !within(residual.reprojection_chi2 + depth_chi2, rule.stereo_chi2);
         }
-        if residual.depth_m <= 0.0 {
+        if !in_front(residual.depth_m) {
             return true;
         }
-        let threshold = if residual.range_m < rule.close_range_m {
+        let threshold = if residual.depth_m < rule.close_range_m {
             rule.close_factor * rule.reprojection_chi2
         } else {
             rule.reprojection_chi2
         };
-        residual.reprojection_chi2 > threshold
+        !within(residual.reprojection_chi2, threshold)
     }
+}
+
+/// `chi2 <= bound`; false for NaN, so a NaN residual is not an inlier.
+fn within(chi2: f64, bound: f64) -> bool {
+    chi2 <= bound
+}
+
+/// `depth_m > 0`; false for NaN.
+fn in_front(depth_m: f64) -> bool {
+    depth_m > 0.0
 }
 
 /// A keyframe feature's link to a landmark, as the solve's snapshot held it.
