@@ -291,6 +291,13 @@ fn solve_calibrated(
         } else {
             calib.clone()
         };
+        if !calib_trial.is_admissible(&solve.layout) {
+            lambda *= 10.0;
+            if lambda > 1e10 {
+                break;
+            }
+            continue;
+        }
         let cal_edges_trial = solve.reintegrated_edges(imu_edges, &kfs_trial, &calib_trial);
         solve.apply(params, camera, &calib_trial, &mut trial);
         let trial_state = SystemState {
@@ -627,8 +634,11 @@ impl<'a> CalibratedSolve<'a> {
             .position(|&l| l >= 0)
             .map(|i| keyframes[i].velocity.length());
         let free_keyframes = kf_local.iter().filter(|&&l| l >= 0).count();
+        let previous = Some(input.start.start(&layout))
+            .filter(|start| start.is_admissible(&layout))
+            .unwrap_or_else(|| Calibration::zero(&layout));
         Self {
-            previous: input.start.start(&layout),
+            previous,
             free: gate_open(oldest_free_speed, free_keyframes, input.active_keyframes),
             layout,
             config,

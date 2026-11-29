@@ -669,6 +669,27 @@ fn stereo_depths_stay_without_the_focal_state() {
     }
 }
 
+/// The focal step is additive, so it can reach `1 + s <= 0`, a mirrored
+/// image whose cost can still fall: with data mirrored through the
+/// principal point and loose priors, the solve refuses those trials.
+#[test]
+fn the_focal_scale_stays_positive() {
+    let window = window(&Truth {
+        focal: -1.5,
+        ..Truth::default()
+    });
+    let loose = OnlineCalibrationConfig {
+        camera_focal: Some(FocalSlicePrior {
+            step_sigma: 10.0,
+            value_sigma: 10.0,
+        }),
+        ..OnlineCalibrationConfig::default()
+    };
+    let (_, values, layout) = solve_window(&window, loose, false);
+    let scale = 1.0 + values.values[layout.focal(0).unwrap()];
+    assert!(scale > 0.0, "focal scale {scale:.4}");
+}
+
 /// Below 0.2 m/s on the oldest free keyframe, or one free keyframe short of
 /// `active_keyframes`, a solve adds no column and returns the carried
 /// estimate unchanged.

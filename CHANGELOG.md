@@ -99,7 +99,8 @@ without samples leaves the gyro state out, counted in `LocalBaStats::calibration
 Their columns border the reduced keyframe system, the landmarks eliminated as before. Each state has a value prior to the factory
 value (`value_sigma_deg`, `value_sigma`, `sigma`) and the camera states a step prior to the estimate the
 solve starts from (`step_sigma_deg`, `step_sigma`), so the estimate is a filter across windows; every
-sigma must be finite and positive. The states are estimated only when the oldest free keyframe moves at
+sigma must be finite and positive. A step that would make a focal scale `1 + s` non-positive or a value non-finite is
+refused like a rising cost. The states are estimated only when the oldest free keyframe moves at
 0.2 m/s or faster and the window holds `active_keyframes` free keyframes (VINS-Fusion's gate); otherwise
 the carried estimate enters as constants. While the focal state is estimated, stereo depth rows stay out
 of the solve (counted in `depth_rows_gated`), since a depth measured under the factory focal would pull

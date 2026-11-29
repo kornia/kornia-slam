@@ -146,6 +146,15 @@ impl Calibration {
             })
     }
 
+    /// Every value finite and every focal scale `1 + s` positive: at
+    /// `1 + s <= 0` the image mirrors through the principal point.
+    pub(crate) fn is_admissible(&self, layout: &Layout) -> bool {
+        self.values.iter().all(|v| v.is_finite())
+            && (0..layout.cameras)
+                .filter_map(|camera| layout.focal(camera))
+                .all(|at| 1.0 + self.values[at] > 0.0)
+    }
+
     pub(crate) fn retracted(&self, step: &[f64]) -> Self {
         Self {
             values: self.values.iter().zip(step).map(|(v, d)| v + d).collect(),
