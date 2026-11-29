@@ -802,7 +802,8 @@ fn the_marginal_boundary_is_named_in_the_header_and_range_checked() {
             "mapping.local_ba.boundary"
         ))
     );
-    for sigma in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+    // 1e-200 overflows the information sigma^-2, 1e200 makes it 0.
+    for sigma in [0.0, -1.0, f64::NAN, f64::INFINITY, 1e-200, 1e200] {
         for pose_sigma in [
             FrozenPoseSigma {
                 frozen_pose_sigma_m: sigma,

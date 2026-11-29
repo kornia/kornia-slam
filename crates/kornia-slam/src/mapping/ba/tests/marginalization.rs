@@ -348,16 +348,19 @@ fn the_prior_gradient_is_its_cost_derivative() {
     }
 }
 
-/// A pseudo-prior sigma that is not finite and positive is refused before
-/// anything is built.
+/// A pseudo-prior sigma that is not finite and positive, or whose
+/// information `sigma^-2` is not (1e-200 overflows it, 1e200 makes it 0), is
+/// refused before anything is built.
 #[test]
 fn an_invalid_frozen_pose_sigma_is_refused() {
     let (keyframes, edges, params) = chain();
-    for sigma in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+    assert!(FrozenPoseSigma::default().is_valid());
+    for sigma in [0.0, -1.0, f64::NAN, f64::INFINITY, 1e-200, 1e200] {
         let pseudo = FrozenPoseSigma {
             frozen_pose_sigma_m: sigma,
             ..FrozenPoseSigma::default()
         };
+        assert!(!pseudo.is_valid(), "{sigma}");
         assert_eq!(
             marginalize_frozen(
                 None,

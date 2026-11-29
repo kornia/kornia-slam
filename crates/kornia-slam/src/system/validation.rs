@@ -358,8 +358,12 @@ fn validate_local_ba(config: &LocalBaConfig) -> Result<(), ConfigError> {
     )?;
     check(at("initial_lambda"), config.initial_lambda, POSITIVE)?;
     if let BoundaryPrior::Marginal(sigma) = config.boundary {
-        check(at("boundary"), sigma.frozen_pose_sigma_m, POSITIVE)?;
-        check(at("boundary"), sigma.frozen_pose_sigma_rad, POSITIVE)?;
+        // The pose pseudo-prior's information is sigma^-2: it must be finite
+        // and positive too (1e-200 overflows it, 1e200 makes it 0).
+        for value in [sigma.frozen_pose_sigma_m, sigma.frozen_pose_sigma_rad] {
+            check(at("boundary"), value, POSITIVE)?;
+            check(at("boundary"), value.powi(-2), POSITIVE)?;
+        }
     }
     if let LargeWindow::Enabled {
         active_keyframes,

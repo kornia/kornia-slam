@@ -80,11 +80,12 @@ impl Default for FrozenPoseSigma {
 }
 
 impl FrozenPoseSigma {
-    /// Both sigmas finite and positive.
+    /// Both sigmas finite and positive, and so their information `sigma^-2`:
+    /// 1e-200 would overflow it, 1e200 make it 0.
     pub fn is_valid(&self) -> bool {
         [self.frozen_pose_sigma_m, self.frozen_pose_sigma_rad]
             .iter()
-            .all(|s| s.is_finite() && *s > 0.0)
+            .all(|&s| [s, s.powi(-2)].iter().all(|v| v.is_finite() && *v > 0.0))
     }
 }
 
