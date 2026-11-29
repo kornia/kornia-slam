@@ -1410,7 +1410,9 @@ impl SlamSystem {
     /// `relocalization.while_lost` the reference can be a relocalization
     /// candidate older than the last keyframe, whose velocity and bias can be
     /// minutes old: the coasted velocity then stays, with the last keyframe's
-    /// bias (ORB-SLAM3's `mpLastKeyFrame`).
+    /// bias (ORB-SLAM3's `mpLastKeyFrame`). So it does until the next
+    /// keyframe after a relocalization, whose turned velocity the reference's
+    /// stored one, from before the jump, would undo.
     fn refresh_reference_inertial_state(&mut self) {
         let Some(kf_idx) = self.state.current_keyframe_idx else {
             return;
@@ -1419,8 +1421,9 @@ impl SlamSystem {
         let Some(kf) = map.get_keyframe(kf_idx) else {
             return;
         };
-        let decoupled =
-            self.relocalization.while_lost && Some(kf_idx) != self.state.last_keyframe_idx;
+        let decoupled = self.relocalization.while_lost
+            && (Some(kf_idx) != self.state.last_keyframe_idx
+                || self.state.relocalization_jump.is_some());
         if !decoupled {
             self.state.velocity_world = kf.velocity_world;
             self.inertial.bias = kf.imu_bias;

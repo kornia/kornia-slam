@@ -3186,6 +3186,24 @@ mod relocalization_while_lost {
         (system, before, velocity)
     }
 
+    /// Relocalized against the last keyframe itself: its stored velocity is
+    /// the one before the jump, so the rotated state velocity stays until the
+    /// next keyframe.
+    #[test]
+    fn a_relocalization_against_the_last_keyframe_keeps_the_rotated_velocity() {
+        let mut system = system(|system| system.relocalization.while_lost = true);
+        system.state.current_keyframe_idx = Some(1);
+        system.adopt_relocalized_pose(yawed(90.0), 1, 12.0);
+        let rotated = system.state.velocity_world;
+        assert_ne!(rotated, Vec3F64::new(2.0, 0.0, 0.0));
+
+        system.refresh_reference_inertial_state();
+
+        let bits = |v: Vec3F64| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
+        assert_eq!(bits(system.state.velocity_world), bits(rotated));
+        assert_eq!(system.inertial.bias.accel, Vec3F64::new(0.5, 0.0, 0.0));
+    }
+
     #[test]
     fn a_default_relocalization_leaves_the_world_velocity_alone() {
         let (system, _, velocity) = jumped(|_| {});
