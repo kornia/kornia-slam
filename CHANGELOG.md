@@ -78,12 +78,31 @@ damping (ORB-SLAM3's `bLarge`: 100 inliers, 25 keyframes, 4 iterations). VI-BA o
 `initial_lambda` finite and positive. With `boundary: Marginal`, a large window frees the keyframe the
 stored prior sits on, so it starts a new chain rather than keep that prior.
 
+**Online calibration states in the local VI-BA (opt-in, not scored).** `mapping.local_ba.online_calibration`
+holds three states, each off when `None` (the default; the plain solver runs, unchanged bit for bit):
+`camera_rotation` (camera 0's IMU-camera rotation offset, which enters the IMU residual as
+`T_bc · Exp(−θ)`, so keyframe poses stay in the camera frame; each other camera's offset to camera 0),
+`camera_focal` (each camera's focal scale) and `gyro_intrinsics` (the symmetric correction
+`ω ← (I + S) ω`, applied by re-integrating each IMU edge from its raw samples). Their columns border the
+reduced keyframe system, the landmarks eliminated as before. Each state has a value prior to the factory
+value (`value_sigma_deg`, `value_sigma`, `sigma`) and the camera states a step prior to the estimate the
+solve starts from (`step_sigma_deg`, `step_sigma`), so the estimate is a filter across windows; every
+sigma must be finite and positive. The states are estimated only when the oldest free keyframe moves at
+0.2 m/s or faster and the window holds `active_keyframes` free keyframes (VINS-Fusion's gate); otherwise
+the carried estimate enters as constants. With a camera state on, stereo depth rows stay out of the
+solve, since a depth measured under the factory focal would pull the focal back. The estimate lives on
+the local-mapping worker and is kept only when the solve's merge is accepted; it is not fed back to
+tracking. With `boundary: Marginal` the boundary prior is formed under the calibration the solve reads
+the edge at. Needs an IMU. No clock-offset state: it needs midpoint re-integration, which is not in
+this release.
+
 Breaking: `KeyframeJob` replaces `newest_marginal` with `local_ba: LocalBaParams` (whose `newest_marginal`
 it was). `MappingConfig` gains `local_ba` and is no longer `Eq`. `ViBaParams` gains
 `observation_sigma_px` and `report_residuals`, `ViBaResult` gains `residuals`, `LocalBaParams` and
 `LocalBaConfig` gain `outlier_erase`, `boundary` and `large_window`, `ViBaParams` also gains `boundary`
 and `prior`, `KeyframeJob` gains `tracked_inliers`, `LocalBaMergeResult` gains `erase`, and `ViBaError` gains
-`InvalidObservationSigma`; a struct literal must set the new fields or use `..Default::default()`.
+`InvalidObservationSigma` and `CalibrationBorder`. `LocalBaParams` and `LocalBaConfig` also gain
+`online_calibration`, and `LocalBaStats` gains `calibration_gated` and `calibration_columns`; a struct literal must set the new fields or use `..Default::default()`.
 
 **After a give-up, a re-seeding frame can relocalize into an older part of the map (opt-in, not scored).**
 `tracking_loss.reseed.relocalize_when_lost` (`false` by default, unchanged bit for bit) makes each frame of
