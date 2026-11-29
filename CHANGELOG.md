@@ -13,7 +13,9 @@ written for users of the `kornia-slam` and `kornia-sensors` crates and the
 **Relocalization can run on every lost frame, and draw its hypotheses on the whole rig (opt-in, not scored).**
 `tracking_loss.relocalization` holds three settings whose defaults are the previous behaviour, unchanged
 bit for bit. `while_lost` (`false`) also tries relocalization while the IMU is trusted. By default a lost
-frame only tries it while the IMU is not trusted, and coasts otherwise. An adopted pose keeps the inertial
+frame only tries it while the IMU is not trusted, and coasts otherwise. With `while_lost` a relocalized
+frame does not end the loss: the lost clock runs on until a frame is tracked (one the pose gate accepts),
+and a loss past its grace period gives up instead of relocalizing again. An adopted pose keeps the inertial
 state. Its world velocity turns with the pose, so the camera-frame velocity is unchanged. The next frames
 take their velocity and bias from the coast and the last keyframe, not from the older relocalization
 keyframe. `solver` (`PrimaryEpnp`) picks how hypotheses are drawn. `PrimaryAp3p` uses AP3P on the primary

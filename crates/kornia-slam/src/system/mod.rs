@@ -1647,8 +1647,7 @@ impl SlamSystem {
             {
                 return Ok(result);
             }
-        }
-        if status != TrackingStatus::Skipped {
+        } else {
             self.state.mark_tracked();
         }
         self.state.last_frame_timestamp_sec = timestamp_sec;
@@ -1798,14 +1797,46 @@ impl SlamSystem {
         pose_before: Pose3d,
         timestamp_sec: f64,
     ) -> Option<TrackingResult> {
+        self.recover_or_coast_with(status, frame, pose_before, timestamp_sec, Self::relocalize)
+    }
+
+    /// [`Self::recover_or_coast`] with `relocalize` in place of
+    /// [`Self::relocalize`], so a test can relocalize without a vocabulary.
+    fn recover_or_coast_with(
+        &mut self,
+        status: &mut TrackingStatus,
+        frame: Frame,
+        pose_before: Pose3d,
+        timestamp_sec: f64,
+        relocalize: impl FnOnce(&mut Self, &Frame, f64) -> bool,
+    ) -> Option<TrackingResult> {
+        // With `while_lost` the gate judges the next frame against the
+        // keyframe before the jump and can refuse it again: a relocalized frame
+        // keeps the lost clock, which only a tracked frame ends, and a run past
+        // its grace gives up instead of relocalizing once more.
+        let while_lost = self.relocalization.while_lost;
+        let expired = while_lost && {
+            let lost_since = self.state.mark_lost(
+                timestamp_sec,
+                pose_before,
+                self.state.last_frame_timestamp_sec,
+            );
+            let grace_sec = self
+                .tracking_loss_grace
+                .grace_period_sec(self.imu_confident(timestamp_sec));
+            timestamp_sec - lost_since >= grace_sec
+        };
         // With a settled IMU the system coasts instead (below): a relocalized
         // pose taken from an older part of a drifted map would jump away from
         // the inertial state, which ORB-SLAM3 also avoids in inertial mode.
-        if self.relocalization_due(timestamp_sec) {
+        if !expired && self.relocalization_due(timestamp_sec) {
             let imu_trusted = self.imu_confident(timestamp_sec);
-            if self.relocalize(&frame, timestamp_sec) {
+            if relocalize(self, &frame, timestamp_sec) {
                 if imu_trusted {
                     self.counters.relocalizations_while_lost += 1;
+                }
+                if !while_lost {
+                    self.state.mark_tracked();
                 }
                 *status = TrackingStatus::Tracked;
                 return None;

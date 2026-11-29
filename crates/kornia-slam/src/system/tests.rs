@@ -2668,6 +2668,77 @@ mod recovery_after_loss {
         assert_eq!(system.state.mode, SystemMode::Tracking);
         assert_eq!(system.map.lock().unwrap().world_epoch(), epoch);
     }
+
+    /// The kept system tracked at `centred_at(1.0)` on a trusted IMU, its map
+    /// past `min_keyframes_for_grace`, relocalizing on every lost frame.
+    fn relocalizing_while_lost() -> SlamSystem {
+        let mut system = kept(1.0);
+        system.state.mark_tracked();
+        system.state.pose_world_to_cam = centred_at(1.0);
+        system.relocalization.while_lost = true;
+        let mut map = system.map.lock().unwrap();
+        for idx in 29..41 {
+            map.insert_keyframe(Keyframe::from_frame(frame_seeing_points(
+                idx,
+                centred_at(1.0),
+                &[],
+            )))
+            .unwrap();
+        }
+        drop(map);
+        assert!(system.imu_confident(10.0));
+        system
+    }
+
+    /// A frame the gate refused, relocalized: as `tracking_step` hands it over.
+    fn refused_then_relocalized(
+        system: &mut SlamSystem,
+        idx: usize,
+        t: f64,
+    ) -> Option<TrackingResult> {
+        let mut status = TrackingStatus::Skipped;
+        let pose_before = system.state.pose_world_to_cam;
+        system.recover_or_coast_with(
+            &mut status,
+            stereo_frame(idx),
+            pose_before,
+            t,
+            |system, _, t| {
+                system.adopt_relocalized_pose(centred_at(1.2), 40, t);
+                true
+            },
+        )
+    }
+
+    /// Every frame refused by the gate and relocalized: the lost clock keeps
+    /// running from the first refusal, so the run gives up when the 5 s grace
+    /// ends and the inertial state is kept for the re-seed.
+    #[test]
+    fn a_refused_frame_relocalized_on_every_frame_gives_up_after_the_grace() {
+        let mut system = relocalizing_while_lost();
+        let mut gave_up = None;
+        for k in 0..140 {
+            let t = 10.0 + 0.05 * k as f64;
+            if refused_then_relocalized(&mut system, 141 + k, t).is_some() {
+                gave_up = Some(t);
+                break;
+            }
+            assert_eq!(system.state.lost_since_sec, Some(10.0), "at {t}");
+        }
+        let t = gave_up.expect("the run gives up within the grace period");
+        assert!((t - 15.0).abs() < 1e-9, "gave up at {t}");
+        assert!(system.state.reseeding(), "the inertial state is kept");
+    }
+
+    /// A tracked frame after the relocalization ends the lost run.
+    #[test]
+    fn a_tracked_frame_after_a_relocalization_ends_the_lost_run() {
+        let mut system = relocalizing_while_lost();
+        assert!(refused_then_relocalized(&mut system, 141, 10.0).is_none());
+        assert_eq!(system.state.lost_since_sec, Some(10.0));
+        system.state.mark_tracked();
+        assert_eq!(system.state.lost_since_sec, None);
+    }
 }
 
 /// `keyframes.stillness` on a stereo-inertial rig at rest: the keyframe
