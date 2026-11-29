@@ -60,6 +60,7 @@ mod ops;
 
 use crate::features::RBrief;
 use crate::features::ScalePyramid;
+use crate::mapping::ba::marginalization::MarginalPrior;
 
 pub use imu_factor::ImuFactor;
 pub use keyframe::Keyframe;
@@ -86,6 +87,9 @@ pub struct Map<D = RBrief> {
     // snapshots from an older epoch must never be merged into the new frame.
     world_epoch: u64,
     scale_pyramid: ScalePyramid,
+    /// The marginal prior the last `BoundaryPrior::Marginal` local solve left,
+    /// valid only in its own world epoch.
+    marginal_prior: Option<MarginalPrior>,
 }
 
 impl Default for Map {
@@ -103,6 +107,7 @@ impl<D> Map<D> {
             imu_factors: Vec::new(),
             world_epoch: 0,
             scale_pyramid,
+            marginal_prior: None,
         }
     }
 

@@ -10,6 +10,7 @@ use crate::initialization::two_view::TwoViewInitConfig;
 use crate::loop_closure::{LoopClosingConfig, LoopGraphInformation, LoopGraphSettings};
 use crate::mapping::LocalMappingMode;
 use crate::mapping::ba::LocalBaParams;
+use crate::mapping::ba::marginalization::BoundaryPrior;
 use crate::mapping::ba::outlier_erase::OutlierErase;
 use crate::mapping::ba::visual_information::VisualInformation;
 use crate::tracking::optical_flow::LkKernel;
@@ -463,6 +464,10 @@ pub struct LocalBaConfig {
     /// the keypoint's octave sigma under either `visual_information`. Needs
     /// an IMU; a visual-only solve erases nothing.
     pub outlier_erase: OutlierErase,
+    /// `Marginal` carries the inertial chain past the window in a marginal
+    /// prior on its oldest active keyframe, instead of ORB-SLAM3's 1e-2-scaled
+    /// boundary edge. Needs an IMU.
+    pub boundary: BoundaryPrior,
 }
 
 /// Cap of `mapping.local_ba.active_keyframes`: the reduced system is
@@ -478,6 +483,7 @@ impl Default for LocalBaConfig {
             initial_lambda: params.initial_lambda,
             visual_information: params.visual_information,
             outlier_erase: params.outlier_erase,
+            boundary: params.boundary,
         }
     }
 }
@@ -730,6 +736,9 @@ impl fmt::Display for SystemConfig {
         }
         if ba.outlier_erase != OutlierErase::default() {
             writeln!(f, "  local BA outlier erase: {:?}", ba.outlier_erase)?;
+        }
+        if ba.boundary != BoundaryPrior::default() {
+            writeln!(f, "  local BA boundary: {:?}", ba.boundary)?;
         }
         if let LoopClosingMode::Enabled {
             vocabulary,

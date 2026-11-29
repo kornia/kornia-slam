@@ -16,6 +16,7 @@ use crate::loop_closure::{
     LoopClosingConfig, LoopGraphInformation, LoopOdometryGate, LoopTemporalConsistency,
     OdometryRandomWalk,
 };
+use crate::mapping::ba::marginalization::BoundaryPrior;
 use crate::mapping::ba::outlier_erase::OutlierErase;
 use crate::tracking::KeyframePolicy;
 use crate::tracking::optical_flow::LkKernel;
@@ -127,6 +128,11 @@ impl OrbSlamPipeline {
         if self.mapping.local_ba.outlier_erase.is_enabled() && !sensors.imu {
             return Err(ConfigError::InertialKnobWithoutImu(
                 "mapping.local_ba.outlier_erase",
+            ));
+        }
+        if self.mapping.local_ba.boundary != BoundaryPrior::ScaledEdge && !sensors.imu {
+            return Err(ConfigError::InertialKnobWithoutImu(
+                "mapping.local_ba.boundary",
             ));
         }
         validate_loop_closing(&self.loop_closing, sensors)?;
@@ -345,6 +351,10 @@ fn validate_local_ba(config: &LocalBaConfig) -> Result<(), ConfigError> {
         AT_LEAST_ONE,
     )?;
     check(at("initial_lambda"), config.initial_lambda, POSITIVE)?;
+    if let BoundaryPrior::Marginal(sigma) = config.boundary {
+        check(at("boundary"), sigma.frozen_pose_sigma_m, POSITIVE)?;
+        check(at("boundary"), sigma.frozen_pose_sigma_rad, POSITIVE)?;
+    }
     if let OutlierErase::ChiSquare(rule) = config.outlier_erase {
         check(at("outlier_erase"), rule.reprojection_chi2, POSITIVE)?;
         check(at("outlier_erase"), rule.stereo_chi2, POSITIVE)?;

@@ -770,6 +770,58 @@ fn local_ba_settings_out_of_range_are_refused_by_name() {
     assert!(largest.validate().is_ok());
 }
 
+/// The scaled edge is the default and out of the header; `Marginal` is
+/// named, needs an IMU, and refuses a sigma that is not finite and positive.
+#[test]
+fn the_marginal_boundary_is_named_in_the_header_and_range_checked() {
+    use crate::mapping::ba::marginalization::{BoundaryPrior, FrozenPoseSigma};
+    assert_eq!(LocalBaConfig::default().boundary, BoundaryPrior::ScaledEdge);
+    let with = |boundary, imu| {
+        let mut config = SystemConfig::default();
+        config.sensors.cameras = CameraSelection::Stereo;
+        config.sensors.imu = imu;
+        orb_mut(&mut config).mapping.local_ba.boundary = boundary;
+        config
+    };
+    assert!(
+        !with(BoundaryPrior::ScaledEdge, true)
+            .to_string()
+            .contains("local BA boundary")
+    );
+    let marginal = BoundaryPrior::Marginal(FrozenPoseSigma::default());
+    let on = with(marginal, true);
+    assert_eq!(on.validate(), Ok(()));
+    assert!(
+        on.to_string()
+            .contains("  local BA boundary: Marginal(FrozenPoseSigma {"),
+        "{on}"
+    );
+    assert_eq!(
+        with(marginal, false).validate(),
+        Err(ConfigError::InertialKnobWithoutImu(
+            "mapping.local_ba.boundary"
+        ))
+    );
+    for sigma in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        for pose_sigma in [
+            FrozenPoseSigma {
+                frozen_pose_sigma_m: sigma,
+                ..FrozenPoseSigma::default()
+            },
+            FrozenPoseSigma {
+                frozen_pose_sigma_rad: sigma,
+                ..FrozenPoseSigma::default()
+            },
+        ] {
+            assert!(matches!(
+                with(BoundaryPrior::Marginal(pose_sigma), true).validate(),
+                Err(ConfigError::InvalidSetting { setting, .. })
+                    if setting == "mapping.local_ba.boundary"
+            ));
+        }
+    }
+}
+
 /// The erase is off by default and out of the header; on, it is named, needs
 /// an IMU, and its thresholds are range checked.
 #[test]
@@ -1837,6 +1889,26 @@ mod ron_files {
     }
 
     #[test]
+    fn the_marginal_boundary_parses_with_its_sigmas() {
+        use crate::mapping::ba::marginalization::{BoundaryPrior, FrozenPoseSigma};
+        let config = parse(
+            "(version: 1, sensors: (cameras: Stereo, imu: true), pipeline: OrbSlam((mapping: (local_ba: (boundary: Marginal((frozen_pose_sigma_m: 0.01)))))))",
+        )
+        .unwrap();
+        assert_eq!(
+            orb(&config).mapping.local_ba.boundary,
+            BoundaryPrior::Marginal(FrozenPoseSigma {
+                frozen_pose_sigma_m: 0.01,
+                frozen_pose_sigma_rad: 0.001,
+            })
+        );
+        assert_eq!(
+            orb(&parse(&ron(&config)).unwrap()).mapping,
+            orb(&config).mapping
+        );
+    }
+
+    #[test]
     fn the_outlier_erase_parses_to_orb_slam3s_thresholds() {
         use crate::mapping::ba::outlier_erase::{ChiSquareErase, OutlierErase};
         let config = parse(
@@ -1886,8 +1958,8 @@ mod ron_files {
             orb(&config).mapping
         );
         assert!(rejects_field(
-            "(version: 1, pipeline: OrbSlam((mapping: (local_ba: (boundary: ScaledEdge)))))",
-            "boundary"
+            "(version: 1, pipeline: OrbSlam((mapping: (local_ba: (imu_huber: Off)))))",
+            "imu_huber"
         ));
         assert!(matches!(
             parse("(version: 1, pipeline: OrbSlam((mapping: (local_ba: (active_keyframes: 101)))))"),

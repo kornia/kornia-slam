@@ -931,3 +931,125 @@ fn a_coarse_octave_observation_is_tested_whitened_after_a_unit_solve() {
     let update = erase_solve(&fine, VisualInformation::Unit, chi_square_erase());
     assert_eq!(update.outlier_links.len(), 1, "{:?}", update.outlier_links);
 }
+
+fn marginal_params(active_keyframes: usize) -> LocalBaParams {
+    LocalBaParams {
+        active_keyframes,
+        boundary: BoundaryPrior::Marginal(FrozenPoseSigma::default()),
+        ..LocalBaParams::default()
+    }
+}
+
+/// One `Marginal` solve of `map`'s window of `params.active_keyframes`.
+fn marginal_solve(map: &Map, params: &LocalBaParams) -> BaUpdate {
+    run_local_inertial_ba_with(
+        map.ba_snapshot(&local_window_of(map, params.active_keyframes, [])),
+        &camera(),
+        None,
+        Vec3F64::ZERO,
+        &[],
+        &[],
+        params,
+    )
+}
+
+/// `Marginal` with no stored prior solves exactly as the default, then
+/// starts a chain on the boundary's active keyframe at its merged state.
+#[test]
+fn scaled_edge_without_a_prior_is_the_default_solve() {
+    let map = noisy_inertial_fixture();
+    let update = marginal_solve(&map, &marginal_params(3));
+    let prior = update.next_prior.clone().expect("a prior at the boundary");
+    assert_eq!(
+        (prior.frame_idx, prior.world_epoch),
+        (30, map.world_epoch())
+    );
+    let mut merged = map.clone();
+    merged
+        .apply_ba_update(marginal_solve(&map, &marginal_params(3)))
+        .unwrap();
+    assert_eq!(merged_fingerprint(&map, update), 0x246d_ce69_82ce_a9c1);
+    let stored = merged.full_ba_snapshot();
+    let stored = stored.marginal_prior().expect("the merge stores it");
+    let kf = merged.get_keyframe(30).unwrap();
+    assert_eq!(
+        format!("{:?}", stored.lin_point),
+        format!(
+            "{:?}",
+            ViBaKeyframe {
+                pose: kf.frame.pose_world_to_cam,
+                velocity: kf.velocity_world,
+                bias: kf.imu_bias,
+                fixed: false,
+            }
+        )
+    );
+}
+
+/// A prior on the boundary's active keyframe enters the solve in place of
+/// the scaled edge, and is carried on as it was built.
+#[test]
+fn a_prior_on_the_boundary_keyframe_replaces_the_scaled_edge() {
+    let mut map = noisy_inertial_fixture();
+    map.apply_ba_update(marginal_solve(&map, &marginal_params(3)))
+        .unwrap();
+    let stored = map.full_ba_snapshot().marginal_prior().cloned().unwrap();
+    let with_prior = marginal_solve(&map, &marginal_params(3));
+    let carried = with_prior.next_prior.clone().expect("the carried prior");
+    assert_eq!(format!("{carried:?}"), format!("{stored:?}"));
+    let scaled = run_local_inertial_ba_with(
+        map.ba_snapshot(&local_window(&map)),
+        &camera(),
+        None,
+        Vec3F64::ZERO,
+        &[],
+        &[],
+        &LocalBaParams::default(),
+    );
+    assert_ne!(
+        merged_fingerprint(&map, with_prior),
+        merged_fingerprint(&map, scaled)
+    );
+}
+
+/// A stored prior older than the window's boundary (a job skipped, or a
+/// smaller window after a large one) is chained onto it over the fixed
+/// keyframes between: the carried prior is linearized at the captured
+/// state, not the solved one a fallback would start from.
+#[test]
+fn an_older_prior_is_chained_onto_the_boundary() {
+    let mut map = noisy_inertial_fixture_of(&[80, 10, 90, 30, 120, 60, 70]);
+    // Active 90..=70: the prior lands on keyframe 90.
+    map.apply_ba_update(marginal_solve(&map, &marginal_params(5)))
+        .unwrap();
+    let stored = map.full_ba_snapshot();
+    assert_eq!(stored.marginal_prior().map(|p| p.frame_idx), Some(90));
+    // Active 120..=70: boundary 30 -> 120, two keyframes past the prior.
+    let captured = map.get_keyframe(120).unwrap().frame.pose_world_to_cam;
+    let update = marginal_solve(&map, &marginal_params(3));
+    let carried = update.next_prior.as_ref().expect("the chained prior");
+    assert_eq!(carried.frame_idx, 120);
+    assert_eq!(carried.lin_point.pose, captured);
+    let slot = update
+        .snapshot
+        .keyframes()
+        .iter()
+        .position(|kf| kf.frame.idx == 120)
+        .unwrap();
+    assert_ne!(update.keyframes[slot].pose_world_to_cam, captured);
+}
+
+/// A window whose boundary is older than the stored prior falls back to
+/// the scaled edge and leaves the map's prior alone.
+#[test]
+fn a_boundary_older_than_the_prior_keeps_the_prior() {
+    let mut map = noisy_inertial_fixture_of(&[80, 10, 90, 30, 120, 60, 70]);
+    // Active 120..=70: the prior lands on keyframe 120.
+    map.apply_ba_update(marginal_solve(&map, &marginal_params(3)))
+        .unwrap();
+    let stored = map.full_ba_snapshot();
+    assert_eq!(stored.marginal_prior().map(|p| p.frame_idx), Some(120));
+    // Active 90..=70: boundary 10 -> 90, older than the prior.
+    let update = marginal_solve(&map, &marginal_params(5));
+    assert!(update.next_prior.is_none());
+}

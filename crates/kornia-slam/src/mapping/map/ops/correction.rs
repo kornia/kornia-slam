@@ -588,8 +588,9 @@ impl<D: Descriptor> Map<D> {
     /// unchanged but valid update is still a successful completion.
     pub fn apply_ba_update(
         &mut self,
-        update: BaUpdate<D>,
+        mut update: BaUpdate<D>,
     ) -> Result<LocalBaMergeResult, BaUpdateError> {
+        let next_prior = update.next_prior.take();
         let snapshot = &update.snapshot;
         if self.world_epoch != snapshot.world_epoch {
             return Err(BaUpdateError::ObsoleteWorldFrame);
@@ -693,6 +694,9 @@ impl<D: Descriptor> Map<D> {
             }) {
                 live.preintegrated = preintegrated.clone();
             }
+        }
+        if next_prior.is_some() {
+            self.marginal_prior = next_prior;
         }
         Ok(result)
     }
