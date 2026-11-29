@@ -460,3 +460,68 @@ fn whitening_every_row_by_one_sigma_scales_the_marginal_by_its_square() {
     eprintln!("marginal ratio error: diagonal {diagonal_worst:.3e}, any entry {worst:.3e}");
     assert!(diagonal_worst < 1e-9, "diagonal {diagonal_worst:e}");
 }
+
+/// The residual report reads the accepted state only: the solve's bits stay,
+/// and each entry is that observation's whitened χ² at the solution.
+#[test]
+fn reported_residuals_are_of_the_solution_and_leave_the_solve_alone() {
+    let window = cruise_window(5);
+    let plain = solve(&window, &ViBaParams::default());
+    assert!(plain.residuals.is_empty());
+    let sigma = 1.44f32;
+    let reporting = |observation_sigma_px: Vec<f32>| {
+        solve(
+            &window,
+            &ViBaParams {
+                report_residuals: true,
+                observation_sigma_px,
+                ..ViBaParams::default()
+            },
+        )
+    };
+    let with = reporting(Vec::new());
+    assert_eq!(solve_fingerprint(&with), solve_fingerprint(&plain));
+    assert_eq!(solve_fingerprint(&with), 0xea2c_1ef3_7e1f_863d);
+    assert_eq!(with.residuals.len(), window.observations.len());
+
+    let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * b.abs() + 1e-6;
+    let se3s: Vec<SE3F32> = with
+        .keyframes
+        .iter()
+        .map(|kf| pose_to_se3(&kf.pose))
+        .collect();
+    for (obs, residual) in window.observations.iter().zip(&with.residuals) {
+        let residual = residual.expect("every observation is in range");
+        let (r, _, _) = residual_and_jacobians(
+            &se3s[obs.pose_idx],
+            &with.points[obs.point_idx],
+            obs.pixel,
+            &window.camera,
+        );
+        // The solver holds the SE3 it retracted; `pose` is its f64 round trip.
+        let raw = f64::from(r[0] * r[0] + r[1] * r[1]);
+        assert!(
+            close(residual.reprojection_chi2, raw),
+            "{residual:?} vs {raw}"
+        );
+        assert_eq!(residual.depth_chi2.is_some(), obs.depth_meas.is_some());
+        assert!(residual.depth_m > 0.0 && residual.range_m >= residual.depth_m);
+    }
+
+    let whitened = reporting(vec![sigma; window.observations.len()]);
+    for (obs, residual) in window.observations.iter().zip(&whitened.residuals) {
+        let residual = residual.expect("in range");
+        let (r, _, _) = residual_and_jacobians(
+            &pose_to_se3(&whitened.keyframes[obs.pose_idx].pose),
+            &whitened.points[obs.point_idx],
+            obs.pixel,
+            &window.camera,
+        );
+        let raw = f64::from(r[0] * r[0] + r[1] * r[1]);
+        let expected = raw / f64::from(sigma).powi(2);
+        assert!(
+            close(residual.reprojection_chi2, expected),
+            "{residual:?} vs {expected}"
+        );
+    }
+}

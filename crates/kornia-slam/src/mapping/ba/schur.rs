@@ -261,6 +261,9 @@ pub struct ViBaParams {
     /// Report [`ViBaResult::newest_marginal`]; off, the solve does no extra
     /// work.
     pub newest_marginal: bool,
+    /// Fill [`ViBaResult::residuals`] at the final state; off, the solve
+    /// does no extra work.
+    pub report_residuals: bool,
 }
 
 /// A secondary rig camera: its model and `T_CP` from the primary camera,
@@ -347,8 +350,23 @@ impl Default for ViBaParams {
             observation_views: Vec::new(),
             observation_sigma_px: Vec::new(),
             newest_marginal: false,
+            report_residuals: false,
         }
     }
+}
+
+/// One observation's residual at the final state, whitened by the solve's
+/// own sigmas ([`ViBaParams::observation_sigma_px`], 1 px when empty).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ObservationResidual {
+    /// Reprojection χ², 2 dof.
+    pub reprojection_chi2: f64,
+    /// Stereo depth row χ², when that row was in the solve.
+    pub depth_chi2: Option<f64>,
+    /// Landmark depth along the observing camera's axis, metres.
+    pub depth_m: f64,
+    /// Landmark distance from the observing camera's centre, metres.
+    pub range_m: f64,
 }
 
 /// Output of VI-BA. `#[non_exhaustive]`, so a figure can be added without a
@@ -383,6 +401,9 @@ pub struct ViBaResult {
     /// when [`ViBaParams::newest_marginal`] asked for it, that keyframe is
     /// free and the undamped system at the solution is positive definite.
     pub newest_marginal: Option<Mat15F64>,
+    /// Per observation, in input order, when [`ViBaParams::report_residuals`]
+    /// asked; `None` for an observation out of range. Empty otherwise.
+    pub residuals: Vec<Option<ObservationResidual>>,
 }
 
 /// Upper bound of the depth gate for a measured depth `d`, metres.
@@ -1919,6 +1940,46 @@ pub fn visual_inertial_bundle_adjust(
         );
     }
 
+    // Of the accepted state, after the loop: nothing here feeds the solve.
+    let residuals = if params.report_residuals {
+        observations
+            .iter()
+            .zip(&depth_on)
+            .enumerate()
+            .map(|(o, (obs, &depth_row))| {
+                if obs.pose_idx >= n_kf || obs.point_idx >= n_pts {
+                    return None;
+                }
+                let (obs_camera, obs_pose) = views.camera_pose(o, camera, &se3s[obs.pose_idx]);
+                let point = &xyz[obs.point_idx];
+                let (r, _, _) = residual_and_jacobians(&obs_pose, point, obs.pixel, obs_camera);
+                let mut reprojection_chi2 = f64::from(r[0] * r[0] + r[1] * r[1]);
+                if let Some(&sigma) = params.observation_sigma_px.get(o) {
+                    reprojection_chi2 /= f64::from(sigma).powi(2);
+                }
+                let depth_chi2 = obs.depth_meas.filter(|_| depth_row).map(|d_meas| {
+                    let sigma = (obs.depth_sigma as f64).max(1e-6);
+                    let (r_z, _, _) = depth_residual_and_jacobian(
+                        &se3s[obs.pose_idx],
+                        point,
+                        d_meas as f64,
+                        sigma,
+                    );
+                    r_z * r_z
+                });
+                let in_camera = obs_pose * vec3_to_f32(*point);
+                Some(ObservationResidual {
+                    reprojection_chi2,
+                    depth_chi2,
+                    depth_m: f64::from(in_camera.z),
+                    range_m: f64::from(in_camera.length()),
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     // ── Pack output ───────────────────────────────────────────────────────
     // Fixed keyframes get their original state back; free keyframes get
     // the optimised state.
@@ -1953,6 +2014,7 @@ pub fn visual_inertial_bundle_adjust(
         cheirality_rejections,
         cheirality_points_held,
         newest_marginal,
+        residuals,
     })
 }
 
