@@ -800,3 +800,63 @@ fn a_rig_beyond_the_camera_index_is_refused() {
         Err(ViBaError::CalibrationBorder { cameras: 257, .. })
     ));
 }
+
+/// With the gate closed and the carried calibration at the factory value,
+/// the calibrated solve applies nothing: with a marginal prior on the
+/// boundary keyframe it solves as the plain solve does with that prior (the
+/// prior's own edge left out, its constant out of the cost).
+#[test]
+fn a_gated_factory_solve_with_a_prior_is_the_plain_solve() {
+    use crate::mapping::ba::marginalization::{FrozenPoseSigma, marginalize_frozen};
+    let mut window = window(&Truth::default());
+    let sigma = FrozenPoseSigma::default();
+    let mut prior = marginalize_frozen(
+        None,
+        &window.keyframes[0],
+        &window.keyframes[1],
+        &window.imu_edges[0],
+        &window.params,
+        sigma,
+        window.params.boundary_imu_info_scale,
+    )
+    .unwrap();
+    // A large constant would swamp the f32 cost if it entered it.
+    prior.constant += 1e9;
+    // Off the truth, so the solve has work to do.
+    for (k, kf) in window.keyframes.iter_mut().enumerate().skip(2) {
+        kf.pose.translation.x += 0.004 * k as f64;
+        kf.velocity.y += 0.02;
+    }
+    window.params.boundary = BoundaryPrior::Marginal(sigma);
+    window.params.prior = Some(prior);
+    let plain = visual_inertial_bundle_adjust(
+        &window.keyframes,
+        &window.points,
+        &window.observations,
+        &window.imu_edges,
+        &[],
+        &[],
+        &window.camera,
+        &window.params,
+    )
+    .unwrap();
+    // One free keyframe short of the window: the gate holds the state.
+    let (gated, outcome) = calibrated(
+        &window,
+        config(true, false, false),
+        &OnlineCalibrationState::default(),
+        ACTIVE + 1,
+    );
+    assert!(outcome.gated);
+    assert_eq!(
+        (gated.iterations, gated.converged),
+        (plain.iterations, plain.converged)
+    );
+    assert!(plain.iterations > 1);
+    for (a, b) in gated.keyframes.iter().zip(&plain.keyframes) {
+        assert!((a.pose.translation - b.pose.translation).length() < 1e-12);
+        assert!(angle_deg(&a.pose.rotation, &b.pose.rotation) < 1e-9);
+        assert!((a.velocity - b.velocity).length() < 1e-12);
+    }
+    assert!((gated.final_cost - plain.final_cost).abs() <= 1e-9 * plain.final_cost.max(1.0));
+}
