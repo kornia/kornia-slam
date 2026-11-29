@@ -396,10 +396,9 @@ fn solve_window(
         &window.points,
         &window.observations,
         (&window.imu_edges, &[], &[]),
-        &window.camera,
-        &window.params,
+        (&window.camera, &window.params),
         &input,
-        &solve,
+        (&solve, &kf_local(window)),
     )
     .unwrap();
     assert!(!outcome.gated);

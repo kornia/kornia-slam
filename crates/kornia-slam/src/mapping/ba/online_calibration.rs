@@ -45,20 +45,25 @@ pub struct RotationSlicePrior {
     pub value_sigma_deg: f64,
 }
 
-/// Prior of a per-camera focal scale (focal / factory focal − 1).
+/// Prior of a per-camera focal scale `s` (focal / factory focal − 1).
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub struct FocalSlicePrior {
+    /// Sigma of the change from the estimate the solve starts from; a
+    /// fraction (`1e-3` is 0.1 %), not a percentage.
     pub step_sigma: f64,
+    /// Sigma of `s` from the factory focal (`s = 0`); a fraction.
     pub value_sigma: f64,
 }
 
-/// Prior of the symmetric gyro correction; `sigma` on every entry of `S`.
+/// Prior of the symmetric gyro correction `S`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub struct GyroIntrinsicsPrior {
+    /// Sigma of every entry of `S` (scales and shears) from 0; unitless,
+    /// `1e-3` is a 0.1 % scale.
     pub sigma: f64,
 }
 

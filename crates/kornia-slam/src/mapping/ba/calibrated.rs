@@ -79,15 +79,14 @@ pub(crate) fn visual_inertial_bundle_adjust_calibrated(
         points,
         observations,
         (imu_edges, wheel_edges, stationary_edges),
-        camera,
-        params,
+        (camera, params),
         input,
-        &solve,
+        (&solve, &kf_local),
     )
 }
 
-/// The calibrated solve with its states and gate decided.
-#[allow(clippy::too_many_arguments)]
+/// The calibrated solve with its states and gate decided; `kf_local` as
+/// [`free_keyframe_slots`] numbers the keyframes.
 fn solve_calibrated(
     keyframes: &[ViBaKeyframe],
     points: &[Vec3F64],
@@ -97,11 +96,62 @@ fn solve_calibrated(
         &[WheelOdomFactor],
         &[StationaryFactor],
     ),
-    camera: &PinholeCamera,
-    params: &ViBaParams,
+    (camera, params): (&PinholeCamera, &ViBaParams),
     input: &OnlineCalibrationInput<'_>,
-    solve: &CalibratedSolve<'_>,
+    (solve, kf_local): (&CalibratedSolve<'_>, &[i64]),
 ) -> Result<(ViBaResult, CalibratedOutcome), ViBaError> {
+    validate_inputs(keyframes.len(), observations, imu_edges, params)?;
+    let n_kf = keyframes.len();
+    let point_local = free_point_slots(observations, points.len());
+    let n_free_kf = kf_local.iter().filter(|&&x| x >= 0).count();
+    let n_free_pts = point_local.iter().filter(|&&x| x >= 0).count();
+    let wheel_info = wheel_information(wheel_edges, n_kf)?;
+    let stationary_info = stationary_information(stationary_edges, n_kf)?;
+    if n_free_kf == 0 {
+        return Err(ViBaError::NoFreeVariables);
+    }
+
+    let mut xyz: Vec<Vec3F64> = points.to_vec();
+    let rows = stereo_rows(
+        solve,
+        keyframes,
+        &mut xyz,
+        observations,
+        &point_local,
+        params,
+    );
+    let window = Window {
+        observations,
+        depth_on: &rows.depth_on,
+        kf_local,
+        point_local: &point_local,
+        n_free_kf,
+        n_free_pts,
+        wheel_edges,
+        wheel_info: &wheel_info,
+        stationary_edges,
+        stationary_info: &stationary_info,
+        prior: prior_slot(params, imu_edges, kf_local).zip(params.prior.as_ref()),
+    };
+    let mut iterate = Iterate::start(solve, keyframes, xyz, imu_edges, (params, camera));
+    let report = levenberg_marquardt(solve, &window, &mut iterate, imu_edges, (params, camera))?;
+    Ok(finish(
+        solve,
+        &window,
+        &iterate,
+        (keyframes, points, imu_edges),
+        (params, camera, input),
+        (report, &rows),
+    ))
+}
+
+/// The input checks of the plain solve.
+fn validate_inputs(
+    n_kf: usize,
+    observations: &[BaObservation],
+    imu_edges: &[ImuFactor],
+    params: &ViBaParams,
+) -> Result<(), ViBaError> {
     if params.depth_gate_factor.is_nan() || params.depth_gate_factor <= 0.0 {
         return Err(ViBaError::InvalidDepthGateFactor(params.depth_gate_factor));
     }
@@ -117,34 +167,32 @@ fn solve_calibrated(
             observations: observations.len(),
         });
     }
-    let (n_kf, n_pts) = (keyframes.len(), points.len());
     for edge in imu_edges {
         if edge.from_idx >= n_kf || edge.to_idx >= n_kf {
             return Err(ViBaError::ImuFactorOutOfRange(edge.from_idx, edge.to_idx));
         }
     }
-    let kf_local = free_keyframe_slots(
-        keyframes,
-        observations,
-        imu_edges,
-        wheel_edges,
-        stationary_edges,
-    );
-    let point_local = free_point_slots(observations, n_pts);
-    let n_free_kf = kf_local.iter().filter(|&&x| x >= 0).count();
-    let n_free_pts = point_local.iter().filter(|&&x| x >= 0).count();
-    let wheel_info = wheel_information(wheel_edges, n_kf)?;
-    let stationary_info = stationary_information(stationary_edges, n_kf)?;
-    if n_free_kf == 0 {
-        return Err(ViBaError::NoFreeVariables);
-    }
+    Ok(())
+}
 
-    let n_cal = solve.columns();
-    let cal_base = n_free_kf * KF_DOF;
+/// Which stereo depth rows enter the solve, after the landmark re-seed.
+struct StereoRows {
+    depth_on: Vec<bool>,
+    /// Rows the depth gate held out, and those dropped for the focal state.
+    depth_rows_gated: usize,
+    points_reseeded: usize,
+}
 
-    let mut kfs: Vec<ViBaKeyframe> = keyframes.to_vec();
-    let mut xyz: Vec<Vec3F64> = points.to_vec();
-    let mut se3s: Vec<SE3F32> = kfs.iter().map(|kf| pose_to_se3(&kf.pose)).collect();
+/// The re-seed and the depth gate of the plain solve, with every row out
+/// while the focal state is estimated.
+fn stereo_rows(
+    solve: &CalibratedSolve<'_>,
+    keyframes: &[ViBaKeyframe],
+    xyz: &mut [Vec3F64],
+    observations: &[BaObservation],
+    point_local: &[i64],
+    params: &ViBaParams,
+) -> StereoRows {
     let point_free: Vec<bool> = point_local.iter().map(|&j| j >= 0).collect();
     // The re-seed moves landmarks onto stereo depths: without their rows
     // nothing in the solve would check that move.
@@ -153,168 +201,187 @@ fn solve_calibrated(
     } else {
         reseed_walked_landmarks(
             keyframes,
-            &mut xyz,
+            xyz,
             observations,
             &point_free,
             params.depth_gate_factor,
         )
     };
     let (mut depth_on, mut depth_rows_gated) =
-        depth_gate(keyframes, &xyz, observations, params.depth_gate_factor);
+        depth_gate(keyframes, xyz, observations, params.depth_gate_factor);
     if solve.drops_depth_rows() {
         depth_rows_gated += depth_on.iter().filter(|&&on| on).count();
         depth_on.fill(false);
     }
-    let prior = prior_slot(params, imu_edges, &kf_local).zip(params.prior.as_ref());
+    StereoRows {
+        depth_on,
+        depth_rows_gated,
+        points_reseeded,
+    }
+}
 
-    let mut calib = solve.previous.clone();
-    let mut cal_edges = solve.reintegrated_edges(imu_edges, &kfs, &calib);
-    let mut current = Applied::new(params, camera);
-    solve.apply(params, camera, &calib, &mut current);
-    let mut trial = current.clone();
+/// One state of the LM loop: the window's keyframes and points, the
+/// calibration, and what the calibration makes of the inputs.
+struct Iterate {
+    kfs: Vec<ViBaKeyframe>,
+    se3s: Vec<SE3F32>,
+    xyz: Vec<Vec3F64>,
+    calib: Calibration,
+    /// The IMU edges re-integrated at `calib`, when the layout re-integrates.
+    cal_edges: Option<Vec<ImuFactor>>,
+    /// Boxed: the LM loop swaps it with a spare without copying it.
+    applied: Box<Applied>,
+}
 
-    let mut lambda = params.initial_lambda;
-    let mut iters_done = 0usize;
-    let mut converged = false;
-    let mut final_cost = f64::MAX;
-    let mut initial_cost = f64::MAX;
-    let mut cheirality_rejections = 0usize;
-    let mut cheirality_points_held = 0usize;
-    let mut vis_inlier = vec![false; observations.len()];
+impl Iterate {
+    fn start(
+        solve: &CalibratedSolve<'_>,
+        keyframes: &[ViBaKeyframe],
+        xyz: Vec<Vec3F64>,
+        imu_edges: &[ImuFactor],
+        (params, camera): (&ViBaParams, &PinholeCamera),
+    ) -> Self {
+        let kfs = keyframes.to_vec();
+        let se3s = kfs.iter().map(|kf| pose_to_se3(&kf.pose)).collect();
+        let calib = solve.previous.clone();
+        let cal_edges = solve.reintegrated_edges(imu_edges, &kfs, &calib);
+        let mut applied = Box::new(Applied::new(params, camera));
+        solve.apply(params, camera, &calib, &mut applied);
+        Self {
+            kfs,
+            se3s,
+            xyz,
+            calib,
+            cal_edges,
+            applied,
+        }
+    }
 
-    let window = Window {
-        observations,
-        depth_on: &depth_on,
-        kf_local: &kf_local,
-        point_local: &point_local,
-        n_free_kf,
-        n_free_pts,
-        wheel_edges,
-        wheel_info: &wheel_info,
-        stationary_edges,
-        stationary_info: &stationary_info,
-        prior,
+    fn state(&self) -> SystemState<'_> {
+        SystemState {
+            kfs: &self.kfs,
+            se3s: &self.se3s,
+            xyz: &self.xyz,
+        }
+    }
+
+    /// The window's inputs under this calibration.
+    fn inputs<'b>(
+        &'b self,
+        window: &'b Window<'_>,
+        imu_edges: &'b [ImuFactor],
+    ) -> SystemInputs<'b> {
+        window.inputs(
+            &self.applied,
+            self.cal_edges.as_deref().unwrap_or(imu_edges),
+        )
+    }
+}
+
+/// What the LM loop reports besides the state it leaves.
+struct LmReport {
+    iterations: usize,
+    converged: bool,
+    final_cost: f64,
+    initial_cost: f64,
+    cheirality_rejections: usize,
+    cheirality_points_held: usize,
+}
+
+/// A trial the loop does not score: λ grows as for a rising cost.
+enum Refused {
+    Calibration,
+    Cheirality,
+}
+
+/// Levenberg-Marquardt over keyframes, points and calibration states from
+/// `iterate`, as the plain solve iterates; `iterate` is left at the last
+/// accepted state.
+fn levenberg_marquardt(
+    solve: &CalibratedSolve<'_>,
+    window: &Window<'_>,
+    iterate: &mut Iterate,
+    imu_edges: &[ImuFactor],
+    (params, camera): (&ViBaParams, &PinholeCamera),
+) -> Result<LmReport, ViBaError> {
+    let mut report = LmReport {
+        iterations: 0,
+        converged: false,
+        final_cost: f64::MAX,
+        initial_cost: f64::MAX,
+        cheirality_rejections: 0,
+        cheirality_points_held: 0,
     };
-
+    let mut lambda = params.initial_lambda;
+    let mut vis_inlier = vec![false; window.observations.len()];
+    let mut spare = iterate.applied.clone();
     for _iter in 0..params.max_iterations {
-        iters_done += 1;
-        let is_first_iter = iters_done == 1;
-        let imu_now = cal_edges.as_deref().unwrap_or(imu_edges);
-        let inputs = window.inputs(&current, imu_now);
-        let state = SystemState {
-            kfs: &kfs,
-            se3s: &se3s,
-            xyz: &xyz,
-        };
-        let (
-            ReducedSystem {
-                mut m_mat,
-                m_vec,
-                vis,
-                c_inv,
-                cost: cost_f64,
-            },
-            border,
-        ) = solve.build(
-            &inputs,
-            &state,
-            (params, camera, &calib),
+        report.iterations += 1;
+        let is_first_iter = report.iterations == 1;
+        let (system, border) = solve.build(
+            &iterate.inputs(window, imu_edges),
+            &iterate.state(),
+            (params, camera, &iterate.calib),
             lambda,
             (&mut vis_inlier, is_first_iter),
             &[],
         );
-        let dim = m_vec.len();
-        if initial_cost == f64::MAX {
-            initial_cost = cost_f64;
+        if report.initial_cost == f64::MAX {
+            report.initial_cost = system.cost;
         }
-        let cost = cost_f64 as f32;
-
-        // Marquardt damping and symmetrization as the plain solve, over the
-        // calibration columns too.
-        for d in 0..dim {
-            let diag = m_mat[(d, d)].max(MIN_DAMPING_FLOOR);
-            m_mat[(d, d)] += lambda * diag;
-        }
-        for i in 0..dim {
-            for j in (i + 1)..dim {
-                let avg = 0.5 * (m_mat[(i, j)] + m_mat[(j, i)]);
-                m_mat[(i, j)] = avg;
-                m_mat[(j, i)] = avg;
-            }
-        }
-        let chol = match m_mat.llt(faer::Side::Lower) {
-            Ok(c) => c,
+        let cost = system.cost as f32;
+        let d_full = match damped_step(system.m_mat, &system.m_vec, lambda) {
+            Ok(d_full) => d_full,
             Err(e) => {
                 lambda *= 10.0;
                 if lambda > 1e10 {
-                    return Err(ViBaError::CholeskyFailed(format!("{e:?}")));
+                    return Err(ViBaError::CholeskyFailed(e));
                 }
                 continue;
             }
         };
-        let m_col = Mat::<f64>::from_fn(dim, 1, |i, _| m_vec[i]);
-        let d_full_col = chol.solve(&m_col);
-        let d_full: Vec<f64> = (0..dim).map(|i| d_full_col[(i, 0)]).collect();
-
-        let d_point = back_substitute(&vis, &c_inv, border.as_ref(), &d_full, n_free_pts);
-        let (kfs_trial, se3s_trial) = retract_keyframes(&kfs, &se3s, &kf_local, &d_full);
-        let mut xyz_trial = xyz.clone();
-        for (i, &xli) in point_local.iter().enumerate() {
-            if let Ok(x) = usize::try_from(xli) {
-                let dp = d_point[x];
-                xyz_trial[i].x += dp[0];
-                xyz_trial[i].y += dp[1];
-                xyz_trial[i].z += dp[2];
-            }
-        }
-
-        let calib_trial = if n_cal > 0 {
-            calib.retracted(&d_full[cal_base..])
-        } else {
-            calib.clone()
-        };
-        if !calib_trial.is_admissible(&solve.layout) {
-            lambda *= 10.0;
-            if lambda > 1e10 {
-                break;
-            }
-            continue;
-        }
-        solve.apply(params, camera, &calib_trial, &mut trial);
-        let cheirality = trial_cheirality(
-            observations,
-            (&current, &trial),
-            (&vis_inlier, &point_local),
-            (&kfs, &xyz),
-            &kfs_trial,
-            &mut xyz_trial,
+        let d_point = back_substitute(
+            &system.vis,
+            &system.c_inv,
+            border.as_ref(),
+            &d_full,
+            window.n_free_pts,
         );
-        cheirality_points_held += cheirality.points_held;
-        if cheirality.refuse {
-            cheirality_rejections += 1;
-            lambda *= 10.0;
-            if lambda > 1e10 {
-                break;
-            }
-            continue;
-        }
-        let cal_edges_trial = solve.reintegrated_edges(imu_edges, &kfs_trial, &calib_trial);
-        let trial_state = SystemState {
-            kfs: &kfs_trial,
-            se3s: &se3s_trial,
-            xyz: &xyz_trial,
-        };
-        let mut new_cost_f64 = system_cost(
-            &window.inputs(&trial, cal_edges_trial.as_deref().unwrap_or(imu_edges)),
-            &trial_state,
+        let trial = trial_step(
+            solve,
+            window,
+            iterate,
+            (&d_full, &d_point),
+            (&vis_inlier, spare),
+            imu_edges,
+            (params, camera),
         );
-        if n_cal > 0 {
-            new_cost_f64 += prior_cost(solve, &calib_trial);
+        let trial = match trial {
+            Ok((trial, held)) => {
+                report.cheirality_points_held += held;
+                trial
+            }
+            Err((refused, held, applied)) => {
+                spare = applied;
+                report.cheirality_points_held += held;
+                if matches!(refused, Refused::Cheirality) {
+                    report.cheirality_rejections += 1;
+                }
+                lambda *= 10.0;
+                if lambda > 1e10 {
+                    break;
+                }
+                continue;
+            }
+        };
+        let mut new_cost_f64 = system_cost(&trial.inputs(window, imu_edges), &trial.state());
+        if solve.columns() > 0 {
+            new_cost_f64 += prior_cost(solve, &trial.calib);
         }
         let new_cost = new_cost_f64 as f32;
 
         if new_cost < cost {
-            let rel = if prior.is_some() {
+            let rel = if window.prior.is_some() {
                 // As the plain solve: without its constant a prior's cost can
                 // be zero or negative.
                 (cost - new_cost) as f64 / (cost as f64).abs().max(1.0)
@@ -323,40 +390,127 @@ fn solve_calibrated(
             } else {
                 0.0
             };
-            kfs = kfs_trial;
-            se3s = se3s_trial;
-            xyz = xyz_trial;
-            calib = calib_trial;
-            cal_edges = cal_edges_trial;
-            std::mem::swap(&mut current, &mut trial);
-            final_cost = new_cost as f64;
+            spare = std::mem::replace(iterate, trial).applied;
+            report.final_cost = new_cost as f64;
             lambda = (lambda / 3.0).max(1e-8);
             if rel < params.cost_tolerance {
-                converged = true;
+                report.converged = true;
                 break;
             }
         } else {
+            spare = trial.applied;
             lambda *= 10.0;
             if lambda > 1e10 {
                 break;
             }
         }
     }
+    Ok(report)
+}
 
-    let imu_now = cal_edges.as_deref().unwrap_or(imu_edges);
-    let inputs = window.inputs(&current, imu_now);
-    let state = SystemState {
-        kfs: &kfs,
-        se3s: &se3s,
-        xyz: &xyz,
+/// The step of the reduced system with Marquardt damping and symmetrization
+/// as the plain solve, over the calibration columns too.
+fn damped_step(mut m_mat: Mat<f64>, m_vec: &[f64], lambda: f64) -> Result<Vec<f64>, String> {
+    let dim = m_vec.len();
+    for d in 0..dim {
+        let diag = m_mat[(d, d)].max(MIN_DAMPING_FLOOR);
+        m_mat[(d, d)] += lambda * diag;
+    }
+    for i in 0..dim {
+        for j in (i + 1)..dim {
+            let avg = 0.5 * (m_mat[(i, j)] + m_mat[(j, i)]);
+            m_mat[(i, j)] = avg;
+            m_mat[(j, i)] = avg;
+        }
+    }
+    let chol = m_mat.llt(faer::Side::Lower).map_err(|e| format!("{e:?}"))?;
+    let m_col = Mat::<f64>::from_fn(dim, 1, |i, _| m_vec[i]);
+    let d_full_col = chol.solve(&m_col);
+    Ok((0..dim).map(|i| d_full_col[(i, 0)]).collect())
+}
+
+/// `iterate` moved by the keyframe and state steps `d_full` and the point
+/// steps `d_point`, under the trial calibration (applied into the spare
+/// `applied`, handed back on a refusal), with its landmarks held in front of
+/// their cameras; refused when the calibration is not admissible or a Huber
+/// inlier still flips. Also returns the landmarks the cheirality check held.
+#[allow(clippy::type_complexity)]
+fn trial_step(
+    solve: &CalibratedSolve<'_>,
+    window: &Window<'_>,
+    iterate: &Iterate,
+    (d_full, d_point): (&[f64], &[SVecF64<3>]),
+    (vis_inlier, mut applied): (&[bool], Box<Applied>),
+    imu_edges: &[ImuFactor],
+    (params, camera): (&ViBaParams, &PinholeCamera),
+) -> Result<(Iterate, usize), (Refused, usize, Box<Applied>)> {
+    let (kfs, se3s) = retract_keyframes(&iterate.kfs, &iterate.se3s, window.kf_local, d_full);
+    let mut xyz = iterate.xyz.clone();
+    for (i, &xli) in window.point_local.iter().enumerate() {
+        if let Ok(x) = usize::try_from(xli) {
+            let dp = d_point[x];
+            xyz[i].x += dp[0];
+            xyz[i].y += dp[1];
+            xyz[i].z += dp[2];
+        }
+    }
+    let calib = if solve.columns() > 0 {
+        iterate
+            .calib
+            .retracted(&d_full[window.n_free_kf * KF_DOF..])
+    } else {
+        iterate.calib.clone()
     };
+    if !calib.is_admissible(&solve.layout) {
+        return Err((Refused::Calibration, 0, applied));
+    }
+    solve.apply(params, camera, &calib, &mut applied);
+    let cheirality = trial_cheirality(
+        window.observations,
+        (&iterate.applied, &applied),
+        (vis_inlier, window.point_local),
+        (&iterate.kfs, &iterate.xyz),
+        &kfs,
+        &mut xyz,
+    );
+    if cheirality.refuse {
+        return Err((Refused::Cheirality, cheirality.points_held, applied));
+    }
+    let cal_edges = solve.reintegrated_edges(imu_edges, &kfs, &calib);
+    Ok((
+        Iterate {
+            kfs,
+            se3s,
+            xyz,
+            calib,
+            cal_edges,
+            applied,
+        },
+        cheirality.points_held,
+    ))
+}
+
+/// The result at `iterate`: the free keyframes and points it moved, the
+/// newest marginal and residuals the plain solve reports, and the state the
+/// next solve starts from.
+fn finish(
+    solve: &CalibratedSolve<'_>,
+    window: &Window<'_>,
+    iterate: &Iterate,
+    (keyframes, points, imu_edges): (&[ViBaKeyframe], &[Vec3F64], &[ImuFactor]),
+    (params, camera, input): (&ViBaParams, &PinholeCamera, &OnlineCalibrationInput<'_>),
+    (report, rows): (LmReport, &StereoRows),
+) -> (ViBaResult, CalibratedOutcome) {
+    let kf_local = window.kf_local;
+    let inputs = iterate.inputs(window, imu_edges);
+    let state = iterate.state();
     let newest_marginal = if params.newest_marginal {
         kf_local
             .last()
             .and_then(|&newest| usize::try_from(newest).ok())
             .and_then(|newest| {
                 let information =
-                    solve.undamped_information(&inputs, &state, (params, camera, &calib));
+                    solve.undamped_information(&inputs, &state, (params, camera, &iterate.calib));
                 newest_marginal_covariance(&information, newest * KF_DOF)
             })
     } else {
@@ -367,69 +521,62 @@ fn solve_calibrated(
     } else {
         Vec::new()
     };
-
-    let out_kfs: Vec<ViBaKeyframe> = (0..n_kf)
-        .map(|i| {
-            if kf_local[i] >= 0 {
-                kfs[i].clone()
-            } else {
-                keyframes[i].clone()
-            }
-        })
+    let out_kfs: Vec<ViBaKeyframe> = keyframes
+        .iter()
+        .zip(kf_local)
+        .zip(&iterate.kfs)
+        .map(|((given, &l), solved)| if l >= 0 { solved } else { given }.clone())
         .collect();
-    let out_pts: Vec<Vec3F64> = (0..n_pts)
-        .map(|i| {
-            if point_local[i] >= 0 {
-                xyz[i]
-            } else {
-                points[i]
-            }
-        })
+    let out_pts: Vec<Vec3F64> = points
+        .iter()
+        .zip(window.point_local)
+        .zip(&iterate.xyz)
+        .map(|((&given, &x), &solved)| if x >= 0 { solved } else { given })
         .collect();
 
     let gated = !solve.free;
     let next = input
         .start
-        .advanced(&input.config, &solve.layout, &calib, gated);
-    if crate::debug_enabled() {
-        let ba_norm = (0..n_kf)
-            .rev()
-            .find(|&i| kf_local[i] >= 0)
-            .map_or(f64::NAN, |i| out_kfs[i].bias.accel.length());
-        let log = SolveLog {
+        .advanced(&input.config, &solve.layout, &iterate.calib, gated);
+    debug_eprintln!(
+        "{}",
+        SolveLog {
             gated,
             speed: solve.oldest_free_speed,
             free: solve.free_keyframes,
             layout: &solve.layout,
-            values: &calib,
-            ba_norm,
-            reintegrated: cal_edges.as_ref().map_or(0, Vec::len),
-        };
-        eprintln!("{}", log.line(next.solves()));
-    }
+            values: &iterate.calib,
+            ba_norm: (0..out_kfs.len())
+                .rev()
+                .find(|&i| kf_local[i] >= 0)
+                .map_or(f64::NAN, |i| out_kfs[i].bias.accel.length()),
+            reintegrated: iterate.cal_edges.as_ref().map_or(0, Vec::len),
+        }
+        .line(next.solves())
+    );
     let result = ViBaResult {
         keyframes: out_kfs,
         points: out_pts,
-        iterations: iters_done,
-        converged,
-        final_cost,
-        initial_cost,
-        depth_rows_gated,
-        points_reseeded,
-        cheirality_rejections,
-        cheirality_points_held,
+        iterations: report.iterations,
+        converged: report.converged,
+        final_cost: report.final_cost,
+        initial_cost: report.initial_cost,
+        depth_rows_gated: rows.depth_rows_gated,
+        points_reseeded: rows.points_reseeded,
+        cheirality_rejections: report.cheirality_rejections,
+        cheirality_points_held: report.cheirality_points_held,
         newest_marginal,
         residuals,
     };
-    Ok((
+    (
         result,
         CalibratedOutcome {
             next,
             gated,
-            columns: n_cal,
+            columns: solve.columns(),
             edges_without_samples: solve.edges_without_samples,
         },
-    ))
+    )
 }
 
 /// The boundary edge as a calibrated solve reads it, for the marginal prior

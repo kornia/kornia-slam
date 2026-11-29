@@ -559,6 +559,7 @@ fn depth_gate(
 
 /// Indices of the observations whose landmark is in front of the observing
 /// camera in `before` and not in `after` (camera depth `<= 0`).
+#[cfg(test)]
 fn cheirality_flips(
     observations: &[BaObservation],
     views: ObservationViews<'_>,
