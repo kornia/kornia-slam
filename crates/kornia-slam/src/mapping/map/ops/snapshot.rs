@@ -37,6 +37,7 @@ pub struct BaSnapshot<D = RBrief> {
     pub(super) world_epoch: u64,
     pub(super) scale_pyramid: ScalePyramid,
     pub(super) marginal_prior: Option<MarginalPrior>,
+    pub(super) keyframe_removals: u64,
 }
 
 /// Estimated quantities for a captured keyframe; identity stays in the snapshot.
@@ -238,6 +239,7 @@ impl<D: Descriptor> Map<D> {
                 .marginal_prior
                 .clone()
                 .filter(|prior| prior.world_epoch == self.world_epoch),
+            keyframe_removals: self.keyframe_removals,
         }
     }
 

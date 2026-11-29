@@ -1222,6 +1222,17 @@ fn the_prior_constant_does_not_enter_the_solve() {
 
 /// [`noisy_inertial_fixture_of`] without the IMU edge `missing`.
 fn noisy_inertial_fixture_without(ids: &[usize], missing: (usize, usize)) -> Map {
+    noisy_inertial_fixture_with(
+        ids,
+        ids.windows(2)
+            .filter(|w| (w[0], w[1]) != missing)
+            .map(|w| sampled_imu_edge(w[0], w[1]))
+            .collect(),
+    )
+}
+
+/// [`noisy_inertial_fixture_of`]'s keyframes with the IMU edges `edges`.
+fn noisy_inertial_fixture_with(ids: &[usize], edges: Vec<ImuFactor>) -> Map {
     let mut map = fixture_of(ids);
     map.edit_keyframes_for_test(|slot, kf| {
         let s = slot as f64;
@@ -1232,11 +1243,7 @@ fn noisy_inertial_fixture_without(ids: &[usize], missing: (usize, usize)) -> Map
         kf.imu_bias.gyro.z = 0.001 * s;
     });
     map.apply_insertion(MapInsertion {
-        imu_factors: ids
-            .windows(2)
-            .filter(|w| (w[0], w[1]) != missing)
-            .map(|w| sampled_imu_edge(w[0], w[1]))
-            .collect(),
+        imu_factors: edges,
         ..Default::default()
     })
     .unwrap();
@@ -1425,6 +1432,44 @@ fn a_failed_solve_clears_a_prior_whose_boundary_edge_it_repropagated() {
         .position(|f| (f.prev_kf_idx, f.curr_kf_idx) == (90, 30))
         .unwrap();
     assert_eq!(update.imu_preintegrations[edge].bias.accel.y, 0.05);
+    map.apply_ba_update(update).unwrap();
+    assert!(map.full_ba_snapshot().marginal_prior().is_none());
+}
+
+/// [`sampled_imu_edge`] over `[t0, t0 + 0.1]`, so a chain of them is
+/// contiguous in time and a keyframe between two can be removed.
+fn timed_imu_edge(prev: usize, curr: usize, t0: f64) -> ImuFactor {
+    let mut edge = sampled_imu_edge(prev, curr);
+    for sample in &mut edge.raw_samples {
+        sample.timestamp += t0;
+    }
+    (edge.t0, edge.t1) = (t0, t0 + 0.1);
+    edge
+}
+
+/// A keyframe removed between a solve's capture and its merge may be one the
+/// captured prior was eliminated over: here the removal clears the stored
+/// prior on 30 (the edge 90 -> 30 into it is merged away), and the merge must
+/// not write the captured prior back.
+#[test]
+fn a_merge_does_not_restore_a_prior_a_removal_cleared() {
+    let ids = [80, 10, 90, 30, 120, 60];
+    let timed = ids
+        .windows(2)
+        .enumerate()
+        .map(|(k, w)| timed_imu_edge(w[0], w[1], 0.1 * k as f64))
+        .collect();
+    let mut map = noisy_inertial_fixture_with(&ids, timed);
+    map.apply_ba_update(marginal_solve(&map, &marginal_params(3)))
+        .unwrap();
+    assert_eq!(
+        map.full_ba_snapshot().marginal_prior().map(|p| p.frame_idx),
+        Some(30)
+    );
+    let update = marginal_solve(&map, &marginal_params(3));
+    assert!(matches!(next_prior(&update), Some(p) if p.frame_idx == 30));
+    map.remove_keyframe(90).unwrap();
+    assert!(map.full_ba_snapshot().marginal_prior().is_none());
     map.apply_ba_update(update).unwrap();
     assert!(map.full_ba_snapshot().marginal_prior().is_none());
 }

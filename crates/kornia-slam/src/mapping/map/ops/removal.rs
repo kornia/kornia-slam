@@ -280,6 +280,7 @@ impl<D: Descriptor> Map<D> {
         if prior_touched {
             self.marginal_prior = None;
         }
+        self.keyframe_removals = self.keyframe_removals.wrapping_add(1);
         self.keyframes.remove(slot);
 
         let mut removal = KeyframeRemoval {

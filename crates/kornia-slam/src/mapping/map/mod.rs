@@ -91,6 +91,9 @@ pub struct Map<D = RBrief> {
     /// The marginal prior the last `BoundaryPrior::Marginal` local solve left,
     /// valid only in its own world epoch.
     marginal_prior: Option<MarginalPrior>,
+    /// Keyframes removed so far. A merge captured before a removal drops the
+    /// prior it carries: it may have been eliminated over the removed keyframe.
+    keyframe_removals: u64,
 }
 
 impl Default for Map {
@@ -109,6 +112,7 @@ impl<D> Map<D> {
             world_epoch: 0,
             scale_pyramid,
             marginal_prior: None,
+            keyframe_removals: 0,
         }
     }
 

@@ -591,6 +591,7 @@ impl<D: Descriptor> Map<D> {
         mut update: BaUpdate<D>,
     ) -> Result<LocalBaMergeResult, BaUpdateError> {
         let prior_update = std::mem::take(&mut update.prior_update);
+        let snapshot_removals = update.snapshot.keyframe_removals;
         let snapshot = &update.snapshot;
         if self.world_epoch != snapshot.world_epoch {
             return Err(BaUpdateError::ObsoleteWorldFrame);
@@ -697,6 +698,9 @@ impl<D: Descriptor> Map<D> {
         }
         match prior_update {
             PriorUpdate::Keep => {}
+            // A keyframe removed since capture may be one the prior was
+            // eliminated over.
+            PriorUpdate::Set(_) if self.keyframe_removals != snapshot_removals => {}
             PriorUpdate::Set(prior) => self.marginal_prior = Some(*prior),
             PriorUpdate::Clear => self.marginal_prior = None,
         }
