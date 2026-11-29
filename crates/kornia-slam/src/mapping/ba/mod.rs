@@ -29,8 +29,37 @@ pub const STEREO_DEPTH_REL_SIGMA: f32 = 0.05;
 /// points.
 pub const STEREO_DEPTH_MIN_SIGMA: f32 = 0.02;
 
-/// Keyframes a local BA optimizes; older keyframes enter only as fixed poses.
-const MAX_ACTIVE_KFS: usize = 3;
+/// Local BA settings. The defaults are the solver's long-standing constants.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LocalBaParams {
+    /// Keyframes a local BA optimizes; older keyframes enter only as fixed poses.
+    pub active_keyframes: usize,
+    /// Iteration cap of one VI-BA solve; the visual-only BA keeps kornia-3d's.
+    pub max_iterations: usize,
+    /// Levenberg-Marquardt initial damping of a VI-BA solve.
+    pub initial_lambda: f64,
+    /// Ask VI-BA for the newest keyframe's marginal covariance.
+    pub newest_marginal: bool,
+}
+
+impl Default for LocalBaParams {
+    fn default() -> Self {
+        Self {
+            active_keyframes: 3,
+            // 15-DOF-per-keyframe state (pose+velocity+bias) with information
+            // entries spanning many more orders of magnitude than the pure
+            // visual 6-DOF problem (see the Marquardt-damping note in
+            // visual_inertial_bundle_adjust) converges more slowly to the same
+            // strict cost_tolerance: over half of non-converged calls were
+            // hitting the default max_iterations=20 cap while still making
+            // small, steady progress (final residuals *smaller* than many calls
+            // that did converge), not diverging. Give it more room.
+            max_iterations: 50,
+            initial_lambda: 1.0,
+            newest_marginal: false,
+        }
+    }
+}
 
 /// Write-back guard of [`run_local_inertial_ba`]: an optimized landmark whose
 /// distance from its nearest observer grew by more than this factor...
@@ -62,8 +91,17 @@ pub fn local_window_with_neighbors(
     map: &Map,
     neighbors: impl IntoIterator<Item = (usize, usize)>,
 ) -> BaWindow {
+    local_window_of(map, LocalBaParams::default().active_keyframes, neighbors)
+}
+
+/// [`local_window_with_neighbors`] with the `active_keyframes` newest keyframes active.
+pub fn local_window_of(
+    map: &Map,
+    active_keyframes: usize,
+    neighbors: impl IntoIterator<Item = (usize, usize)>,
+) -> BaWindow {
     let keyframes = map.keyframes();
-    let active_start = keyframes.len().saturating_sub(MAX_ACTIVE_KFS);
+    let active_start = keyframes.len().saturating_sub(active_keyframes);
     let active = &keyframes[active_start..];
     let landmark_ids = live_landmarks_of(map, active);
 
@@ -249,6 +287,16 @@ pub fn run_initial_ba(
 /// via camera), calls the Schur solver, and returns optimized poses and points.
 /// An early exit returns an unchanged update for the worker to publish normally.
 pub fn run_local_ba(snapshot: BaSnapshot, camera: &PinholeCamera) -> BaUpdate {
+    run_local_ba_with(snapshot, camera, &LocalBaParams::default())
+}
+
+/// [`run_local_ba`] with `params`; the snapshot must come from a window of
+/// the same `active_keyframes`.
+pub fn run_local_ba_with(
+    snapshot: BaSnapshot,
+    camera: &PinholeCamera,
+    params: &LocalBaParams,
+) -> BaUpdate {
     let mut update = snapshot.into_update();
     let snapshot = &update.snapshot;
     const MIN_OBSERVATIONS: usize = 8;
@@ -258,7 +306,7 @@ pub fn run_local_ba(snapshot: BaSnapshot, camera: &PinholeCamera) -> BaUpdate {
         return update;
     }
 
-    let active_start = n_kfs.saturating_sub(MAX_ACTIVE_KFS);
+    let active_start = n_kfs.saturating_sub(params.active_keyframes);
 
     let window = WindowPoints::collect(snapshot, &snapshot.keyframes()[active_start..], false);
     if window.is_empty() {
@@ -332,6 +380,31 @@ pub fn run_local_inertial_ba(
     stationary_factors: &[StationaryFactor],
     newest_marginal: bool,
 ) -> BaUpdate {
+    run_local_inertial_ba_with(
+        snapshot,
+        camera,
+        imu_t_bc,
+        gravity_world,
+        wheel_factors,
+        stationary_factors,
+        &LocalBaParams {
+            newest_marginal,
+            ..LocalBaParams::default()
+        },
+    )
+}
+
+/// [`run_local_inertial_ba`] with `params`; the snapshot must come from a
+/// window of the same `active_keyframes`.
+pub fn run_local_inertial_ba_with(
+    snapshot: BaSnapshot,
+    camera: &PinholeCamera,
+    imu_t_bc: Option<Pose3d>,
+    gravity_world: Vec3F64,
+    wheel_factors: &[WheelOdomFactor],
+    stationary_factors: &[StationaryFactor],
+    params: &LocalBaParams,
+) -> BaUpdate {
     let mut update = snapshot.into_update();
     let snapshot = &update.snapshot;
     use crate::mapping::ba::schur::{ViBaParams, visual_inertial_bundle_adjust};
@@ -343,7 +416,7 @@ pub fn run_local_inertial_ba(
         return update;
     }
 
-    let active_start = n_kfs.saturating_sub(MAX_ACTIVE_KFS);
+    let active_start = n_kfs.saturating_sub(params.active_keyframes);
 
     let window = WindowPoints::collect(snapshot, &snapshot.keyframes()[active_start..], true);
     if window.is_empty() {
@@ -483,14 +556,6 @@ pub fn run_local_inertial_ba(
         })
         .collect();
 
-    // 15-DOF-per-keyframe state (pose+velocity+bias) with information
-    // entries spanning many more orders of magnitude than the pure
-    // visual 6-DOF problem (see the Marquardt-damping note in
-    // visual_inertial_bundle_adjust) converges more slowly to the same
-    // strict cost_tolerance: over half of non-converged calls were
-    // hitting the default max_iterations=20 cap while still making
-    // small, steady progress (final residuals *smaller* than many calls
-    // that did converge), not diverging. Give it more room.
     let vi_result = match visual_inertial_bundle_adjust(
         &vi_keyframes,
         &window.positions,
@@ -502,10 +567,11 @@ pub fn run_local_inertial_ba(
         &ViBaParams {
             imu_t_bc,
             gravity: gravity_world,
-            max_iterations: 50,
+            max_iterations: params.max_iterations,
+            initial_lambda: params.initial_lambda,
             rig_views: rig_views.clone(),
             observation_views: observation_views.clone(),
-            newest_marginal,
+            newest_marginal: params.newest_marginal,
             ..ViBaParams::default()
         },
     ) {

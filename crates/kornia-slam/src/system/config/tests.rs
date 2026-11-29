@@ -686,6 +686,83 @@ fn tracking_loss_defaults_reproduce_the_base() {
     );
 }
 
+/// The literals the local BA used before its settings existed: 3 active
+/// keyframes (`MAX_ACTIVE_KFS`), a VI-BA cap of 50 iterations from λ 1.
+#[test]
+fn local_ba_defaults_reproduce_main() {
+    let local_ba = LocalBaConfig::default();
+    assert_eq!(
+        (
+            local_ba.active_keyframes,
+            local_ba.max_iterations,
+            local_ba.initial_lambda
+        ),
+        (3, 50, 1.0)
+    );
+    let params = SystemConfig::default().settings(&rig()).local_ba;
+    assert_eq!(params, crate::mapping::ba::LocalBaParams::default());
+    assert!(!params.newest_marginal);
+    let header = SystemConfig::default().to_string();
+    assert!(!header.contains("local BA"), "{header}");
+
+    let mut set = SystemConfig::default();
+    orb_mut(&mut set).mapping.local_ba = LocalBaConfig {
+        active_keyframes: 10,
+        max_iterations: 10,
+        initial_lambda: 1e-4,
+    };
+    assert!(
+        set.to_string()
+            .contains("  local BA: 10 active keyframes, 10 iterations from lambda 0.0001\n"),
+        "{set}"
+    );
+    assert!(set.validate().is_ok());
+}
+
+/// The reduced system is `15 · active` square: an `active_keyframes` of 0
+/// solves nothing, and one above the cap would allocate without a bound the
+/// file states.
+#[test]
+fn local_ba_settings_out_of_range_are_refused_by_name() {
+    let refused = |local_ba: LocalBaConfig| {
+        let mut config = SystemConfig::default();
+        orb_mut(&mut config).mapping.local_ba = local_ba;
+        match config.validate() {
+            Err(ConfigError::InvalidSetting { setting, .. }) => setting,
+            other => panic!("{local_ba:?}: {other:?}"),
+        }
+    };
+    let default = LocalBaConfig::default();
+    for active_keyframes in [0, MAX_ACTIVE_KEYFRAMES + 1, usize::MAX] {
+        assert_eq!(
+            refused(LocalBaConfig {
+                active_keyframes,
+                ..default
+            }),
+            "mapping.local_ba.active_keyframes"
+        );
+    }
+    assert_eq!(
+        refused(LocalBaConfig {
+            max_iterations: 0,
+            ..default
+        }),
+        "mapping.local_ba.max_iterations"
+    );
+    for initial_lambda in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert_eq!(
+            refused(LocalBaConfig {
+                initial_lambda,
+                ..default
+            }),
+            "mapping.local_ba.initial_lambda"
+        );
+    }
+    let mut largest = SystemConfig::default();
+    orb_mut(&mut largest).mapping.local_ba.active_keyframes = MAX_ACTIVE_KEYFRAMES;
+    assert!(largest.validate().is_ok());
+}
+
 /// The literals the base used before the knobs existed: relocalization only
 /// while the IMU is not trusted, EPnP, and `RELOCALIZATION_MAX_JUMP_M`.
 #[test]
@@ -1645,6 +1722,34 @@ mod ron_files {
             parse("(version: 1, pipeline: OrbSlam((tracking_loss: (grace: (timeout_imu_sec: -1.0)))))"),
             Err(LoadError::Invalid(ConfigError::InvalidSetting { setting, .. }))
                 if setting == "tracking_loss.grace.timeout_imu_sec"
+        ));
+    }
+
+    #[test]
+    fn local_ba_parses_from_ron() {
+        let config = parse(
+            "(version: 1, pipeline: OrbSlam((mapping: (local_ba: (active_keyframes: 10, initial_lambda: 0.0001)))))",
+        )
+        .unwrap();
+        let local_ba = orb(&config).mapping.local_ba;
+        assert_eq!(local_ba.active_keyframes, 10);
+        assert_eq!(local_ba.initial_lambda, 1e-4);
+        assert_eq!(
+            local_ba.max_iterations,
+            LocalBaConfig::default().max_iterations
+        );
+        assert_eq!(
+            orb(&parse(&ron(&config)).unwrap()).mapping,
+            orb(&config).mapping
+        );
+        assert!(rejects_field(
+            "(version: 1, pipeline: OrbSlam((mapping: (local_ba: (boundary: ScaledEdge)))))",
+            "boundary"
+        ));
+        assert!(matches!(
+            parse("(version: 1, pipeline: OrbSlam((mapping: (local_ba: (active_keyframes: 101)))))"),
+            Err(LoadError::Invalid(ConfigError::InvalidSetting { setting, .. }))
+                if setting == "mapping.local_ba.active_keyframes"
         ));
     }
 

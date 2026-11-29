@@ -3,14 +3,16 @@ use kornia_sensors::SensorRig;
 
 use super::config::{
     CameraSelection, FlowPose, ForwardBackward, FrontendConfig, GyroGuess, KltRetry, KltRig,
-    LoopClosingExecution, LoopClosingMode, LostRelocalization, OrbFrontendConfig, OrbSlamPipeline,
-    PipelineDefinition, SensorSelection, SystemConfig, TrackRefill, TrackingConfig,
+    LocalBaConfig, LoopClosingExecution, LoopClosingMode, LostRelocalization, OrbFrontendConfig,
+    OrbSlamPipeline, PipelineDefinition, SensorSelection, SystemConfig, TrackRefill,
+    TrackingConfig,
 };
 use super::validation::ConfigError;
 use crate::initialization::two_view::TwoViewInitConfig;
 use crate::loop_closure::place_recognition::{VocabularyLoadError, load_vocabulary};
 use crate::loop_closure::{LoopCloser, LoopClosingConfig, LoopSolver};
 use crate::mapping::LocalMappingMode;
+use crate::mapping::ba::LocalBaParams;
 use crate::tracking::flow_pool::FlowPoolError;
 use crate::tracking::optical_flow::LkKernel;
 use crate::tracking::pose_estimation::map_projection::MapProjectionConfig;
@@ -45,6 +47,7 @@ pub(crate) struct SystemSettings {
     pub tracking: TrackingConfig,
     pub pose_gate: PoseGate,
     pub local_mapping: LocalMappingMode,
+    pub local_ba: LocalBaParams,
     /// Metric baseline of the rectified pair under [`CameraSelection::Stereo`];
     /// `None` for every other selection, whatever the rig could offer.
     pub stereo_baseline_m: Option<f64>,
@@ -121,6 +124,18 @@ fn rig_baseline_m(rig: &SensorRig) -> Option<f64> {
         .map(|camera| camera.primary_from_camera.translation.length())
 }
 
+impl LocalBaConfig {
+    /// Solver parameters; `newest_marginal` is decided per keyframe.
+    pub(crate) fn params(&self) -> LocalBaParams {
+        LocalBaParams {
+            active_keyframes: self.active_keyframes,
+            max_iterations: self.max_iterations,
+            initial_lambda: self.initial_lambda,
+            newest_marginal: false,
+        }
+    }
+}
+
 impl SystemConfig {
     /// System settings for a rig returned by [`SensorSelection::select_rig`].
     ///
@@ -149,6 +164,7 @@ impl SystemConfig {
             tracking: orb.tracking,
             pose_gate: orb.tracking_loss.pose_gate,
             local_mapping: orb.mapping.execution,
+            local_ba: orb.mapping.local_ba.params(),
             stereo_baseline_m,
             multi_camera,
             stereo_close_depth_m: close_depth_baseline_m

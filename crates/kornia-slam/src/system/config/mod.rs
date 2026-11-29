@@ -9,6 +9,7 @@ use crate::inertial::trust::ImuTrustMode;
 use crate::initialization::two_view::TwoViewInitConfig;
 use crate::loop_closure::{LoopClosingConfig, LoopGraphInformation, LoopGraphSettings};
 use crate::mapping::LocalMappingMode;
+use crate::mapping::ba::LocalBaParams;
 use crate::tracking::optical_flow::LkKernel;
 use crate::tracking::pose_estimation::map_projection::MapProjectionConfig;
 use crate::tracking::pose_gate::PoseGate;
@@ -427,13 +428,47 @@ pub enum PoseInertialMinInliers {
 }
 
 /// Local mapping (keyframe insertion, culling and local BA / VI-BA).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
 pub struct MappingConfig {
     /// `Synchronous` maps on the tracking thread before each frame returns,
     /// which makes runs replay identically.
     pub execution: LocalMappingMode,
+    pub local_ba: LocalBaConfig,
+}
+
+/// The local BA / VI-BA window and its solve. The defaults are the
+/// behaviour before these settings existed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
+pub struct LocalBaConfig {
+    /// Newest keyframes optimized; older ones enter as fixed context.
+    /// ORB-SLAM3's `LocalInertialBA` uses 10. At most
+    /// [`MAX_ACTIVE_KEYFRAMES`].
+    pub active_keyframes: usize,
+    /// Levenberg-Marquardt iteration cap of one VI-BA solve. ORB-SLAM3's
+    /// `LocalInertialBA` runs 10.
+    pub max_iterations: usize,
+    /// Levenberg-Marquardt damping a VI-BA solve starts from. Basalt starts
+    /// every solve at 1e-4 (`vio_config.cpp:78`).
+    pub initial_lambda: f64,
+}
+
+/// Cap of `mapping.local_ba.active_keyframes`: the reduced system is
+/// `15 · active` square, 18 MB of `f64` at 100.
+pub const MAX_ACTIVE_KEYFRAMES: usize = 100;
+
+impl Default for LocalBaConfig {
+    fn default() -> Self {
+        let params = LocalBaParams::default();
+        Self {
+            active_keyframes: params.active_keyframes,
+            max_iterations: params.max_iterations,
+            initial_lambda: params.initial_lambda,
+        }
+    }
 }
 
 /// Loop closing: place recognition over every keyframe, and verification,
@@ -669,6 +704,14 @@ impl fmt::Display for SystemConfig {
             LocalMappingMode::Asynchronous => "asynchronous",
         };
         writeln!(f, "  local mapping: {execution}")?;
+        let ba = &orb.mapping.local_ba;
+        if *ba != LocalBaConfig::default() {
+            writeln!(
+                f,
+                "  local BA: {} active keyframes, {} iterations from lambda {}",
+                ba.active_keyframes, ba.max_iterations, ba.initial_lambda,
+            )?;
+        }
         if let LoopClosingMode::Enabled {
             vocabulary,
             graph,
