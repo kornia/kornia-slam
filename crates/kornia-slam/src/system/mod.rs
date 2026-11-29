@@ -287,7 +287,8 @@ impl SlamSystem {
         let mut tracker = Tracker::new(settings.map_projection)
             .with_lk_kernel(settings.klt_kernel)
             .with_lk_window(flow.window)
-            .with_track_refill(flow.refill);
+            .with_track_refill(flow.refill)
+            .with_relocalization_solver(settings.relocalization.solver);
         if flow.rig == KltRig::AllCameras
             && let Some(geometry) = frontend.rig_geometry()
         {

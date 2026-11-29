@@ -96,7 +96,8 @@ pub fn relocalize<D: Descriptor>(
         if correspondences.len() < config.min_correspondences {
             return None;
         }
-        let (pose, inliers) = ransac_pose(frame, keyframe, map, camera, &correspondences, config)?;
+        let (pose, inliers) =
+            hypothesis(frame, keyframe, map, camera, &correspondences, config, 0)?;
         let estimate = estimator
             .estimate_pose(
                 frame,
@@ -148,9 +149,41 @@ fn keyframe_correspondences<D: Descriptor>(
     .collect()
 }
 
+/// A pose hypothesis from the correspondences with `config.solver`, and its
+/// inlier correspondences; `seed` seeds the RANSAC sampler.
+fn hypothesis<D: Descriptor>(
+    frame: &Frame<D>,
+    keyframe: &Keyframe<D>,
+    map: &Map<D>,
+    camera: &PinholeCamera,
+    correspondences: &[(usize, usize)],
+    config: &RelocalizationConfig<D>,
+    seed: u64,
+) -> Option<(Pose3d, Vec<(usize, usize)>)> {
+    let pnp = |method| {
+        ransac_pose(
+            frame,
+            keyframe,
+            map,
+            camera,
+            correspondences,
+            config,
+            method,
+            seed,
+        )
+    };
+    match config.solver {
+        RelocalizationSolver::PrimaryEpnp => pnp(PnPMethod::EPnPDefault),
+        RelocalizationSolver::PrimaryAp3p | RelocalizationSolver::RigAp3p => {
+            pnp(PnPMethod::AP3PDefault)
+        }
+    }
+}
+
 /// PnP RANSAC over the correspondences, returning the pose and its inlier
 /// correspondences. Points are expressed relative to the keyframe's camera
 /// centre and scaled to unit median depth for the f32 solver.
+#[allow(clippy::too_many_arguments)]
 fn ransac_pose<D: Descriptor>(
     frame: &Frame<D>,
     keyframe: &Keyframe<D>,
@@ -158,6 +191,8 @@ fn ransac_pose<D: Descriptor>(
     camera: &PinholeCamera,
     correspondences: &[(usize, usize)],
     config: &RelocalizationConfig<D>,
+    method: PnPMethod,
+    seed: u64,
 ) -> Option<(Pose3d, Vec<(usize, usize)>)> {
     let keyframe_pose = keyframe.frame.pose_world_to_cam;
     let center = keyframe_pose.camera_centre();
@@ -191,11 +226,11 @@ fn ransac_pose<D: Descriptor>(
         &image,
         &k,
         None,
-        PnPMethod::EPnPDefault,
+        method,
         &RansacParams {
             max_iterations: config.ransac_iterations,
             reproj_threshold_px: config.ransac_threshold_px,
-            random_seed: Some(0),
+            random_seed: Some(seed),
             ..RansacParams::default()
         },
     )
@@ -214,6 +249,7 @@ fn ransac_pose<D: Descriptor>(
 mod tests {
     use super::*;
     use crate::features::Features;
+    use crate::frame::RigFeatures;
     use crate::mapping::map::{LandmarkSeed, ObservationKey};
     use crate::tracking::pose_estimation::map_projection::MapProjectionConfig;
     use kornia_algebra::{Mat3F64, SO3F64, Vec3F64};
@@ -422,5 +458,156 @@ mod tests {
         let query = frame(50, query_pose(), (0..LANDMARKS).map(descriptor).collect());
 
         assert!(relocalize_query(&query, &map, &[0, 0], |_| false).is_none());
+    }
+
+    struct Lcg(u64);
+
+    impl Lcg {
+        /// Uniform in `[0, 1)`.
+        fn unit(&mut self) -> f64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+
+    fn pixel_of(camera: &PinholeCamera, camera_from_world: &Pose3d, point: &Vec3F64) -> [f32; 2] {
+        let p = camera_from_world.transform_point(point);
+        [
+            (camera.fx * p.x / p.z + camera.cx) as f32,
+            (camera.fy * p.y / p.z + camera.cy) as f32,
+        ]
+    }
+
+    fn frame_with(idx: usize, pose: Pose3d, pixels: Vec<[f32; 2]>, rig: RigFeatures) -> Frame {
+        let n = pixels.len();
+        Frame {
+            idx,
+            features: Features {
+                keypoints_xy: pixels.clone(),
+                orientations: Some(vec![0.0; n]),
+                descriptors: (0..n).map(|i| RBrief(descriptor(i))).collect(),
+                octaves: vec![0; n],
+            },
+            pose_world_to_cam: pose,
+            image_size: ImageSize {
+                width: 640,
+                height: 480,
+            },
+            keypoint_colors: vec![[0; 3]; n],
+            u_right: Vec::new(),
+            depth: Vec::new(),
+            keypoints_undist: pixels,
+            rig,
+        }
+    }
+
+    /// A map whose keyframe 0, at the identity, owns landmark `i` at `points[i]`
+    /// through its feature `i`.
+    fn map_of(points: &[Vec3F64]) -> Map {
+        let mut map = Map::new();
+        let pixels = vec![[320.0, 240.0]; points.len()];
+        map.insert_keyframe(Keyframe::from_frame(frame_with(
+            0,
+            Pose3d::IDENTITY,
+            pixels,
+            RigFeatures::default(),
+        )))
+        .unwrap();
+        for (index, &position) in points.iter().enumerate() {
+            map.insert_landmark(LandmarkSeed {
+                position,
+                color: [0; 3],
+                reference: ObservationKey {
+                    keyframe_idx: 0,
+                    feature_idx: index,
+                },
+            })
+            .unwrap();
+        }
+        map
+    }
+
+    fn solver_config(solver: RelocalizationSolver) -> RelocalizationConfig {
+        RelocalizationConfig {
+            solver,
+            ..RelocalizationConfig::default()
+        }
+    }
+
+    /// The hypothesis from feature `i` matched to landmark `i`, for every `i`.
+    fn hypothesis_with(
+        solver: RelocalizationSolver,
+        frame: &Frame,
+        map: &Map,
+        seed: u64,
+    ) -> Option<(Pose3d, Vec<(usize, usize)>)> {
+        let correspondences: Vec<(usize, usize)> = (0..frame.features.keypoints_xy.len())
+            .map(|i| (i, i))
+            .collect();
+        hypothesis(
+            frame,
+            map.get_keyframe(0).unwrap(),
+            map,
+            &camera(),
+            &correspondences,
+            &solver_config(solver),
+            seed,
+        )
+    }
+
+    fn rotation_error(truth: &Pose3d, pose: &Pose3d) -> f64 {
+        SO3F64::from_matrix(&(pose.rotation * truth.rotation.transpose()))
+            .log()
+            .length()
+    }
+
+    /// One match in five is an inlier. A clean 3-point sample in 300 draws:
+    /// 1 - (1 - 0.2^3)^300 = 0.91; for 5 points 0.09.
+    #[test]
+    fn three_point_hypotheses_survive_four_outliers_in_five() {
+        let truth = query_pose();
+        let points: Vec<Vec3F64> = (0..100)
+            .map(|i| {
+                Vec3F64::new(
+                    (i % 10) as f64 * 0.3 - 1.35,
+                    (i / 10) as f64 * 0.22 - 1.0,
+                    4.0 + (i % 7) as f64 * 0.2,
+                )
+            })
+            .collect();
+        let mut noise = Lcg(11);
+        let pixels = points
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                if i % 5 == 0 {
+                    let [u, v] = pixel_of(&camera(), &truth, p);
+                    [
+                        u + (noise.unit() - 0.5) as f32,
+                        v + (noise.unit() - 0.5) as f32,
+                    ]
+                } else {
+                    [(noise.unit() * 640.0) as f32, (noise.unit() * 480.0) as f32]
+                }
+            })
+            .collect();
+        let frame = frame_with(50, truth, pixels, RigFeatures::default());
+        let map = map_of(&points);
+        let successes = |solver| {
+            (0..100u64)
+                .filter(|&seed| {
+                    hypothesis_with(solver, &frame, &map, seed).is_some_and(|(pose, inliers)| {
+                        rotation_error(&truth, &pose) < 5f64.to_radians() && inliers.len() >= 15
+                    })
+                })
+                .count()
+        };
+        let epnp = successes(RelocalizationSolver::PrimaryEpnp);
+        let ap3p = successes(RelocalizationSolver::PrimaryAp3p);
+        assert!((3..=20).contains(&epnp), "PrimaryEpnp {epnp} of 100");
+        assert!((80..=98).contains(&ap3p), "PrimaryAp3p {ap3p} of 100");
     }
 }

@@ -32,7 +32,9 @@ use crate::tracking::pose_estimation::map_projection::{
 use crate::tracking::pose_estimation::pnp::PnpConfig;
 use crate::tracking::pose_estimation::rig_pnp::{RigObservation, solve_rig_pnp};
 use crate::tracking::pose_estimation::{Estimate, MapProjectionEstimator};
-use crate::tracking::relocalization::{Relocalization, RelocalizationConfig, relocalize};
+use crate::tracking::relocalization::{
+    Relocalization, RelocalizationConfig, RelocalizationSolver, relocalize,
+};
 use crate::tracking::timings::TrackingTimings;
 
 /// How far from an adopted landmark a refill track may be to take its map
@@ -70,6 +72,7 @@ pub(crate) struct FlowGuess<'a> {
 
 pub(crate) struct Tracker {
     estimator: MapProjectionEstimator,
+    relocalization: RelocalizationConfig,
     /// Projection search scale set by the IMU covariance trust; `None` keeps
     /// `search_scale_for`.
     search_scale_override: Option<f32>,
@@ -106,6 +109,7 @@ impl Tracker {
     pub(crate) fn new(config: MapProjectionConfig) -> Self {
         Self {
             estimator: MapProjectionEstimator::new(config),
+            relocalization: RelocalizationConfig::default(),
             search_scale_override: None,
             klt_tracker: KltTracker::default(),
             klt_cache: KltPyramidCache::new(),
@@ -140,6 +144,12 @@ impl Tracker {
             survivor_buffer: Vec::new(),
             matched_points: Vec::new(),
         }
+    }
+
+    /// Draws relocalization hypotheses with `solver`.
+    pub(crate) fn with_relocalization_solver(mut self, solver: RelocalizationSolver) -> Self {
+        self.relocalization.solver = solver;
+        self
     }
 
     /// Runs optical flow on `kernel`.
@@ -213,7 +223,7 @@ impl Tracker {
             map,
             camera,
             &self.estimator,
-            &RelocalizationConfig::default(),
+            &self.relocalization,
             accept,
         );
         if found.is_some() {
