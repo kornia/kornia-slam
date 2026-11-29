@@ -239,8 +239,13 @@ struct EdgeLinearization {
 
 /// The prior on `next` left when `frozen` is eliminated from `prior` (on
 /// `frozen`, `None` to start a chain), the IMU `edge` from `frozen` to `next`
-/// with the solve's Huber weight ([`ViBaParams::huber_imu_chi2`]) and a
-/// pseudo-prior of `pseudo` on the frozen pose. Everything is
+/// and a pseudo-prior of `pseudo` on the frozen pose.
+///
+/// The edge enters at full information with the Huber weight the solve gave
+/// it ([`ViBaParams::huber_imu_chi2`]). `solve_info_scale` is the scale of
+/// the information that solve weighed it with: 1.0 for an edge between two
+/// active keyframes, [`ViBaParams::boundary_imu_info_scale`] for the scaled
+/// boundary edge. Everything is
 /// linearized at the given states; the result's `lin_point` is `next`.
 /// `frame_idx` and `world_epoch` are the caller's to stamp.
 pub(super) fn marginalize_frozen(
@@ -250,6 +255,7 @@ pub(super) fn marginalize_frozen(
     edge: &ImuFactor,
     params: &ViBaParams,
     pseudo: FrozenPoseSigma,
+    solve_info_scale: f64,
 ) -> Result<MarginalPrior, MarginalizationError> {
     if !pseudo.is_valid() {
         return Err(MarginalizationError::InvalidSigma);
@@ -263,9 +269,15 @@ pub(super) fn marginalize_frozen(
     );
     // The solve weights the edge's navigation block by its Huber weight, so
     // the prior does too: at full information an outlier edge would count
-    // 1/hw times what the solve gave it.
+    // 1/hw times what the solve gave it. Huber is scale-covariant,
+    // weight(s·chi2, c) = weight(chi2, c / s), so the knee `c / s` on full
+    // information gives the weight the solve gave the edge on `s·Ω`. The
+    // information stays full: the prior represents the frozen keyframe's
+    // uncertainty itself, which the scale stood in for (ORB-SLAM3 also
+    // marginalizes with the raw JᵀΩJ).
     let mut omega = imu_information_matrix(&edge.preintegrated, params.imu_weight);
-    let (hw, cost) = preintegration::weight_and_cost(&res, &omega, params.huber_imu_chi2);
+    let knee = params.huber_imu_chi2 / solve_info_scale;
+    let (hw, cost) = preintegration::weight_and_cost(&res, &omega, knee);
     let mut nav = omega.fixed_view_mut::<9, 9>(0, 0);
     nav *= hw;
     let edge = EdgeLinearization {

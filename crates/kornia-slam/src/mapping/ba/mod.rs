@@ -812,6 +812,7 @@ pub fn run_local_inertial_ba_with(
                     edge,
                     &vi_params,
                     sigma,
+                    vi_params.boundary_imu_info_scale,
                 )
                 .ok()
                 .map(|prior| stamped(prior, snapshot, to))
@@ -922,6 +923,7 @@ fn carried_prior<D>(
                 edge,
                 params,
                 sigma,
+                1.0,
             )
             .map(|prior| stamped(prior, snapshot, next))
             .map_err(|e| NoPrior(e.to_string()))

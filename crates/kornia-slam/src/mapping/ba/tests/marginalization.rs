@@ -182,6 +182,7 @@ fn sliding_prior_matches_the_batch_solve() {
                 &edges[k],
                 &params,
                 pseudo,
+                1.0,
             )
             .unwrap(),
         );
@@ -281,6 +282,7 @@ fn a_marginal_prior_is_never_negative() {
                 &edges[k],
                 &params,
                 pseudo,
+                1.0,
             )
             .unwrap(),
         );
@@ -363,7 +365,8 @@ fn an_invalid_frozen_pose_sigma_is_refused() {
                 &keyframes[1],
                 &edges[0],
                 &params,
-                pseudo
+                pseudo,
+                1.0,
             )
             .unwrap_err(),
             MarginalizationError::InvalidSigma
@@ -419,7 +422,7 @@ fn an_outlier_boundary_edge_enters_the_prior_downweighted() {
         huber_imu_chi2: chi2 / 4.0,
         ..params
     };
-    let got = marginalize_frozen(None, frozen, next, &edges[0], &params, pseudo).unwrap();
+    let got = marginalize_frozen(None, frozen, next, &edges[0], &params, pseudo, 1.0).unwrap();
     let mut nav = halved.omega.fixed_view_mut::<9, 9>(0, 0);
     nav *= 0.5;
     let expected = eliminate_frozen(None, frozen, next, &halved, pseudo).unwrap();
@@ -445,7 +448,7 @@ fn an_inlier_boundary_edge_gives_the_same_prior_bits() {
         huber_imu_chi2: 4.0 * nav_chi2(&full),
         ..params
     };
-    let got = marginalize_frozen(None, frozen, next, &edges[0], &params, pseudo).unwrap();
+    let got = marginalize_frozen(None, frozen, next, &edges[0], &params, pseudo, 1.0).unwrap();
     let expected = eliminate_frozen(None, frozen, next, &full, pseudo).unwrap();
     assert_eq!(
         format!("{:?}", (got.info, got.rhs)),
@@ -494,5 +497,39 @@ fn a_bias_moved_past_the_repropagation_threshold_is_stale() {
         kf.bias.gyro.x += gyro;
         kf.bias.accel.z += accel;
         assert_eq!(prior.is_stale(&kf), stale, "gyro {gyro} accel {accel}");
+    }
+}
+
+/// The fallback's boundary edge was weighed by the solve on its scaled
+/// information (`boundary_imu_info_scale` s), so its knee sat at
+/// `chi2 / s`. At a chi² between the two knees the solve gave weight 1.0,
+/// and the prior must too: the full-information, unweighted elimination.
+#[test]
+fn the_fallback_prior_weighs_the_boundary_edge_as_the_solve_did() {
+    let (keyframes, edges, params) = chain();
+    let pseudo = FrozenPoseSigma::default();
+    let (frozen, next) = (&keyframes[0], &keyframes[1]);
+    let full = full_information(frozen, next, &edges[0], &params);
+    let chi2 = nav_chi2(&full);
+    let params = ViBaParams {
+        huber_imu_chi2: chi2 / 4.0,
+        ..params
+    };
+    let s = params.boundary_imu_info_scale;
+    assert!(s * chi2 < params.huber_imu_chi2 && chi2 > params.huber_imu_chi2);
+    // The weight the solve gives the scaled boundary edge at this state.
+    let (solve_weight, _) =
+        preintegration::weight_and_cost(&full.res, &(full.omega * s), params.huber_imu_chi2);
+    assert_eq!(solve_weight, 1.0);
+    let got = marginalize_frozen(None, frozen, next, &edges[0], &params, pseudo, s).unwrap();
+    let expected = eliminate_frozen(None, frozen, next, &full, pseudo).unwrap();
+    let scale = expected.info.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+    for r in 0..DOF {
+        for c in 0..DOF {
+            let (g, e) = (got.info[idx15(r, c)], expected.info[idx15(r, c)]);
+            assert!((g - e).abs() <= 1e-9 * scale, "H[{r},{c}]: {g} vs {e}");
+        }
+        let (g, e) = (got.rhs[r], expected.rhs[r]);
+        assert!((g - e).abs() <= 1e-9 * scale, "b[{r}]: {g} vs {e}");
     }
 }
