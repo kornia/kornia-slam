@@ -1600,6 +1600,30 @@ fn rig_must_provide_selected_sensors() {
     );
 }
 
+/// An observation names its rig camera by a `u8`: a rig of more cameras is
+/// refused once, here, not in every solve.
+#[test]
+fn a_rig_beyond_the_camera_index_is_refused() {
+    use kornia_algebra::{Mat3F64, Vec3F64};
+    let rig_of = |cameras: usize| {
+        let mut all = vec![RigCamera::primary(camera(), SIZE)];
+        all.extend((1..cameras).map(|k| {
+            RigCamera::new(
+                camera(),
+                SIZE,
+                Pose3d::new(Mat3F64::IDENTITY, Vec3F64::new(0.1 * k as f64, 0.0, 0.0)),
+            )
+        }));
+        SensorRig::from_cameras(all).unwrap()
+    };
+    let selection = sensors(CameraSelection::Rig, false);
+    assert_eq!(selection.validate_rig(&rig_of(256)), Ok(()));
+    assert!(matches!(
+        selection.validate_rig(&rig_of(257)),
+        Err(ConfigError::InvalidSetting { value, .. }) if value == 257.0
+    ));
+}
+
 mod runtime_settings {
     use super::*;
 

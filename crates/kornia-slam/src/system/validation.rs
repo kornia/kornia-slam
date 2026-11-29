@@ -881,6 +881,9 @@ fn check(
     }
 }
 
+/// Cameras a rig can have: an observation's camera index is a `u8`.
+const MAX_RIG_CAMERAS: usize = u8::MAX as usize + 1;
+
 impl SensorSelection {
     /// Checks that the source's rig provides every selected sensor.
     pub fn validate_rig(&self, rig: &SensorRig) -> Result<(), ConfigError> {
@@ -889,6 +892,14 @@ impl SensorSelection {
         }
         if self.cameras == CameraSelection::Rig && rig.cameras().len() < 2 {
             return Err(ConfigError::MissingSensor("a multi-camera rig"));
+        }
+        // An observation names its rig camera by a `u8`.
+        if self.cameras == CameraSelection::Rig && rig.cameras().len() > MAX_RIG_CAMERAS {
+            return Err(ConfigError::InvalidSetting {
+                setting: "sensors.cameras".into(),
+                value: rig.cameras().len() as f64,
+                requirement: "a rig of at most 256 cameras",
+            });
         }
         if self.imu && rig.imu.is_none() {
             return Err(ConfigError::MissingSensor("an IMU"));

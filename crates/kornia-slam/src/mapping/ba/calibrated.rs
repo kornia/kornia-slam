@@ -23,10 +23,6 @@ use crate::mapping::map::ImuFactor as MapImuFactor;
 
 const KF_DOF: usize = 15;
 
-/// Secondary cameras an observation's `u8` camera index can name: the
-/// border holds at most `4 · (1 + 255) + 6` columns.
-const MAX_SECONDARY_CAMERAS: usize = u8::MAX as usize;
-
 #[cfg(test)]
 thread_local! {
     /// Calibrated solves run on this thread, for the test that the default
@@ -53,9 +49,9 @@ pub(crate) struct CalibratedOutcome {
 /// the gate held the states).
 ///
 /// # Errors
-/// As [`visual_inertial_bundle_adjust`], and
-/// [`ViBaError::CalibrationBorder`] for a rig with more secondary cameras
-/// than an observation's camera index can name.
+/// As [`visual_inertial_bundle_adjust`]. The rig is at most the 256 cameras
+/// an observation's camera index can name (`validate_rig`), so the border
+/// is at most `4 · 256 + 6` columns.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn visual_inertial_bundle_adjust_calibrated(
     keyframes: &[ViBaKeyframe],
@@ -70,14 +66,6 @@ pub(crate) fn visual_inertial_bundle_adjust_calibrated(
 ) -> Result<(ViBaResult, CalibratedOutcome), ViBaError> {
     #[cfg(test)]
     CALIBRATED_SOLVES.with(|count| count.set(count.get() + 1));
-    // The rig sizes the layout, and the layout the border: refused before
-    // either is allocated.
-    if params.rig_views.len() > MAX_SECONDARY_CAMERAS {
-        return Err(ViBaError::CalibrationBorder {
-            cameras: 1 + params.rig_views.len(),
-            columns: 0,
-        });
-    }
     let kf_local = free_keyframe_slots(
         keyframes,
         observations,
@@ -152,15 +140,6 @@ fn solve_calibrated(
     }
 
     let n_cal = solve.columns();
-    let dim = n_free_kf
-        .checked_mul(KF_DOF)
-        .and_then(|d| d.checked_add(n_cal));
-    if n_cal > solve.layout.len || dim.is_none() {
-        return Err(ViBaError::CalibrationBorder {
-            cameras: solve.layout.cameras(),
-            columns: n_cal,
-        });
-    }
     let cal_base = n_free_kf * KF_DOF;
 
     let mut kfs: Vec<ViBaKeyframe> = keyframes.to_vec();

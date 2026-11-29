@@ -875,35 +875,6 @@ fn the_border_is_the_derivative_of_the_cost() {
     }
 }
 
-/// A rig beyond what an observation's camera index can name is refused
-/// before the layout or the border is sized.
-#[test]
-fn a_rig_beyond_the_camera_index_is_refused() {
-    let mut window = window(&Truth::default());
-    let view = RigObservationCamera {
-        camera: window.camera.clone(),
-        camera_from_primary: secondary_extrinsic(),
-    };
-    window.params.rig_views = vec![view; MAX_SECONDARY_CAMERAS + 1];
-    let start = OnlineCalibrationState::default();
-    let input = input(&window, config(true, true, true), &start, ACTIVE);
-    let refused = visual_inertial_bundle_adjust_calibrated(
-        &window.keyframes,
-        &window.points,
-        &window.observations,
-        &window.imu_edges,
-        &[],
-        &[],
-        &window.camera,
-        &window.params,
-        &input,
-    );
-    assert!(matches!(
-        refused,
-        Err(ViBaError::CalibrationBorder { cameras: 257, .. })
-    ));
-}
-
 /// With the gate closed and the carried calibration at the factory value,
 /// the calibrated solve applies nothing: with a marginal prior on the
 /// boundary keyframe and stereo depth rows it solves as the plain solve does

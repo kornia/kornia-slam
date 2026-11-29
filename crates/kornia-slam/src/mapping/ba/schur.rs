@@ -143,10 +143,6 @@ pub enum ViBaError {
          or a value that is not finite and at least MIN_OBSERVATION_SIGMA_PX"
     )]
     InvalidObservationSigma { len: usize, observations: usize },
-    #[error(
-        "the calibration border of {cameras} cameras ({columns} columns) does not fit the solve"
-    )]
-    CalibrationBorder { cameras: usize, columns: usize },
     #[error(transparent)]
     Ba(#[from] BaError),
 }
