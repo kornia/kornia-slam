@@ -141,13 +141,19 @@ impl MarginalPrior {
 
     /// `½ dᵀ H d + bᵀ d + c` at `kf`.
     pub fn cost(&self, kf: &ViBaKeyframe) -> f64 {
+        self.constant + self.quadratic_cost(kf)
+    }
+
+    /// `½ dᵀ H d + bᵀ d` at `kf`: the part a solve minimizes. The constant
+    /// sums every factor ever eliminated and has no gradient; in a solve's
+    /// f32 cost it would swamp the step's decrease and its convergence test.
+    pub fn quadratic_cost(&self, kf: &ViBaKeyframe) -> f64 {
         let d = self.tangent(kf);
         let g = self.gradient(&d);
         // ½ dᵀHd + bᵀd = ½ dᵀ(b + Hd) + ½ bᵀd.
-        self.constant
-            + (0..DOF)
-                .map(|r| 0.5 * d[r] * (g[r] + self.rhs[r]))
-                .sum::<f64>()
+        (0..DOF)
+            .map(|r| 0.5 * d[r] * (g[r] + self.rhs[r]))
+            .sum::<f64>()
     }
 
     /// Whether `kf` moved too far from the linearization point for the
@@ -160,8 +166,8 @@ impl MarginalPrior {
 }
 
 /// Adds `prior` on the free keyframe at system offset `base` to the reduced
-/// system (`m_mat += JᵀHJ`, `m_vec −= Jᵀ(b + H d)`) and returns its cost at
-/// `kf`. Never robustified. Under the solver's step `T · Exp(δ)` the pose
+/// system (`m_mat += JᵀHJ`, `m_vec −= Jᵀ(b + H d)`) and returns its
+/// [`MarginalPrior::quadratic_cost`] at `kf`. Never robustified. Under the solver's step `T · Exp(δ)` the pose
 /// tangent moves by `J_r⁻¹(d) δ`, so `J = blkdiag(J_r⁻¹(d), I₉)`: a unit
 /// Jacobian was 9 % off at the stale limit.
 pub(super) fn accumulate_prior(
@@ -192,7 +198,7 @@ pub(super) fn accumulate_prior(
             m_mat[(base + r, base + c)] += (0..DOF).map(|k| j(k, r) * hj[k * DOF + c]).sum::<f64>();
         }
     }
-    prior.cost(kf)
+    prior.quadratic_cost(kf)
 }
 
 /// The IMU edge `frozen → next` linearized at their states, with the
@@ -278,7 +284,7 @@ fn eliminate_frozen(
         }
     }
     if let Some(prior) = prior {
-        joint_cost += accumulate_prior(&mut h, &mut m, 0, prior, frozen);
+        joint_cost += prior.constant + accumulate_prior(&mut h, &mut m, 0, prior, frozen);
     }
     for d in 0..3 {
         h[(d, d)] += pseudo.frozen_pose_sigma_m.powi(-2);

@@ -1182,3 +1182,30 @@ fn the_prior_replaces_only_its_own_boundary_edge() {
         format!("{:?}", with_edge.keyframes)
     );
 }
+
+/// The prior's constant is the cost of every factor it eliminated, and it
+/// grows over a run. It has no gradient, so the solve and its convergence
+/// test must not see it: a stored prior with its constant raised by 1e9
+/// solves the next window bit for bit as the original.
+#[test]
+fn the_prior_constant_does_not_enter_the_solve() {
+    let map = noisy_inertial_fixture();
+    let first = marginal_solve(&map, &marginal_params(3));
+    let mut raised = marginal_solve(&map, &marginal_params(3));
+    if let Some(prior) = raised.next_prior.as_mut() {
+        prior.constant += 1e9;
+    }
+    let (mut plain, mut heavy) = (map.clone(), map.clone());
+    plain.apply_ba_update(first).unwrap();
+    heavy.apply_ba_update(raised).unwrap();
+    let constant = |map: &Map| map.full_ba_snapshot().marginal_prior().unwrap().constant;
+    assert!(constant(&heavy) - constant(&plain) > 9e8);
+    let (a, b) = (
+        marginal_solve(&plain, &marginal_params(3)),
+        marginal_solve(&heavy, &marginal_params(3)),
+    );
+    let stats = |u: &BaUpdate| u.solve_stats().map(|s| (s.iterations, s.converged));
+    assert_eq!(stats(&a), stats(&b));
+    assert_eq!(format!("{:?}", a.keyframes), format!("{:?}", b.keyframes));
+    assert_eq!(format!("{:?}", a.map_points), format!("{:?}", b.map_points));
+}

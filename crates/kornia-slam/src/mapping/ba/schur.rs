@@ -388,6 +388,9 @@ pub struct ViBaResult {
     pub iterations: usize,
     pub converged: bool,
     /// Robust cost after the last accepted step; `f64::MAX` if none was.
+    /// A marginal prior enters with its quadratic part only, not its
+    /// constant ([`MarginalPrior::quadratic_cost`]), here and in
+    /// `initial_cost`.
     pub final_cost: f64,
     /// Robust cost at the starting state (`f64::MAX` only if no iteration
     /// ran, i.e. `max_iterations == 0`).
@@ -1923,7 +1926,7 @@ pub fn visual_inertial_bundle_adjust(
         let new_cost_wheel = wheel_cost(&kfs_trial, &kf_local, wheel_edges, &wheel_info);
         let new_cost_stationary =
             stationary_cost(&kfs_trial, &kf_local, stationary_edges, &stationary_info);
-        let new_cost_prior = prior.map_or(0.0, |(i, p)| p.cost(&kfs_trial[i]));
+        let new_cost_prior = prior.map_or(0.0, |(i, p)| p.quadratic_cost(&kfs_trial[i]));
         let new_cost = (new_cost_vis
             + new_cost_imu
             + new_cost_bias_prior
