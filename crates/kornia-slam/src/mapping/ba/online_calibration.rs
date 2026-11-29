@@ -145,6 +145,25 @@ fn transfer(from: &Layout, values: &[f64], to: &Layout, out: &mut [f64]) {
     }
 }
 
+/// The online calibration a marginal prior was formed under; `Default` is
+/// the factory calibration, which a calibrated solve at zero values and the
+/// plain solve share. A solve under another calibration reads the prior's
+/// boundary edge differently, so it does not reuse the prior.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CalibrationStamp(Option<(Layout, Calibration)>);
+
+impl CalibrationStamp {
+    pub(crate) fn of(layout: &Layout, values: &Calibration) -> Self {
+        Self(
+            values
+                .values
+                .iter()
+                .any(|&v| v != 0.0)
+                .then(|| (layout.clone(), values.clone())),
+        )
+    }
+}
+
 /// What one calibrated solve reads besides `ViBaParams`.
 pub(crate) struct OnlineCalibrationInput<'a> {
     pub(crate) config: OnlineCalibrationConfig,

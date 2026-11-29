@@ -105,7 +105,8 @@ of the solve (counted in `depth_rows_gated`), since a depth measured under the f
 the focal back; the rotation and gyro states and a gated solve keep them. The estimate lives on
 the local-mapping worker and is kept only when the solve's merge is accepted; it is not fed back to
 tracking. With `boundary: Marginal` the boundary prior is formed under the calibration the solve reads
-the edge at. Needs an IMU. No clock-offset state: it needs midpoint re-integration, which is not in
+the edge at, and stamped with it: a solve under another calibration does not reuse it, as it does not
+reuse one whose edge was repropagated. Needs an IMU. No clock-offset state: it needs midpoint re-integration, which is not in
 this release.
 
 Breaking: `KeyframeJob` replaces `newest_marginal` with `local_ba: LocalBaParams` (whose `newest_marginal`
@@ -114,7 +115,8 @@ it was). `MappingConfig` gains `local_ba` and is no longer `Eq`. `ViBaParams` ga
 `LocalBaConfig` gain `outlier_erase`, `boundary` and `large_window`, `ViBaParams` also gains `boundary`
 and `prior`, `KeyframeJob` gains `tracked_inliers`, `LocalBaMergeResult` gains `erase`, and `ViBaError` gains
 `InvalidObservationSigma` and `CalibrationBorder`. `LocalBaParams` and `LocalBaConfig` also gain
-`online_calibration`, and `LocalBaStats` gains `calibration_gated` and `calibration_columns`; a struct literal must set the new fields or use `..Default::default()`.
+`online_calibration`, `LocalBaStats` gains `calibration_gated` and `calibration_columns`, and
+`MarginalPrior` gains `calibration`; a struct literal must set the new fields or use `..Default::default()`.
 
 **After a give-up, a re-seeding frame can relocalize into an older part of the map (opt-in, not scored).**
 `tracking_loss.reseed.relocalize_when_lost` (`false` by default, unchanged bit for bit) makes each frame of

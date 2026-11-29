@@ -16,7 +16,8 @@ use crate::mapping::ba::calibration_states::{
     imu_t_bc_with_offset, online_prior_rows,
 };
 use crate::mapping::ba::online_calibration::{
-    OnlineCalibrationConfig, OnlineCalibrationInput, OnlineCalibrationState, SolveLog, gate_open,
+    CalibrationStamp, OnlineCalibrationConfig, OnlineCalibrationInput, OnlineCalibrationState,
+    SolveLog, gate_open,
 };
 use crate::mapping::map::ImuFactor as MapImuFactor;
 
@@ -442,6 +443,16 @@ fn solve_calibrated(
     ))
 }
 
+/// The boundary edge as a calibrated solve reads it, for the marginal prior
+/// that stands in for it.
+pub(crate) struct CalibratedBoundary {
+    /// The solve's parameters with the calibrated extrinsic.
+    pub(crate) params: ViBaParams,
+    pub(crate) edge: ImuFactor,
+    /// The calibration a prior formed from them is stamped with.
+    pub(crate) stamp: CalibrationStamp,
+}
+
 /// `params` and the boundary `edge` (entry `e` of the solve's IMU edges)
 /// under the calibration `input.start` carries: the extrinsic with its
 /// primary rotation offset, the edge re-integrated at its gyro state. A
@@ -453,7 +464,7 @@ pub(crate) fn boundary_under_calibration(
     e: usize,
     edge: &ImuFactor,
     bias: ImuBias,
-) -> (ViBaParams, ImuFactor) {
+) -> CalibratedBoundary {
     let solve = CalibratedSolve::new(&[], &[], params, input);
     let values = &solve.previous;
     let preintegrated = input
@@ -462,13 +473,14 @@ pub(crate) fn boundary_under_calibration(
         .filter(|_| solve.layout.imu_reintegrates())
         .and_then(|map_edge| solve.reintegrate(map_edge, bias, values))
         .unwrap_or_else(|| edge.preintegrated.clone());
-    (
-        ViBaParams {
+    CalibratedBoundary {
+        params: ViBaParams {
             imu_t_bc: solve.imu_t_bc(values, params),
             ..params.clone()
         },
-        ImuFactor::new(edge.from_idx, edge.to_idx, preintegrated),
-    )
+        edge: ImuFactor::new(edge.from_idx, edge.to_idx, preintegrated),
+        stamp: CalibrationStamp::of(&solve.layout, values),
+    }
 }
 
 /// Slot of each free keyframe among the free ones, `-1` for a fixed one, as

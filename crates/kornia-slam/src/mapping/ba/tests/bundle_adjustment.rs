@@ -1323,6 +1323,7 @@ fn the_chain_capture_stops_at_its_cap() {
             info: [0.0; 225],
             rhs: [0.0; 15],
             constant: 0.0,
+            calibration: Default::default(),
         };
         let mut update = map.full_ba_snapshot().into_update();
         update.prior_update = PriorUpdate::Set(Box::new(prior));
@@ -1669,4 +1670,53 @@ fn the_boundary_prior_is_formed_at_the_calibrated_extrinsic() {
     let prior = next_prior(&update).expect("the fallback prior");
     let worst = prior.rhs.iter().fold(0.0f64, |m, x| m.max(x.abs()));
     assert!(worst < 1.0, "prior gradient {worst:.3e}");
+}
+
+/// One calibrated solve of `map`'s local window from `carried`, with the
+/// marginal boundary.
+fn calibrated_marginal_solve(
+    map: &Map,
+    gravity: Vec3F64,
+    config: OnlineCalibrationConfig,
+    carried: &OnlineCalibrationState,
+) -> BaUpdate {
+    let params = LocalBaParams {
+        boundary: BoundaryPrior::Marginal(FrozenPoseSigma::default()),
+        online_calibration: config,
+        ..LocalBaParams::default()
+    };
+    run_local_inertial_ba_calibrated(
+        map.ba_snapshot(&local_window(map)),
+        &camera(),
+        None,
+        gravity,
+        &[],
+        &[],
+        &params,
+        carried,
+    )
+}
+
+/// A stored prior on the boundary keyframe absorbed the boundary edge under
+/// the calibration of the solve that formed it. Under another calibration
+/// that edge reads differently, so the prior is not reused; under the same
+/// one it is.
+#[test]
+fn a_prior_formed_under_another_calibration_is_not_reused() {
+    let gravity = Vec3F64::new(0.0, 9.81, 0.0);
+    let theta = Vec3F64::new(0.2f64.to_radians(), 0.0, 0.0);
+    let mut map = cruise_map(gravity, theta, 5);
+    let config = rotation_state();
+    let first = calibrated_marginal_solve(&map, gravity, config, &carried_rotation(&config, theta));
+    let solved = first.online_calibration.clone().unwrap();
+    let stored = next_prior(&first).expect("the fallback prior").clone();
+    map.apply_ba_update(first).unwrap();
+
+    let same = calibrated_marginal_solve(&map, gravity, config, &solved);
+    assert_eq!(next_prior(&same).map(|p| p.rhs), Some(stored.rhs));
+
+    let moved = carried_rotation(&config, theta * 1.25);
+    let other = calibrated_marginal_solve(&map, gravity, config, &moved);
+    let formed = next_prior(&other).expect("the fallback prior");
+    assert_ne!(formed.rhs, stored.rhs);
 }

@@ -15,7 +15,7 @@ use crate::mapping::ba::marginalization::{
     BoundaryPrior, FrozenPoseSigma, MarginalPrior, marginalize_frozen,
 };
 use crate::mapping::ba::online_calibration::{
-    OnlineCalibrationConfig, OnlineCalibrationInput, OnlineCalibrationState,
+    CalibrationStamp, OnlineCalibrationConfig, OnlineCalibrationInput, OnlineCalibrationState,
 };
 use crate::mapping::ba::outlier_erase::{
     EraseCandidate, OutlierErase, OutlierLink, OutlierSelection, select_outliers,
@@ -799,15 +799,15 @@ fn run_local_inertial_ba_inner(
         |input: Option<&OnlineCalibrationInput<'_>>, e: usize, bias, params: &ViBaParams| {
             input.map(|input| boundary_under_calibration(params, input, e, &imu_edges[e], bias))
         };
+    let factory = CalibrationStamp::default();
     // A stored prior on the boundary keyframe absorbed the boundary edge's
     // old preintegration; a repropagated edge leaves it behind.
     let mut stored_prior_outdated = false;
     if let (BoundaryPrior::Marginal(sigma), Some(e)) = (params.boundary, boundary) {
         let bias = vi_keyframes[imu_edges[e].from_idx].bias;
         let calibrated = calibrated_boundary(calibration_input.as_ref(), e, bias, &vi_params);
-        let (prior_params, edge) = calibrated
-            .as_ref()
-            .map_or((&vi_params, &imu_edges[e]), |(p, edge)| (p, edge));
+        let (prior_params, edge, stamp) =
+            read_under(calibrated.as_ref(), (&vi_params, &imu_edges[e], &factory));
         let frame = |slot: usize| snapshot.keyframes()[slot].frame.idx;
         let edge_repropagated = repropagated.contains(&(frame(edge.from_idx), frame(edge.to_idx)));
         stored_prior_outdated = edge_repropagated
@@ -818,7 +818,7 @@ fn run_local_inertial_ba_inner(
             snapshot,
             &vi_keyframes,
             (edge, edge_repropagated),
-            prior_params,
+            (prior_params, stamp),
             sigma,
         );
         vi_params.prior = match carried {
@@ -931,9 +931,8 @@ fn run_local_inertial_ba_inner(
                         });
                 let bias = vi_result.keyframes[from].bias;
                 let calibrated = calibrated_boundary(solved_input.as_ref(), e, bias, &vi_params);
-                let (prior_params, edge) = calibrated
-                    .as_ref()
-                    .map_or((&vi_params, &imu_edges[e]), |(p, edge)| (p, edge));
+                let (prior_params, edge, stamp) =
+                    read_under(calibrated.as_ref(), (&vi_params, &imu_edges[e], &factory));
                 let next = ViBaKeyframe {
                     pose: update.keyframes[to].pose_world_to_cam,
                     ..vi_result.keyframes[to].clone()
@@ -948,7 +947,7 @@ fn run_local_inertial_ba_inner(
                     prior_params.boundary_imu_info_scale,
                 )
                 .ok()
-                .map(|prior| stamped(prior, snapshot, to))
+                .map(|prior| stamped(prior, snapshot, to, stamp))
             })
         });
         update.prior_update = match next {
@@ -976,6 +975,25 @@ fn run_local_inertial_ba_inner(
     update
 }
 
+/// The boundary edge's parameters, edge and stamp: as `calibrated` reads
+/// them, or the plain solve's.
+fn read_under<'a>(
+    calibrated: Option<&'a schur::CalibratedBoundary>,
+    plain: (
+        &'a ViBaParams,
+        &'a preintegration::ImuFactor,
+        &'a CalibrationStamp,
+    ),
+) -> (
+    &'a ViBaParams,
+    &'a preintegration::ImuFactor,
+    &'a CalibrationStamp,
+) {
+    calibrated.map_or(plain, |boundary| {
+        (&boundary.params, &boundary.edge, &boundary.stamp)
+    })
+}
+
 /// Why a window has no carried boundary prior: the solve falls back to the
 /// scaled edge, and its own result starts a new chain.
 struct NoPrior(String);
@@ -993,12 +1011,14 @@ struct NoPrior(String);
 ///
 /// A prior already on the edge's active keyframe was eliminated over the
 /// edge's old preintegration; when this solve repropagated the edge
-/// (`repropagated`), that prior is not reused.
+/// (`repropagated`), or reads it under another online calibration than the
+/// prior's (`calibration`, what `params` and `edge` are under), that prior is
+/// not reused.
 fn carried_prior<D>(
     snapshot: &BaSnapshot<D>,
     keyframes: &[ViBaKeyframe],
     (edge, repropagated): (&preintegration::ImuFactor, bool),
-    params: &ViBaParams,
+    (params, calibration): (&ViBaParams, &CalibrationStamp),
     sigma: FrozenPoseSigma,
 ) -> Result<MarginalPrior, NoPrior> {
     let (from, to) = (edge.from_idx, edge.to_idx);
@@ -1031,6 +1051,12 @@ fn carried_prior<D>(
                 frame(to)
             )));
         }
+        if stored.calibration != *calibration {
+            return Err(NoPrior(format!(
+                "prior on kf {} formed under another calibration",
+                stored.frame_idx
+            )));
+        }
         return match stale(stored, to) {
             Some(reason) => Err(reason),
             None => Ok(stored.clone()),
@@ -1061,7 +1087,7 @@ fn carried_prior<D>(
                 sigma,
                 1.0,
             )
-            .map(|prior| stamped(prior, snapshot, next))
+            .map(|prior| stamped(prior, snapshot, next, calibration))
             .map_err(|e| NoPrior(e.to_string()))
         };
     let mut chained: Option<MarginalPrior> = None;
@@ -1101,11 +1127,18 @@ fn prior_in_active_set<D>(snapshot: &BaSnapshot<D>, active_start: usize) -> bool
     })
 }
 
-/// `prior` as the prior on snapshot slot `slot`, in the snapshot's epoch.
-fn stamped<D>(prior: MarginalPrior, snapshot: &BaSnapshot<D>, slot: usize) -> MarginalPrior {
+/// `prior` as the prior on snapshot slot `slot`, in the snapshot's epoch,
+/// formed under `calibration`.
+fn stamped<D>(
+    prior: MarginalPrior,
+    snapshot: &BaSnapshot<D>,
+    slot: usize,
+    calibration: &CalibrationStamp,
+) -> MarginalPrior {
     MarginalPrior {
         frame_idx: snapshot.keyframes()[slot].frame.idx,
         world_epoch: snapshot.world_epoch(),
+        calibration: calibration.clone(),
         ..prior
     }
 }
