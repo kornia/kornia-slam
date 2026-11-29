@@ -2770,6 +2770,10 @@ impl SlamSystem {
             );
         }
         self.runaway.clear();
+        // The force was rotated by the attitude before the jump.
+        if self.recovery.keep_inertial {
+            self.tilt.clear();
+        }
         self.state.pose_world_to_cam = pose;
         self.state.current_keyframe_idx = Some(keyframe_idx);
         self.state.velocity = None;

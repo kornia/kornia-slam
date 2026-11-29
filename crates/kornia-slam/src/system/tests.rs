@@ -2097,6 +2097,27 @@ mod recovery_after_loss {
         assert!(kept.tilt.measured_up().is_none());
     }
 
+    /// The tilt history holds force rotated by the attitude before the jump;
+    /// a relocalization drops it, as it drops the runaway window.
+    #[test]
+    fn a_relocalization_clears_the_tilt_history() {
+        let mut kept = kept(7.0);
+        let level =
+            crate::inertial::ImuWindowStats::from_samples(&level_samples(14.0, 200, Vec3F64::ZERO))
+                .unwrap();
+        kept.tilt.record(
+            15.0,
+            &level,
+            Vec3F64::ZERO,
+            &kornia_algebra::Mat3F64::IDENTITY,
+        );
+        assert!(kept.tilt.measured_up().is_some());
+
+        kept.adopt_relocalized_pose(centred_at(7.2), 40, 15.0);
+
+        assert!(kept.tilt.measured_up().is_none());
+    }
+
     /// A relocalization moves the pose without moving the world, and a loop
     /// tracking correction need not arrive with a new epoch: either restarts
     /// the runaway window instead of reading the jump as speed.
