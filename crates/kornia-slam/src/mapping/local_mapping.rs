@@ -6,6 +6,7 @@ use kornia_3d::camera::PinholeCamera;
 use kornia_3d::pose::Pose3d;
 use kornia_algebra::Vec3F64;
 
+use crate::mapping::ba::outlier_erase::{self, EraseReport};
 use crate::mapping::ba::{
     LocalBaParams, local_window_of, run_local_ba_with, run_local_inertial_ba_with,
 };
@@ -83,9 +84,20 @@ enum LocalMappingBackend {
 /// Culling runs under the caller's map lock, immediately after an accepted
 /// merge and before the result is published, so a completed result is never
 /// observable ahead of its cleanup. A refused snapshot — one whose world epoch
-/// no longer matches — publishes nothing and must therefore cull nothing.
-fn merge_and_cull(map: &mut Map, update: BaUpdate) -> Result<LocalBaMergeResult, BaUpdateError> {
-    let merged = map.apply_ba_update(update)?;
+/// no longer matches — publishes nothing and must therefore cull nothing; nor
+/// does it erase the outliers its solve found.
+fn merge_and_cull(
+    map: &mut Map,
+    mut update: BaUpdate,
+) -> Result<LocalBaMergeResult, BaUpdateError> {
+    let links = std::mem::take(&mut update.outlier_links);
+    let tested = update.erase_tested;
+    let mut merged = map.apply_ba_update(update)?;
+    merged.erase = EraseReport {
+        tested: tested.tested,
+        tested_newest: tested.tested_newest,
+        ..outlier_erase::erase(map, &links)
+    };
     crate::mapping::culling::cull_landmarks(map);
     Ok(merged)
 }
@@ -550,6 +562,82 @@ mod tests {
         let map = map.lock().unwrap();
         assert!(!map.map_points()[doomed].culled, "no cull after a refusal");
         assert_eq!(map.get_keyframe(0).unwrap().map_point(0), Some(doomed));
+    }
+
+    /// The outliers a refused update found are not erased either.
+    #[test]
+    fn the_coordinator_does_not_erase_after_a_refused_merge() {
+        use crate::mapping::ba::outlier_erase::OutlierLink;
+        use crate::mapping::map::ObservationKey;
+
+        let (map, doomed) = map_with_a_cullable_landmark();
+        let mut update = map.lock().unwrap().full_ba_snapshot().into_update();
+        update.outlier_links = vec![OutlierLink {
+            key: ObservationKey {
+                keyframe_idx: 0,
+                feature_idx: 0,
+            },
+            landmark: doomed,
+            newest: true,
+        }];
+        map.lock()
+            .unwrap()
+            .apply_inertial_alignment(InertialAlignment {
+                scale: 2.0,
+                rotation: SO3F64::IDENTITY,
+                keyframe_velocities: vec![KeyframeVelocity {
+                    keyframe_idx: 0,
+                    velocity_world: Vec3F64::ZERO,
+                }],
+                bias: ImuBias::default(),
+            })
+            .expect("a valid alignment advances the world epoch");
+
+        let merged = super::merge_and_cull(&mut map.lock().unwrap(), update);
+
+        assert!(matches!(merged, Err(BaUpdateError::ObsoleteWorldFrame)));
+        let map = map.lock().unwrap();
+        assert_eq!(map.get_keyframe(0).unwrap().map_point(0), Some(doomed));
+        assert!(map.map_points()[doomed].is_observed_by(0));
+    }
+
+    /// An accepted merge erases the listed links before the cull, and reports
+    /// it with the solve's tested counts.
+    #[test]
+    fn the_coordinator_erases_after_an_accepted_merge() {
+        use crate::mapping::ba::outlier_erase::{ErasedTested, OutlierLink};
+        use crate::mapping::map::ObservationKey;
+
+        let (map, doomed) = map_with_a_cullable_landmark();
+        let mut update = map.lock().unwrap().full_ba_snapshot().into_update();
+        update.outlier_links = vec![OutlierLink {
+            key: ObservationKey {
+                keyframe_idx: 0,
+                feature_idx: 0,
+            },
+            landmark: doomed,
+            newest: true,
+        }];
+        update.erase_tested = ErasedTested {
+            tested: 3,
+            tested_newest: 1,
+        };
+
+        let merged = super::merge_and_cull(&mut map.lock().unwrap(), update).unwrap();
+
+        assert_eq!(
+            (
+                merged.erase.tested,
+                merged.erase.tested_newest,
+                merged.erase.unlinked,
+                merged.erase.unlinked_newest,
+                merged.erase.landmarks_retired,
+            ),
+            (3, 1, 1, 1, 1)
+        );
+        let map = map.lock().unwrap();
+        assert_eq!(map.get_keyframe(0).unwrap().map_point(0), None);
+        assert!(map.map_points()[doomed].culled);
     }
 
     /// A malformed result is refused at the same seam, and a refusal must not

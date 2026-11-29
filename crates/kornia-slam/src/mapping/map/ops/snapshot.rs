@@ -6,6 +6,7 @@
 use crate::features::Descriptor;
 use crate::features::RBrief;
 use crate::features::ScalePyramid;
+use crate::mapping::ba::outlier_erase::{ErasedTested, OutlierLink};
 use crate::mapping::map::{ImuFactor, Keyframe, Map, MapPoint};
 use kornia_3d::pose::Pose3d;
 use kornia_algebra::{Mat15F64, Vec3F64};
@@ -59,6 +60,10 @@ pub struct BaUpdate<D = RBrief> {
     /// The newest keyframe's id and marginal covariance, when the solve was
     /// asked for it.
     pub(crate) newest_marginal: Option<(usize, Mat15F64)>,
+    /// Window observations the solution rejected, for the erase after an
+    /// accepted merge; empty unless the solve was asked to test them.
+    pub(crate) outlier_links: Vec<OutlierLink>,
+    pub(crate) erase_tested: ErasedTested,
 }
 
 /// What a local solve did, for the caller to log; set by
@@ -160,6 +165,8 @@ impl<D> BaSnapshot<D> {
             snapshot: self,
             solve_stats: None,
             newest_marginal: None,
+            outlier_links: Vec::new(),
+            erase_tested: ErasedTested::default(),
         }
     }
 }

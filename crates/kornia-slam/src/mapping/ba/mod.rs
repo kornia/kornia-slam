@@ -3,14 +3,18 @@
 //! Solvers consume immutable map snapshots and return numerical updates. The
 //! map owns capture and writeback; the local-mapping worker owns scheduling.
 
+pub mod outlier_erase;
 pub mod schur;
 pub mod visual_information;
 
 use crate::features::ScalePyramid;
-use crate::mapping::ba::schur::{RigObservationCamera, ViBaKeyframe};
+use crate::mapping::ba::outlier_erase::{
+    EraseCandidate, OutlierErase, OutlierLink, OutlierSelection, select_outliers,
+};
+use crate::mapping::ba::schur::{RigObservationCamera, ViBaKeyframe, ViBaResult};
 use crate::mapping::ba::visual_information::VisualInformation;
 use crate::mapping::map::{
-    BaSnapshot, BaUpdate, BaUpdateError, BaWindow, Keyframe, LocalBaStats, Map,
+    BaSnapshot, BaUpdate, BaUpdateError, BaWindow, Keyframe, LocalBaStats, Map, ObservationKey,
 };
 use crate::pose_conversion::rigid;
 use kornia_3d::ba::{BaObservation, BaParams};
@@ -46,6 +50,10 @@ pub struct LocalBaParams {
     /// Reprojection weighting by keypoint octave. Only VI-BA honours it:
     /// kornia-3d's visual-only solver has no per-observation weight.
     pub visual_information: VisualInformation,
+    /// Unlink the observations the solution rejects; VI-BA only. The solve
+    /// lists them in its update, and the local-mapping worker erases them
+    /// after an accepted merge: `Map::apply_ba_update` alone does not.
+    pub outlier_erase: OutlierErase,
 }
 
 impl Default for LocalBaParams {
@@ -64,6 +72,7 @@ impl Default for LocalBaParams {
             initial_lambda: 1.0,
             newest_marginal: false,
             visual_information: VisualInformation::Unit,
+            outlier_erase: OutlierErase::Off,
         }
     }
 }
@@ -405,7 +414,9 @@ pub fn run_local_inertial_ba(
 }
 
 /// [`run_local_inertial_ba`] with `params`; the snapshot must come from a
-/// window of the same `active_keyframes`.
+/// window of the same `active_keyframes`. With
+/// [`LocalBaParams::outlier_erase`] on, the update lists the rejected
+/// observations for the local-mapping worker to erase.
 pub fn run_local_inertial_ba_with(
     snapshot: BaSnapshot,
     camera: &PinholeCamera,
@@ -449,7 +460,12 @@ pub fn run_local_inertial_ba_with(
         })
         .collect();
 
-    let (observations, observation_views, observation_sigma_px) = window.observations_with_views(
+    let WindowObservations {
+        observations,
+        views: observation_views,
+        sigma_px: observation_sigma_px,
+        links,
+    } = window.observations_with_views(
         snapshot
             .keyframes()
             .iter()
@@ -458,6 +474,7 @@ pub fn run_local_inertial_ba_with(
         camera,
         true,
         (params.visual_information, snapshot.scale_pyramid()),
+        params.outlier_erase.is_enabled(),
     );
     let rig_views = rig_observation_cameras(snapshot.keyframes());
 
@@ -587,6 +604,7 @@ pub fn run_local_inertial_ba_with(
             observation_views: observation_views.clone(),
             observation_sigma_px,
             newest_marginal: params.newest_marginal,
+            report_residuals: params.outlier_erase.is_enabled(),
             ..ViBaParams::default()
         },
     ) {
@@ -623,6 +641,22 @@ pub fn run_local_inertial_ba_with(
     }
     window.write_back_where(&vi_result.points, &keep, &mut update.map_points);
     let newest_idx = snapshot.keyframes()[n_kfs - 1].frame.idx;
+    if params.outlier_erase.is_enabled() {
+        let selection = window_outliers(
+            &params.outlier_erase,
+            (&observations, &links),
+            &vi_result,
+            &keep,
+            (
+                n_kfs - 1,
+                params.visual_information,
+                snapshot.scale_pyramid(),
+            ),
+        );
+        debug_erase_line(newest_idx, &selection);
+        update.outlier_links = selection.links;
+        update.erase_tested = selection.tested;
+    }
     update.newest_marginal = vi_result
         .newest_marginal
         .map(|marginal| (newest_idx, marginal));
@@ -638,6 +672,55 @@ pub fn run_local_inertial_ba_with(
         points_rejected,
     });
     update
+}
+
+/// The window observations `rule` erases at the solution. `links[o]` is
+/// observation `o`'s map link; `newest_slot` the newest keyframe's slot.
+///
+/// The χ² thresholds hold for a residual whitened by the keypoint's octave
+/// sigma: a solve at unit weights left it in px², so the test divides it by
+/// that sigma; an `OctaveScaled` solve already did, with the same sigma.
+fn window_outliers(
+    rule: &OutlierErase,
+    (observations, links): (&[BaObservation], &[WindowLink]),
+    result: &ViBaResult,
+    keep: &[bool],
+    (newest_slot, information, pyramid): (usize, VisualInformation, ScalePyramid),
+) -> OutlierSelection {
+    debug_assert_eq!(links.len(), observations.len());
+    let candidates = observations
+        .iter()
+        .zip(links)
+        .enumerate()
+        .map(|(o, (obs, link))| EraseCandidate {
+            link: OutlierLink {
+                key: link.key,
+                landmark: link.landmark,
+                newest: obs.pose_idx == newest_slot,
+            },
+            fixed_pose: obs.fixed_pose,
+            residual: result.residuals.get(o).and_then(Option::as_ref),
+            sigma_px: information
+                .is_unit()
+                .then(|| VisualInformation::OctaveScaled.sigma_px(link.octave, pyramid)),
+            guarded: !keep.get(obs.point_idx).copied().unwrap_or(true),
+        });
+    select_outliers(rule, candidates)
+}
+
+fn debug_erase_line(newest_kf: usize, s: &OutlierSelection) {
+    debug_eprintln!(
+        "[vi_ba] ERASE kf={newest_kf} tested={} erase={} newest={}/{} fixed={}/{} \
+            depth_nonpositive={} guard_skipped={}",
+        s.tested.tested,
+        s.links.len(),
+        s.erased_newest,
+        s.tested.tested_newest,
+        s.erased_fixed,
+        s.tested_fixed,
+        s.depth_nonpositive,
+        s.guard_skipped,
+    );
 }
 
 /// Per window landmark, whether its optimized position may be written back:
@@ -712,6 +795,22 @@ fn rig_observation_cameras<D>(keyframes: &[Keyframe<D>]) -> Vec<RigObservationCa
         .unwrap_or_default()
 }
 
+/// Observations of a window with, per observation, its rig camera, its
+/// pixel sigma (empty at unit information) and, when asked, its map link.
+struct WindowObservations {
+    observations: Vec<BaObservation>,
+    views: Vec<u8>,
+    sigma_px: Vec<f32>,
+    links: Vec<WindowLink>,
+}
+
+/// An observation's keyframe feature, landmark id and keypoint octave.
+struct WindowLink {
+    key: ObservationKey,
+    landmark: usize,
+    octave: u8,
+}
+
 /// Live landmarks a BA window observes, ordered by ascending map index; a
 /// landmark's position in `global` is its solver index.
 struct WindowPoints {
@@ -784,25 +883,31 @@ impl WindowPoints {
         camera: &PinholeCamera,
     ) -> Vec<BaObservation> {
         let unit = (VisualInformation::Unit, ScalePyramid::ORB);
-        self.observations_with_views(poses, camera, false, unit).0
+        self.observations_with_views(poses, camera, false, unit, false)
+            .observations
     }
 
     /// Like [`Self::observations`], with every rig camera's observations
-    /// when `all_cameras` is set, each one's rig camera index, and each
-    /// one's pixel sigma under `information` (empty when it is unit).
+    /// when `all_cameras` is set, each one's rig camera index, each one's
+    /// pixel sigma under `information` (empty when it is unit) and, with
+    /// `with_links`, each one's map link (empty otherwise).
     fn observations_with_views<'a>(
         &self,
         poses: impl IntoIterator<Item = (usize, &'a Keyframe, bool)>,
         camera: &PinholeCamera,
         all_cameras: bool,
         (information, pyramid): (VisualInformation, ScalePyramid),
-    ) -> (Vec<BaObservation>, Vec<u8>, Vec<f32>) {
+        with_links: bool,
+    ) -> WindowObservations {
         let mut observations = Vec::new();
         let mut views = Vec::new();
         let mut sigmas = Vec::new();
+        let mut links = Vec::new();
         for (pose_idx, kf, fixed_pose) in poses {
             for (desc_idx, mp_opt) in kf.map_point_by_desc_idx.iter().enumerate() {
-                let Some(&point_idx) = mp_opt.and_then(|mp_idx| self.local_of.get(&mp_idx)) else {
+                let Some((mp_idx, &point_idx)) =
+                    mp_opt.and_then(|mp_idx| Some((mp_idx, self.local_of.get(&mp_idx)?)))
+                else {
                     continue;
                 };
                 let view = kf.frame.camera_of(desc_idx);
@@ -819,14 +924,30 @@ impl WindowPoints {
                     };
                     observations.push(with_stereo_depth(observation, kf, desc_idx));
                     views.push(view as u8);
+                    let octave = kf.frame.features.octaves.get(desc_idx).copied();
                     if !information.is_unit() {
-                        let octave = kf.frame.features.octaves.get(desc_idx).copied();
                         sigmas.push(information.sigma_px(octave.unwrap_or(0), pyramid));
+                    }
+                    if with_links {
+                        let key = ObservationKey {
+                            keyframe_idx: kf.frame.idx,
+                            feature_idx: desc_idx,
+                        };
+                        links.push(WindowLink {
+                            key,
+                            landmark: mp_idx,
+                            octave: octave.unwrap_or(0),
+                        });
                     }
                 }
             }
         }
-        (observations, views, sigmas)
+        WindowObservations {
+            observations,
+            views,
+            sigma_px: sigmas,
+            links,
+        }
     }
 
     fn write_back(&self, optimized: &[Vec3F64], map_points: &mut [Vec3F64]) {
