@@ -10,6 +10,30 @@ written for users of the `kornia-slam` and `kornia-sensors` crates and the
 
 ## [Unreleased]
 
+**After a give-up, a re-seeding frame can relocalize into an older part of the map (opt-in, not scored).**
+`tracking_loss.reseed.relocalize_when_lost` (`false` by default, unchanged bit for bit) makes each frame of
+a re-seed that keeps the inertial state try relocalization before it seeds a new map. A pose against a
+keyframe of an older map segment (a segment begins at each seed of the map) is adopted however far it lies
+from the coasted pose: after a give-up the coast's error against that segment is unknown, so the
+relocalization's inlier count is the only check. A pose against the segment just lost must still lie within
+`relocalization.max_jump_m`. The adopted frame tracks on with no seed keyframe, and the camera-frame velocity
+is kept across the jump. The next keyframe gets no IMU edge from the keyframe before it. In the loop
+closer's pose graph it joins the keyframe it relocalized against by a loop edge at the loop sigmas, with no
+odometry edge across the jump, so a later loop that corrects the given-up segment no longer drags the
+keyframes after the jump with it. When that keyframe leaves the map, the edge starts at its nearest live
+neighbour instead. The keyframe also rejoins the older segment, so a loss before it leaves the segments as
+they were. The knob needs `reseed.keep_inertial` and loop closing's vocabulary, and validation refuses it
+without either. It fires only on the give-up frame and the frames of a stalled seed. On the first give-up
+every keyframe is in the segment just lost, so a jump past `max_jump_m` is adopted only from the second
+give-up on. Each tried frame costs up to 5 candidate solves. A false relocalization moves the trajectory by
+any distance and is not detected; whether the knob helps on real sequences is untested.
+`RunCounters::relocalizations_after_give_up` counts adoptions, and the CLI appends it to the
+`[summary] tracking` line only when it is not 0. The config header's `re-seed` line ends with
+`, relocalizes when lost` when the knob is set.
+
+Breaking: `RecoveryConfig` gains the public field `relocalize_when_lost`; a struct literal must set it or use
+`..Default::default()`. `ConfigError` gains `LostRelocalizationWithoutKeptInertialState`.
+
 **Relocalization can run on every lost frame, and draw its hypotheses on the whole rig (opt-in, not scored).**
 `tracking_loss.relocalization` holds three settings whose defaults are the previous behaviour, unchanged
 bit for bit. `while_lost` (`false`) also tries relocalization while the IMU is trusted. By default a lost
