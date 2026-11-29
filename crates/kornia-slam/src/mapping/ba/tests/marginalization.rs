@@ -182,6 +182,7 @@ fn sliding_prior_matches_the_batch_solve() {
                 &edges[k],
                 &params,
                 pseudo,
+                1.0,
             )
             .unwrap(),
         );
@@ -281,6 +282,7 @@ fn a_marginal_prior_is_never_negative() {
                 &edges[k],
                 &params,
                 pseudo,
+                1.0,
             )
             .unwrap(),
         );
@@ -346,16 +348,19 @@ fn the_prior_gradient_is_its_cost_derivative() {
     }
 }
 
-/// A pseudo-prior sigma that is not finite and positive is refused before
-/// anything is built.
+/// A pseudo-prior sigma that is not finite and positive, or whose
+/// information `sigma^-2` is not (1e-200 overflows it, 1e200 makes it 0), is
+/// refused before anything is built.
 #[test]
 fn an_invalid_frozen_pose_sigma_is_refused() {
     let (keyframes, edges, params) = chain();
-    for sigma in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+    assert!(FrozenPoseSigma::default().is_valid());
+    for sigma in [0.0, -1.0, f64::NAN, f64::INFINITY, 1e-200, 1e200] {
         let pseudo = FrozenPoseSigma {
             frozen_pose_sigma_m: sigma,
             ..FrozenPoseSigma::default()
         };
+        assert!(!pseudo.is_valid(), "{sigma}");
         assert_eq!(
             marginalize_frozen(
                 None,
@@ -363,7 +368,8 @@ fn an_invalid_frozen_pose_sigma_is_refused() {
                 &keyframes[1],
                 &edges[0],
                 &params,
-                pseudo
+                pseudo,
+                1.0,
             )
             .unwrap_err(),
             MarginalizationError::InvalidSigma
@@ -419,7 +425,7 @@ fn an_outlier_boundary_edge_enters_the_prior_downweighted() {
         huber_imu_chi2: chi2 / 4.0,
         ..params
     };
-    let got = marginalize_frozen(None, frozen, next, &edges[0], &params, pseudo).unwrap();
+    let got = marginalize_frozen(None, frozen, next, &edges[0], &params, pseudo, 1.0).unwrap();
     let mut nav = halved.omega.fixed_view_mut::<9, 9>(0, 0);
     nav *= 0.5;
     let expected = eliminate_frozen(None, frozen, next, &halved, pseudo).unwrap();
@@ -445,7 +451,7 @@ fn an_inlier_boundary_edge_gives_the_same_prior_bits() {
         huber_imu_chi2: 4.0 * nav_chi2(&full),
         ..params
     };
-    let got = marginalize_frozen(None, frozen, next, &edges[0], &params, pseudo).unwrap();
+    let got = marginalize_frozen(None, frozen, next, &edges[0], &params, pseudo, 1.0).unwrap();
     let expected = eliminate_frozen(None, frozen, next, &full, pseudo).unwrap();
     assert_eq!(
         format!("{:?}", (got.info, got.rhs)),
@@ -453,4 +459,127 @@ fn an_inlier_boundary_edge_gives_the_same_prior_bits() {
     );
     let tolerance = 1e-12 * expected.constant.abs().max(1.0);
     assert!((got.constant - expected.constant).abs() <= tolerance);
+}
+
+/// A prior at `lin_point` with unit information.
+fn unit_prior(lin_point: ViBaKeyframe) -> MarginalPrior {
+    let mut info = [0.0; 225];
+    for r in 0..DOF {
+        info[idx15(r, r)] = 1.0;
+    }
+    MarginalPrior {
+        frame_idx: 0,
+        world_epoch: 0,
+        lin_point,
+        info,
+        rhs: [0.0; 15],
+        constant: 0.0,
+    }
+}
+
+/// A pose that is not finite is stale: every comparison with NaN is false,
+/// so `norm > limit` alone kept it.
+#[test]
+fn a_non_finite_pose_is_stale() {
+    let (keyframes, _, _) = chain();
+    let prior = unit_prior(keyframes[0].clone());
+    let mut kf = keyframes[0].clone();
+    kf.pose.translation.x = f64::NAN;
+    assert!(prior.is_stale(&kf));
+    assert!(!prior.is_stale(&keyframes[0]));
+}
+
+/// A bias moved past the repropagation threshold (0.02) leaves the prior's
+/// first-order bias Jacobians behind, as it does a preintegration's.
+#[test]
+fn a_bias_moved_past_the_repropagation_threshold_is_stale() {
+    let (keyframes, _, _) = chain();
+    let prior = unit_prior(keyframes[0].clone());
+    for (gyro, accel, stale) in [(0.01, 0.0, false), (0.03, 0.0, true), (0.0, 0.03, true)] {
+        let mut kf = keyframes[0].clone();
+        kf.bias.gyro.x += gyro;
+        kf.bias.accel.z += accel;
+        assert_eq!(prior.is_stale(&kf), stale, "gyro {gyro} accel {accel}");
+    }
+}
+
+/// The fallback's boundary edge was weighed by the solve on its scaled
+/// information (`boundary_imu_info_scale` s), so its knee sat at
+/// `chi2 / s`. At a chi² between the two knees the solve gave weight 1.0,
+/// and the prior must too: the full-information, unweighted elimination.
+#[test]
+fn the_fallback_prior_weighs_the_boundary_edge_as_the_solve_did() {
+    let (keyframes, edges, params) = chain();
+    let pseudo = FrozenPoseSigma::default();
+    let (frozen, next) = (&keyframes[0], &keyframes[1]);
+    let full = full_information(frozen, next, &edges[0], &params);
+    let chi2 = nav_chi2(&full);
+    let params = ViBaParams {
+        huber_imu_chi2: chi2 / 4.0,
+        ..params
+    };
+    let s = params.boundary_imu_info_scale;
+    assert!(s * chi2 < params.huber_imu_chi2 && chi2 > params.huber_imu_chi2);
+    // The weight the solve gives the scaled boundary edge at this state.
+    let (solve_weight, _) =
+        preintegration::weight_and_cost(&full.res, &(full.omega * s), params.huber_imu_chi2);
+    assert_eq!(solve_weight, 1.0);
+    let got = marginalize_frozen(None, frozen, next, &edges[0], &params, pseudo, s).unwrap();
+    let expected = eliminate_frozen(None, frozen, next, &full, pseudo).unwrap();
+    let scale = expected.info.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+    for r in 0..DOF {
+        for c in 0..DOF {
+            let (g, e) = (got.info[idx15(r, c)], expected.info[idx15(r, c)]);
+            assert!((g - e).abs() <= 1e-9 * scale, "H[{r},{c}]: {g} vs {e}");
+        }
+        let (g, e) = (got.rhs[r], expected.rhs[r]);
+        assert!((g - e).abs() <= 1e-9 * scale, "b[{r}]: {g} vs {e}");
+    }
+}
+
+/// Without its constant a prior's cost is negative below its linearization
+/// point. With H = I, b_v = 10 and nothing else, the first step (λ = 1)
+/// takes the velocity 5 of the 10 m/s to the minimizer and the cost from 0
+/// to -37.5: a relative test that reads a non-positive cost as converged
+/// stopped there.
+#[test]
+fn a_prior_solve_converges_through_a_negative_cost() {
+    use crate::mapping::ba::schur::visual_inertial_bundle_adjust;
+    use kornia_3d::camera::PinholeCamera;
+    let (mut keyframes, edges, params) = chain();
+    keyframes.truncate(2);
+    keyframes[0].fixed = true;
+    let mut prior = unit_prior(keyframes[1].clone());
+    prior.rhs[6] = 10.0;
+    prior.constant = 50.0;
+    let v0 = keyframes[1].velocity.x;
+    let params = ViBaParams {
+        boundary: BoundaryPrior::Marginal(FrozenPoseSigma::default()),
+        prior: Some(prior),
+        ..params
+    };
+    let camera = PinholeCamera {
+        fx: 200.0,
+        fy: 200.0,
+        cx: 320.0,
+        cy: 240.0,
+        k1: 0.0,
+        k2: 0.0,
+        p1: 0.0,
+        p2: 0.0,
+    };
+    let result = visual_inertial_bundle_adjust(
+        &keyframes,
+        &[],
+        &[],
+        &edges[..1],
+        &[],
+        &[],
+        &camera,
+        &params,
+    )
+    .unwrap();
+    let v = result.keyframes[1].velocity.x;
+    assert!(result.converged, "iterations {}", result.iterations);
+    assert!((v - (v0 - 10.0)).abs() < 1e-2, "v - v0 = {}", v - v0);
 }

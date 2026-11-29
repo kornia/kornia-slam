@@ -392,6 +392,9 @@ pub struct ViBaResult {
     pub iterations: usize,
     pub converged: bool,
     /// Robust cost after the last accepted step; `f64::MAX` if none was.
+    /// A marginal prior enters with its quadratic part only, not its
+    /// constant ([`MarginalPrior::quadratic_cost`]), here and in
+    /// `initial_cost`.
     pub final_cost: f64,
     /// Robust cost at the starting state (`f64::MAX` only if no iteration
     /// ran, i.e. `max_iterations == 0`).
@@ -1186,16 +1189,24 @@ fn is_boundary_edge(edge: &ImuFactor, kf_local: &[i64]) -> bool {
     kf_local[edge.from_idx] < 0 && kf_local[edge.to_idx] >= 0
 }
 
-/// The keyframe slot a marginal prior replaces the boundary edge on: the
-/// boundary edge's free endpoint, when `Marginal` is asked for with a prior.
+/// The keyframe slot a marginal prior replaces the boundary edge on, when
+/// `Marginal` is asked for with a prior: the free endpoint of the boundary
+/// edge into the oldest active keyframe. Another edge from a fixed keyframe
+/// into the window is independent information and stays.
 fn prior_slot(params: &ViBaParams, imu_edges: &[ImuFactor], kf_local: &[i64]) -> Option<usize> {
     if !matches!(params.boundary, BoundaryPrior::Marginal(_)) || params.prior.is_none() {
         return None;
     }
     imu_edges
         .iter()
-        .find(|edge| is_boundary_edge(edge, kf_local))
+        .filter(|edge| is_boundary_edge(edge, kf_local))
         .map(|edge| edge.to_idx)
+        .min()
+}
+
+/// Whether `edge` is the boundary edge the prior on `slot` stands in for.
+fn replaced_by_prior(edge: &ImuFactor, kf_local: &[i64], slot: Option<usize>) -> bool {
+    slot == Some(edge.to_idx) && is_boundary_edge(edge, kf_local)
 }
 
 /// What a build of the reduced system reads and never changes.
@@ -1269,7 +1280,7 @@ fn build_reduced_system(
     } = *inputs;
     let SystemState { kfs, se3s, xyz } = *state;
     let (n_kf, n_pts) = (kfs.len(), xyz.len());
-    let skip_edge = |edge: &ImuFactor| prior.is_some() && is_boundary_edge(edge, kf_local);
+    let skip_edge = |edge: &ImuFactor| replaced_by_prior(edge, kf_local, prior.map(|(i, _)| i));
 
     // ── 1. Schur blocks for visual residuals ─────────────────────────
     // The blocks of bundle_adjust_schur_with_priors, but A is 6×6 (pose
@@ -1669,7 +1680,7 @@ pub fn visual_inertial_bundle_adjust(
     let (depth_on, depth_rows_gated) =
         depth_gate(keyframes, &xyz, observations, params.depth_gate_factor);
     let prior = prior_slot(params, imu_edges, &kf_local).zip(params.prior.as_ref());
-    let skip_edge = |edge: &ImuFactor| prior.is_some() && is_boundary_edge(edge, &kf_local);
+    let skip_edge = |edge: &ImuFactor| replaced_by_prior(edge, &kf_local, prior.map(|(i, _)| i));
 
     let mut lambda = params.initial_lambda;
     let mut iters_done = 0usize;
@@ -1919,7 +1930,7 @@ pub fn visual_inertial_bundle_adjust(
         let new_cost_wheel = wheel_cost(&kfs_trial, &kf_local, wheel_edges, &wheel_info);
         let new_cost_stationary =
             stationary_cost(&kfs_trial, &kf_local, stationary_edges, &stationary_info);
-        let new_cost_prior = prior.map_or(0.0, |(i, p)| p.cost(&kfs_trial[i]));
+        let new_cost_prior = prior.map_or(0.0, |(i, p)| p.quadratic_cost(&kfs_trial[i]));
         let new_cost = (new_cost_vis
             + new_cost_imu
             + new_cost_bias_prior
@@ -1929,7 +1940,11 @@ pub fn visual_inertial_bundle_adjust(
 
         // ── 8. LM accept / reject ─────────────────────────────────────────
         if new_cost < cost {
-            let rel = if cost > 1e-12 {
+            let rel = if prior.is_some() {
+                // Without its constant a prior's cost can be zero or negative;
+                // the cost is ½χ² in whitened units, so 1 floors the scale.
+                (cost - new_cost) as f64 / (cost as f64).abs().max(1.0)
+            } else if cost > 1e-12 {
                 (cost - new_cost) as f64 / cost as f64
             } else {
                 0.0

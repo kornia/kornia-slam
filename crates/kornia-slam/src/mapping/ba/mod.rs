@@ -24,6 +24,7 @@ use crate::mapping::ba::schur::{RigObservationCamera, ViBaKeyframe, ViBaParams, 
 use crate::mapping::ba::visual_information::VisualInformation;
 use crate::mapping::map::{
     BaSnapshot, BaUpdate, BaUpdateError, BaWindow, Keyframe, LocalBaStats, Map, ObservationKey,
+    PriorUpdate,
 };
 use crate::pose_conversion::rigid;
 use kornia_3d::ba::{BaObservation, BaParams};
@@ -216,6 +217,49 @@ pub fn local_window_of(
     BaWindow {
         keyframe_slots,
         landmark_ids,
+    }
+}
+
+/// Most keyframes [`local_window_for`] adds between the stored prior and the
+/// window, as the window's own `active_keyframes` cap: each is a cloned,
+/// fixed keyframe in the snapshot. A longer chain is not captured, and the
+/// solve falls back to the scaled edge.
+pub const MAX_PRIOR_CHAIN_KEYFRAMES: usize = 100;
+
+/// [`local_window_of`] for `params`. With [`BoundaryPrior::Marginal`] it also
+/// holds, as fixed context, the keyframes from the stored prior's keyframe up
+/// to the window: the prior is carried to the boundary along their IMU
+/// edges, and one the window does not see would break that chain.
+pub fn local_window_for(
+    map: &Map,
+    params: &LocalBaParams,
+    neighbors: impl IntoIterator<Item = (usize, usize)>,
+) -> BaWindow {
+    let mut window = local_window_of(map, params.active_keyframes, neighbors);
+    if matches!(params.boundary, BoundaryPrior::Marginal(_)) {
+        window
+            .keyframe_slots
+            .extend(prior_chain_slots(map, params.active_keyframes));
+    }
+    window
+}
+
+/// Map slots from the stored prior's keyframe up to the window's first
+/// active slot; empty without a prior, with the prior inside the window, or
+/// for a chain longer than [`MAX_PRIOR_CHAIN_KEYFRAMES`].
+fn prior_chain_slots(map: &Map, active_keyframes: usize) -> std::ops::Range<usize> {
+    let keyframes = map.keyframes();
+    let active_start = keyframes.len().saturating_sub(active_keyframes);
+    let prior_slot = map.marginal_prior().and_then(|prior| {
+        keyframes
+            .iter()
+            .position(|kf| kf.frame.idx == prior.frame_idx)
+    });
+    match prior_slot {
+        Some(slot) if slot < active_start && active_start - slot <= MAX_PRIOR_CHAIN_KEYFRAMES => {
+            slot..active_start
+        }
+        _ => 0..0,
     }
 }
 
@@ -620,6 +664,7 @@ fn run_local_inertial_ba_inner(
     // looks like more residual, which pushes bias further — a feedback
     // loop independent of whatever real motion originally nudged bias.
     const REPROPAGATE_BIAS_THRESHOLD: f64 = 0.02;
+    let mut repropagated = HashSet::new();
     for (factor, preintegrated) in snapshot
         .imu_factors()
         .iter()
@@ -641,6 +686,7 @@ fn run_local_inertial_ba_inner(
             // Keeps the walk over the edge's still time, which the samples
             // alone do not cover.
             *preintegrated = factor.repreintegrate(current_bias);
+            repropagated.insert((factor.prev_kf_idx, factor.curr_kf_idx));
         }
     }
 
@@ -739,9 +785,13 @@ fn run_local_inertial_ba_inner(
             .collect(),
         active_keyframes: params.active_keyframes,
     });
+    // The edge into the oldest active keyframe, as the solver's prior slot.
     let boundary = imu_edges
         .iter()
-        .position(|e| e.from_idx < active_start && e.to_idx >= active_start);
+        .enumerate()
+        .filter(|(_, e)| e.from_idx < active_start && e.to_idx >= active_start)
+        .min_by_key(|(_, e)| e.to_idx)
+        .map(|(i, _)| i);
     // A calibrated solve reads the boundary edge under its calibration, so
     // the prior is formed there: the carried values before the solve, the
     // solved ones for the fallback after it.
@@ -749,13 +799,28 @@ fn run_local_inertial_ba_inner(
         |input: Option<&OnlineCalibrationInput<'_>>, e: usize, bias, params: &ViBaParams| {
             input.map(|input| boundary_under_calibration(params, input, e, &imu_edges[e], bias))
         };
+    // A stored prior on the boundary keyframe absorbed the boundary edge's
+    // old preintegration; a repropagated edge leaves it behind.
+    let mut stored_prior_outdated = false;
     if let (BoundaryPrior::Marginal(sigma), Some(e)) = (params.boundary, boundary) {
         let bias = vi_keyframes[imu_edges[e].from_idx].bias;
         let calibrated = calibrated_boundary(calibration_input.as_ref(), e, bias, &vi_params);
         let (prior_params, edge) = calibrated
             .as_ref()
             .map_or((&vi_params, &imu_edges[e]), |(p, edge)| (p, edge));
-        let carried = carried_prior(snapshot, &vi_keyframes, edge, prior_params, sigma);
+        let frame = |slot: usize| snapshot.keyframes()[slot].frame.idx;
+        let edge_repropagated = repropagated.contains(&(frame(edge.from_idx), frame(edge.to_idx)));
+        stored_prior_outdated = edge_repropagated
+            && snapshot
+                .marginal_prior()
+                .is_some_and(|prior| prior.frame_idx == frame(edge.to_idx));
+        let carried = carried_prior(
+            snapshot,
+            &vi_keyframes,
+            (edge, edge_repropagated),
+            prior_params,
+            sigma,
+        );
         vi_params.prior = match carried {
             Ok(prior) => Some(prior),
             Err(NoPrior(reason)) => {
@@ -794,6 +859,12 @@ fn run_local_inertial_ba_inner(
         Ok(r) => r,
         Err(error) => {
             debug_eprintln!("[vi_ba] local inertial BA failed, window unchanged: {error}");
+            // The refreshed preintegrations still merge (a later solve
+            // would not repropagate them again), so the prior they outdate
+            // must not.
+            if stored_prior_outdated {
+                update.prior_update = PriorUpdate::Clear;
+            }
             return update;
         }
     };
@@ -843,40 +914,50 @@ fn run_local_inertial_ba_inner(
     update.newest_marginal = vi_result
         .newest_marginal
         .map(|marginal| (newest_idx, marginal));
-    if let (BoundaryPrior::Marginal(sigma), Some(e)) = (params.boundary, boundary) {
+    if let BoundaryPrior::Marginal(sigma) = params.boundary {
         // A solve that fell back starts the chain from its own result, at
         // the state the merge writes.
-        update.next_prior = vi_params.prior.take().or_else(|| {
-            let (from, to) = (imu_edges[e].from_idx, imu_edges[e].to_idx);
-            let solved_input =
-                calibration_input
+        let next = boundary.and_then(|e| {
+            vi_params.prior.take().or_else(|| {
+                let (from, to) = (imu_edges[e].from_idx, imu_edges[e].to_idx);
+                let solved_input =
+                    calibration_input
+                        .as_ref()
+                        .zip(outcome.as_ref())
+                        .map(|(input, outcome)| OnlineCalibrationInput {
+                            start: &outcome.next,
+                            map_edges: input.map_edges.clone(),
+                            ..*input
+                        });
+                let bias = vi_result.keyframes[from].bias;
+                let calibrated = calibrated_boundary(solved_input.as_ref(), e, bias, &vi_params);
+                let (prior_params, edge) = calibrated
                     .as_ref()
-                    .zip(outcome.as_ref())
-                    .map(|(input, outcome)| OnlineCalibrationInput {
-                        start: &outcome.next,
-                        map_edges: input.map_edges.clone(),
-                        ..*input
-                    });
-            let bias = vi_result.keyframes[from].bias;
-            let calibrated = calibrated_boundary(solved_input.as_ref(), e, bias, &vi_params);
-            let (prior_params, edge) = calibrated
-                .as_ref()
-                .map_or((&vi_params, &imu_edges[e]), |(p, edge)| (p, edge));
-            let next = ViBaKeyframe {
-                pose: update.keyframes[to].pose_world_to_cam,
-                ..vi_result.keyframes[to].clone()
-            };
-            marginalize_frozen(
-                None,
-                &vi_result.keyframes[from],
-                &next,
-                edge,
-                prior_params,
-                sigma,
-            )
-            .ok()
-            .map(|prior| stamped(prior, snapshot, to))
+                    .map_or((&vi_params, &imu_edges[e]), |(p, edge)| (p, edge));
+                let next = ViBaKeyframe {
+                    pose: update.keyframes[to].pose_world_to_cam,
+                    ..vi_result.keyframes[to].clone()
+                };
+                marginalize_frozen(
+                    None,
+                    &vi_result.keyframes[from],
+                    &next,
+                    edge,
+                    prior_params,
+                    sigma,
+                    prior_params.boundary_imu_info_scale,
+                )
+                .ok()
+                .map(|prior| stamped(prior, snapshot, to))
+            })
         });
+        update.prior_update = match next {
+            Some(prior) => PriorUpdate::Set(Box::new(prior)),
+            // A stored prior on a keyframe this solve freed describes
+            // states it moved.
+            None if prior_in_active_set(snapshot, active_start) => PriorUpdate::Clear,
+            None => PriorUpdate::Keep,
+        };
     }
     update.solve_stats = Some(LocalBaStats {
         initial_cost: vi_result.initial_cost,
@@ -909,10 +990,14 @@ struct NoPrior(String);
 /// longer exist. The walk takes at most one edge
 /// per snapshot keyframe: each step moves to a strictly later slot, no
 /// later than the edge's `from`.
+///
+/// A prior already on the edge's active keyframe was eliminated over the
+/// edge's old preintegration; when this solve repropagated the edge
+/// (`repropagated`), that prior is not reused.
 fn carried_prior<D>(
     snapshot: &BaSnapshot<D>,
     keyframes: &[ViBaKeyframe],
-    edge: &preintegration::ImuFactor,
+    (edge, repropagated): (&preintegration::ImuFactor, bool),
     params: &ViBaParams,
     sigma: FrozenPoseSigma,
 ) -> Result<MarginalPrior, NoPrior> {
@@ -927,12 +1012,25 @@ fn carried_prior<D>(
     let stored = snapshot
         .marginal_prior()
         .ok_or_else(|| NoPrior("no prior".into()))?;
+    if !stored.is_finite() {
+        return Err(NoPrior(format!(
+            "prior on kf {} not finite",
+            stored.frame_idx
+        )));
+    }
     let stale = |prior: &MarginalPrior, slot: usize| {
         prior
             .is_stale(&keyframes[slot])
             .then(|| NoPrior(format!("stale on kf {}", prior.frame_idx)))
     };
     if stored.frame_idx == frame(to) {
+        if repropagated {
+            return Err(NoPrior(format!(
+                "boundary {} -> {} repropagated",
+                frame(from),
+                frame(to)
+            )));
+        }
         return match stale(stored, to) {
             Some(reason) => Err(reason),
             None => Ok(stored.clone()),
@@ -961,6 +1059,7 @@ fn carried_prior<D>(
                 edge,
                 params,
                 sigma,
+                1.0,
             )
             .map(|prior| stamped(prior, snapshot, next))
             .map_err(|e| NoPrior(e.to_string()))
@@ -990,6 +1089,16 @@ fn carried_prior<D>(
         chained = Some(prior);
     }
     eliminate(chained.as_ref().unwrap_or(stored), from, to, edge)
+}
+
+/// Whether the snapshot's stored prior sits on a keyframe at or after
+/// `active_start`, one the solve frees.
+fn prior_in_active_set<D>(snapshot: &BaSnapshot<D>, active_start: usize) -> bool {
+    snapshot.marginal_prior().is_some_and(|prior| {
+        snapshot.keyframes()[active_start..]
+            .iter()
+            .any(|kf| kf.frame.idx == prior.frame_idx)
+    })
 }
 
 /// `prior` as the prior on snapshot slot `slot`, in the snapshot's epoch.

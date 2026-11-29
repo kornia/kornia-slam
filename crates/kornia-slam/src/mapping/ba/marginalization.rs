@@ -38,6 +38,11 @@ const fn idx15(row: usize, col: usize) -> usize {
 /// longer describes the state.
 const STALE_TRANSLATION_M: f64 = 0.5;
 const STALE_ROTATION_RAD: f64 = 10.0 * std::f64::consts::PI / 180.0;
+/// A gyro or accel bias moved further than this from the linearization
+/// point is stale too: the local VI-BA's repropagation threshold, past which
+/// the first-order bias correction the prior's Jacobians rest on fails.
+/// Velocity is not checked: the IMU residual is linear in it.
+const STALE_BIAS: f64 = 0.02;
 
 /// What the VI-BA window puts between the frozen past and its oldest active
 /// keyframe.
@@ -75,11 +80,12 @@ impl Default for FrozenPoseSigma {
 }
 
 impl FrozenPoseSigma {
-    /// Both sigmas finite and positive.
+    /// Both sigmas finite and positive, and so their information `sigma^-2`:
+    /// 1e-200 would overflow it, 1e200 make it 0.
     pub fn is_valid(&self) -> bool {
         [self.frozen_pose_sigma_m, self.frozen_pose_sigma_rad]
             .iter()
-            .all(|s| s.is_finite() && *s > 0.0)
+            .all(|&s| [s, s.powi(-2)].iter().all(|v| v.is_finite() && *v > 0.0))
     }
 }
 
@@ -141,29 +147,56 @@ impl MarginalPrior {
 
     /// `½ dᵀ H d + bᵀ d + c` at `kf`.
     pub fn cost(&self, kf: &ViBaKeyframe) -> f64 {
+        self.constant + self.quadratic_cost(kf)
+    }
+
+    /// `½ dᵀ H d + bᵀ d` at `kf`: the part a solve minimizes. The constant
+    /// sums every factor ever eliminated and has no gradient; in a solve's
+    /// f32 cost it would swamp the step's decrease and its convergence test.
+    pub fn quadratic_cost(&self, kf: &ViBaKeyframe) -> f64 {
         let d = self.tangent(kf);
         let g = self.gradient(&d);
         // ½ dᵀHd + bᵀd = ½ dᵀ(b + Hd) + ½ bᵀd.
-        self.constant
-            + (0..DOF)
-                .map(|r| 0.5 * d[r] * (g[r] + self.rhs[r]))
-                .sum::<f64>()
+        (0..DOF)
+            .map(|r| 0.5 * d[r] * (g[r] + self.rhs[r]))
+            .sum::<f64>()
     }
 
     /// Whether `kf` moved too far from the linearization point for the
-    /// first-estimate Hessian to hold.
+    /// first-estimate Hessian to hold; a state that is not finite is stale.
     pub fn is_stale(&self, kf: &ViBaKeyframe) -> bool {
         let d = self.tangent(kf);
-        let norm = |s: &[f64]| s.iter().map(|x| x * x).sum::<f64>().sqrt();
-        norm(&d[0..3]) > STALE_TRANSLATION_M || norm(&d[3..6]) > STALE_ROTATION_RAD
+        let within = |s: &[f64], limit: f64| s.iter().map(|x| x * x).sum::<f64>().sqrt() <= limit;
+        !(within(&d[0..3], STALE_TRANSLATION_M)
+            && within(&d[3..6], STALE_ROTATION_RAD)
+            && within(&d[9..12], STALE_BIAS)
+            && within(&d[12..15], STALE_BIAS))
+    }
+
+    /// Whether every value of the prior, its linearization point included,
+    /// is finite.
+    pub fn is_finite(&self) -> bool {
+        let lin = &self.lin_point;
+        let vec3 = |v: &Vec3F64| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+        self.info
+            .iter()
+            .chain(&self.rhs)
+            .chain([&self.constant])
+            .all(|v| v.is_finite())
+            && vec3(&lin.pose.translation)
+            && lin.pose.rotation.is_finite()
+            && [lin.velocity, lin.bias.gyro, lin.bias.accel]
+                .iter()
+                .all(vec3)
     }
 }
 
 /// Adds `prior` on the free keyframe at system offset `base` to the reduced
-/// system (`m_mat += JᵀHJ`, `m_vec −= Jᵀ(b + H d)`) and returns its cost at
-/// `kf`. Never robustified. Under the solver's step `T · Exp(δ)` the pose
-/// tangent moves by `J_r⁻¹(d) δ`, so `J = blkdiag(J_r⁻¹(d), I₉)`: a unit
-/// Jacobian was 9 % off at the stale limit.
+/// system (`m_mat += JᵀHJ`, `m_vec −= Jᵀ(b + H d)`) and returns its
+/// [`MarginalPrior::quadratic_cost`] at `kf`. Never robustified. Under the
+/// solver's step `T · Exp(δ)` the pose tangent moves by `J_r⁻¹(d) δ`, so
+/// `J = blkdiag(J_r⁻¹(d), I₉)`: a unit Jacobian was 9 % off at the stale
+/// limit.
 pub(super) fn accumulate_prior(
     m_mat: &mut Mat<f64>,
     m_vec: &mut [f64],
@@ -192,7 +225,7 @@ pub(super) fn accumulate_prior(
             m_mat[(base + r, base + c)] += (0..DOF).map(|k| j(k, r) * hj[k * DOF + c]).sum::<f64>();
         }
     }
-    prior.cost(kf)
+    prior.quadratic_cost(kf)
 }
 
 /// The IMU edge `frozen → next` linearized at their states, with the
@@ -207,8 +240,13 @@ struct EdgeLinearization {
 
 /// The prior on `next` left when `frozen` is eliminated from `prior` (on
 /// `frozen`, `None` to start a chain), the IMU `edge` from `frozen` to `next`
-/// with the solve's Huber weight ([`ViBaParams::huber_imu_chi2`]) and a
-/// pseudo-prior of `pseudo` on the frozen pose. Everything is
+/// and a pseudo-prior of `pseudo` on the frozen pose.
+///
+/// The edge enters at full information with the Huber weight the solve gave
+/// it ([`ViBaParams::huber_imu_chi2`]). `solve_info_scale` is the scale of
+/// the information that solve weighed it with: 1.0 for an edge between two
+/// active keyframes, [`ViBaParams::boundary_imu_info_scale`] for the scaled
+/// boundary edge. Everything is
 /// linearized at the given states; the result's `lin_point` is `next`.
 /// `frame_idx` and `world_epoch` are the caller's to stamp.
 pub(super) fn marginalize_frozen(
@@ -218,6 +256,7 @@ pub(super) fn marginalize_frozen(
     edge: &ImuFactor,
     params: &ViBaParams,
     pseudo: FrozenPoseSigma,
+    solve_info_scale: f64,
 ) -> Result<MarginalPrior, MarginalizationError> {
     if !pseudo.is_valid() {
         return Err(MarginalizationError::InvalidSigma);
@@ -231,9 +270,15 @@ pub(super) fn marginalize_frozen(
     );
     // The solve weights the edge's navigation block by its Huber weight, so
     // the prior does too: at full information an outlier edge would count
-    // 1/hw times what the solve gave it.
+    // 1/hw times what the solve gave it. Huber is scale-covariant,
+    // weight(s·chi2, c) = weight(chi2, c / s), so the knee `c / s` on full
+    // information gives the weight the solve gave the edge on `s·Ω`. The
+    // information stays full: the prior represents the frozen keyframe's
+    // uncertainty itself, which the scale stood in for (ORB-SLAM3 also
+    // marginalizes with the raw JᵀΩJ).
     let mut omega = imu_information_matrix(&edge.preintegrated, params.imu_weight);
-    let (hw, cost) = preintegration::weight_and_cost(&res, &omega, params.huber_imu_chi2);
+    let knee = params.huber_imu_chi2 / solve_info_scale;
+    let (hw, cost) = preintegration::weight_and_cost(&res, &omega, knee);
     let mut nav = omega.fixed_view_mut::<9, 9>(0, 0);
     nav *= hw;
     let edge = EdgeLinearization {
@@ -278,7 +323,7 @@ fn eliminate_frozen(
         }
     }
     if let Some(prior) = prior {
-        joint_cost += accumulate_prior(&mut h, &mut m, 0, prior, frozen);
+        joint_cost += prior.constant + accumulate_prior(&mut h, &mut m, 0, prior, frozen);
     }
     for d in 0..3 {
         h[(d, d)] += pseudo.frozen_pose_sigma_m.powi(-2);

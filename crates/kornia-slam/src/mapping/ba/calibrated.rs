@@ -318,7 +318,11 @@ fn solve_calibrated(
         let new_cost = new_cost_f64 as f32;
 
         if new_cost < cost {
-            let rel = if cost > 1e-12 {
+            let rel = if prior.is_some() {
+                // As the plain solve: without its constant a prior's cost can
+                // be zero or negative.
+                (cost - new_cost) as f64 / (cost as f64).abs().max(1.0)
+            } else if cost > 1e-12 {
                 (cost - new_cost) as f64 / cost as f64
             } else {
                 0.0
@@ -934,7 +938,7 @@ impl<'a> CalibratedSolve<'a> {
         for (e, edge) in inputs.imu_edges.iter().enumerate() {
             let (i, j) = (edge.from_idx, edge.to_idx);
             let (li, lj) = (kf_local[i], kf_local[j]);
-            let skipped = inputs.prior.is_some() && is_boundary_edge(edge, kf_local);
+            let skipped = replaced_by_prior(edge, kf_local, inputs.prior.map(|(i, _)| i));
             if (li < 0 && lj < 0) || skipped {
                 continue;
             }
@@ -1150,7 +1154,7 @@ fn system_cost(inputs: &SystemInputs<'_>, state: &SystemState<'_>) -> f64 {
     let mut cost_imu = 0.0f64;
     for edge in imu_edges {
         let (i, j) = (edge.from_idx, edge.to_idx);
-        let skipped = prior.is_some() && is_boundary_edge(edge, kf_local);
+        let skipped = replaced_by_prior(edge, kf_local, prior.map(|(i, _)| i));
         if (kf_local[i] < 0 && kf_local[j] < 0) || skipped {
             continue;
         }
@@ -1182,7 +1186,7 @@ fn system_cost(inputs: &SystemInputs<'_>, state: &SystemState<'_>) -> f64 {
         + cost_bias_prior
         + wheel_cost(kfs, kf_local, wheel_edges, wheel_info)
         + stationary_cost(kfs, kf_local, stationary_edges, stationary_info)
-        + prior.map_or(0.0, |(i, p)| p.cost(&kfs[i]))
+        + prior.map_or(0.0, |(i, p)| p.quadratic_cost(&kfs[i]))
 }
 
 /// Each observation's residual at the final state under the solved

@@ -65,6 +65,7 @@ use crate::mapping::ba::marginalization::MarginalPrior;
 pub use imu_factor::ImuFactor;
 pub use keyframe::Keyframe;
 pub use map_point::{LandmarkObservation, MapPoint, ObservationKey};
+pub(crate) use ops::PriorUpdate;
 pub use ops::{
     BaSnapshot, BaUpdate, BaUpdateError, BaWindow, GraphCorrectionResult, InertialAlignment,
     InertialAlignmentError, KeyframeBaCorrection, KeyframePoseChange, KeyframeVelocity,
@@ -90,6 +91,9 @@ pub struct Map<D = RBrief> {
     /// The marginal prior the last `BoundaryPrior::Marginal` local solve left,
     /// valid only in its own world epoch.
     marginal_prior: Option<MarginalPrior>,
+    /// Keyframes removed so far. A merge captured before a removal drops the
+    /// prior it carries: it may have been eliminated over the removed keyframe.
+    keyframe_removals: u64,
 }
 
 impl Default for Map {
@@ -108,6 +112,7 @@ impl<D> Map<D> {
             world_epoch: 0,
             scale_pyramid,
             marginal_prior: None,
+            keyframe_removals: 0,
         }
     }
 
@@ -181,6 +186,13 @@ impl<D> Map<D> {
     /// belongs to another world.
     pub(crate) fn world_epoch(&self) -> u64 {
         self.world_epoch
+    }
+
+    /// The stored marginal prior, if it was built in the current world epoch.
+    pub(crate) fn marginal_prior(&self) -> Option<&MarginalPrior> {
+        self.marginal_prior
+            .as_ref()
+            .filter(|prior| prior.world_epoch == self.world_epoch)
     }
 
     /// Returns all keyframe-to-keyframe IMU factors in insertion order.

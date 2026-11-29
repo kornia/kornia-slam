@@ -470,7 +470,7 @@ pub struct LocalBaConfig {
     /// boundary edge. Needs an IMU.
     pub boundary: BoundaryPrior,
     /// ORB-SLAM3's larger VI-BA window for a keyframe tracked with more than
-    /// `min_tracked_inliers` PnP inliers. Its `active_keyframes` is at most
+    /// `min_tracked_inliers` PnP inliers; needs an IMU. Its `active_keyframes` is at most
     /// [`MAX_ACTIVE_KEYFRAMES`] and not below the window's own.
     pub large_window: LargeWindow,
     /// Calibration states VI-BA estimates online, each off when `None`: the
