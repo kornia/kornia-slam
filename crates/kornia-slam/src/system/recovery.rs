@@ -27,6 +27,11 @@ pub struct RecoveryConfig {
     /// VIBA2 refined it (ORB-SLAM3 `Tracking.cc:2149` resets before it);
     /// otherwise the next map starts from scratch.
     pub keep_inertial: bool,
+    /// Relocalize once lost (after a give-up) even with the IMU kept, against
+    /// any older segment of the map whatever the jump. Tried only on the
+    /// frames of a kept re-seed, up to 5 candidate solves each. Needs loop
+    /// closing's vocabulary and `keep_inertial`.
+    pub relocalize_when_lost: bool,
     /// Fewest stereo points that start a map while the inertial state is
     /// kept; at least 1.
     pub min_seed_points: usize,
@@ -40,6 +45,7 @@ impl Default for RecoveryConfig {
     fn default() -> Self {
         Self {
             keep_inertial: false,
+            relocalize_when_lost: false,
             min_seed_points: crate::initialization::bootstrap::MIN_STEREO_POINTS,
             min_cold_start_points: crate::initialization::bootstrap::MIN_STEREO_POINTS,
             seed: SeedPlacement::CoastedIfPlausible,

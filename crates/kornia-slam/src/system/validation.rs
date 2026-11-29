@@ -62,6 +62,11 @@ pub enum ConfigError {
     )]
     HeldSeedWithoutKeptInertialState,
     #[error(
+        "tracking_loss.reseed.relocalize_when_lost runs on the frames of a re-seed that keeps the \
+         inertial state: set tracking_loss.reseed.keep_inertial"
+    )]
+    LostRelocalizationWithoutKeptInertialState,
+    #[error(
         "tracking.pose_inertial_min_inliers WithPrediction has no effect with tracking.pose_inertial \
          Off: it is the bar after the pose-inertial solve"
     )]
@@ -474,6 +479,8 @@ fn validate_lost_relocalization(
         Some("tracking_loss.relocalization.while_lost")
     } else if relocalization.solver != RelocalizationSolver::PrimaryEpnp {
         Some("tracking_loss.relocalization.solver")
+    } else if tracking_loss.reseed.relocalize_when_lost {
+        Some("tracking_loss.reseed.relocalize_when_lost")
     } else if relocalization.max_jump_m != LostRelocalization::default().max_jump_m {
         Some("tracking_loss.relocalization.max_jump_m")
     } else {
@@ -484,7 +491,7 @@ fn validate_lost_relocalization(
     })
 }
 
-/// A kept inertial state needs the IMU.
+/// A kept inertial state needs the IMU, and the knobs of a kept re-seed need it kept.
 fn validate_recovery(recovery: &RecoveryConfig, imu: bool) -> Result<(), ConfigError> {
     let held = recovery.seed == SeedPlacement::Held;
     if held && !imu {
@@ -494,6 +501,9 @@ fn validate_recovery(recovery: &RecoveryConfig, imu: bool) -> Result<(), ConfigE
     }
     if held && !recovery.keep_inertial {
         return Err(ConfigError::HeldSeedWithoutKeptInertialState);
+    }
+    if recovery.relocalize_when_lost && !recovery.keep_inertial {
+        return Err(ConfigError::LostRelocalizationWithoutKeptInertialState);
     }
     if recovery.keep_inertial && !imu {
         return Err(ConfigError::InertialKnobWithoutImu(
