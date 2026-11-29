@@ -1153,3 +1153,200 @@ fn the_large_window_applies_above_its_inlier_threshold() {
     );
     assert_eq!(LocalBaParams::default().large(), LocalBaParams::default());
 }
+
+fn rotation_state() -> OnlineCalibrationConfig {
+    OnlineCalibrationConfig {
+        camera_rotation: Some(crate::mapping::ba::online_calibration::RotationSlicePrior {
+            step_sigma_deg: 0.05,
+            value_sigma_deg: 1.0,
+        }),
+        ..OnlineCalibrationConfig::default()
+    }
+}
+
+/// An estimate carried from one solve, as the worker holds it.
+fn carried_rotation(config: &OnlineCalibrationConfig, theta: Vec3F64) -> OnlineCalibrationState {
+    use crate::mapping::ba::calibration_states::{Calibration, Layout};
+    OnlineCalibrationState::default().advanced(
+        config,
+        &Layout::online(config, 1),
+        &Calibration {
+            values: theta.to_array().to_vec(),
+        },
+        false,
+    )
+}
+
+/// With every state off the calibrated entry is the plain one: it never
+/// reaches the bordered solver, carries no estimate, and merges to A0's
+/// fingerprint whatever estimate it is handed.
+#[test]
+fn no_calibration_state_takes_the_plain_solver() {
+    use crate::mapping::ba::schur::CALIBRATED_SOLVES;
+    let inertial = noisy_inertial_fixture();
+    let carried = carried_rotation(&rotation_state(), Vec3F64::new(0.01, 0.0, 0.0));
+    let before = CALIBRATED_SOLVES.with(|count| count.get());
+    let update = run_local_inertial_ba_calibrated(
+        inertial.ba_snapshot(&local_window(&inertial)),
+        &camera(),
+        None,
+        Vec3F64::ZERO,
+        &[],
+        &[],
+        &LocalBaParams::default(),
+        &carried,
+    );
+    assert_eq!(CALIBRATED_SOLVES.with(|count| count.get()), before);
+    assert!(update.online_calibration.is_none());
+    let stats = update.solve_stats().unwrap();
+    assert_eq!(
+        (stats.calibration_gated, stats.calibration_columns),
+        (false, 0)
+    );
+    assert_eq!(merged_fingerprint(&inertial, update), 0x246d_ce69_82ce_a9c1);
+
+    // And a state on does reach it.
+    let params = LocalBaParams {
+        online_calibration: rotation_state(),
+        ..LocalBaParams::default()
+    };
+    let update = run_local_inertial_ba_calibrated(
+        inertial.ba_snapshot(&local_window(&inertial)),
+        &camera(),
+        None,
+        Vec3F64::ZERO,
+        &[],
+        &[],
+        &params,
+        &carried,
+    );
+    assert_eq!(CALIBRATED_SOLVES.with(|count| count.get()), before + 1);
+    assert!(update.online_calibration.is_some());
+}
+
+const CRUISE_EDGE_SEC: f64 = 0.1;
+const CRUISE_SPEED: f64 = 2.0;
+
+/// Cruise keyframe `id` imaging `points` exactly on its first features.
+fn cruise_keyframe(id: usize, points: &[Vec3F64]) -> Keyframe {
+    let mut frame = test_frame(id, vec![[0; 32]; points.len()]);
+    let x = CRUISE_SPEED * CRUISE_EDGE_SEC * id as f64;
+    for (feature, point) in points.iter().enumerate() {
+        frame.features.keypoints_xy[feature] = [
+            (200.0 * (point.x - x) / point.z + 320.0) as f32,
+            (200.0 * point.y / point.z + 240.0) as f32,
+        ];
+    }
+    frame.pose_world_to_cam.translation.x = -x;
+    let mut keyframe = Keyframe::from_frame(frame);
+    keyframe.velocity_world = Vec3F64::new(CRUISE_SPEED, 0.0, 0.0);
+    keyframe
+}
+
+/// The IMU edge from cruise keyframe `k` to `k + 1`, measured by a body
+/// whose true extrinsic is the factory one (identity) turned by the primary
+/// rotation offset `theta`: `T_bc = Exp(−θ)`.
+fn cruise_edge(k: usize, gravity: Vec3F64, theta: Vec3F64) -> ImuFactor {
+    let calib = ImuCalib {
+        gyro_noise: 1.7e-4,
+        accel_noise: 2e-3,
+        gyro_bias_noise: 2e-5,
+        accel_bias_noise: 3e-3,
+    };
+    let accel = SO3F64::exp(theta * -1.0) * (gravity * -1.0);
+    let t0 = CRUISE_EDGE_SEC * k as f64;
+    let samples: Vec<ImuMeasurement> = (0..=20)
+        .map(|s| ImuMeasurement {
+            timestamp: t0 + CRUISE_EDGE_SEC * s as f64 / 20.0,
+            gyro: Vec3F64::ZERO,
+            accel,
+        })
+        .collect();
+    ImuFactor {
+        prev_kf_idx: k,
+        curr_kf_idx: k + 1,
+        preintegrated: PreintegratedImu::from_measurements(
+            ImuBias::default(),
+            calib,
+            &samples,
+            t0,
+            t0 + CRUISE_EDGE_SEC,
+        ),
+        raw_samples: samples,
+        t0,
+        t1: t0 + CRUISE_EDGE_SEC,
+        bias_walk_extra_s: 0.0,
+    }
+}
+
+/// `count` level keyframes cruising along x at 2 m/s, 0.1 s apart, twelve
+/// landmarks imaged exactly, and IMU edges of a body turned by `theta`.
+fn cruise_map(gravity: Vec3F64, theta: Vec3F64, count: usize) -> Map {
+    let points: Vec<Vec3F64> = (0..12)
+        .map(|i| {
+            Vec3F64::new(
+                (i % 4) as f64 * 0.4 - 0.6,
+                (i / 4) as f64 * 0.3 - 0.3,
+                4.0 + (i % 3) as f64 * 0.5,
+            )
+        })
+        .collect();
+    let mut map = Map::new();
+    for id in 0..count {
+        map.insert_keyframe(cruise_keyframe(id, &points)).unwrap();
+    }
+    for (feature, point) in points.into_iter().enumerate() {
+        let id = map
+            .insert_landmark(LandmarkSeed {
+                position: point,
+                color: [0; 3],
+                reference: ObservationKey {
+                    keyframe_idx: 0,
+                    feature_idx: feature,
+                },
+            })
+            .unwrap();
+        for kf in 1..count {
+            map.link_observation(kf, feature, id).unwrap();
+        }
+    }
+    map.apply_insertion(MapInsertion {
+        imu_factors: (0..count - 1)
+            .map(|k| cruise_edge(k, gravity, theta))
+            .collect(),
+        ..Default::default()
+    })
+    .unwrap();
+    map
+}
+
+/// With the primary rotation state on, the solve reads the extrinsic
+/// `T_bc · Exp(−θ)`, so the boundary prior must be formed there too. The
+/// data are exact at θ = 0.2°, so that prior's gradient at the solved state
+/// is round-off; formed at the factory extrinsic, the velocity residual
+/// `g·θ·dt` makes it large.
+#[test]
+fn the_boundary_prior_is_formed_at_the_calibrated_extrinsic() {
+    let gravity = Vec3F64::new(0.0, 9.81, 0.0);
+    let theta = Vec3F64::new(0.2f64.to_radians(), 0.0, 0.0);
+    let map = cruise_map(gravity, theta, 5);
+    let config = rotation_state();
+    let params = LocalBaParams {
+        boundary: BoundaryPrior::Marginal(FrozenPoseSigma::default()),
+        online_calibration: config,
+        ..LocalBaParams::default()
+    };
+    let update = run_local_inertial_ba_calibrated(
+        map.ba_snapshot(&local_window(&map)),
+        &camera(),
+        None,
+        gravity,
+        &[],
+        &[],
+        &params,
+        &carried_rotation(&config, theta),
+    );
+    let prior = update.next_prior.expect("the fallback prior");
+    let worst = prior.rhs.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+    assert!(worst < 1.0, "prior gradient {worst:.3e}");
+}

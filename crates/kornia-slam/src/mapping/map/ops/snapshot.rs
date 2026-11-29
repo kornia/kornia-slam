@@ -7,6 +7,7 @@ use crate::features::Descriptor;
 use crate::features::RBrief;
 use crate::features::ScalePyramid;
 use crate::mapping::ba::marginalization::MarginalPrior;
+use crate::mapping::ba::online_calibration::OnlineCalibrationState;
 use crate::mapping::ba::outlier_erase::{ErasedTested, OutlierLink};
 use crate::mapping::map::{ImuFactor, Keyframe, Map, MapPoint};
 use kornia_3d::pose::Pose3d;
@@ -69,6 +70,10 @@ pub struct BaUpdate<D = RBrief> {
     /// The marginal prior to store once this update merges; `None` leaves
     /// the map's prior as it is.
     pub(crate) next_prior: Option<MarginalPrior>,
+    /// The online calibration estimate the next solve starts from, kept by
+    /// the local-mapping worker once this update merges; `None` from a solve
+    /// without calibration states.
+    pub(crate) online_calibration: Option<OnlineCalibrationState>,
 }
 
 /// What a local solve did, for the caller to log; set by
@@ -98,6 +103,11 @@ pub struct LocalBaStats {
     /// Landmarks whose optimized position was not written back: behind an
     /// observing keyframe, or flung far from every observer.
     pub points_rejected: usize,
+    /// The online calibration gate held the states: no column, the carried
+    /// estimate as constants.
+    pub calibration_gated: bool,
+    /// Columns the online calibration states added to the reduced system.
+    pub calibration_columns: usize,
 }
 
 impl<D> BaUpdate<D> {
@@ -183,6 +193,7 @@ impl<D> BaSnapshot<D> {
             outlier_links: Vec::new(),
             erase_tested: ErasedTested::default(),
             next_prior: None,
+            online_calibration: None,
         }
     }
 }

@@ -18,6 +18,7 @@ use crate::loop_closure::{
 };
 use crate::mapping::ba::LargeWindow;
 use crate::mapping::ba::marginalization::BoundaryPrior;
+use crate::mapping::ba::online_calibration::OnlineCalibrationConfig;
 use crate::mapping::ba::outlier_erase::OutlierErase;
 use crate::tracking::KeyframePolicy;
 use crate::tracking::optical_flow::LkKernel;
@@ -134,6 +135,11 @@ impl OrbSlamPipeline {
         if self.mapping.local_ba.boundary != BoundaryPrior::ScaledEdge && !sensors.imu {
             return Err(ConfigError::InertialKnobWithoutImu(
                 "mapping.local_ba.boundary",
+            ));
+        }
+        if self.mapping.local_ba.online_calibration.is_enabled() && !sensors.imu {
+            return Err(ConfigError::InertialKnobWithoutImu(
+                "mapping.local_ba.online_calibration",
             ));
         }
         validate_loop_closing(&self.loop_closing, sensors)?;
@@ -385,6 +391,31 @@ fn validate_local_ba(config: &LocalBaConfig) -> Result<(), ConfigError> {
         check(at("outlier_erase"), rule.stereo_chi2, POSITIVE)?;
         check(at("outlier_erase"), rule.close_factor, AT_LEAST_ONE)?;
         check(at("outlier_erase"), rule.close_range_m, NON_NEGATIVE)?;
+    }
+    validate_online_calibration(&config.online_calibration)
+}
+
+/// Every online calibration sigma: each is the divisor of a prior row.
+fn validate_online_calibration(config: &OnlineCalibrationConfig) -> Result<(), ConfigError> {
+    let at = |field| format!("mapping.local_ba.online_calibration.{field}");
+    if let Some(prior) = config.camera_rotation {
+        check(
+            at("camera_rotation.step_sigma_deg"),
+            prior.step_sigma_deg,
+            POSITIVE,
+        )?;
+        check(
+            at("camera_rotation.value_sigma_deg"),
+            prior.value_sigma_deg,
+            POSITIVE,
+        )?;
+    }
+    if let Some(prior) = config.camera_focal {
+        check(at("camera_focal.step_sigma"), prior.step_sigma, POSITIVE)?;
+        check(at("camera_focal.value_sigma"), prior.value_sigma, POSITIVE)?;
+    }
+    if let Some(prior) = config.gyro_intrinsics {
+        check(at("gyro_intrinsics.sigma"), prior.sigma, POSITIVE)?;
     }
     Ok(())
 }

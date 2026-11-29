@@ -3,7 +3,9 @@
 //! Solvers consume immutable map snapshots and return numerical updates. The
 //! map owns capture and writeback; the local-mapping worker owns scheduling.
 
+pub(crate) mod calibration_states;
 pub mod marginalization;
+pub mod online_calibration;
 pub mod outlier_erase;
 pub mod schur;
 pub mod visual_information;
@@ -11,6 +13,9 @@ pub mod visual_information;
 use crate::features::ScalePyramid;
 use crate::mapping::ba::marginalization::{
     BoundaryPrior, FrozenPoseSigma, MarginalPrior, marginalize_frozen,
+};
+use crate::mapping::ba::online_calibration::{
+    OnlineCalibrationConfig, OnlineCalibrationInput, OnlineCalibrationState,
 };
 use crate::mapping::ba::outlier_erase::{
     EraseCandidate, OutlierErase, OutlierLink, OutlierSelection, select_outliers,
@@ -62,6 +67,10 @@ pub struct LocalBaParams {
     pub boundary: BoundaryPrior,
     /// The window a strongly tracked keyframe solves in; VI-BA only.
     pub large_window: LargeWindow,
+    /// Calibration states VI-BA estimates online; read only by
+    /// [`run_local_inertial_ba_calibrated`], which the local-mapping worker
+    /// calls with the estimate it carries.
+    pub online_calibration: OnlineCalibrationConfig,
 }
 
 /// ORB-SLAM3's larger window when tracking is strong (`LocalMapping.cc:148`,
@@ -103,6 +112,7 @@ impl Default for LocalBaParams {
             outlier_erase: OutlierErase::Off,
             boundary: BoundaryPrior::ScaledEdge,
             large_window: LargeWindow::Off,
+            online_calibration: OnlineCalibrationConfig::default(),
         }
     }
 }
@@ -477,6 +487,7 @@ pub fn run_local_inertial_ba(
 /// window of the same `active_keyframes`. With
 /// [`LocalBaParams::outlier_erase`] on, the update lists the rejected
 /// observations for the local-mapping worker to erase.
+/// [`LocalBaParams::online_calibration`] is not read here.
 pub fn run_local_inertial_ba_with(
     snapshot: BaSnapshot,
     camera: &PinholeCamera,
@@ -486,9 +497,60 @@ pub fn run_local_inertial_ba_with(
     stationary_factors: &[StationaryFactor],
     params: &LocalBaParams,
 ) -> BaUpdate {
+    run_local_inertial_ba_inner(
+        snapshot,
+        camera,
+        (imu_t_bc, gravity_world),
+        (wheel_factors, stationary_factors),
+        params,
+        None,
+    )
+}
+
+/// [`run_local_inertial_ba_with`] that also estimates
+/// [`LocalBaParams::online_calibration`]'s states, starting from
+/// `calibration`; the update carries the estimate the next solve starts
+/// from. With every state off it is [`run_local_inertial_ba_with`], whose
+/// solver it then calls.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_local_inertial_ba_calibrated(
+    snapshot: BaSnapshot,
+    camera: &PinholeCamera,
+    imu_t_bc: Option<Pose3d>,
+    gravity_world: Vec3F64,
+    wheel_factors: &[WheelOdomFactor],
+    stationary_factors: &[StationaryFactor],
+    params: &LocalBaParams,
+    calibration: &OnlineCalibrationState,
+) -> BaUpdate {
+    run_local_inertial_ba_inner(
+        snapshot,
+        camera,
+        (imu_t_bc, gravity_world),
+        (wheel_factors, stationary_factors),
+        params,
+        params
+            .online_calibration
+            .is_enabled()
+            .then_some(calibration),
+    )
+}
+
+/// The one body of both entries; `None` solves with the plain solver.
+fn run_local_inertial_ba_inner(
+    snapshot: BaSnapshot,
+    camera: &PinholeCamera,
+    (imu_t_bc, gravity_world): (Option<Pose3d>, Vec3F64),
+    (wheel_factors, stationary_factors): (&[WheelOdomFactor], &[StationaryFactor]),
+    params: &LocalBaParams,
+    calibration: Option<&OnlineCalibrationState>,
+) -> BaUpdate {
     let mut update = snapshot.into_update();
     let snapshot = &update.snapshot;
-    use crate::mapping::ba::schur::visual_inertial_bundle_adjust;
+    use crate::mapping::ba::schur::{
+        boundary_under_calibration, visual_inertial_bundle_adjust,
+        visual_inertial_bundle_adjust_calibrated,
+    };
 
     const MIN_OBSERVATIONS: usize = 8;
 
@@ -660,30 +722,75 @@ pub fn run_local_inertial_ba_with(
         boundary: params.boundary,
         ..ViBaParams::default()
     };
+    // The map edge of each IMU edge, in the same order, for the calibrated
+    // solve's re-integration.
+    let calibration_input = calibration.map(|start| OnlineCalibrationInput {
+        config: params.online_calibration,
+        start,
+        map_edges: snapshot
+            .imu_factors()
+            .iter()
+            .filter(|f| {
+                let from = frame_idx_to_slot.get(&f.prev_kf_idx);
+                let to = frame_idx_to_slot.get(&f.curr_kf_idx);
+                from.zip(to)
+                    .is_some_and(|(&from, &to)| from >= active_start || to >= active_start)
+            })
+            .collect(),
+        active_keyframes: params.active_keyframes,
+    });
     let boundary = imu_edges
         .iter()
         .position(|e| e.from_idx < active_start && e.to_idx >= active_start);
+    // A calibrated solve reads the boundary edge under its calibration, so
+    // the prior is formed there: the carried values before the solve, the
+    // solved ones for the fallback after it.
+    let calibrated_boundary =
+        |input: Option<&OnlineCalibrationInput<'_>>, e: usize, bias, params: &ViBaParams| {
+            input.map(|input| boundary_under_calibration(params, input, e, &imu_edges[e], bias))
+        };
     if let (BoundaryPrior::Marginal(sigma), Some(e)) = (params.boundary, boundary) {
-        vi_params.prior =
-            match carried_prior(snapshot, &vi_keyframes, &imu_edges[e], &vi_params, sigma) {
-                Ok(prior) => Some(prior),
-                Err(NoPrior(reason)) => {
-                    debug_eprintln!("[vi_ba] PRIOR fallback: {reason}");
-                    None
-                }
-            };
+        let bias = vi_keyframes[imu_edges[e].from_idx].bias;
+        let calibrated = calibrated_boundary(calibration_input.as_ref(), e, bias, &vi_params);
+        let (prior_params, edge) = calibrated
+            .as_ref()
+            .map_or((&vi_params, &imu_edges[e]), |(p, edge)| (p, edge));
+        let carried = carried_prior(snapshot, &vi_keyframes, edge, prior_params, sigma);
+        vi_params.prior = match carried {
+            Ok(prior) => Some(prior),
+            Err(NoPrior(reason)) => {
+                debug_eprintln!("[vi_ba] PRIOR fallback: {reason}");
+                None
+            }
+        };
     }
 
-    let vi_result = match visual_inertial_bundle_adjust(
-        &vi_keyframes,
-        &window.positions,
-        &observations,
-        &imu_edges,
-        &wheel_edges,
-        &stationary_edges,
-        camera,
-        &vi_params,
-    ) {
+    let solved = match calibration_input.as_ref() {
+        None => visual_inertial_bundle_adjust(
+            &vi_keyframes,
+            &window.positions,
+            &observations,
+            &imu_edges,
+            &wheel_edges,
+            &stationary_edges,
+            camera,
+            &vi_params,
+        )
+        .map(|result| (result, None)),
+        Some(input) => visual_inertial_bundle_adjust_calibrated(
+            &vi_keyframes,
+            &window.positions,
+            &observations,
+            &imu_edges,
+            &wheel_edges,
+            &stationary_edges,
+            camera,
+            &vi_params,
+            input,
+        )
+        .map(|(result, outcome)| (result, Some(outcome))),
+    };
+    let (vi_result, outcome) = match solved {
         Ok(r) => r,
         Err(error) => {
             debug_eprintln!("[vi_ba] local inertial BA failed, window unchanged: {error}");
@@ -740,8 +847,21 @@ pub fn run_local_inertial_ba_with(
         // A solve that fell back starts the chain from its own result, at
         // the state the merge writes.
         update.next_prior = vi_params.prior.take().or_else(|| {
-            let edge = &imu_edges[e];
-            let (from, to) = (edge.from_idx, edge.to_idx);
+            let (from, to) = (imu_edges[e].from_idx, imu_edges[e].to_idx);
+            let solved_input =
+                calibration_input
+                    .as_ref()
+                    .zip(outcome.as_ref())
+                    .map(|(input, outcome)| OnlineCalibrationInput {
+                        start: &outcome.next,
+                        map_edges: input.map_edges.clone(),
+                        ..*input
+                    });
+            let bias = vi_result.keyframes[from].bias;
+            let calibrated = calibrated_boundary(solved_input.as_ref(), e, bias, &vi_params);
+            let (prior_params, edge) = calibrated
+                .as_ref()
+                .map_or((&vi_params, &imu_edges[e]), |(p, edge)| (p, edge));
             let next = ViBaKeyframe {
                 pose: update.keyframes[to].pose_world_to_cam,
                 ..vi_result.keyframes[to].clone()
@@ -751,7 +871,7 @@ pub fn run_local_inertial_ba_with(
                 &vi_result.keyframes[from],
                 &next,
                 edge,
-                &vi_params,
+                prior_params,
                 sigma,
             )
             .ok()
@@ -768,7 +888,10 @@ pub fn run_local_inertial_ba_with(
         cheirality_rejections: vi_result.cheirality_rejections,
         cheirality_points_held: vi_result.cheirality_points_held,
         points_rejected,
+        calibration_gated: outcome.as_ref().is_some_and(|outcome| outcome.gated),
+        calibration_columns: outcome.as_ref().map_or(0, |outcome| outcome.columns),
     });
+    update.online_calibration = outcome.map(|outcome| outcome.next);
     update
 }
 

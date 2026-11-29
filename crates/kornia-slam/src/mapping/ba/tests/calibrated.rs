@@ -1,0 +1,802 @@
+//! Online calibration in the local VI-BA, on windows from a varying-motion
+//! generator: each state recovered from an injected offset, the gate, the
+//! stereo rows, and the border against the cost it linearizes.
+
+use std::f64::consts::PI;
+
+use super::*;
+use crate::mapping::ba::calibration_states::GyroIntrinsics;
+use crate::mapping::ba::online_calibration::{
+    FocalSlicePrior, GyroIntrinsicsPrior, RotationSlicePrior,
+};
+use kornia_algebra::Mat3F64;
+use kornia_sensors::imu::{ImuCalib, ImuMeasurement};
+
+/// 5 keyframes, 4 edges of 0.5 s, all but the first keyframe free.
+const KEYFRAMES: usize = 5;
+const EDGE_SEC: f64 = 0.5;
+const ACTIVE: usize = 4;
+const SAMPLE_SEC: f64 = 1e-3;
+/// `α(t) = (A / 2πf)(1 − cos 2πf t)`, A = 1 rad/s, f = 0.7 Hz.
+const RATE: f64 = 1.0;
+const FREQ: f64 = 0.7;
+/// Forward speed (m/s) and sway amplitude (m): the speed stays above the gate.
+const V0: f64 = 0.5;
+const SWAY: f64 = 0.05;
+
+/// LaMAria's IMU noise (`R_11_5cp.json`, `imu0`).
+fn lamaria_calib() -> ImuCalib {
+    ImuCalib {
+        gyro_noise: 1.75e-4,
+        accel_noise: 7.8e-4,
+        gyro_bias_noise: 2e-6,
+        accel_bias_noise: 4e-5,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Motion {
+    /// Rotation about body x as well as about body y, the gravity axis.
+    two_axis: bool,
+    v0: f64,
+    sway: f64,
+}
+
+impl Motion {
+    const VARYING: Self = Self {
+        two_axis: true,
+        v0: V0,
+        sway: SWAY,
+    };
+    const YAW_ONLY: Self = Self {
+        two_axis: false,
+        v0: V0,
+        sway: SWAY,
+    };
+    const PURE_ROTATION: Self = Self {
+        two_axis: false,
+        v0: 0.0,
+        sway: 0.0,
+    };
+
+    fn angle(t: f64) -> f64 {
+        RATE / (2.0 * PI * FREQ) * (1.0 - (2.0 * PI * FREQ * t).cos())
+    }
+
+    /// `R_wb(t) = Exp(α e_x) · Exp(α e_y)`, or `Exp(α e_y)` on one axis.
+    fn rotation_wb(&self, t: f64) -> Mat3F64 {
+        let a = Self::angle(t);
+        let yaw = SO3F64::exp(Vec3F64::new(0.0, a, 0.0)).matrix();
+        if self.two_axis {
+            SO3F64::exp(Vec3F64::new(a, 0.0, 0.0)).matrix() * yaw
+        } else {
+            yaw
+        }
+    }
+
+    fn position(&self, t: f64) -> Vec3F64 {
+        Vec3F64::new(self.v0 * t, self.sway * (2.0 * PI * FREQ * t).sin(), 0.0)
+    }
+
+    fn velocity(&self, t: f64) -> Vec3F64 {
+        Vec3F64::new(
+            self.v0,
+            self.sway * 2.0 * PI * FREQ * (2.0 * PI * FREQ * t).cos(),
+            0.0,
+        )
+    }
+
+    /// `T_bw(t)`.
+    fn body_pose(&self, t: f64) -> Pose3d {
+        let r_bw = self.rotation_wb(t).transpose();
+        Pose3d::new(r_bw, (r_bw * self.position(t)) * -1.0)
+    }
+
+    /// The noise-free sample covering `(τ − dt, τ]`: the rotation and the
+    /// velocity change over its interval, so the integrator (each sample held
+    /// over the interval ending at its stamp) reproduces the motion.
+    fn sample(&self, tau: f64, gravity: Vec3F64, gyro: &GyroIntrinsics) -> ImuMeasurement {
+        let start = tau - SAMPLE_SEC;
+        let r_bw0 = self.rotation_wb(start).transpose();
+        let step = SO3F64::from_matrix(&(r_bw0 * self.rotation_wb(tau))).log();
+        let dv = self.velocity(tau) - self.velocity(start) - gravity * SAMPLE_SEC;
+        ImuMeasurement {
+            timestamp: tau,
+            gyro: gyro.apply(step * (1.0 / SAMPLE_SEC)),
+            accel: (r_bw0 * dv) * (1.0 / SAMPLE_SEC),
+        }
+    }
+}
+
+/// What a window injects; the solver gets the factory calibration.
+#[derive(Clone, Copy)]
+struct Truth {
+    motion: Motion,
+    /// The primary camera's rotation offset, camera frame (rad).
+    theta0: Vec3F64,
+    imu_t_bc: Option<Pose3d>,
+    /// A secondary camera: its factory extrinsic to camera 0 and its
+    /// rotation offset (rad).
+    secondary: Option<(Pose3d, Vec3F64)>,
+    /// Focal scale minus one of every camera.
+    focal: f64,
+}
+
+impl Default for Truth {
+    fn default() -> Self {
+        Self {
+            motion: Motion::VARYING,
+            theta0: Vec3F64::ZERO,
+            imu_t_bc: Some(extrinsic()),
+            secondary: None,
+            focal: 0.0,
+        }
+    }
+}
+
+fn extrinsic() -> Pose3d {
+    Pose3d::new(
+        SO3F64::exp(Vec3F64::new(0.1, -0.2, 0.05)).matrix(),
+        Vec3F64::new(0.02, -0.01, 0.03),
+    )
+}
+
+fn secondary_extrinsic() -> Pose3d {
+    Pose3d::new(
+        SO3F64::exp(Vec3F64::new(0.0, 0.6, 0.0)).matrix(),
+        Vec3F64::new(-0.1, 0.0, 0.0),
+    )
+}
+
+fn rotation_pose(theta: Vec3F64) -> Pose3d {
+    Pose3d::new(SO3F64::exp(theta).matrix(), Vec3F64::ZERO)
+}
+
+/// Narrow lens, stiff enough that the fixed landmarks pin the poses.
+fn narrow_camera(scale: f64) -> PinholeCamera {
+    PinholeCamera {
+        fx: 4000.0 * scale,
+        fy: 4000.0 * scale,
+        cx: 320.0,
+        cy: 240.0,
+        k1: 0.0,
+        k2: 0.0,
+        p1: 0.0,
+        p2: 0.0,
+    }
+}
+
+struct Scene {
+    keyframes: Vec<ViBaKeyframe>,
+    points: Vec<Vec3F64>,
+    observations: Vec<BaObservation>,
+    imu_edges: Vec<ImuFactor>,
+    map_edges: Vec<MapImuFactor>,
+    camera: PinholeCamera,
+    params: ViBaParams,
+    /// True `T_bw` per keyframe.
+    body: Vec<Pose3d>,
+}
+
+/// Fixed landmarks in front of the camera at `camera_from_primary · T_cw` of
+/// every free keyframe, near and far together to separate rotation from
+/// translation.
+fn vision(
+    keyframes: &[ViBaKeyframe],
+    camera: &PinholeCamera,
+    camera_from_primary: &Pose3d,
+    near: f64,
+    points: &mut Vec<Vec3F64>,
+    observations: &mut Vec<BaObservation>,
+) {
+    for (pose_idx, kf) in keyframes.iter().enumerate().skip(1) {
+        let t_wc = camera_from_primary.compose(&kf.pose).inverse();
+        for ix in -3..=3 {
+            for iy in -3..=3 {
+                let z = if (ix + iy) % 2 == 0 { near } else { 15.0 };
+                let p_cam = Vec3F64::new(ix as f64 * 0.2 * z, iy as f64 * 0.2 * z, z);
+                observations.push(BaObservation {
+                    pose_idx,
+                    point_idx: points.len(),
+                    pixel: [
+                        (camera.fx * p_cam.x / z + camera.cx) as f32,
+                        (camera.fy * p_cam.y / z + camera.cy) as f32,
+                    ],
+                    fixed_point: true,
+                    ..Default::default()
+                });
+                points.push(t_wc.transform_point(&p_cam));
+            }
+        }
+    }
+}
+
+/// The true camera poses are `T_cw = Exp(θ_0) · imu_t_bc⁻¹ · T_bw`, so
+/// `imu_t_bc · Exp(−θ_0) · T_cw` is the true body; each map edge holds the
+/// samples over `[t0, t1]`, read by a gyro with intrinsics `gyro`.
+fn window_with_gyro(truth: &Truth, gyro: &GyroIntrinsics) -> Scene {
+    let defaults = ViBaParams::default();
+    let gravity = defaults.gravity;
+    let camera = narrow_camera(1.0);
+    let true_camera = narrow_camera(1.0 + truth.focal);
+    let times: Vec<f64> = (0..KEYFRAMES).map(|k| k as f64 * EDGE_SEC).collect();
+    let body: Vec<Pose3d> = times.iter().map(|&t| truth.motion.body_pose(t)).collect();
+    let camera_from_body =
+        rotation_pose(truth.theta0).compose(&truth.imu_t_bc.unwrap_or(Pose3d::IDENTITY).inverse());
+    let keyframes: Vec<ViBaKeyframe> = times
+        .iter()
+        .zip(&body)
+        .enumerate()
+        .map(|(k, (&t, pose_bw))| ViBaKeyframe {
+            pose: camera_from_body.compose(pose_bw),
+            velocity: truth.motion.velocity(t),
+            bias: ImuBias::default(),
+            fixed: k == 0,
+        })
+        .collect();
+
+    let (mut points, mut observations) = (Vec::new(), Vec::new());
+    vision(
+        &keyframes,
+        &true_camera,
+        &Pose3d::IDENTITY,
+        1.5,
+        &mut points,
+        &mut observations,
+    );
+    let mut observation_views = vec![0u8; observations.len()];
+    let mut rig_views = Vec::new();
+    if let Some((camera_from_primary, phi)) = truth.secondary {
+        let true_pose = rotation_pose(phi).compose(&camera_from_primary);
+        vision(
+            &keyframes,
+            &true_camera,
+            &true_pose,
+            2.0,
+            &mut points,
+            &mut observations,
+        );
+        observation_views.resize(observations.len(), 1);
+        rig_views.push(RigObservationCamera {
+            camera: camera.clone(),
+            camera_from_primary,
+        });
+    }
+
+    let last = ((KEYFRAMES - 1) as f64 * EDGE_SEC / SAMPLE_SEC).round() as i64;
+    let samples: Vec<ImuMeasurement> = (0..=last)
+        .map(|k| truth.motion.sample(k as f64 * SAMPLE_SEC, gravity, gyro))
+        .collect();
+    let map_edges: Vec<MapImuFactor> = (0..KEYFRAMES - 1)
+        .map(|e| {
+            let (t0, t1) = (times[e], times[e + 1]);
+            let raw_samples: Vec<ImuMeasurement> = samples
+                .iter()
+                .filter(|s| s.timestamp >= t0 && s.timestamp <= t1)
+                .copied()
+                .collect();
+            MapImuFactor {
+                prev_kf_idx: e,
+                curr_kf_idx: e + 1,
+                preintegrated: PreintegratedImu::from_measurements(
+                    ImuBias::default(),
+                    lamaria_calib(),
+                    &raw_samples,
+                    t0,
+                    t1,
+                ),
+                raw_samples,
+                t0,
+                t1,
+                bias_walk_extra_s: 0.0,
+            }
+        })
+        .collect();
+    let imu_edges = map_edges
+        .iter()
+        .map(|m| ImuFactor::new(m.prev_kf_idx, m.curr_kf_idx, m.preintegrated.clone()))
+        .collect();
+    Scene {
+        keyframes,
+        points,
+        observations,
+        imu_edges,
+        map_edges,
+        camera,
+        params: ViBaParams {
+            imu_t_bc: truth.imu_t_bc,
+            rig_views,
+            observation_views,
+            max_iterations: 50,
+            ..defaults
+        },
+        body,
+    }
+}
+
+fn window(truth: &Truth) -> Scene {
+    window_with_gyro(truth, &GyroIntrinsics::IDENTITY)
+}
+
+/// The priors for the states that are on.
+fn config(rotation: bool, focal: bool, gyro: bool) -> OnlineCalibrationConfig {
+    OnlineCalibrationConfig {
+        camera_rotation: rotation.then_some(RotationSlicePrior {
+            step_sigma_deg: 0.05,
+            value_sigma_deg: 1.0,
+        }),
+        camera_focal: focal.then_some(FocalSlicePrior {
+            step_sigma: 5e-4,
+            value_sigma: 0.01,
+        }),
+        gyro_intrinsics: gyro.then_some(GyroIntrinsicsPrior { sigma: 0.005 }),
+    }
+}
+
+fn input<'a>(
+    window: &'a Scene,
+    config: OnlineCalibrationConfig,
+    start: &'a OnlineCalibrationState,
+    active_keyframes: usize,
+) -> OnlineCalibrationInput<'a> {
+    OnlineCalibrationInput {
+        config,
+        start,
+        map_edges: window.map_edges.iter().collect(),
+        active_keyframes,
+    }
+}
+
+/// One solve through the entry, from `start`.
+fn calibrated(
+    window: &Scene,
+    config: OnlineCalibrationConfig,
+    start: &OnlineCalibrationState,
+    active_keyframes: usize,
+) -> (ViBaResult, CalibratedOutcome) {
+    let input = input(window, config, start, active_keyframes);
+    visual_inertial_bundle_adjust_calibrated(
+        &window.keyframes,
+        &window.points,
+        &window.observations,
+        &window.imu_edges,
+        &[],
+        &[],
+        &window.camera,
+        &window.params,
+        &input,
+    )
+    .unwrap()
+}
+
+fn kf_local(window: &Scene) -> Vec<i64> {
+    free_keyframe_slots(
+        &window.keyframes,
+        &window.observations,
+        &window.imu_edges,
+        &[],
+        &[],
+    )
+}
+
+/// One solve from the factory calibration; `force_open` opens the gate
+/// whatever the speed. Returns the solved values in the solve's layout.
+fn solve_window(
+    window: &Scene,
+    config: OnlineCalibrationConfig,
+    force_open: bool,
+) -> (ViBaResult, Calibration, Layout) {
+    let start = OnlineCalibrationState::default();
+    let input = input(window, config, &start, ACTIVE);
+    let mut solve =
+        CalibratedSolve::new(&window.keyframes, &kf_local(window), &window.params, &input);
+    solve.free |= force_open;
+    let (result, outcome) = solve_calibrated(
+        &window.keyframes,
+        &window.points,
+        &window.observations,
+        (&window.imu_edges, &[], &[]),
+        &window.camera,
+        &window.params,
+        &input,
+        &solve,
+    )
+    .unwrap();
+    assert!(!outcome.gated);
+    (result, outcome.next.start(&solve.layout), solve.layout)
+}
+
+fn rotation_deg(values: &Calibration, layout: &Layout, camera: usize) -> [f64; 3] {
+    let at = layout.rotation(camera).unwrap();
+    values.vec3(at).to_array().map(f64::to_degrees)
+}
+
+fn angle_deg(a: &Mat3F64, b: &Mat3F64) -> f64 {
+    SO3F64::from_matrix(&(a.transpose() * *b))
+        .log()
+        .length()
+        .to_degrees()
+}
+
+fn assert_same_preintegration(a: &PreintegratedImu, b: &PreintegratedImu, what: &str) {
+    assert_eq!(a.delta_rotation, b.delta_rotation, "{what}: ΔR");
+    assert_eq!(a.delta_velocity, b.delta_velocity, "{what}: Δv");
+    assert_eq!(a.delta_position, b.delta_position, "{what}: Δp");
+    assert_eq!(a.dt, b.dt, "{what}: dt");
+    assert_eq!(a.covariance, b.covariance, "{what}: covariance");
+    assert_eq!(a.bias_covariance, b.bias_covariance, "{what}: bias walk");
+}
+
+/// At the factory gyro the re-integration is `MapImuFactor::repreintegrate`.
+#[test]
+fn gyro_reintegration_at_the_factory_gyro_is_repreintegrate() {
+    let window = window(&Truth::default());
+    let start = OnlineCalibrationState::default();
+    let input = input(&window, config(false, false, true), &start, ACTIVE);
+    let solve = CalibratedSolve::new(
+        &window.keyframes,
+        &kf_local(&window),
+        &window.params,
+        &input,
+    );
+    let bias = ImuBias {
+        gyro: Vec3F64::new(1e-3, -2e-3, 5e-4),
+        accel: Vec3F64::new(0.02, -0.01, 0.03),
+    };
+    for e in [0, 1, KEYFRAMES - 2] {
+        let edge = &window.map_edges[e];
+        let reintegrated = solve.reintegrate(edge, bias, &solve.previous).unwrap();
+        assert_same_preintegration(
+            &reintegrated,
+            &edge.repreintegrate(bias),
+            &format!("edge {e}"),
+        );
+    }
+}
+
+/// The rotation offsets, each a single solve from 0. The secondary camera's
+/// is observed by vision on every axis, the primary's by the IMU across two
+/// rotation axes; about the only rotation axis of a yaw-only window the
+/// value and step priors hold it.
+#[test]
+fn online_rotation_observability() {
+    let injected = 0.3f64.to_radians();
+    let rotation = config(true, false, false);
+
+    let window_rig = window(&Truth {
+        secondary: Some((secondary_extrinsic(), Vec3F64::new(injected, 0.0, 0.0))),
+        ..Truth::default()
+    });
+    let (_, values, layout) = solve_window(&window_rig, rotation, false);
+    let phi = rotation_deg(&values, &layout, 1);
+    assert!((phi[0] - 0.3).abs() <= 0.03, "camera 1 offset {phi:?}°");
+    assert!(
+        phi[1].abs() <= 0.03 && phi[2].abs() <= 0.03,
+        "camera 1 offset {phi:?}°"
+    );
+
+    let window_primary = window(&Truth {
+        theta0: Vec3F64::new(injected, 0.0, 0.0),
+        ..Truth::default()
+    });
+    let (_, values, layout) = solve_window(&window_primary, rotation, false);
+    let theta = rotation_deg(&values, &layout, 0);
+    assert!((theta[0] - 0.3).abs() <= 0.03, "camera 0 offset {theta:?}°");
+    assert!(
+        theta[1].abs() <= 0.03 && theta[2].abs() <= 0.03,
+        "camera 0 offset {theta:?}°"
+    );
+
+    // Camera and body axes coincide, so the yaw axis is the camera's y.
+    let window_yaw = window(&Truth {
+        motion: Motion::YAW_ONLY,
+        theta0: Vec3F64::new(0.0, injected, 0.0),
+        imu_t_bc: None,
+        ..Truth::default()
+    });
+    let (_, values, layout) = solve_window(&window_yaw, rotation, false);
+    let theta = rotation_deg(&values, &layout, 0);
+    assert!(theta[1].abs() < 0.03, "yaw offset {theta:?}°");
+    assert!(
+        theta[0].abs() <= 0.03 && theta[2].abs() <= 0.03,
+        "tilt {theta:?}°"
+    );
+}
+
+/// Pure rotation with the focal 0.5 % long, focal and gyro both on: the two
+/// trade about the rotation axis, and their sum is what is observed.
+#[test]
+fn focal_and_gyro_scale_trade() {
+    let window = window(&Truth {
+        motion: Motion::PURE_ROTATION,
+        imu_t_bc: None,
+        focal: 0.005,
+        ..Truth::default()
+    });
+    // No motion: the gate would hold the states.
+    let (_, values, layout) = solve_window(&window, config(false, true, true), true);
+    let focal = values.values[layout.focal(0).unwrap()];
+    let gyro = values.gyro(&layout).scale.y;
+    let sum = focal + gyro;
+    assert!(
+        (0.004..=0.006).contains(&sum),
+        "focal {:.4} % + gyro y {:.4} % = {:.4} %",
+        focal * 1e2,
+        gyro * 1e2,
+        sum * 1e2
+    );
+}
+
+/// A gyro scale injected in the readings is undone by re-integration along
+/// the window's rotation. The body rate of this motion is nearly
+/// `(cos α, 1, sin α) α̇`, so the x and y scales and the xy shear trade with
+/// each other: only the corrected rate is observed, not each entry.
+#[test]
+fn online_gyro_scale_corrects_the_window_rate() {
+    let injected = GyroIntrinsics {
+        scale: Vec3F64::new(0.0, 0.004, 0.0),
+        shear: Vec3F64::ZERO,
+    };
+    let window = window_with_gyro(&Truth::default(), &injected);
+    let (_, values, layout) = solve_window(&window, config(false, false, true), false);
+    let solved = values.gyro(&layout);
+    let gravity = window.params.gravity;
+    let worst = |gyro: &GyroIntrinsics| {
+        (1..(KEYFRAMES - 1) * 500)
+            .map(|k| {
+                let tau = k as f64 * SAMPLE_SEC;
+                let truth = Motion::VARYING
+                    .sample(tau, gravity, &GyroIntrinsics::IDENTITY)
+                    .gyro;
+                let read = Motion::VARYING.sample(tau, gravity, &injected).gyro;
+                (gyro.apply(read) - truth).length() / truth.length().max(1e-3)
+            })
+            .fold(0.0f64, f64::max)
+    };
+    let (before, after) = (worst(&GyroIntrinsics::IDENTITY), worst(&solved));
+    assert!(
+        after <= 0.25 * before,
+        "rate error {:.3} % uncorrected, {:.3} % corrected ({solved:?})",
+        before * 1e2,
+        after * 1e2
+    );
+}
+
+/// A stereo depth is measured under the factory calibration: with the focal
+/// `(1 + s) f`, `f·B/d` reads `z / (1 + s)`. With a camera state on, those
+/// rows would pull it back to the factory value, so they stay out.
+#[test]
+fn stereo_depths_do_not_hold_the_focal_at_the_factory_value() {
+    let focal = 0.005;
+    let mut window = window(&Truth {
+        focal,
+        ..Truth::default()
+    });
+    for o in &mut window.observations {
+        let z = window.keyframes[o.pose_idx]
+            .pose
+            .transform_point(&window.points[o.point_idx])
+            .z;
+        o.depth_meas = Some((z / (1.0 + focal)) as f32);
+        // A quarter pixel of disparity on a 0.1 m baseline.
+        o.depth_sigma = (0.25 * z * z / (window.camera.fx * 0.1)) as f32;
+    }
+    let (_, values, layout) = solve_window(&window, config(false, true, false), false);
+    let estimate = values.values[layout.focal(0).unwrap()];
+    assert!(
+        (estimate - focal).abs() <= 1e-4,
+        "focal {:.3} % estimated {:.4} %",
+        focal * 1e2,
+        estimate * 1e2
+    );
+}
+
+/// Below 0.2 m/s on the oldest free keyframe, or one free keyframe short of
+/// `active_keyframes`, a solve adds no column and returns the carried
+/// estimate unchanged.
+#[test]
+fn a_slow_or_short_window_holds_the_states() {
+    let config = config(true, false, false);
+    let mut window = window(&Truth {
+        theta0: Vec3F64::new(0.1f64.to_radians(), 0.0, 0.0),
+        ..Truth::default()
+    });
+    let (_, carried) = calibrated(&window, config, &OnlineCalibrationState::default(), ACTIVE);
+    assert!(!carried.gated);
+    let carried = carried.next;
+    assert_eq!(carried.solves(), 1);
+    let direction = window.keyframes[1].velocity.normalize();
+
+    window.keyframes[1].velocity = direction * 0.19;
+    let (_, outcome) = calibrated(&window, config, &carried, ACTIVE);
+    assert!(outcome.gated);
+    assert_eq!(outcome.columns, 0);
+    assert_eq!(outcome.next, carried);
+
+    window.keyframes[1].velocity = direction * 0.21;
+    let (_, outcome) = calibrated(&window, config, &carried, ACTIVE);
+    assert!(!outcome.gated);
+    assert_eq!(outcome.columns, Layout::online(&config, 1).len);
+
+    let (_, outcome) = calibrated(&window, config, &carried, ACTIVE + 1);
+    assert_eq!(outcome.columns, 0);
+    assert_eq!(outcome.next, carried);
+}
+
+/// The primary offset lives on the IMU side, so the solved keyframes stay in
+/// the camera frame tracking estimates, and the body
+/// `imu_t_bc · Exp(−θ_0) · T_cw` is the true one.
+#[test]
+fn online_imu_side_rotation_keeps_camera_frame() {
+    let injected = 0.3f64.to_radians();
+    let truth = Truth {
+        theta0: Vec3F64::new(injected, 0.0, 0.0),
+        ..Truth::default()
+    };
+    let window = window(&truth);
+    let (result, values, layout) = solve_window(&window, config(true, false, false), false);
+    let theta = values.vec3(layout.rotation(0).unwrap());
+    let imu_t_bc = imu_t_bc_with_offset(truth.imu_t_bc.as_ref(), theta);
+    for k in 1..KEYFRAMES {
+        let (solved, start) = (&result.keyframes[k].pose, &window.keyframes[k].pose);
+        let rotation = angle_deg(&solved.rotation, &start.rotation);
+        assert!(rotation < 0.005, "keyframe {k} turned {rotation:.5}°");
+        let centre = (solved.inverse().translation - start.inverse().translation).length();
+        assert!(centre < 1e-3, "keyframe {k} moved {centre:.2e} m");
+        let body = imu_t_bc.compose(solved);
+        let error = angle_deg(&body.rotation, &window.body[k].rotation);
+        assert!(error < 0.03, "keyframe {k} body off by {error:.4}°");
+    }
+}
+
+/// Only the gyro state re-integrates the IMU edges.
+#[test]
+fn only_the_gyro_reintegrates() {
+    let window = window(&Truth::default());
+    let start = OnlineCalibrationState::default();
+    for (rotation, focal, gyro) in [
+        (true, false, false),
+        (false, true, false),
+        (true, true, true),
+    ] {
+        let input = input(&window, config(rotation, focal, gyro), &start, ACTIVE);
+        let solve = CalibratedSolve::new(
+            &window.keyframes,
+            &kf_local(&window),
+            &window.params,
+            &input,
+        );
+        let edges = solve.reintegrated_edges(&window.imu_edges, &window.keyframes, &solve.previous);
+        assert_eq!(edges.map(|e| e.len()), gyro.then_some(KEYFRAMES - 1));
+    }
+}
+
+/// With fixed landmarks nothing is eliminated, so the calibration rows of
+/// the system's right-hand side are minus the derivative of the solve's
+/// cost (data at an offset from the truth, every residual a Huber inlier).
+#[test]
+fn the_border_is_the_derivative_of_the_cost() {
+    let window = window(&Truth {
+        theta0: Vec3F64::new(0.02f64.to_radians(), 0.0, 0.0),
+        secondary: Some((secondary_extrinsic(), Vec3F64::new(0.0, 0.0, 2e-4))),
+        focal: 5e-5,
+        ..Truth::default()
+    });
+    let config = config(true, true, true);
+    let start = OnlineCalibrationState::default();
+    let input = input(&window, config, &start, ACTIVE);
+    let kf_local = kf_local(&window);
+    let solve = CalibratedSolve::new(&window.keyframes, &kf_local, &window.params, &input);
+    assert!(solve.free);
+    let point_local = free_point_slots(&window.observations, window.points.len());
+    let n_free_kf = kf_local.iter().filter(|&&l| l >= 0).count();
+    let depth_on = vec![false; window.observations.len()];
+    let se3s: Vec<SE3F32> = window
+        .keyframes
+        .iter()
+        .map(|kf| pose_to_se3(&kf.pose))
+        .collect();
+    let state = SystemState {
+        kfs: &window.keyframes,
+        se3s: &se3s,
+        xyz: &window.points,
+    };
+    let frame = Window {
+        observations: &window.observations,
+        depth_on: &depth_on,
+        kf_local: &kf_local,
+        point_local: &point_local,
+        n_free_kf,
+        n_free_pts: 0,
+        wheel_edges: &[],
+        wheel_info: &[],
+        stationary_edges: &[],
+        stationary_info: &[],
+        prior: None,
+    };
+    let at = |values: &Calibration| {
+        let mut applied = Applied::new(&window.params, &window.camera);
+        solve.apply(&window.params, &window.camera, values, &mut applied);
+        let edges = solve
+            .reintegrated_edges(&window.imu_edges, &window.keyframes, values)
+            .unwrap();
+        (applied, edges)
+    };
+    let cost = |values: &Calibration| {
+        let (applied, edges) = at(values);
+        system_cost(&frame.inputs(&applied, &edges), &state) + prior_cost(&solve, values)
+    };
+    let calib = Calibration {
+        values: (0..solve.layout.len)
+            .map(|c| 1e-4 * ((c % 3) as f64 - 1.0))
+            .collect(),
+    };
+    let (applied, edges) = at(&calib);
+    let mut inliers = vec![false; window.observations.len()];
+    let (system, border) = solve.build(
+        &frame.inputs(&applied, &edges),
+        &state,
+        (&window.params, &window.camera, &calib),
+        0.0,
+        (&mut inliers, false),
+        &[],
+    );
+    let base = border.unwrap().base;
+    for c in 0..solve.layout.len {
+        // The visual columns go through the f32 projection, whose round-off
+        // puts noise on a difference that grows as 1/h. In the inlier region
+        // the cost is near-quadratic, so central differences at h and 2h
+        // differ by that noise alone: three times it is the tolerance. A
+        // visual step of 5e-4 moves a pixel by 2 px, inside the 5 px knee.
+        let visual = solve.layout.rotation(1).is_some_and(|at| c >= at)
+            && solve.layout.gyro().is_some_and(|at| c < at);
+        let h = if visual { 2.5e-4 } else { 1e-5 };
+        let shifted = |d: f64| {
+            let mut values = calib.clone();
+            values.values[c] += d;
+            values
+        };
+        let central = |h: f64| (cost(&shifted(h)) - cost(&shifted(-h))) / (2.0 * h);
+        let (derivative, wider) = (central(h), central(2.0 * h));
+        let row = -system.m_vec[base + c];
+        // A re-integrated edge's covariance moves with the gyro state, and
+        // Gauss-Newton holds the information fixed: the cost's derivative
+        // carries an extra `½ rᵀ (dΩ/dS) r` the system leaves out.
+        let gyro = solve.layout.gyro().is_some_and(|at| c >= at);
+        let relative = if gyro { 5e-3 } else { 1e-4 };
+        let tolerance = relative * derivative.abs() + 3.0 * (derivative - wider).abs();
+        assert!(
+            (row - derivative).abs() <= tolerance,
+            "column {c}: system {row:.6e}, cost derivative {derivative:.6e} ± {tolerance:.2e}"
+        );
+    }
+}
+
+/// A rig beyond what an observation's camera index can name is refused
+/// before the layout or the border is sized.
+#[test]
+fn a_rig_beyond_the_camera_index_is_refused() {
+    let mut window = window(&Truth::default());
+    let view = RigObservationCamera {
+        camera: window.camera.clone(),
+        camera_from_primary: secondary_extrinsic(),
+    };
+    window.params.rig_views = vec![view; MAX_SECONDARY_CAMERAS + 1];
+    let start = OnlineCalibrationState::default();
+    let input = input(&window, config(true, true, true), &start, ACTIVE);
+    let refused = visual_inertial_bundle_adjust_calibrated(
+        &window.keyframes,
+        &window.points,
+        &window.observations,
+        &window.imu_edges,
+        &[],
+        &[],
+        &window.camera,
+        &window.params,
+        &input,
+    );
+    assert!(matches!(
+        refused,
+        Err(ViBaError::CalibrationBorder { cameras: 257, .. })
+    ));
+}

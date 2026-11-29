@@ -822,6 +822,139 @@ fn the_marginal_boundary_is_named_in_the_header_and_range_checked() {
     }
 }
 
+/// Online calibration is off by default and out of the header; on, it is
+/// named, needs an IMU, and every sigma is checked by name.
+#[test]
+fn online_calibration_is_off_by_default_and_checked() {
+    use crate::mapping::ba::online_calibration::{
+        FocalSlicePrior, GyroIntrinsicsPrior, OnlineCalibrationConfig, RotationSlicePrior,
+    };
+    let default = LocalBaConfig::default().online_calibration;
+    assert_eq!(default, OnlineCalibrationConfig::default());
+    assert!(!default.is_enabled());
+    assert_eq!(
+        LocalBaConfig::default().params().online_calibration,
+        default
+    );
+    let with = |online_calibration, imu| {
+        let mut config = SystemConfig::default();
+        config.sensors.cameras = CameraSelection::Stereo;
+        config.sensors.imu = imu;
+        orb_mut(&mut config).mapping.local_ba.online_calibration = online_calibration;
+        config
+    };
+    assert!(
+        !with(default, true)
+            .to_string()
+            .contains("online calibration")
+    );
+    let rotation = RotationSlicePrior {
+        step_sigma_deg: 0.05,
+        value_sigma_deg: 1.0,
+    };
+    let focal = FocalSlicePrior {
+        step_sigma: 5e-4,
+        value_sigma: 0.01,
+    };
+    let gyro = GyroIntrinsicsPrior { sigma: 0.005 };
+    let all = OnlineCalibrationConfig {
+        camera_rotation: Some(rotation),
+        camera_focal: Some(focal),
+        gyro_intrinsics: Some(gyro),
+    };
+    let on = with(all, true);
+    assert_eq!(on.validate(), Ok(()));
+    assert!(
+        on.to_string()
+            .contains("  local BA online calibration: OnlineCalibrationConfig {"),
+        "{on}"
+    );
+    let ba = LocalBaConfig {
+        online_calibration: all,
+        ..LocalBaConfig::default()
+    };
+    assert_eq!(ba.params().online_calibration, all);
+    for one in [
+        OnlineCalibrationConfig {
+            camera_rotation: Some(rotation),
+            ..default
+        },
+        OnlineCalibrationConfig {
+            camera_focal: Some(focal),
+            ..default
+        },
+        OnlineCalibrationConfig {
+            gyro_intrinsics: Some(gyro),
+            ..default
+        },
+    ] {
+        assert_eq!(
+            with(one, false).validate(),
+            Err(ConfigError::InertialKnobWithoutImu(
+                "mapping.local_ba.online_calibration"
+            ))
+        );
+    }
+    let field = "mapping.local_ba.online_calibration.";
+    for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        for (config, name) in [
+            (
+                OnlineCalibrationConfig {
+                    camera_rotation: Some(RotationSlicePrior {
+                        step_sigma_deg: bad,
+                        ..rotation
+                    }),
+                    ..all
+                },
+                "camera_rotation.step_sigma_deg",
+            ),
+            (
+                OnlineCalibrationConfig {
+                    camera_rotation: Some(RotationSlicePrior {
+                        value_sigma_deg: bad,
+                        ..rotation
+                    }),
+                    ..all
+                },
+                "camera_rotation.value_sigma_deg",
+            ),
+            (
+                OnlineCalibrationConfig {
+                    camera_focal: Some(FocalSlicePrior {
+                        step_sigma: bad,
+                        ..focal
+                    }),
+                    ..all
+                },
+                "camera_focal.step_sigma",
+            ),
+            (
+                OnlineCalibrationConfig {
+                    camera_focal: Some(FocalSlicePrior {
+                        value_sigma: bad,
+                        ..focal
+                    }),
+                    ..all
+                },
+                "camera_focal.value_sigma",
+            ),
+            (
+                OnlineCalibrationConfig {
+                    gyro_intrinsics: Some(GyroIntrinsicsPrior { sigma: bad }),
+                    ..all
+                },
+                "gyro_intrinsics.sigma",
+            ),
+        ] {
+            assert_eq!(
+                invalid_setting(&with(config, true)),
+                Some(format!("{field}{name}")),
+                "{name} = {bad}"
+            );
+        }
+    }
+}
+
 /// The large window is off by default and out of the header; on, it is
 /// named, its `active_keyframes` capped as the window's and not below it.
 #[test]
@@ -1966,6 +2099,38 @@ mod ron_files {
         assert_eq!(
             orb(&parse(&ron(&config)).unwrap()).mapping,
             orb(&config).mapping
+        );
+    }
+
+    #[test]
+    fn online_calibration_parses_from_ron() {
+        use crate::mapping::ba::online_calibration::{
+            GyroIntrinsicsPrior, OnlineCalibrationConfig, RotationSlicePrior,
+        };
+        let config = parse(
+            "(version: 1, sensors: (cameras: Stereo, imu: true), pipeline: OrbSlam((mapping: (local_ba: (online_calibration: (camera_rotation: Some((step_sigma_deg: 0.05, value_sigma_deg: 1.0)), gyro_intrinsics: Some((sigma: 0.005))))))))",
+        )
+        .unwrap();
+        assert_eq!(
+            orb(&config).mapping.local_ba.online_calibration,
+            OnlineCalibrationConfig {
+                camera_rotation: Some(RotationSlicePrior {
+                    step_sigma_deg: 0.05,
+                    value_sigma_deg: 1.0,
+                }),
+                camera_focal: None,
+                gyro_intrinsics: Some(GyroIntrinsicsPrior { sigma: 0.005 }),
+            }
+        );
+        assert_eq!(
+            orb(&parse(&ron(&config)).unwrap()).mapping,
+            orb(&config).mapping
+        );
+        assert!(
+            parse(
+                "(version: 1, sensors: (cameras: Stereo, imu: true), pipeline: OrbSlam((mapping: (local_ba: (online_calibration: (clock_offset: Some((sigma_ms: 2.0))))))))",
+            )
+            .is_err()
         );
     }
 

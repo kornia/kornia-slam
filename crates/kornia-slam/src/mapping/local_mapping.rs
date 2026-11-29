@@ -6,9 +6,11 @@ use kornia_3d::camera::PinholeCamera;
 use kornia_3d::pose::Pose3d;
 use kornia_algebra::Vec3F64;
 
+use crate::mapping::ba::online_calibration::OnlineCalibrationState;
 use crate::mapping::ba::outlier_erase::{self, EraseReport};
 use crate::mapping::ba::{
-    LocalBaParams, local_window_of, run_local_ba_with, run_local_inertial_ba_with,
+    LocalBaParams, local_window_of, run_local_ba_with, run_local_inertial_ba_calibrated,
+    run_local_inertial_ba_with,
 };
 use crate::mapping::map::{BaSnapshot, BaUpdate, BaUpdateError, LocalBaMergeResult, Map};
 
@@ -62,9 +64,25 @@ fn capture_local_window(map: &Map, job: &KeyframeJob) -> BaSnapshot {
     map.ba_snapshot(&local_window_of(map, job.ba_params().active_keyframes, []))
 }
 
-fn solve_snapshot(snapshot: BaSnapshot, camera: &PinholeCamera, job: &KeyframeJob) -> BaUpdate {
+fn solve_snapshot(
+    snapshot: BaSnapshot,
+    camera: &PinholeCamera,
+    job: &KeyframeJob,
+    calibration: &OnlineCalibrationState,
+) -> BaUpdate {
     let params = job.ba_params();
-    if job.imu_initialized {
+    if job.imu_initialized && params.online_calibration.is_enabled() {
+        run_local_inertial_ba_calibrated(
+            snapshot,
+            camera,
+            job.imu_t_bc,
+            job.gravity_world,
+            &[],
+            &[],
+            &params,
+            calibration,
+        )
+    } else if job.imu_initialized {
         run_local_inertial_ba_with(
             snapshot,
             camera,
@@ -88,6 +106,9 @@ enum LocalMappingBackend {
         map: Arc<Mutex<Map>>,
         camera: PinholeCamera,
         results: Mutex<Vec<LocalBaMergeResult>>,
+        /// The online calibration the next solve starts from; boxed, as it
+        /// dwarfs the asynchronous variant.
+        calibration: Box<Mutex<OnlineCalibrationState>>,
     },
     Asynchronous {
         handle: LocalMappingHandle,
@@ -118,6 +139,23 @@ fn merge_and_cull(
     Ok(merged)
 }
 
+/// [`merge_and_cull`], keeping the calibration estimate `update` carries only
+/// if the merge is accepted, as the boundary prior is.
+fn merge_keeping_calibration(
+    map: &mut Map,
+    mut update: BaUpdate,
+    calibration: &mut OnlineCalibrationState,
+) -> Result<LocalBaMergeResult, BaUpdateError> {
+    let next = update.online_calibration.take();
+    let merged = merge_and_cull(map, update);
+    if merged.is_ok()
+        && let Some(next) = next
+    {
+        *calibration = next;
+    }
+    merged
+}
+
 impl LocalMapping {
     pub fn new(mode: LocalMappingMode, map: Arc<Mutex<Map>>, camera: PinholeCamera) -> Self {
         let backend = match mode {
@@ -125,6 +163,7 @@ impl LocalMapping {
                 map,
                 camera,
                 results: Mutex::new(Vec::new()),
+                calibration: Box::default(),
             },
             LocalMappingMode::Asynchronous => {
                 let publication_gate = Arc::new(Mutex::new(()));
@@ -153,18 +192,23 @@ impl LocalMapping {
                 map,
                 camera,
                 results,
+                calibration,
             } => {
                 let snapshot = capture_local_window(
                     &map.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
                     &job,
                 );
-                let update = solve_snapshot(snapshot, camera, &job);
+                let mut calibration = calibration
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let update = solve_snapshot(snapshot, camera, &job, &calibration);
                 // Cull under the same lock as the merge, so a completed result
                 // is never observable before cleanup. A rejected snapshot culls
                 // nothing.
-                let merged = merge_and_cull(
+                let merged = merge_keeping_calibration(
                     &mut map.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
                     update,
+                    &mut calibration,
                 );
                 if let Ok(result) = merged {
                     results
@@ -252,6 +296,8 @@ impl LocalMappingHandle {
                 let _worker_exit = WorkerExit {
                     pending: Arc::clone(&worker_pending),
                 };
+                // The online calibration the next solve starts from.
+                let mut calibration = OnlineCalibrationState::default();
                 loop {
                     let job = {
                         let mut state = worker_pending
@@ -282,7 +328,7 @@ impl LocalMappingHandle {
                         )
                     };
 
-                    let update = solve_snapshot(snapshot, &camera, &job);
+                    let update = solve_snapshot(snapshot, &camera, &job, &calibration);
 
                     // Merge is short and cannot interleave with keyframe publication
                     // or a world-frame transformation. Epoch mismatch rejects stale BA.
@@ -290,9 +336,10 @@ impl LocalMappingHandle {
                         let _publication = publication_gate
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        let merged = merge_and_cull(
+                        let merged = merge_keeping_calibration(
                             &mut map.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
                             update,
+                            &mut calibration,
                         );
                         merged.is_ok_and(|result| result_sender.send(result).is_err())
                     };
@@ -647,6 +694,62 @@ mod tests {
         let map = map.lock().unwrap();
         assert_eq!(map.get_keyframe(0).unwrap().map_point(0), Some(doomed));
         assert!(map.map_points()[doomed].is_observed_by(0));
+    }
+
+    /// The worker keeps the calibration estimate a solve carries only when its
+    /// merge is accepted, as it keeps the boundary prior.
+    #[test]
+    fn the_calibration_estimate_is_kept_only_after_an_accepted_merge() {
+        use crate::mapping::ba::calibration_states::{Calibration, Layout};
+        use crate::mapping::ba::online_calibration::{
+            OnlineCalibrationConfig, OnlineCalibrationState, RotationSlicePrior,
+        };
+
+        let config = OnlineCalibrationConfig {
+            camera_rotation: Some(RotationSlicePrior {
+                step_sigma_deg: 0.05,
+                value_sigma_deg: 1.0,
+            }),
+            ..OnlineCalibrationConfig::default()
+        };
+        let solved = OnlineCalibrationState::default().advanced(
+            &config,
+            &Layout::online(&config, 1),
+            &Calibration {
+                values: vec![0.01, 0.0, 0.0],
+            },
+            false,
+        );
+        let (map, _) = map_with_a_cullable_landmark();
+        let carrying = || {
+            let mut update = map.lock().unwrap().full_ba_snapshot().into_update();
+            update.online_calibration = Some(solved.clone());
+            update
+        };
+        let refused = carrying();
+        map.lock()
+            .unwrap()
+            .apply_inertial_alignment(InertialAlignment {
+                scale: 2.0,
+                rotation: SO3F64::IDENTITY,
+                keyframe_velocities: vec![KeyframeVelocity {
+                    keyframe_idx: 0,
+                    velocity_world: Vec3F64::ZERO,
+                }],
+                bias: ImuBias::default(),
+            })
+            .expect("a valid alignment advances the world epoch");
+        let mut calibration = OnlineCalibrationState::default();
+        let merged =
+            super::merge_keeping_calibration(&mut map.lock().unwrap(), refused, &mut calibration);
+        assert!(matches!(merged, Err(BaUpdateError::ObsoleteWorldFrame)));
+        assert_eq!(calibration, OnlineCalibrationState::default());
+
+        let accepted = carrying();
+        let merged =
+            super::merge_keeping_calibration(&mut map.lock().unwrap(), accepted, &mut calibration);
+        assert!(merged.is_ok());
+        assert_eq!(calibration, solved);
     }
 
     /// An accepted merge erases the listed links before the cull, and reports

@@ -136,6 +136,7 @@ impl LocalBaConfig {
             outlier_erase: self.outlier_erase,
             boundary: self.boundary,
             large_window: self.large_window,
+            online_calibration: self.online_calibration,
         }
     }
 }

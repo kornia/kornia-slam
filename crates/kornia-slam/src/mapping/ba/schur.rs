@@ -143,6 +143,10 @@ pub enum ViBaError {
          or a value that is not finite and at least MIN_OBSERVATION_SIGMA_PX"
     )]
     InvalidObservationSigma { len: usize, observations: usize },
+    #[error(
+        "the calibration border of {cameras} cameras ({columns} columns) does not fit the solve"
+    )]
+    CalibrationBorder { cameras: usize, columns: usize },
     #[error(transparent)]
     Ba(#[from] BaError),
 }
@@ -2113,6 +2117,12 @@ fn newest_marginal_covariance(information: &Mat<f64>, base: usize) -> Option<Mat
         .all(|v| v.is_finite())
         .then_some(covariance)
 }
+
+#[path = "calibrated.rs"]
+mod calibrated;
+#[cfg(test)]
+pub(crate) use calibrated::CALIBRATED_SOLVES;
+pub(crate) use calibrated::{boundary_under_calibration, visual_inertial_bundle_adjust_calibrated};
 
 #[cfg(test)]
 mod tests {
