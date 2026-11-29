@@ -3,6 +3,10 @@
 use crate::features::ScalePyramid;
 
 /// How a reprojection residual is weighted by the octave its keypoint came from.
+///
+/// A feature without an octave weighs 1 px under either variant: optical-flow
+/// frames carry octave 0 for their survivors, so `OctaveScaled` does not
+/// change keyframes taken from them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum VisualInformation {

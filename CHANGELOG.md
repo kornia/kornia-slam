@@ -14,10 +14,12 @@ written for users of the `kornia-slam` and `kornia-sensors` crates and the
 visual-inertial problem has a 4-DOF gauge, translation and yaw about gravity. When a local VI-BA window
 held every keyframe of its snapshot, all of them were free and only the Levenberg-Marquardt damping held
 that gauge, so the whole window could drift. The oldest snapshot keyframe now stays fixed, as in
-ORB-SLAM3 (`Nd = min(KFs - 2, maxOpt)`). Only a snapshot with at most `mapping.local_ba.active_keyframes`
-keyframes and no fixed context solves differently. On a default inertial run that needs a broken IMU chain:
-inertial initialization waits for 10 keyframes, and each active keyframe pulls its IMU predecessor into the
-window as fixed context. The visual-only local BA is unchanged.
+ORB-SLAM3 (`Nd = min(KFs - 2, maxOpt)`). A snapshot reaches this only when it holds at most
+`mapping.local_ba.active_keyframes` keyframes: no active keyframe has an IMU edge to an older one, and no
+older keyframe observes a landmark of the window. On a default inertial run that needs a broken IMU chain
+and no covisibility with the map before it. It also applies to the first windows after a held or
+unbridged `tracking_loss.reseed.keep_inertial` re-seed: the seed keyframe, at velocity zero by
+construction, is now fixed, as in ORB-SLAM3. The visual-only local BA is unchanged.
 
 **Local BA settings in the configuration file.** `mapping.local_ba` holds `active_keyframes` (3),
 `max_iterations` (50) and `initial_lambda` (1.0): the window's active keyframes, and the VI-BA iteration cap
@@ -33,9 +35,11 @@ defaults.
 the pixel sigma of its keypoint's octave, `factor^octave` px from the map's `ScalePyramid` (ORB-SLAM3's
 `invSigma2`). Unit weights over-trust a keypoint found at a coarse level by `factor^(2·octave)`, 12.8 times
 at octave 7 for 1.2. The Huber knee then applies to the whitened residual. The visual-only local BA has no
-per-observation weight and ignores the setting. `ViBaParams::observation_sigma_px` carries the sigmas; a
-non-empty vector of the wrong length, or with a value that is not finite and positive, returns
-`ViBaError::InvalidObservationSigma` before the solve allocates anything.
+per-observation weight and ignores the setting. It has no effect on keyframes taken from an optical-flow
+frame: their features carry octave 0, or none, and weigh 1 px. `ViBaParams::observation_sigma_px` carries
+the sigmas; a non-empty vector of the wrong length, or with a value that is not finite or below
+`MIN_OBSERVATION_SIGMA_PX` (1e-3 px), returns `ViBaError::InvalidObservationSigma` before the solve
+allocates anything.
 
 Breaking: `KeyframeJob` replaces `newest_marginal` with `local_ba: LocalBaParams` (whose `newest_marginal`
 it was). `MappingConfig` gains `local_ba` and is no longer `Eq`. `ViBaParams` gains
