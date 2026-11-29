@@ -599,6 +599,54 @@ fn stereo_depths_do_not_hold_the_focal_at_the_factory_value() {
     assert_eq!(result.depth_rows_gated, window.observations.len());
 }
 
+/// A free landmark observed from keyframes 1 and 2 with exact stereo depths,
+/// placed 30 times its depth out along keyframe 1's ray, past the depth gate.
+fn with_a_walked_landmark(window: &mut Scene) {
+    let p_cam = Vec3F64::new(0.1, -0.05, 2.0);
+    let truth = window.keyframes[1].pose.untransform_point(&p_cam);
+    let j = window.points.len();
+    window
+        .points
+        .push(window.keyframes[1].pose.untransform_point(&(p_cam * 30.0)));
+    for pose_idx in [1, 2] {
+        let p = window.keyframes[pose_idx].pose.transform_point(&truth);
+        let camera = &window.camera;
+        window.observations.push(BaObservation {
+            pose_idx,
+            point_idx: j,
+            pixel: [
+                (camera.fx * p.x / p.z + camera.cx) as f32,
+                (camera.fy * p.y / p.z + camera.cy) as f32,
+            ],
+            depth_meas: Some(p.z as f32),
+            depth_sigma: 0.01,
+            ..Default::default()
+        });
+    }
+    window
+        .params
+        .observation_views
+        .resize(window.observations.len(), 0);
+}
+
+/// The re-seed moves a landmark onto its stereo depths; with those rows out
+/// of the solve (the focal estimated) nothing would check that move, so
+/// there is none. Gated, the rows stay and so does the re-seed.
+#[test]
+fn no_reseed_while_the_depth_rows_are_out() {
+    let mut window = window(&Truth::default());
+    with_a_walked_landmark(&mut window);
+    let (result, _, _) = solve_window(&window, config(false, true, false), false);
+    assert_eq!(result.points_reseeded, 0);
+    let (gated, _) = calibrated(
+        &window,
+        config(false, true, false),
+        &OnlineCalibrationState::default(),
+        ACTIVE + 1,
+    );
+    assert_eq!(gated.points_reseeded, 1);
+}
+
 /// Camera 0's rotation offset is on the IMU side and the gyro state in the
 /// preintegration: neither moves a camera-0 depth, so the depth rows stay.
 #[test]

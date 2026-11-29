@@ -163,13 +163,19 @@ fn solve_calibrated(
     let mut xyz: Vec<Vec3F64> = points.to_vec();
     let mut se3s: Vec<SE3F32> = kfs.iter().map(|kf| pose_to_se3(&kf.pose)).collect();
     let point_free: Vec<bool> = point_local.iter().map(|&j| j >= 0).collect();
-    let points_reseeded = reseed_walked_landmarks(
-        keyframes,
-        &mut xyz,
-        observations,
-        &point_free,
-        params.depth_gate_factor,
-    );
+    // The re-seed moves landmarks onto stereo depths: without their rows
+    // nothing in the solve would check that move.
+    let points_reseeded = if solve.drops_depth_rows() {
+        0
+    } else {
+        reseed_walked_landmarks(
+            keyframes,
+            &mut xyz,
+            observations,
+            &point_free,
+            params.depth_gate_factor,
+        )
+    };
     let (mut depth_on, mut depth_rows_gated) =
         depth_gate(keyframes, &xyz, observations, params.depth_gate_factor);
     if solve.drops_depth_rows() {
