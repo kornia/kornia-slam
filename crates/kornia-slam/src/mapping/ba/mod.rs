@@ -68,9 +68,9 @@ pub struct LocalBaParams {
     pub boundary: BoundaryPrior,
     /// The window a strongly tracked keyframe solves in; VI-BA only.
     pub large_window: LargeWindow,
-    /// Calibration states VI-BA estimates online; read only by
-    /// `run_local_inertial_ba_calibrated`, which the local-mapping worker
-    /// calls with the estimate it carries.
+    /// Calibration states VI-BA estimates online, through the local-mapping
+    /// worker, which carries the estimate; [`run_local_inertial_ba_with`]
+    /// refuses a window with one on.
     pub online_calibration: OnlineCalibrationConfig,
 }
 
@@ -530,8 +530,9 @@ pub fn run_local_inertial_ba(
 /// [`run_local_inertial_ba`] with `params`; the snapshot must come from a
 /// window of the same `active_keyframes`. With
 /// [`LocalBaParams::outlier_erase`] on, the update lists the rejected
-/// observations for the local-mapping worker to erase.
-/// [`LocalBaParams::online_calibration`] is not read here.
+/// observations for the local-mapping worker to erase. With
+/// [`LocalBaParams::online_calibration`] on it does not solve and the update
+/// changes nothing: the estimate lives on the local-mapping worker.
 pub fn run_local_inertial_ba_with(
     snapshot: BaSnapshot,
     camera: &PinholeCamera,
@@ -541,6 +542,10 @@ pub fn run_local_inertial_ba_with(
     stationary_factors: &[StationaryFactor],
     params: &LocalBaParams,
 ) -> BaUpdate {
+    if params.online_calibration.is_enabled() {
+        debug_eprintln!("[vi_ba] online calibration needs the local-mapping worker: not solved");
+        return snapshot.into_update();
+    }
     run_local_inertial_ba_inner(
         snapshot,
         camera,

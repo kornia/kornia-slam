@@ -1775,3 +1775,25 @@ fn the_prior_chain_is_not_walked_with_the_gyro_state_on() {
         assert_eq!(carried != fallback, walks, "{config:?}");
     }
 }
+
+/// The public entry does not carry an estimate, so it does not solve a
+/// window with a calibration state on rather than solve it without one.
+#[test]
+fn the_public_entry_refuses_online_calibration() {
+    let inertial = noisy_inertial_fixture();
+    let params = LocalBaParams {
+        online_calibration: rotation_state(),
+        ..LocalBaParams::default()
+    };
+    let update = run_local_inertial_ba_with(
+        inertial.ba_snapshot(&local_window(&inertial)),
+        &camera(),
+        None,
+        Vec3F64::ZERO,
+        &[],
+        &[],
+        &params,
+    );
+    assert!(update.solve_stats().is_none());
+    assert!(update.online_calibration.is_none());
+}
