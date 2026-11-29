@@ -210,6 +210,49 @@ pub fn local_window_of(
     }
 }
 
+/// Most keyframes [`local_window_for`] adds between the stored prior and the
+/// window, as the window's own `active_keyframes` cap: each is a cloned,
+/// fixed keyframe in the snapshot. A longer chain is not captured, and the
+/// solve falls back to the scaled edge.
+pub const MAX_PRIOR_CHAIN_KEYFRAMES: usize = 100;
+
+/// [`local_window_of`] for `params`. With [`BoundaryPrior::Marginal`] it also
+/// holds, as fixed context, the keyframes from the stored prior's keyframe up
+/// to the window: the prior is carried to the boundary along their IMU
+/// edges, and one the window does not see would break that chain.
+pub fn local_window_for(
+    map: &Map,
+    params: &LocalBaParams,
+    neighbors: impl IntoIterator<Item = (usize, usize)>,
+) -> BaWindow {
+    let mut window = local_window_of(map, params.active_keyframes, neighbors);
+    if matches!(params.boundary, BoundaryPrior::Marginal(_)) {
+        window
+            .keyframe_slots
+            .extend(prior_chain_slots(map, params.active_keyframes));
+    }
+    window
+}
+
+/// Map slots from the stored prior's keyframe up to the window's first
+/// active slot; empty without a prior, with the prior inside the window, or
+/// for a chain longer than [`MAX_PRIOR_CHAIN_KEYFRAMES`].
+fn prior_chain_slots(map: &Map, active_keyframes: usize) -> std::ops::Range<usize> {
+    let keyframes = map.keyframes();
+    let active_start = keyframes.len().saturating_sub(active_keyframes);
+    let prior_slot = map.marginal_prior().and_then(|prior| {
+        keyframes
+            .iter()
+            .position(|kf| kf.frame.idx == prior.frame_idx)
+    });
+    match prior_slot {
+        Some(slot) if slot < active_start && active_start - slot <= MAX_PRIOR_CHAIN_KEYFRAMES => {
+            slot..active_start
+        }
+        _ => 0..0,
+    }
+}
+
 /// The bootstrap pair (the two newest keyframes) and the live landmarks they observe.
 fn initial_window(map: &Map) -> BaWindow {
     let keyframes = map.keyframes();

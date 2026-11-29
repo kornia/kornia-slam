@@ -8,7 +8,7 @@ use kornia_algebra::Vec3F64;
 
 use crate::mapping::ba::outlier_erase::{self, EraseReport};
 use crate::mapping::ba::{
-    LocalBaParams, local_window_of, run_local_ba_with, run_local_inertial_ba_with,
+    LocalBaParams, local_window_for, run_local_ba_with, run_local_inertial_ba_with,
 };
 use crate::mapping::map::{BaSnapshot, BaUpdate, BaUpdateError, LocalBaMergeResult, Map};
 
@@ -59,7 +59,7 @@ impl KeyframeJob {
 }
 
 fn capture_local_window(map: &Map, job: &KeyframeJob) -> BaSnapshot {
-    map.ba_snapshot(&local_window_of(map, job.ba_params().active_keyframes, []))
+    map.ba_snapshot(&local_window_for(map, &job.ba_params(), []))
 }
 
 fn solve_snapshot(snapshot: BaSnapshot, camera: &PinholeCamera, job: &KeyframeJob) -> BaUpdate {

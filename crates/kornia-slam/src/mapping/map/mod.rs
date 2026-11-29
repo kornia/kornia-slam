@@ -184,6 +184,13 @@ impl<D> Map<D> {
         self.world_epoch
     }
 
+    /// The stored marginal prior, if it was built in the current world epoch.
+    pub(crate) fn marginal_prior(&self) -> Option<&MarginalPrior> {
+        self.marginal_prior
+            .as_ref()
+            .filter(|prior| prior.world_epoch == self.world_epoch)
+    }
+
     /// Returns all keyframe-to-keyframe IMU factors in insertion order.
     pub fn imu_factors(&self) -> &[ImuFactor] {
         &self.imu_factors

@@ -968,10 +968,10 @@ fn marginal_params(active_keyframes: usize) -> LocalBaParams {
     }
 }
 
-/// One `Marginal` solve of `map`'s window of `params.active_keyframes`.
+/// One `Marginal` solve of `map`'s window for `params`.
 fn marginal_solve(map: &Map, params: &LocalBaParams) -> BaUpdate {
     run_local_inertial_ba_with(
-        map.ba_snapshot(&local_window_of(map, params.active_keyframes, [])),
+        map.ba_snapshot(&local_window_for(map, params, [])),
         &camera(),
         None,
         Vec3F64::ZERO,
@@ -1259,4 +1259,88 @@ fn a_window_without_a_boundary_edge_clears_a_prior_it_freed() {
     assert!(update.solve_stats().is_some_and(|s| s.iterations > 0));
     map.apply_ba_update(update).unwrap();
     assert!(map.full_ba_snapshot().marginal_prior().is_none());
+}
+
+/// `map` with keyframe `id`'s observations all unlinked: it stays on the IMU
+/// chain but is covisible with nothing.
+fn without_observations(mut map: Map, id: usize) -> Map {
+    for feature in 0..12 {
+        map.unlink_observation(id, feature).unwrap();
+    }
+    map
+}
+
+/// After a large solve the stored prior is several keyframes behind the
+/// next small window, across keyframe 30, which no window keyframe sees.
+/// The window captures the keyframes between as fixed context, so the
+/// chain walks forward onto the boundary instead of restarting.
+#[test]
+fn the_chain_walks_across_keyframes_the_window_does_not_see() {
+    let mut map = without_observations(
+        noisy_inertial_fixture_of(&[80, 10, 90, 30, 120, 60, 70]),
+        30,
+    );
+    // Active 90..=70: the prior lands on keyframe 90.
+    map.apply_ba_update(marginal_solve(&map, &marginal_params(5)))
+        .unwrap();
+    let stored = map.full_ba_snapshot();
+    assert_eq!(stored.marginal_prior().map(|p| p.frame_idx), Some(90));
+    // Active 60..=70: boundary 120 -> 60, the chain runs 90 -> 30 -> 120 -> 60.
+    let captured = map.get_keyframe(60).unwrap().frame.pose_world_to_cam;
+    let update = marginal_solve(&map, &marginal_params(2));
+    let carried = next_prior(&update).expect("the chained prior");
+    assert_eq!(carried.frame_idx, 60);
+    assert_eq!(carried.lin_point.pose, captured);
+}
+
+/// The window captures a chain of at most [`MAX_PRIOR_CHAIN_KEYFRAMES`]
+/// keyframes, none for a prior inside the window, and nothing at all
+/// without `Marginal`.
+#[test]
+fn the_chain_capture_stops_at_its_cap() {
+    let ids: Vec<usize> = (0..MAX_PRIOR_CHAIN_KEYFRAMES + 3).collect();
+    let active = 2;
+    let active_start = ids.len() - active;
+    let with_prior_on = |slot: usize| {
+        let mut map = fixture_of(&ids);
+        let kf = &map.keyframes()[slot];
+        let prior = MarginalPrior {
+            frame_idx: kf.frame.idx,
+            world_epoch: map.world_epoch(),
+            lin_point: ViBaKeyframe {
+                pose: kf.frame.pose_world_to_cam,
+                velocity: kf.velocity_world,
+                bias: kf.imu_bias,
+                fixed: false,
+            },
+            info: [0.0; 225],
+            rhs: [0.0; 15],
+            constant: 0.0,
+        };
+        let mut update = map.full_ba_snapshot().into_update();
+        update.prior_update = PriorUpdate::Set(prior);
+        map.apply_ba_update(update).unwrap();
+        map
+    };
+    let at_cap = with_prior_on(active_start - MAX_PRIOR_CHAIN_KEYFRAMES);
+    assert_eq!(
+        prior_chain_slots(&at_cap, active),
+        active_start - MAX_PRIOR_CHAIN_KEYFRAMES..active_start
+    );
+    assert!(
+        prior_chain_slots(
+            &with_prior_on(active_start - MAX_PRIOR_CHAIN_KEYFRAMES - 1),
+            active
+        )
+        .is_empty()
+    );
+    assert!(prior_chain_slots(&with_prior_on(active_start), active).is_empty());
+    let scaled = LocalBaParams {
+        active_keyframes: active,
+        ..LocalBaParams::default()
+    };
+    assert_eq!(
+        local_window_for(&at_cap, &scaled, []).keyframe_slots,
+        local_window_of(&at_cap, active, []).keyframe_slots
+    );
 }
