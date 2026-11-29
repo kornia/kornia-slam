@@ -266,3 +266,44 @@ fn an_octave_zero_outlier_is_erased_either_way() {
         ..unit_solve_candidate(&residual, 0)
     }));
 }
+
+/// ORB-SLAM3's `bClose` is on the camera-frame depth (`mTrackDepth`), not
+/// the range: an off-axis landmark at z 8 m, range 12 m is close, and χ² 8
+/// is inside 1.5 · 5.991.
+#[test]
+fn the_close_factor_applies_by_camera_depth_not_range() {
+    let off_axis = ObservationResidual {
+        depth_m: 8.0,
+        range_m: 12.0,
+        ..mono(8.0, 8.0)
+    };
+    assert!(!erase_on().is_outlier(&off_axis));
+    let far = ObservationResidual {
+        depth_m: 12.0,
+        range_m: 12.0,
+        ..mono(8.0, 12.0)
+    };
+    assert!(erase_on().is_outlier(&far));
+}
+
+/// A non-finite χ² or depth is not an inlier: it is erased.
+#[test]
+fn a_non_finite_residual_is_erased() {
+    let rule = erase_on();
+    assert!(rule.is_outlier(&mono(f64::NAN, 20.0)));
+    assert!(rule.is_outlier(&mono(f64::INFINITY, 20.0)));
+    assert!(rule.is_outlier(&ObservationResidual {
+        depth_m: f64::NAN,
+        ..mono(1.0, 20.0)
+    }));
+    assert!(rule.is_outlier(&stereo(1.0, f64::NAN, 20.0)));
+    assert!(rule.is_outlier(&stereo(f64::NAN, 1.0, 20.0)));
+    assert!(rule.is_outlier(&ObservationResidual {
+        depth_m: f64::INFINITY,
+        ..mono(1.0, 20.0)
+    }));
+    assert!(rule.is_outlier(&ObservationResidual {
+        depth_m: f64::NAN,
+        ..stereo(1.0, 1.0, 20.0)
+    }));
+}

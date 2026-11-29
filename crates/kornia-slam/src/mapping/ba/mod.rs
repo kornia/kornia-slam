@@ -54,7 +54,9 @@ pub struct LocalBaParams {
     /// Reprojection weighting by keypoint octave. Only VI-BA honours it:
     /// kornia-3d's visual-only solver has no per-observation weight.
     pub visual_information: VisualInformation,
-    /// Unlink the observations the solution rejects; VI-BA only.
+    /// Unlink the observations the solution rejects; VI-BA only. The solve
+    /// lists them in its update, and the local-mapping worker erases them
+    /// after an accepted merge: `Map::apply_ba_update` alone does not.
     pub outlier_erase: OutlierErase,
     /// What stands between the frozen past and the window; VI-BA only.
     pub boundary: BoundaryPrior,
@@ -472,7 +474,9 @@ pub fn run_local_inertial_ba(
 }
 
 /// [`run_local_inertial_ba`] with `params`; the snapshot must come from a
-/// window of the same `active_keyframes`.
+/// window of the same `active_keyframes`. With
+/// [`LocalBaParams::outlier_erase`] on, the update lists the rejected
+/// observations for the local-mapping worker to erase.
 pub fn run_local_inertial_ba_with(
     snapshot: BaSnapshot,
     camera: &PinholeCamera,
