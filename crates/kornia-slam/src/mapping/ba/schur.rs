@@ -1936,7 +1936,11 @@ pub fn visual_inertial_bundle_adjust(
 
         // ── 8. LM accept / reject ─────────────────────────────────────────
         if new_cost < cost {
-            let rel = if cost > 1e-12 {
+            let rel = if prior.is_some() {
+                // Without its constant a prior's cost can be zero or negative;
+                // the cost is ½χ² in whitened units, so 1 floors the scale.
+                (cost - new_cost) as f64 / (cost as f64).abs().max(1.0)
+            } else if cost > 1e-12 {
                 (cost - new_cost) as f64 / cost as f64
             } else {
                 0.0

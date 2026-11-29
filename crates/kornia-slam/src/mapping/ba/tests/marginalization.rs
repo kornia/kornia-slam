@@ -536,3 +536,50 @@ fn the_fallback_prior_weighs_the_boundary_edge_as_the_solve_did() {
         assert!((g - e).abs() <= 1e-9 * scale, "b[{r}]: {g} vs {e}");
     }
 }
+
+/// Without its constant a prior's cost is negative below its linearization
+/// point. With H = I, b_v = 10 and nothing else, the first step (λ = 1)
+/// takes the velocity 5 of the 10 m/s to the minimizer and the cost from 0
+/// to -37.5: a relative test that reads a non-positive cost as converged
+/// stopped there.
+#[test]
+fn a_prior_solve_converges_through_a_negative_cost() {
+    use crate::mapping::ba::schur::visual_inertial_bundle_adjust;
+    use kornia_3d::camera::PinholeCamera;
+    let (mut keyframes, edges, params) = chain();
+    keyframes.truncate(2);
+    keyframes[0].fixed = true;
+    let mut prior = unit_prior(keyframes[1].clone());
+    prior.rhs[6] = 10.0;
+    prior.constant = 50.0;
+    let v0 = keyframes[1].velocity.x;
+    let params = ViBaParams {
+        boundary: BoundaryPrior::Marginal(FrozenPoseSigma::default()),
+        prior: Some(prior),
+        ..params
+    };
+    let camera = PinholeCamera {
+        fx: 200.0,
+        fy: 200.0,
+        cx: 320.0,
+        cy: 240.0,
+        k1: 0.0,
+        k2: 0.0,
+        p1: 0.0,
+        p2: 0.0,
+    };
+    let result = visual_inertial_bundle_adjust(
+        &keyframes,
+        &[],
+        &[],
+        &edges[..1],
+        &[],
+        &[],
+        &camera,
+        &params,
+    )
+    .unwrap();
+    let v = result.keyframes[1].velocity.x;
+    assert!(result.converged, "iterations {}", result.iterations);
+    assert!((v - (v0 - 10.0)).abs() < 1e-2, "v - v0 = {}", v - v0);
+}
