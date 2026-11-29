@@ -52,7 +52,8 @@ coarse keypoint would be erased that many times too readily. A refused merge era
 visual-only local BA erases nothing. Refused without an IMU; the thresholds must be finite and positive,
 `close_factor` at least 1. The config header names it when set. `ViBaParams::report_residuals` and
 `ViBaResult::residuals` expose each observation's residual at the solution; `LocalBaMergeResult::erase`
-reports what the erase did.
+reports what the erase did. `ChiSquareErase`, `ObservationResidual`, `EraseReport` and `ErasedTested` are
+`#[non_exhaustive]`: from Rust, set `ChiSquareErase`'s fields on `ChiSquareErase::default()`.
 
 Breaking: `KeyframeJob` replaces `newest_marginal` with `local_ba: LocalBaParams` (whose `newest_marginal`
 it was). `MappingConfig` gains `local_ba` and is no longer `Eq`. `ViBaParams` gains

@@ -30,6 +30,7 @@ pub enum OutlierErase {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
+#[non_exhaustive]
 pub struct ChiSquareErase {
     /// Reprojection-only row (2 dof); 95 % is 5.991.
     pub reprojection_chi2: f64,
@@ -103,6 +104,7 @@ pub struct OutlierLink {
 
 /// Observations one solve tested, counted at the solve.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ErasedTested {
     pub tested: usize,
     pub tested_newest: usize,
@@ -178,6 +180,7 @@ pub(crate) fn select_outliers<'a>(
 
 /// What one erase did to the live map, with the solve's tested counts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct EraseReport {
     pub tested: usize,
     pub tested_newest: usize,

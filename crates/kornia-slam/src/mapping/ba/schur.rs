@@ -358,6 +358,7 @@ impl Default for ViBaParams {
 /// One observation's residual at the final state, whitened by the solve's
 /// own sigmas ([`ViBaParams::observation_sigma_px`], 1 px when empty).
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct ObservationResidual {
     /// Reprojection χ², 2 dof.
     pub reprojection_chi2: f64,
