@@ -696,8 +696,12 @@ fn sampled_imu_edge(prev: usize, curr: usize) -> ImuFactor {
 /// bias noise: the local window holds three active keyframes and fixed
 /// context.
 fn noisy_inertial_fixture() -> Map {
-    let ids = [80, 10, 90, 30, 120, 60];
-    let mut map = fixture_of(&ids);
+    noisy_inertial_fixture_of(&[80, 10, 90, 30, 120, 60])
+}
+
+/// [`noisy_inertial_fixture`] over keyframes `ids`.
+fn noisy_inertial_fixture_of(ids: &[usize]) -> Map {
+    let mut map = fixture_of(ids);
     map.edit_keyframes_for_test(|slot, kf| {
         let s = slot as f64;
         kf.frame.pose_world_to_cam.translation.x += 0.01 * ((slot * 7 % 5) as f64 - 2.0);
@@ -764,4 +768,32 @@ fn default_local_solves_match_their_golden_fingerprints() {
             0x3710_e132_316f_9a6f
         )
     );
+}
+
+/// A VI window holding every keyframe has a 4-DOF gauge (translation, yaw)
+/// that only damping would hold: the oldest keyframe stays fixed (ORB-SLAM3
+/// `Nd = min(KFs - 2, maxOpt)`), and the others still move.
+#[test]
+fn a_window_of_every_keyframe_keeps_its_oldest_pose() {
+    let map = noisy_inertial_fixture_of(&[80, 10, 90]);
+    let snapshot = map.ba_snapshot(&local_window(&map));
+    assert_eq!(snapshot.keyframes().len(), 3, "no fixed context");
+    let update = run_local_inertial_ba(snapshot, &camera(), None, Vec3F64::ZERO, &[], &[], false);
+    assert!(update.solve_stats().is_some_and(|s| s.iterations > 0));
+    let mut solved = map.clone();
+    solved.apply_ba_update(update).unwrap();
+    let state = |map: &Map, id| {
+        let kf = map.get_keyframe(id).unwrap();
+        format!(
+            "{:?} {:?} {:?}",
+            kf.frame.pose_world_to_cam, kf.velocity_world, kf.imu_bias
+        )
+    };
+    assert_eq!(state(&solved, 80), state(&map, 80));
+    for id in [10, 90] {
+        assert_ne!(
+            solved.get_keyframe(id).unwrap().frame.pose_world_to_cam,
+            map.get_keyframe(id).unwrap().frame.pose_world_to_cam
+        );
+    }
 }

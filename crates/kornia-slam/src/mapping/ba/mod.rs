@@ -356,6 +356,9 @@ pub fn run_local_ba_with(
 /// Solves the same local window with velocity, bias and active IMU edges.
 /// Repropagated preintegrations remain in the returned update even if solving fails.
 ///
+/// The oldest snapshot keyframe stays fixed even when the window would make
+/// every keyframe active: there is always a gauge anchor.
+///
 /// `wheel_factors` index keyframes by `Frame::idx`, like the map's IMU
 /// factors; those with an endpoint outside the window, or with both endpoints
 /// fixed, are dropped, and so is any that fails [`WheelOdomFactor::is_valid`]
@@ -416,7 +419,10 @@ pub fn run_local_inertial_ba_with(
         return update;
     }
 
-    let active_start = n_kfs.saturating_sub(params.active_keyframes);
+    // A VI problem has a 4-DOF gauge (translation, yaw): with every keyframe
+    // free only damping would hold it, so the oldest stays fixed (ORB-SLAM3
+    // `Nd = min(KFs - 2, maxOpt)`).
+    let active_start = n_kfs.saturating_sub(params.active_keyframes).max(1);
 
     let window = WindowPoints::collect(snapshot, &snapshot.keyframes()[active_start..], true);
     if window.is_empty() {
