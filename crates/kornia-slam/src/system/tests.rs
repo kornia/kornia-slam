@@ -2103,7 +2103,7 @@ mod recovery_after_loss {
     #[test]
     fn a_relocalized_or_loop_corrected_pose_restarts_the_runaway_window() {
         let corrections: [fn(&mut SlamSystem); 2] = [
-            |system| system.adopt_relocalized_pose(centred_at(61.0), 40),
+            |system| system.adopt_relocalized_pose(centred_at(61.0), 40, 15.0),
             |system| {
                 system.adopt_loop_outcome(LoopClosingOutcome {
                     tracking_correction: Some((centred_at(61.0), Vec3F64::ZERO)),
@@ -2931,5 +2931,131 @@ mod stillness {
         assert!(!off.withhold_lost_keyframe(21, stamp(21), true));
         assert_eq!(off.run_counters(), RunCounters::default());
         assert_eq!(off.stillness.unjudged_from(), None);
+    }
+}
+
+mod relocalization_while_lost {
+    use super::*;
+    use crate::tracking::parallax::tests::{frame_seeing_points, map_with_keyframe_at};
+    use kornia_algebra::SO3F64;
+
+    fn stale() -> Vec3F64 {
+        Vec3F64::new(-5.0, 0.0, 0.0)
+    }
+
+    fn propagated() -> Vec3F64 {
+        Vec3F64::new(1.0, 0.0, 0.0)
+    }
+
+    /// A monocular-inertial system whose last keyframe is 1 and whose
+    /// tracking reference is the older keyframe 0, as after a relocalization,
+    /// with a stale velocity and bias on keyframe 0. The knob is set after the
+    /// build: relocalization needs a vocabulary.
+    fn system(configure: impl FnOnce(&mut SlamSystem)) -> SlamSystem {
+        let config = config(CameraSelection::Mono, true, LoopClosingMode::Disabled);
+        let rig = SensorRig::mono(camera(), IMAGE_SIZE).with_imu(Pose3d::IDENTITY);
+        let mut system = SlamSystem::build(config, rig).unwrap();
+        configure(&mut system);
+        let mut map = map_with_keyframe_at(Pose3d::IDENTITY);
+        map.insert_keyframe(Keyframe::from_frame(frame_seeing_points(
+            1,
+            Pose3d::IDENTITY,
+            &[],
+        )))
+        .unwrap();
+        map.edit_keyframes_for_test(|_, kf| {
+            if kf.frame.idx == 0 {
+                kf.velocity_world = stale();
+                kf.imu_bias.accel = Vec3F64::new(1.0, 0.0, 0.0);
+            } else {
+                kf.velocity_world = Vec3F64::new(2.0, 0.0, 0.0);
+                kf.imu_bias.accel = Vec3F64::new(0.5, 0.0, 0.0);
+            }
+        });
+        *system.map.lock().unwrap() = map;
+        system.state.imu_initialized = true;
+        system.state.current_keyframe_idx = Some(0);
+        system.state.last_keyframe_idx = Some(1);
+        system.state.velocity_world = propagated();
+        system
+    }
+
+    /// The relocalization candidate is the reference; its velocity and bias
+    /// can be minutes old, so the coasted velocity stays, with the last
+    /// keyframe's bias.
+    #[test]
+    fn a_relocalized_reference_leaves_the_inertial_state_to_the_last_keyframe() {
+        let mut system = system(|system| system.relocalization.while_lost = true);
+        system.refresh_reference_inertial_state();
+        assert_eq!(system.state.velocity_world, propagated());
+        assert_eq!(system.inertial.bias.accel, Vec3F64::new(0.5, 0.0, 0.0));
+    }
+
+    /// Without the knob the reference's state is copied, as before.
+    #[test]
+    fn without_the_knobs_the_reference_state_is_copied() {
+        let mut system = system(|_| {});
+        system.refresh_reference_inertial_state();
+        assert_eq!(system.state.velocity_world, stale());
+        assert_eq!(system.inertial.bias.accel, Vec3F64::new(1.0, 0.0, 0.0));
+    }
+
+    fn yawed(deg: f64) -> Pose3d {
+        let rotation = SO3F64::exp(Vec3F64::new(0.0, 0.0, deg.to_radians())).matrix();
+        Pose3d::new(rotation, Vec3F64::new(0.3, -0.2, 0.1))
+    }
+
+    fn jumped(configure: impl FnOnce(&mut SlamSystem)) -> (SlamSystem, Pose3d, Vec3F64) {
+        let mut system = system(configure);
+        let before = system.state.pose_world_to_cam;
+        let velocity = Vec3F64::new(1.2, -0.4, 0.3);
+        system.state.velocity_world = velocity;
+        system.adopt_relocalized_pose(yawed(90.0), 0, 12.0);
+        (system, before, velocity)
+    }
+
+    #[test]
+    fn a_default_relocalization_leaves_the_world_velocity_alone() {
+        let (system, _, velocity) = jumped(|_| {});
+        let bits = |v: Vec3F64| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
+        assert_eq!(bits(system.state.velocity_world), bits(velocity));
+        assert_eq!(system.estimator.last_relocalization_sec, Some(12.0));
+        assert_eq!(system.state.current_keyframe_idx, Some(0));
+    }
+
+    /// `R_after v_after = R_before v_before`: the jump moves the world
+    /// frame's estimate of the camera, not the camera's motion.
+    #[test]
+    fn the_camera_frame_velocity_survives_a_relocalization_jump() {
+        let (system, before, velocity) = jumped(|system| system.relocalization.while_lost = true);
+        let after = system.state.pose_world_to_cam;
+        assert_eq!(after.rotation, yawed(90.0).rotation);
+        let in_camera_before: Vec3F64 = before.rotation * velocity;
+        let in_camera_after: Vec3F64 = after.rotation * system.state.velocity_world;
+        assert!(
+            (in_camera_after - in_camera_before).length() < 1e-12,
+            "{in_camera_before:?} became {in_camera_after:?}"
+        );
+    }
+
+    /// The base coasts on a trusted IMU instead of relocalizing.
+    #[test]
+    fn a_trusted_imu_skips_relocalization_by_default() {
+        let trusted = |configure: fn(&mut SlamSystem)| {
+            let mut system = system(configure);
+            system.state.imu_init_timestamp_sec = Some(0.0);
+            assert!(system.imu_confident(10.0));
+            assert!(system.relocalization_due(0.5), "untrusted at 0.5 s");
+            system.relocalization_due(10.0)
+        };
+        assert!(!trusted(|_| {}));
+        assert!(trusted(|system| system.relocalization.while_lost = true));
+    }
+
+    #[test]
+    fn relocalizations_while_lost_counts_nothing_by_default() {
+        let system = system(|_| {});
+        assert_eq!(system.run_counters().relocalizations_while_lost, 0);
+        assert_eq!(system.run_counters(), RunCounters::default());
     }
 }
