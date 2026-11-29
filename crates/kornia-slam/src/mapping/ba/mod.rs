@@ -659,18 +659,12 @@ pub fn run_local_inertial_ba_with(
     let boundary = imu_edges
         .iter()
         .position(|e| e.from_idx < active_start && e.to_idx >= active_start);
-    let mut keep_map_prior = false;
     if let (BoundaryPrior::Marginal(sigma), Some(e)) = (params.boundary, boundary) {
         vi_params.prior =
             match carried_prior(snapshot, &vi_keyframes, &imu_edges[e], &vi_params, sigma) {
                 Ok(prior) => Some(prior),
-                Err(NoPrior::Fallback(reason)) => {
+                Err(NoPrior(reason)) => {
                     debug_eprintln!("[vi_ba] PRIOR fallback: {reason}");
-                    None
-                }
-                Err(NoPrior::Keep(reason)) => {
-                    debug_eprintln!("[vi_ba] PRIOR fallback, map prior kept: {reason}");
-                    keep_map_prior = true;
                     None
                 }
             };
@@ -738,9 +732,7 @@ pub fn run_local_inertial_ba_with(
     update.newest_marginal = vi_result
         .newest_marginal
         .map(|marginal| (newest_idx, marginal));
-    if let (BoundaryPrior::Marginal(sigma), Some(e), false) =
-        (params.boundary, boundary, keep_map_prior)
-    {
+    if let (BoundaryPrior::Marginal(sigma), Some(e)) = (params.boundary, boundary) {
         // A solve that fell back starts the chain from its own result, at
         // the state the merge writes.
         update.next_prior = vi_params.prior.take().or_else(|| {
@@ -776,20 +768,18 @@ pub fn run_local_inertial_ba_with(
     update
 }
 
-/// Why a window has no carried boundary prior; either way the solve falls
-/// back to the scaled edge.
-enum NoPrior {
-    /// The solve's own result starts a new chain.
-    Fallback(String),
-    /// The boundary is older than the map's prior, which stays.
-    Keep(String),
-}
+/// Why a window has no carried boundary prior: the solve falls back to the
+/// scaled edge, and its own result starts a new chain.
+struct NoPrior(String);
 
 /// The boundary prior for the window whose boundary IMU edge is `edge`: the
 /// map's prior if it is already on the edge's active keyframe, or moved onto
 /// it by eliminating the frozen keyframes from the prior's up to the edge's,
 /// along the snapshot's IMU edges (a skipped job, or a smaller window after
-/// a large one, leaves it several behind). The walk takes at most one edge
+/// a large one, leaves it several behind). A prior on a keyframe inside the
+/// active set is not carried: the solve frees that keyframe and the frozen
+/// states the prior was linearized at, so it would describe states that no
+/// longer exist. The walk takes at most one edge
 /// per snapshot keyframe: each step moves to a strictly later slot, no
 /// later than the edge's `from`.
 fn carried_prior<D>(
@@ -809,11 +799,11 @@ fn carried_prior<D>(
     };
     let stored = snapshot
         .marginal_prior()
-        .ok_or_else(|| NoPrior::Fallback("no prior".into()))?;
+        .ok_or_else(|| NoPrior("no prior".into()))?;
     let stale = |prior: &MarginalPrior, slot: usize| {
         prior
             .is_stale(&keyframes[slot])
-            .then(|| NoPrior::Fallback(format!("stale on kf {}", prior.frame_idx)))
+            .then(|| NoPrior(format!("stale on kf {}", prior.frame_idx)))
     };
     if stored.frame_idx == frame(to) {
         return match stale(stored, to) {
@@ -829,11 +819,9 @@ fn carried_prior<D>(
             frame(to)
         )
     };
-    let mut slot = match slot_of(stored.frame_idx) {
-        Some(slot) if slot <= from => slot,
-        Some(slot) if slot > to => return Err(NoPrior::Keep(mismatch())),
-        _ => return Err(NoPrior::Fallback(mismatch())),
-    };
+    let mut slot = slot_of(stored.frame_idx)
+        .filter(|&slot| slot <= from)
+        .ok_or_else(|| NoPrior(mismatch()))?;
     let eliminate =
         |prior: &MarginalPrior, frozen: usize, next: usize, edge: &preintegration::ImuFactor| {
             if let Some(reason) = stale(prior, frozen) {
@@ -848,7 +836,7 @@ fn carried_prior<D>(
                 sigma,
             )
             .map(|prior| stamped(prior, snapshot, next))
-            .map_err(|e| NoPrior::Fallback(e.to_string()))
+            .map_err(|e| NoPrior(e.to_string()))
         };
     let mut chained: Option<MarginalPrior> = None;
     while slot < from {
@@ -864,7 +852,7 @@ fn carried_prior<D>(
                     f.preintegrated.clone(),
                 ))
             })
-            .ok_or_else(|| NoPrior::Fallback(format!("no edge on from kf {}", frame(slot))))?;
+            .ok_or_else(|| NoPrior(format!("no edge on from kf {}", frame(slot))))?;
         let prior = eliminate(
             chained.as_ref().unwrap_or(stored),
             slot,

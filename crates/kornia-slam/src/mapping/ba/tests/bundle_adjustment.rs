@@ -1039,19 +1039,56 @@ fn an_older_prior_is_chained_onto_the_boundary() {
     assert_ne!(update.keyframes[slot].pose_world_to_cam, captured);
 }
 
-/// A window whose boundary is older than the stored prior falls back to
-/// the scaled edge and leaves the map's prior alone.
+/// A large solve frees the keyframe the stored prior sits on, and the
+/// frozen states it was linearized at, and moves them: it solves with the
+/// scaled edge and starts a new chain at its own boundary, at the state the
+/// merge writes, rather than keep a prior on states that no longer exist.
 #[test]
-fn a_boundary_older_than_the_prior_keeps_the_prior() {
+fn a_large_solve_replaces_the_prior_on_a_keyframe_it_freed() {
     let mut map = noisy_inertial_fixture_of(&[80, 10, 90, 30, 120, 60, 70]);
+    let params = LocalBaParams {
+        active_keyframes: 3,
+        large_window: LargeWindow::Enabled {
+            min_tracked_inliers: 100,
+            active_keyframes: 5,
+            max_iterations: 50,
+            initial_lambda: 1.0,
+        },
+        ..marginal_params(3)
+    };
     // Active 120..=70: the prior lands on keyframe 120.
-    map.apply_ba_update(marginal_solve(&map, &marginal_params(3)))
-        .unwrap();
+    map.apply_ba_update(marginal_solve(&map, &params)).unwrap();
     let stored = map.full_ba_snapshot();
     assert_eq!(stored.marginal_prior().map(|p| p.frame_idx), Some(120));
-    // Active 90..=70: boundary 10 -> 90, older than the prior.
-    let update = marginal_solve(&map, &marginal_params(5));
-    assert!(update.next_prior.is_none());
+    // Active 90..=70: boundary 10 -> 90, the prior's keyframe inside the set.
+    let large = marginal_solve(&map, &params.large());
+    assert!(large.solve_stats().is_some_and(|s| s.iterations > 0));
+    map.apply_ba_update(large).unwrap();
+    let stored = map.full_ba_snapshot();
+    let prior = stored
+        .marginal_prior()
+        .expect("a prior at the large boundary");
+    assert_eq!(prior.frame_idx, 90);
+    let kf = map.get_keyframe(90).unwrap();
+    assert_eq!(
+        format!("{:?}", prior.lin_point),
+        format!(
+            "{:?}",
+            ViBaKeyframe {
+                pose: kf.frame.pose_world_to_cam,
+                velocity: kf.velocity_world,
+                bias: kf.imu_bias,
+                fixed: false,
+            }
+        )
+    );
+    // The next small window walks the new chain forward over 90 and 30,
+    // which the large solve froze.
+    let captured = map.get_keyframe(120).unwrap().frame.pose_world_to_cam;
+    let small = marginal_solve(&map, &params);
+    let carried = small.next_prior.as_ref().expect("the chained prior");
+    assert_eq!(carried.frame_idx, 120);
+    assert_eq!(carried.lin_point.pose, captured);
 }
 
 fn large_window_params() -> LocalBaParams {
