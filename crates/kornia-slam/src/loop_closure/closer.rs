@@ -1248,14 +1248,14 @@ pub(super) fn solve_in_graph(
 /// How a keyframe joins the one before it in map order when tracked odometry does not.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum KeyframeGap {
-    /// Re-seeded after a loss at a pose this uncertain relative to the keyframe before it; the
-    /// edge keeps at least the drift sigmas.
+    /// Re-seeded after a loss, or relocalized across a jump, at a pose this uncertain relative
+    /// to the keyframe before it; the edge keeps at least the drift sigmas.
     Reseeded { sigma_m: f64, sigma_rad: f64 },
 }
 
 impl KeyframeGap {
     /// The larger of each sigma of `self` and `other`.
-    fn widest(self, other: Self) -> Self {
+    pub(crate) fn widest(self, other: Self) -> Self {
         let (
             Self::Reseeded { sigma_m, sigma_rad },
             Self::Reseeded {

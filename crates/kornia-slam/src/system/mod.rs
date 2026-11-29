@@ -79,7 +79,7 @@ use crate::mapping::{KeyframeJob, LocalMapping};
 use build::{FlowSettings, SystemSettings};
 use kornia_3d::camera::PinholeCamera;
 use kornia_3d::pose::Pose3d;
-use kornia_algebra::{Mat3F64, Mat9F64, Vec3F64};
+use kornia_algebra::{Mat3F64, Mat9F64, SO3F64, Vec3F64};
 use kornia_image::Image;
 use kornia_sensors::SensorRig;
 use kornia_sensors::imu::ImuMeasurement;
@@ -2768,6 +2768,19 @@ impl SlamSystem {
                 &pose,
                 self.state.velocity_world,
             );
+            let jump = KeyframeGap::Reseeded {
+                sigma_m: self.relocalization.max_jump_m,
+                sigma_rad: SO3F64::from_matrix(
+                    &(pose.rotation * self.state.pose_world_to_cam.rotation.transpose()),
+                )
+                .log()
+                .length(),
+            };
+            self.state.relocalization_jump = Some(
+                self.state
+                    .relocalization_jump
+                    .map_or(jump, |kept| kept.widest(jump)),
+            );
         }
         self.runaway.clear();
         // The force was rotated by the attitude before the jump.
@@ -2846,10 +2859,13 @@ impl SlamSystem {
         let growth_plan =
             keyframe_mapping::prepare_keyframe_growth(&self.map.lock().unwrap(), frame.idx);
 
+        // An edge across a relocalization jump would hold the jump rigid: this
+        // keyframe starts the next edge instead.
         let imu_edge = match (
             self.state.last_keyframe_idx,
             self.inertial.last_keyframe_timestamp_sec,
         ) {
+            _ if self.state.relocalization_jump.is_some() => None,
             (Some(prev_kf_idx), Some(prev_ts)) => self.inertial.keyframe_edge(
                 self.rig.imu_noise(),
                 prev_kf_idx,
@@ -2888,6 +2904,9 @@ impl SlamSystem {
         }
 
         self.inertial.last_keyframe_timestamp_sec = Some(timestamp_sec);
+        if let Some(gap) = self.state.relocalization_jump.take() {
+            self.note_graph_gap(frame.idx, gap);
+        }
 
         self.state.current_keyframe_idx = Some(frame.idx);
         self.state.last_keyframe_idx = Some(frame.idx);

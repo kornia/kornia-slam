@@ -2118,6 +2118,61 @@ mod recovery_after_loss {
         assert!(kept.tilt.measured_up().is_none());
     }
 
+    /// The kept system with keyframe 40 at t = 10 s in its map, 2 s of IMU
+    /// samples, and loop closing on: it notes pose-graph gaps.
+    fn with_imu_and_closer(name: &str) -> (SlamSystem, SavedVocabulary) {
+        let vocabulary = saved_vocabulary(name);
+        let mut system = lost_metric_system(1.0, |orb| {
+            orb.loop_closing = LoopClosingMode::Enabled {
+                vocabulary: vocabulary.0.clone(),
+                graph: LoopGraphSettings::default(),
+                execution: LoopClosingExecution::default(),
+            };
+        });
+        system.state.mark_tracked();
+        system.state.pose_world_to_cam = centred_at(1.0);
+        system.inertial.latest_image_timestamp_sec = Some(12.0);
+        system.process_imu(&level_samples(10.0, 400, Vec3F64::ZERO));
+        system
+            .map
+            .lock()
+            .unwrap()
+            .insert_keyframe(Keyframe::from_frame(frame_seeing_points(
+                40,
+                centred_at(1.0),
+                &[],
+            )))
+            .unwrap();
+        (system, vocabulary)
+    }
+
+    /// The first keyframe after a `while_lost` jump starts a fresh IMU edge
+    /// and joins the keyframe before it in the pose graph at no less than
+    /// `max_jump_m`; without the knob the edge stays and no gap is noted.
+    #[test]
+    fn the_first_keyframe_after_a_relocalization_jump_has_no_imu_edge_across_it() {
+        for while_lost in [false, true] {
+            let (mut system, _vocabulary) = with_imu_and_closer("jump-edge");
+            system.relocalization.while_lost = while_lost;
+            system.adopt_relocalized_pose(centred_at(1.4), 40, 11.9);
+
+            assert!(system.insert_keyframe(&stereo_frame(141), 12.0, &[]));
+
+            let edges = system.map.lock().unwrap().imu_factors().len();
+            let gaps = system.loop_closer.as_ref().unwrap().gaps_for_test().clone();
+            if !while_lost {
+                assert_eq!(edges, 1, "the default keeps the edge 40 -> 141");
+                assert!(gaps.is_empty());
+                continue;
+            }
+            assert_eq!(edges, 0);
+            let Some(&KeyframeGap::Reseeded { sigma_m, .. }) = gaps.get(&141) else {
+                panic!("a gap at 141, got {gaps:?}");
+            };
+            assert!(sigma_m >= system.relocalization.max_jump_m, "{sigma_m}");
+        }
+    }
+
     /// A relocalization moves the pose without moving the world, and a loop
     /// tracking correction need not arrive with a new epoch: either restarts
     /// the runaway window instead of reading the jump as speed.
