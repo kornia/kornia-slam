@@ -54,10 +54,32 @@ visual-only local BA erases nothing. Refused without an IMU; the thresholds must
 `ViBaResult::residuals` expose each observation's residual at the solution; `LocalBaMergeResult::erase`
 reports what the erase did.
 
+**Marginal prior on the local VI-BA boundary (opt-in, not scored).** `mapping.local_ba.boundary`
+(`ScaledEdge` by default, unchanged bit for bit) set to `Marginal(())` replaces ORB-SLAM3's 1e-2-scaled
+boundary IMU edge with a 15x15 marginal prior on the oldest active keyframe. As a keyframe freezes, it is
+eliminated from the prior on it, its IMU edge and a pose pseudo-prior of `frozen_pose_sigma_m` (0.002) and
+`frozen_pose_sigma_rad` (0.001), as in OKVIS; visual factors never enter it. The edge enters with the Huber
+weight the solve gave it, so an outlier edge is not counted at full information. The map keeps the prior
+with its world epoch: a later window chains an older prior onto its boundary over the fixed keyframes
+between, and a window with no usable prior (none yet, another world epoch, moved over 0.5 m or 10 degrees
+from its linearization point, or on a keyframe the window frees) solves with the scaled edge and starts a
+new chain from its own result. Refused without an IMU; both sigmas must be finite and positive. The config
+header names it when set.
+
+**Larger local VI-BA window for strongly tracked keyframes (opt-in, not scored).**
+`mapping.local_ba.large_window` (`Off` by default) set to
+`Enabled(min_tracked_inliers, active_keyframes, max_iterations, initial_lambda)` solves a keyframe tracked
+with more than `min_tracked_inliers` PnP inliers in a window of its own size, iteration cap and initial
+damping (ORB-SLAM3's `bLarge`: 100 inliers, 25 keyframes, 4 iterations). VI-BA only. Its
+`active_keyframes` is capped at 100 like the window's and must not be below it; `max_iterations` at least 1,
+`initial_lambda` finite and positive. With `boundary: Marginal`, a large window frees the keyframe the
+stored prior sits on, so it starts a new chain rather than keep that prior.
+
 Breaking: `KeyframeJob` replaces `newest_marginal` with `local_ba: LocalBaParams` (whose `newest_marginal`
 it was). `MappingConfig` gains `local_ba` and is no longer `Eq`. `ViBaParams` gains
 `observation_sigma_px` and `report_residuals`, `ViBaResult` gains `residuals`, `LocalBaParams` and
-`LocalBaConfig` gain `outlier_erase`, `LocalBaMergeResult` gains `erase`, and `ViBaError` gains
+`LocalBaConfig` gain `outlier_erase`, `boundary` and `large_window`, `ViBaParams` also gains `boundary`
+and `prior`, `KeyframeJob` gains `tracked_inliers`, `LocalBaMergeResult` gains `erase`, and `ViBaError` gains
 `InvalidObservationSigma`; a struct literal must set the new fields or use `..Default::default()`.
 
 **After a give-up, a re-seeding frame can relocalize into an older part of the map (opt-in, not scored).**
