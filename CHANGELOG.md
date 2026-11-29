@@ -103,8 +103,11 @@ sigma must be finite and positive. The states are estimated only when the oldest
 the carried estimate enters as constants. While the focal state is estimated, stereo depth rows stay out
 of the solve (counted in `depth_rows_gated`), since a depth measured under the factory focal would pull
 the focal back; the rotation and gyro states and a gated solve keep them. The estimate lives on
-the local-mapping worker and is kept only when the solve's merge is accepted; it is not fed back to
-tracking. With `boundary: Marginal` the boundary prior is formed under the calibration the solve reads
+the local-mapping worker and is kept only when the solve's merge is accepted. It stays inside the local
+VI-BA: tracking, IMU initialization, full inertial BA and loop-closure BA keep the factory calibration,
+while the local VI-BA writes the map back under the estimate, so with a state away from the factory value
+the two disagree (a 0.5 % focal is about 1.6 px at 320 px from the centre); sharing the estimate with them
+is not in this release. With `boundary: Marginal` the boundary prior is formed under the calibration the solve reads
 the edge at, and stamped with it: a solve under another calibration does not reuse it, as it does not
 reuse one whose edge was repropagated. Nor does it walk a stored prior forward over the snapshot's
 edges while it re-integrates its own (the gyro state) or reads them under another calibration: the walk

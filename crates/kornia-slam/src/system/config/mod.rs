@@ -475,7 +475,9 @@ pub struct LocalBaConfig {
     pub large_window: LargeWindow,
     /// Calibration states VI-BA estimates online, each off when `None`: the
     /// cameras' rotation offsets and focal scales, the gyro intrinsics.
-    /// Needs an IMU.
+    /// Needs an IMU. The estimate stays inside the local VI-BA: tracking, IMU
+    /// initialization, full inertial BA and loop-closure BA keep the factory
+    /// calibration, while the map is written back under the estimate.
     pub online_calibration: OnlineCalibrationConfig,
 }
 

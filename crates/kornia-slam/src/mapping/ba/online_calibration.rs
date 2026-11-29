@@ -8,7 +8,10 @@ use crate::mapping::map::ImuFactor as MapImuFactor;
 
 /// Calibration states the local VI-BA estimates online; each is off when
 /// `None`. Priors: `value_*`/`sigma` to the factory value, `step_*` to the
-/// estimate the solve starts from.
+/// estimate the solve starts from. Only the local VI-BA reads the estimate:
+/// tracking, IMU initialization, full inertial BA and loop-closure BA keep the
+/// factory calibration, so with a state away from it the map they read was
+/// written under another camera and IMU model.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
