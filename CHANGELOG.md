@@ -41,10 +41,24 @@ the sigmas; a non-empty vector of the wrong length, or with a value that is not 
 `MIN_OBSERVATION_SIGMA_PX` (1e-3 px), returns `ViBaError::InvalidObservationSigma` before the solve
 allocates anything.
 
+**Local VI-BA outlier erase (opt-in, not scored).** `mapping.local_ba.outlier_erase` (`Off` by default,
+unchanged bit for bit) set to `ChiSquare(())` unlinks, after an accepted VI-BA merge, each window observation
+whose residual at the solution fails ORB-SLAM3's 95 % χ² test (`LocalInertialBA`): 5.991 for a reprojection
+row, 1.5 times that for a landmark nearer than 10 m, 7.815 with a stereo depth row, and any landmark behind
+its camera. A landmark left with a weighted view count of 2 or less (a stereo view counts 2) is retired. The
+thresholds bound a χ² whitened by the keypoint's octave sigma, so the test always whitens by it: with
+`visual_information: Unit` the solve's residual in px² is divided by `factor^(2·octave)`; tested raw, a
+coarse keypoint would be erased that many times too readily. A refused merge erases nothing; the
+visual-only local BA erases nothing. Refused without an IMU; the thresholds must be finite and positive,
+`close_factor` at least 1. The config header names it when set. `ViBaParams::report_residuals` and
+`ViBaResult::residuals` expose each observation's residual at the solution; `LocalBaMergeResult::erase`
+reports what the erase did.
+
 Breaking: `KeyframeJob` replaces `newest_marginal` with `local_ba: LocalBaParams` (whose `newest_marginal`
 it was). `MappingConfig` gains `local_ba` and is no longer `Eq`. `ViBaParams` gains
-`observation_sigma_px`, and `ViBaError` gains `InvalidObservationSigma`; a struct literal must set the new
-fields or use `..Default::default()`.
+`observation_sigma_px` and `report_residuals`, `ViBaResult` gains `residuals`, `LocalBaParams` and
+`LocalBaConfig` gain `outlier_erase`, `LocalBaMergeResult` gains `erase`, and `ViBaError` gains
+`InvalidObservationSigma`; a struct literal must set the new fields or use `..Default::default()`.
 
 **After a give-up, a re-seeding frame can relocalize into an older part of the map (opt-in, not scored).**
 `tracking_loss.reseed.relocalize_when_lost` (`false` by default, unchanged bit for bit) makes each frame of
