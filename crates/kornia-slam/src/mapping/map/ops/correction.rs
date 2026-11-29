@@ -697,7 +697,7 @@ impl<D: Descriptor> Map<D> {
         }
         match prior_update {
             PriorUpdate::Keep => {}
-            PriorUpdate::Set(prior) => self.marginal_prior = Some(prior),
+            PriorUpdate::Set(prior) => self.marginal_prior = Some(*prior),
             PriorUpdate::Clear => self.marginal_prior = None,
         }
         Ok(result)

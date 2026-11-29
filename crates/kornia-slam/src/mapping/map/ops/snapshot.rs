@@ -76,8 +76,8 @@ pub(crate) enum PriorUpdate {
     /// Leave it as it is.
     #[default]
     Keep,
-    /// Store this one.
-    Set(MarginalPrior),
+    /// Store this one; boxed, as the prior is 2 kB.
+    Set(Box<MarginalPrior>),
     /// Drop it: it sits on a keyframe the solve freed and moved.
     Clear,
 }

@@ -818,7 +818,7 @@ pub fn run_local_inertial_ba_with(
             })
         });
         update.prior_update = match next {
-            Some(prior) => PriorUpdate::Set(prior),
+            Some(prior) => PriorUpdate::Set(Box::new(prior)),
             // A stored prior on a keyframe this solve freed describes
             // states it moved.
             None if prior_in_active_set(snapshot, active_start) => PriorUpdate::Clear,

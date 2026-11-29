@@ -955,7 +955,7 @@ fn an_octave_scaled_solve_is_not_whitened_again_by_the_erase() {
 /// The prior the update would store.
 fn next_prior(update: &BaUpdate) -> Option<&MarginalPrior> {
     match &update.prior_update {
-        PriorUpdate::Set(prior) => Some(prior),
+        PriorUpdate::Set(prior) => Some(prior.as_ref()),
         PriorUpdate::Keep | PriorUpdate::Clear => None,
     }
 }
@@ -1318,7 +1318,7 @@ fn the_chain_capture_stops_at_its_cap() {
             constant: 0.0,
         };
         let mut update = map.full_ba_snapshot().into_update();
-        update.prior_update = PriorUpdate::Set(prior);
+        update.prior_update = PriorUpdate::Set(Box::new(prior));
         map.apply_ba_update(update).unwrap();
         map
     };
