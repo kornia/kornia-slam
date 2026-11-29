@@ -104,7 +104,7 @@ fn chain() -> (Vec<ViBaKeyframe>, Vec<ImuFactor>, ViBaParams) {
     (keyframes, edges, params)
 }
 
-/// Gauss-Newton step of the edges `edges` and pose pseudo-priors on
+/// Gauss-Newton step of the Huber-weighted edges `edges` and pose pseudo-priors on
 /// every keyframe of `keyframes`, plus `prior` on the first; all at the
 /// given states.
 fn gn_step(
@@ -125,7 +125,11 @@ fn gn_step(
             &params.gravity,
             None,
         );
-        let omega = imu_information_matrix(&e.preintegrated, params.imu_weight);
+        // Each edge weighted as the solve weights it.
+        let mut omega = imu_information_matrix(&e.preintegrated, params.imu_weight);
+        let (hw, _) = preintegration::weight_and_cost(&res, &omega, params.huber_imu_chi2);
+        let mut nav = omega.fixed_view_mut::<9, 9>(0, 0);
+        nav *= hw;
         let blocks = [(e.from_idx * DOF, &ji), (e.to_idx * DOF, &jj)];
         for &(row, j_row) in &blocks {
             for &(col, j_col) in &blocks {
@@ -365,4 +369,88 @@ fn an_invalid_frozen_pose_sigma_is_refused() {
             MarginalizationError::InvalidSigma
         );
     }
+}
+
+/// `edge` from `frozen` to `next` linearized at full information, its cost
+/// quadratic: the joint before any Huber weight.
+fn full_information(
+    frozen: &ViBaKeyframe,
+    next: &ViBaKeyframe,
+    edge: &ImuFactor,
+    params: &ViBaParams,
+) -> EdgeLinearization {
+    let (res, j_frozen, j_next) = preintegration::residual_and_jacobians(
+        frozen.nav_state(),
+        next.nav_state(),
+        &edge.preintegrated,
+        &params.gravity,
+        params.imu_t_bc.as_ref(),
+    );
+    let omega = imu_information_matrix(&edge.preintegrated, params.imu_weight);
+    let cost = 0.5 * res.dot(&(omega * res));
+    EdgeLinearization {
+        res,
+        j_frozen,
+        j_next,
+        omega,
+        cost,
+    }
+}
+
+/// The navigation chi² the solve's Huber weight reads.
+fn nav_chi2(edge: &EdgeLinearization) -> f64 {
+    let nav = edge.res.fixed_rows::<9>(0);
+    nav.dot(&(edge.omega.fixed_view::<9, 9>(0, 0) * nav))
+}
+
+/// The solve scales an outlier edge's navigation information by its Huber
+/// weight, so the prior it leaves must too: at chi²_nav = 4 · threshold
+/// (`hw = 0.5`) the prior is the elimination of the joint whose navigation
+/// block is halved. At full information it counted the edge twice as much.
+#[test]
+fn an_outlier_boundary_edge_enters_the_prior_downweighted() {
+    let (keyframes, edges, params) = chain();
+    let pseudo = FrozenPoseSigma::default();
+    let (frozen, next) = (&keyframes[0], &keyframes[1]);
+    let mut halved = full_information(frozen, next, &edges[0], &params);
+    let chi2 = nav_chi2(&halved);
+    assert!(chi2 > 1.0, "edge too clean to test: chi2 {chi2}");
+    let params = ViBaParams {
+        huber_imu_chi2: chi2 / 4.0,
+        ..params
+    };
+    let got = marginalize_frozen(None, frozen, next, &edges[0], &params, pseudo).unwrap();
+    let mut nav = halved.omega.fixed_view_mut::<9, 9>(0, 0);
+    nav *= 0.5;
+    let expected = eliminate_frozen(None, frozen, next, &halved, pseudo).unwrap();
+    let scale = expected.info.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+    for r in 0..DOF {
+        for c in 0..DOF {
+            let (g, e) = (got.info[idx15(r, c)], expected.info[idx15(r, c)]);
+            assert!((g - e).abs() <= 1e-9 * scale, "H[{r},{c}]: {g} vs {e}");
+        }
+        let (g, e) = (got.rhs[r], expected.rhs[r]);
+        assert!((g - e).abs() <= 1e-9 * scale, "b[{r}]: {g} vs {e}");
+    }
+}
+
+/// An inlier edge (`hw = 1`) gives the full-information prior bit for bit.
+#[test]
+fn an_inlier_boundary_edge_gives_the_same_prior_bits() {
+    let (keyframes, edges, params) = chain();
+    let pseudo = FrozenPoseSigma::default();
+    let (frozen, next) = (&keyframes[0], &keyframes[1]);
+    let full = full_information(frozen, next, &edges[0], &params);
+    let params = ViBaParams {
+        huber_imu_chi2: 4.0 * nav_chi2(&full),
+        ..params
+    };
+    let got = marginalize_frozen(None, frozen, next, &edges[0], &params, pseudo).unwrap();
+    let expected = eliminate_frozen(None, frozen, next, &full, pseudo).unwrap();
+    assert_eq!(
+        format!("{:?}", (got.info, got.rhs)),
+        format!("{:?}", (expected.info, expected.rhs))
+    );
+    let tolerance = 1e-12 * expected.constant.abs().max(1.0);
+    assert!((got.constant - expected.constant).abs() <= tolerance);
 }

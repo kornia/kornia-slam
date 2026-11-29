@@ -207,7 +207,8 @@ struct EdgeLinearization {
 
 /// The prior on `next` left when `frozen` is eliminated from `prior` (on
 /// `frozen`, `None` to start a chain), the IMU `edge` from `frozen` to `next`
-/// and a pseudo-prior of `pseudo` on the frozen pose. Everything is
+/// with the solve's Huber weight ([`ViBaParams::huber_imu_chi2`]) and a
+/// pseudo-prior of `pseudo` on the frozen pose. Everything is
 /// linearized at the given states; the result's `lin_point` is `next`.
 /// `frame_idx` and `world_epoch` are the caller's to stamp.
 pub(super) fn marginalize_frozen(
@@ -228,8 +229,13 @@ pub(super) fn marginalize_frozen(
         &params.gravity,
         params.imu_t_bc.as_ref(),
     );
-    let omega = imu_information_matrix(&edge.preintegrated, params.imu_weight);
-    let cost = 0.5 * res.dot(&(omega * res));
+    // The solve weights the edge's navigation block by its Huber weight, so
+    // the prior does too: at full information an outlier edge would count
+    // 1/hw times what the solve gave it.
+    let mut omega = imu_information_matrix(&edge.preintegrated, params.imu_weight);
+    let (hw, cost) = preintegration::weight_and_cost(&res, &omega, params.huber_imu_chi2);
+    let mut nav = omega.fixed_view_mut::<9, 9>(0, 0);
+    nav *= hw;
     let edge = EdgeLinearization {
         res,
         j_frozen,
