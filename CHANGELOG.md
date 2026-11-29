@@ -72,7 +72,10 @@ between, which the window then captures as fixed context, at most 100 (`MAX_PRIO
 longer chain, not finite, moved over 0.5 m or 10 degrees or a bias over 0.02 from its linearization point,
 on a keyframe the window frees, or on the boundary keyframe after this solve repropagated the boundary edge)
 solves with the scaled edge and starts a new chain from its own result; one that builds no prior clears a
-stored prior inside its active set. Refused without an IMU; both sigmas and their information `sigma^-2`
+stored prior inside its active set, and one that fails after repropagating the boundary edge clears the
+prior that edge's old preintegration went into. A prior from a solve captured before a keyframe removal is
+not stored. With a prior applied the convergence test divides the decrease by `max(|cost|, 1)`, as the
+prior's part of the cost can be negative. Refused without an IMU; both sigmas and their information `sigma^-2`
 must be finite and positive. The config header names it when set.
 
 **Larger local VI-BA window for strongly tracked keyframes (opt-in, not scored).**
