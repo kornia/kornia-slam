@@ -1644,8 +1644,8 @@ pub(crate) fn cruise_map(gravity: Vec3F64, theta: Vec3F64, count: usize) -> Map 
 /// With the primary rotation state on, the solve reads the extrinsic
 /// `T_bc · Exp(−θ)`, so the boundary prior must be formed there too. The
 /// data are exact at θ = 0.2°, so that prior's gradient at the solved state
-/// is round-off; formed at the factory extrinsic, the velocity residual
-/// `g·θ·dt` makes it large.
+/// is small; formed at the factory extrinsic (the same data solved without
+/// the state), the velocity residual `g·θ·dt` makes it far larger.
 #[test]
 fn the_boundary_prior_is_formed_at_the_calibrated_extrinsic() {
     let gravity = Vec3F64::new(0.0, 9.81, 0.0);
@@ -1667,9 +1667,32 @@ fn the_boundary_prior_is_formed_at_the_calibrated_extrinsic() {
         &params,
         &carried_rotation(&config, theta),
     );
-    let prior = next_prior(&update).expect("the fallback prior");
-    let worst = prior.rhs.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+    let gradient = |update: &BaUpdate| {
+        let prior = next_prior(update).expect("the fallback prior");
+        prior.rhs.iter().fold(0.0f64, |m, x| m.max(x.abs()))
+    };
+    let worst = gradient(&update);
     assert!(worst < 1.0, "prior gradient {worst:.3e}");
+
+    // The same data without the state: the prior is formed at the factory
+    // extrinsic (1.1 against 9.5e-3 when written).
+    let factory = run_local_inertial_ba_with(
+        map.ba_snapshot(&local_window(&map)),
+        &camera(),
+        None,
+        gravity,
+        &[],
+        &[],
+        &LocalBaParams {
+            online_calibration: OnlineCalibrationConfig::default(),
+            ..params
+        },
+    );
+    let at_factory = gradient(&factory);
+    assert!(
+        at_factory > 50.0 * worst,
+        "prior gradient {at_factory:.3e} at the factory extrinsic, {worst:.3e} calibrated"
+    );
 }
 
 /// One calibrated solve of `map`'s local window from `carried`, with the

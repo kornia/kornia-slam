@@ -1056,3 +1056,185 @@ fn the_trial_cheirality_reads_the_trial_offsets() {
     assert_eq!((outcome.points_held, outcome.refuse), (1, true));
     assert_eq!(after, before);
 }
+
+/// Free landmarks: the bordered step (keyframes and states from the reduced
+/// system, points back-substituted with their border term) is the step of
+/// the dense, unreduced joint system. The joint keyframe and state blocks
+/// come from the same window with its points held, the point blocks and
+/// their keyframe and state couplings from the free build.
+#[test]
+fn the_bordered_step_is_the_joint_step_with_free_landmarks() {
+    let mut window = window(&Truth {
+        theta0: Vec3F64::new(0.02f64.to_radians(), 0.0, 0.0),
+        secondary: Some((secondary_extrinsic(), Vec3F64::new(0.0, 0.0, 2e-4))),
+        focal: 5e-5,
+        ..Truth::default()
+    });
+    // Points seen by every free keyframe in both cameras, a little off.
+    let secondary = secondary_extrinsic();
+    for i in 0..12 {
+        let p_cam = Vec3F64::new(
+            -0.4 + 0.1 * i as f64,
+            0.05 * (i % 3) as f64 - 0.05,
+            4.0 + 0.2 * (i % 4) as f64,
+        );
+        let truth = window.keyframes[2].pose.untransform_point(&p_cam);
+        let j = window.points.len();
+        window
+            .points
+            .push(truth + Vec3F64::new(2e-3, -1e-3, 3e-3) * ((i % 2) as f64 - 0.5));
+        for pose_idx in 1..KEYFRAMES {
+            for (view, from_primary) in [(0u8, Pose3d::IDENTITY), (1, secondary)] {
+                let p = from_primary
+                    .compose(&window.keyframes[pose_idx].pose)
+                    .transform_point(&truth);
+                let camera = &window.camera;
+                window.observations.push(BaObservation {
+                    pose_idx,
+                    point_idx: j,
+                    pixel: [
+                        (camera.fx * p.x / p.z + camera.cx) as f32,
+                        (camera.fy * p.y / p.z + camera.cy) as f32,
+                    ],
+                    ..Default::default()
+                });
+                window.params.observation_views.push(view);
+            }
+        }
+    }
+    let config = config(true, true, true);
+    let start = OnlineCalibrationState::default();
+    let input = input(&window, config, &start, ACTIVE);
+    let kf_local = kf_local(&window);
+    let solve = CalibratedSolve::new(&window.keyframes, &kf_local, &window.params, &input);
+    assert!(solve.free);
+    let n_free_kf = kf_local.iter().filter(|&&l| l >= 0).count();
+    let free_points = free_point_slots(&window.observations, window.points.len());
+    let n_free_pts = free_points.iter().filter(|&&x| x >= 0).count();
+    assert_eq!(n_free_pts, 12);
+    let held_points = vec![-1i64; window.points.len()];
+    let depth_on = vec![false; window.observations.len()];
+    let se3s: Vec<SE3F32> = window
+        .keyframes
+        .iter()
+        .map(|kf| pose_to_se3(&kf.pose))
+        .collect();
+    let state = SystemState {
+        kfs: &window.keyframes,
+        se3s: &se3s,
+        xyz: &window.points,
+    };
+    fn frame<'a>(
+        window: &'a Scene,
+        (depth_on, kf_local): (&'a [bool], &'a [i64]),
+        point_local: &'a [i64],
+        (n_free_kf, n_free_pts): (usize, usize),
+    ) -> Window<'a> {
+        Window {
+            observations: &window.observations,
+            depth_on,
+            kf_local,
+            point_local,
+            n_free_kf,
+            n_free_pts,
+            wheel_edges: &[],
+            wheel_info: &[],
+            stationary_edges: &[],
+            stationary_info: &[],
+            prior: None,
+        }
+    }
+    let calib = solve.previous.clone();
+    let mut applied = Applied::new(&window.params, &window.camera);
+    solve.apply(&window.params, &window.camera, &calib, &mut applied);
+    let edges = solve
+        .reintegrated_edges(&window.imu_edges, &window.keyframes, &calib)
+        .unwrap();
+    let factory = (&window.params, &window.camera, &calib);
+    let mut inliers = vec![false; window.observations.len()];
+    let free = frame(
+        &window,
+        (&depth_on, &kf_local),
+        &free_points,
+        (n_free_kf, n_free_pts),
+    );
+    let (reduced, border) = solve.build(
+        &free.inputs(&applied, &edges),
+        &state,
+        factory,
+        0.0,
+        (&mut inliers, false),
+        &[],
+    );
+    let border = border.unwrap();
+    let held = frame(
+        &window,
+        (&depth_on, &kf_local),
+        &held_points,
+        (n_free_kf, 0),
+    );
+    let (joint, _) = solve.build(
+        &held.inputs(&applied, &edges),
+        &state,
+        factory,
+        0.0,
+        (&mut inliers, false),
+        &[],
+    );
+
+    let dim = reduced.m_vec.len();
+    let full = dim + 3 * n_free_pts;
+    let mut h = Mat::<f64>::zeros(full, full);
+    let mut g = vec![0.0; full];
+    for r in 0..dim {
+        g[r] = joint.m_vec[r];
+        for c in 0..dim {
+            h[(r, c)] = joint.m_mat[(r, c)];
+        }
+    }
+    let vis = &reduced.vis;
+    for x in 0..n_free_pts {
+        let at = dim + 3 * x;
+        for a in 0..3 {
+            g[at + a] = vis.g_point[x][a];
+            for b in 0..3 {
+                h[(at + a, at + b)] = vis.c[x][(a, b)];
+            }
+        }
+        for (slot, b) in &vis.b_by_point[x] {
+            for r in 0..6 {
+                for a in 0..3 {
+                    h[(slot * KF_DOF + r, at + a)] += b[(r, a)];
+                    h[(at + a, slot * KF_DOF + r)] += b[(r, a)];
+                }
+            }
+        }
+        for (c, b_c) in &border.by_point[x] {
+            for a in 0..3 {
+                h[(border.base + c, at + a)] += b_c[a];
+                h[(at + a, border.base + c)] += b_c[a];
+            }
+        }
+    }
+    let solve_dense = |m: &Mat<f64>, v: &[f64]| {
+        let rhs = Mat::<f64>::from_fn(v.len(), 1, |i, _| v[i]);
+        let x = m.llt(faer::Side::Lower).unwrap().solve(&rhs);
+        (0..v.len()).map(|i| x[(i, 0)]).collect::<Vec<f64>>()
+    };
+    let dense = solve_dense(&h, &g);
+    let d_full = solve_dense(&reduced.m_mat, &reduced.m_vec);
+    let d_point = back_substitute(vis, &reduced.c_inv, Some(&border), &d_full, n_free_pts);
+    let bordered: Vec<f64> = d_full
+        .iter()
+        .copied()
+        .chain(d_point.iter().flat_map(|d| [d[0], d[1], d[2]]))
+        .collect();
+    let scale = dense.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+    assert!(scale > 0.0);
+    for (k, (a, b)) in bordered.iter().zip(&dense).enumerate() {
+        assert!(
+            (a - b).abs() <= 1e-6 * scale,
+            "entry {k}: bordered {a:.6e}, joint {b:.6e} (scale {scale:.2e})"
+        );
+    }
+}
