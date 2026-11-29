@@ -17,9 +17,11 @@ frame only tries it while the IMU is not trusted, and coasts otherwise. With `wh
 frame does not end the loss: the lost clock runs on until a frame is tracked (one the pose gate accepts),
 and a loss past its grace period gives up instead of relocalizing again. An adopted pose keeps the inertial
 state. Under `reseed.keep_inertial` it also drops the tilt history, whose force was rotated by the attitude
-before the jump. Its world velocity turns with the pose, so the camera-frame velocity is unchanged. The next frames
-take their velocity and bias from the coast and the last keyframe, not from the older relocalization
-keyframe. `solver` (`PrimaryEpnp`) picks how hypotheses are drawn. `PrimaryAp3p` uses AP3P on the primary
+before the jump. Its world velocity turns with the pose, so the camera-frame velocity is unchanged. The next
+frames take their velocity and bias from the coast and the last keyframe, not from the older relocalization
+keyframe. The first keyframe after the jump gets no IMU edge from the keyframe before it, which would hold
+the jump rigid: it starts the next edge, and joins the keyframe before it in the loop closer's pose graph at
+no less than `max_jump_m` and the relocalization's rotation. `solver` (`PrimaryEpnp`) picks how hypotheses are drawn. `PrimaryAp3p` uses AP3P on the primary
 camera: three points per sample, not five, so at one inlier in five, 300 draws hold a clean sample with
 probability 0.91 instead of 0.09. `RigAp3p` matches the features of every rig camera. It draws AP3P on the
 camera with the most matches through `kornia_3d::pnp::rig::ransac_lifted_ap3p`, scores the hypothesis on
