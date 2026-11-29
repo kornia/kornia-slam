@@ -69,7 +69,7 @@ pub struct LocalBaParams {
     /// The window a strongly tracked keyframe solves in; VI-BA only.
     pub large_window: LargeWindow,
     /// Calibration states VI-BA estimates online; read only by
-    /// [`run_local_inertial_ba_calibrated`], which the local-mapping worker
+    /// `run_local_inertial_ba_calibrated`, which the local-mapping worker
     /// calls with the estimate it carries.
     pub online_calibration: OnlineCalibrationConfig,
 }
