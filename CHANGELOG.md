@@ -25,7 +25,9 @@ keyframe of its own odometry chain instead (newer first, never across a re-seed 
 none, the keyframe takes an odometry edge from the keyframe before at sigmas no
 smaller than the jump from the coasted pose (and `relocalization.max_jump_m`) and its rotation. The keyframe also rejoins the older segment, so a loss before it leaves the segments as
 they were. A `while_lost` relocalization adopted before that keyframe moves the loop edge, and the rejoin,
-to the keyframe it relocalized against. The knob needs `reseed.keep_inertial` and loop closing's vocabulary, and validation refuses it
+to the keyframe it relocalized against. Under `keyframes.stillness` the still-device detector is not reset
+by the jump, as it is not by a give-up: the adopted frame has no last keyframe, so the detector's run ends,
+and the first tracked frame asks for a keyframe on quality, which the `Gate` never withholds. The knob needs `reseed.keep_inertial` and loop closing's vocabulary, and validation refuses it
 without either. It fires only on the give-up frame and the frames of a stalled seed. On the first give-up
 every keyframe is in the segment just lost, so a jump past `max_jump_m` is adopted only from the second
 give-up on. Each tried frame costs up to 5 candidate solves. A false relocalization moves the trajectory by
