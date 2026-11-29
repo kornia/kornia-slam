@@ -1387,3 +1387,44 @@ fn a_repropagated_boundary_edge_is_not_reused_through_the_old_prior() {
         format!("{:?}", stored.lin_point)
     );
 }
+
+/// A solve that fails after repropagating the boundary edge returns the
+/// refreshed preintegration (the documented default), so the stored prior
+/// on the boundary keyframe, which absorbed the old one, is cleared: the
+/// next solve no longer repropagates that edge and would reuse it.
+#[test]
+fn a_failed_solve_clears_a_prior_whose_boundary_edge_it_repropagated() {
+    let mut map = with_stored_prior(|_| {});
+    assert_eq!(
+        map.full_ba_snapshot().marginal_prior().map(|p| p.frame_idx),
+        Some(30)
+    );
+    map.edit_keyframes_for_test(|_, kf| {
+        kf.frame.ensure_undistorted(&camera());
+        if kf.frame.idx == 90 {
+            kf.imu_bias.accel.y += 0.05;
+        }
+    });
+    let mut invalid_camera = camera();
+    invalid_camera.fx = f64::NAN;
+    let params = marginal_params(3);
+    let update = run_local_inertial_ba_with(
+        map.ba_snapshot(&local_window_for(&map, &params, [])),
+        &invalid_camera,
+        None,
+        Vec3F64::ZERO,
+        &[],
+        &[],
+        &params,
+    );
+    assert!(update.solve_stats().is_none(), "the solve must fail");
+    let edge = update
+        .snapshot
+        .imu_factors()
+        .iter()
+        .position(|f| (f.prev_kf_idx, f.curr_kf_idx) == (90, 30))
+        .unwrap();
+    assert_eq!(update.imu_preintegrations[edge].bias.accel.y, 0.05);
+    map.apply_ba_update(update).unwrap();
+    assert!(map.full_ba_snapshot().marginal_prior().is_none());
+}

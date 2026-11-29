@@ -713,10 +713,17 @@ pub fn run_local_inertial_ba_with(
         .filter(|(_, e)| e.from_idx < active_start && e.to_idx >= active_start)
         .min_by_key(|(_, e)| e.to_idx)
         .map(|(i, _)| i);
+    // A stored prior on the boundary keyframe absorbed the boundary edge's
+    // old preintegration; a repropagated edge leaves it behind.
+    let mut stored_prior_outdated = false;
     if let (BoundaryPrior::Marginal(sigma), Some(e)) = (params.boundary, boundary) {
         let edge = &imu_edges[e];
         let frame = |slot: usize| snapshot.keyframes()[slot].frame.idx;
         let edge_repropagated = repropagated.contains(&(frame(edge.from_idx), frame(edge.to_idx)));
+        stored_prior_outdated = edge_repropagated
+            && snapshot
+                .marginal_prior()
+                .is_some_and(|prior| prior.frame_idx == frame(edge.to_idx));
         vi_params.prior = match carried_prior(
             snapshot,
             &vi_keyframes,
@@ -745,6 +752,12 @@ pub fn run_local_inertial_ba_with(
         Ok(r) => r,
         Err(error) => {
             debug_eprintln!("[vi_ba] local inertial BA failed, window unchanged: {error}");
+            // The refreshed preintegrations still merge (a later solve
+            // would not repropagate them again), so the prior they outdate
+            // must not.
+            if stored_prior_outdated {
+                update.prior_update = PriorUpdate::Clear;
+            }
             return update;
         }
     };
