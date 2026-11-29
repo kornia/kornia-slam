@@ -823,7 +823,8 @@ fn the_marginal_boundary_is_named_in_the_header_and_range_checked() {
 }
 
 /// The large window is off by default and out of the header; on, it is
-/// named, its `active_keyframes` capped as the window's and not below it.
+/// named, needs an IMU, and its `active_keyframes` is capped as the window's
+/// and not below it.
 #[test]
 fn the_large_window_is_named_in_the_header_and_range_checked() {
     use crate::mapping::ba::LargeWindow;
@@ -834,14 +835,24 @@ fn the_large_window_is_named_in_the_header_and_range_checked() {
         max_iterations,
         initial_lambda,
     };
-    let with = |large_window| {
+    let with_imu = |large_window, imu| {
         let mut config = SystemConfig::default();
+        config.sensors.cameras = CameraSelection::Stereo;
+        config.sensors.imu = imu;
         orb_mut(&mut config).mapping.local_ba.large_window = large_window;
         config
     };
+    let with = |large_window| with_imu(large_window, true);
     assert!(!with(LargeWindow::Off).to_string().contains("large window"));
     let on = with(enabled(25, 4, 1e-2));
     assert_eq!(on.validate(), Ok(()));
+    // VI-BA only: without an IMU it would be a no-op the header still names.
+    assert_eq!(
+        with_imu(enabled(25, 4, 1e-2), false).validate(),
+        Err(ConfigError::InertialKnobWithoutImu(
+            "mapping.local_ba.large_window"
+        ))
+    );
     assert!(
         on.to_string().contains(
             "  local BA large window: Enabled { min_tracked_inliers: 100, active_keyframes: 25,"

@@ -136,6 +136,11 @@ impl OrbSlamPipeline {
                 "mapping.local_ba.boundary",
             ));
         }
+        if self.mapping.local_ba.large_window != LargeWindow::Off && !sensors.imu {
+            return Err(ConfigError::InertialKnobWithoutImu(
+                "mapping.local_ba.large_window",
+            ));
+        }
         validate_loop_closing(&self.loop_closing, sensors)?;
         validate_tracking_loss(&self.tracking_loss)?;
         validate_lost_relocalization(&self.tracking_loss, &self.loop_closing)?;
