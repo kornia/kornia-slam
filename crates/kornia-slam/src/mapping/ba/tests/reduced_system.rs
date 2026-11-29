@@ -379,7 +379,7 @@ fn observation_sigmas_of_the_wrong_length_or_value_are_refused() {
     let (points, observations, _, camera) = offset_rows_scene();
     let n = observations.len();
     let mut bad: Vec<Vec<f32>> = vec![vec![1.0; n - 1], vec![1.0; n + 1]];
-    for value in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+    for value in [0.0, -1.0, f32::NAN, f32::INFINITY, 1e-4, 1e-30] {
         let mut sigmas = vec![1.0; n];
         sigmas[n / 2] = value;
         bad.push(sigmas);
@@ -391,6 +391,9 @@ fn observation_sigmas_of_the_wrong_length_or_value_are_refused() {
             Err(ViBaError::InvalidObservationSigma { len: l, observations: o }) if l == len && o == n
         ));
     }
+    let mut smallest = vec![1.0; n];
+    smallest[n / 2] = MIN_OBSERVATION_SIGMA_PX;
+    assert!(solve_one_pose(&points, &observations, &camera, smallest).is_ok());
 }
 
 /// With one sigma `s` on every reprojection row and every other weight (IMU

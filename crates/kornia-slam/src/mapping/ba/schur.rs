@@ -90,6 +90,9 @@ const MIN_Z: f32 = 1e-3;
 /// with no curvature at all is still damped.
 const MIN_DAMPING_FLOOR: f64 = 1e-6;
 
+/// Smallest pixel sigma [`ViBaParams::observation_sigma_px`] accepts.
+pub const MIN_OBSERVATION_SIGMA_PX: f32 = 1e-3;
+
 /// An undamped point block whose smallest eigenvalue is at most this
 /// fraction of its largest is rank-deficient: its landmark's depth is free.
 const UNDAMPED_POINT_CONDITION: f64 = 1e-9;
@@ -136,7 +139,7 @@ pub enum ViBaError {
     InvalidDepthGateFactor(f64),
     #[error(
         "observation_sigma_px holds {len} values for {observations} observations, \
-         or a value that is not finite and positive"
+         or a value that is not finite and at least MIN_OBSERVATION_SIGMA_PX"
     )]
     InvalidObservationSigma { len: usize, observations: usize },
     #[error(transparent)]
@@ -250,8 +253,10 @@ pub struct ViBaParams {
     /// Pixel standard deviation of each observation's reprojection residual
     /// (see [`VisualInformation`](super::visual_information::VisualInformation));
     /// empty means 1 px for all. The Huber knee applies to the whitened
-    /// residual. A non-empty vector must hold one finite positive value per
-    /// observation ([`ViBaError::InvalidObservationSigma`]).
+    /// residual. A non-empty vector must hold one finite value of at least
+    /// [`MIN_OBSERVATION_SIGMA_PX`] per observation
+    /// ([`ViBaError::InvalidObservationSigma`]): a smaller one would weigh
+    /// its row over a million times a 1 px one and swamp the system.
     pub observation_sigma_px: Vec<f32>,
     /// Report [`ViBaResult::newest_marginal`]; off, the solve does no extra
     /// work.
@@ -1494,7 +1499,10 @@ pub fn visual_inertial_bundle_adjust(
     }
     let sigmas = &params.observation_sigma_px;
     if !sigmas.is_empty()
-        && (sigmas.len() != observations.len() || !sigmas.iter().all(|s| s.is_finite() && *s > 0.0))
+        && (sigmas.len() != observations.len()
+            || !sigmas
+                .iter()
+                .all(|s| s.is_finite() && *s >= MIN_OBSERVATION_SIGMA_PX))
     {
         return Err(ViBaError::InvalidObservationSigma {
             len: sigmas.len(),
