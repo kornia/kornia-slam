@@ -602,6 +602,7 @@ pub fn run_local_inertial_ba_with(
     // looks like more residual, which pushes bias further — a feedback
     // loop independent of whatever real motion originally nudged bias.
     const REPROPAGATE_BIAS_THRESHOLD: f64 = 0.02;
+    let mut repropagated = HashSet::new();
     for (factor, preintegrated) in snapshot
         .imu_factors()
         .iter()
@@ -623,6 +624,7 @@ pub fn run_local_inertial_ba_with(
             // Keeps the walk over the edge's still time, which the samples
             // alone do not cover.
             *preintegrated = factor.repreintegrate(current_bias);
+            repropagated.insert((factor.prev_kf_idx, factor.curr_kf_idx));
         }
     }
 
@@ -712,14 +714,22 @@ pub fn run_local_inertial_ba_with(
         .min_by_key(|(_, e)| e.to_idx)
         .map(|(i, _)| i);
     if let (BoundaryPrior::Marginal(sigma), Some(e)) = (params.boundary, boundary) {
-        vi_params.prior =
-            match carried_prior(snapshot, &vi_keyframes, &imu_edges[e], &vi_params, sigma) {
-                Ok(prior) => Some(prior),
-                Err(NoPrior(reason)) => {
-                    debug_eprintln!("[vi_ba] PRIOR fallback: {reason}");
-                    None
-                }
-            };
+        let edge = &imu_edges[e];
+        let frame = |slot: usize| snapshot.keyframes()[slot].frame.idx;
+        let edge_repropagated = repropagated.contains(&(frame(edge.from_idx), frame(edge.to_idx)));
+        vi_params.prior = match carried_prior(
+            snapshot,
+            &vi_keyframes,
+            (edge, edge_repropagated),
+            &vi_params,
+            sigma,
+        ) {
+            Ok(prior) => Some(prior),
+            Err(NoPrior(reason)) => {
+                debug_eprintln!("[vi_ba] PRIOR fallback: {reason}");
+                None
+            }
+        };
     }
 
     let vi_result = match visual_inertial_bundle_adjust(
@@ -843,10 +853,14 @@ struct NoPrior(String);
 /// longer exist. The walk takes at most one edge
 /// per snapshot keyframe: each step moves to a strictly later slot, no
 /// later than the edge's `from`.
+///
+/// A prior already on the edge's active keyframe was eliminated over the
+/// edge's old preintegration; when this solve repropagated the edge
+/// (`repropagated`), that prior is not reused.
 fn carried_prior<D>(
     snapshot: &BaSnapshot<D>,
     keyframes: &[ViBaKeyframe],
-    edge: &preintegration::ImuFactor,
+    (edge, repropagated): (&preintegration::ImuFactor, bool),
     params: &ViBaParams,
     sigma: FrozenPoseSigma,
 ) -> Result<MarginalPrior, NoPrior> {
@@ -861,12 +875,25 @@ fn carried_prior<D>(
     let stored = snapshot
         .marginal_prior()
         .ok_or_else(|| NoPrior("no prior".into()))?;
+    if !stored.is_finite() {
+        return Err(NoPrior(format!(
+            "prior on kf {} not finite",
+            stored.frame_idx
+        )));
+    }
     let stale = |prior: &MarginalPrior, slot: usize| {
         prior
             .is_stale(&keyframes[slot])
             .then(|| NoPrior(format!("stale on kf {}", prior.frame_idx)))
     };
     if stored.frame_idx == frame(to) {
+        if repropagated {
+            return Err(NoPrior(format!(
+                "boundary {} -> {} repropagated",
+                frame(from),
+                frame(to)
+            )));
+        }
         return match stale(stored, to) {
             Some(reason) => Err(reason),
             None => Ok(stored.clone()),

@@ -38,6 +38,11 @@ const fn idx15(row: usize, col: usize) -> usize {
 /// longer describes the state.
 const STALE_TRANSLATION_M: f64 = 0.5;
 const STALE_ROTATION_RAD: f64 = 10.0 * std::f64::consts::PI / 180.0;
+/// A gyro or accel bias moved further than this from the linearization
+/// point is stale too: the local VI-BA's repropagation threshold, past which
+/// the first-order bias correction the prior's Jacobians rest on fails.
+/// Velocity is not checked: the IMU residual is linear in it.
+const STALE_BIAS: f64 = 0.02;
 
 /// What the VI-BA window puts between the frozen past and its oldest active
 /// keyframe.
@@ -157,19 +162,40 @@ impl MarginalPrior {
     }
 
     /// Whether `kf` moved too far from the linearization point for the
-    /// first-estimate Hessian to hold.
+    /// first-estimate Hessian to hold; a state that is not finite is stale.
     pub fn is_stale(&self, kf: &ViBaKeyframe) -> bool {
         let d = self.tangent(kf);
-        let norm = |s: &[f64]| s.iter().map(|x| x * x).sum::<f64>().sqrt();
-        norm(&d[0..3]) > STALE_TRANSLATION_M || norm(&d[3..6]) > STALE_ROTATION_RAD
+        let within = |s: &[f64], limit: f64| s.iter().map(|x| x * x).sum::<f64>().sqrt() <= limit;
+        !(within(&d[0..3], STALE_TRANSLATION_M)
+            && within(&d[3..6], STALE_ROTATION_RAD)
+            && within(&d[9..12], STALE_BIAS)
+            && within(&d[12..15], STALE_BIAS))
+    }
+
+    /// Whether every value of the prior, its linearization point included,
+    /// is finite.
+    pub fn is_finite(&self) -> bool {
+        let lin = &self.lin_point;
+        let vec3 = |v: &Vec3F64| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+        self.info
+            .iter()
+            .chain(&self.rhs)
+            .chain([&self.constant])
+            .all(|v| v.is_finite())
+            && vec3(&lin.pose.translation)
+            && lin.pose.rotation.is_finite()
+            && [lin.velocity, lin.bias.gyro, lin.bias.accel]
+                .iter()
+                .all(vec3)
     }
 }
 
 /// Adds `prior` on the free keyframe at system offset `base` to the reduced
 /// system (`m_mat += JᵀHJ`, `m_vec −= Jᵀ(b + H d)`) and returns its
-/// [`MarginalPrior::quadratic_cost`] at `kf`. Never robustified. Under the solver's step `T · Exp(δ)` the pose
-/// tangent moves by `J_r⁻¹(d) δ`, so `J = blkdiag(J_r⁻¹(d), I₉)`: a unit
-/// Jacobian was 9 % off at the stale limit.
+/// [`MarginalPrior::quadratic_cost`] at `kf`. Never robustified. Under the
+/// solver's step `T · Exp(δ)` the pose tangent moves by `J_r⁻¹(d) δ`, so
+/// `J = blkdiag(J_r⁻¹(d), I₉)`: a unit Jacobian was 9 % off at the stale
+/// limit.
 pub(super) fn accumulate_prior(
     m_mat: &mut Mat<f64>,
     m_vec: &mut [f64],

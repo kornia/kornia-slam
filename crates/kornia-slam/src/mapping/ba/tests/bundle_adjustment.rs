@@ -1344,3 +1344,46 @@ fn the_chain_capture_stops_at_its_cap() {
         local_window_of(&at_cap, active, []).keyframe_slots
     );
 }
+
+/// `map` after a first `Marginal` solve of 3 active keyframes merged with
+/// `edit` applied to the prior it stores (on keyframe 30).
+fn with_stored_prior(edit: impl FnOnce(&mut MarginalPrior)) -> Map {
+    let mut map = noisy_inertial_fixture();
+    let mut update = marginal_solve(&map, &marginal_params(3));
+    if let PriorUpdate::Set(prior) = &mut update.prior_update {
+        edit(prior);
+    }
+    map.apply_ba_update(update).unwrap();
+    map
+}
+
+/// A stored prior already on the boundary keyframe is re-checked before it
+/// is reused: a non-finite one is not, and the solve starts a new chain.
+#[test]
+fn a_non_finite_stored_prior_is_not_reused() {
+    let map = with_stored_prior(|prior| prior.info[0] = f64::NAN);
+    let update = marginal_solve(&map, &marginal_params(3));
+    let next = next_prior(&update).expect("a new chain");
+    assert!(next.info.iter().chain(&next.rhs).all(|v| v.is_finite()));
+}
+
+/// A reused prior was eliminated over the boundary edge's preintegration.
+/// When this solve repropagates that edge (the from-keyframe's bias moved
+/// past 0.02), the prior's edge is gone: the solve starts a new chain.
+#[test]
+fn a_repropagated_boundary_edge_is_not_reused_through_the_old_prior() {
+    let mut map = with_stored_prior(|_| {});
+    let stored = map.full_ba_snapshot().marginal_prior().cloned().unwrap();
+    map.edit_keyframes_for_test(|_, kf| {
+        if kf.frame.idx == 90 {
+            kf.imu_bias.accel.y += 0.05;
+        }
+    });
+    let update = marginal_solve(&map, &marginal_params(3));
+    let next = next_prior(&update).expect("a new chain");
+    assert_eq!(next.frame_idx, 30);
+    assert_ne!(
+        format!("{:?}", next.lin_point),
+        format!("{:?}", stored.lin_point)
+    );
+}

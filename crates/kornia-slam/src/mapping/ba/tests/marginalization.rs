@@ -454,3 +454,45 @@ fn an_inlier_boundary_edge_gives_the_same_prior_bits() {
     let tolerance = 1e-12 * expected.constant.abs().max(1.0);
     assert!((got.constant - expected.constant).abs() <= tolerance);
 }
+
+/// A prior at `lin_point` with unit information.
+fn unit_prior(lin_point: ViBaKeyframe) -> MarginalPrior {
+    let mut info = [0.0; 225];
+    for r in 0..DOF {
+        info[idx15(r, r)] = 1.0;
+    }
+    MarginalPrior {
+        frame_idx: 0,
+        world_epoch: 0,
+        lin_point,
+        info,
+        rhs: [0.0; 15],
+        constant: 0.0,
+    }
+}
+
+/// A pose that is not finite is stale: every comparison with NaN is false,
+/// so `norm > limit` alone kept it.
+#[test]
+fn a_non_finite_pose_is_stale() {
+    let (keyframes, _, _) = chain();
+    let prior = unit_prior(keyframes[0].clone());
+    let mut kf = keyframes[0].clone();
+    kf.pose.translation.x = f64::NAN;
+    assert!(prior.is_stale(&kf));
+    assert!(!prior.is_stale(&keyframes[0]));
+}
+
+/// A bias moved past the repropagation threshold (0.02) leaves the prior's
+/// first-order bias Jacobians behind, as it does a preintegration's.
+#[test]
+fn a_bias_moved_past_the_repropagation_threshold_is_stale() {
+    let (keyframes, _, _) = chain();
+    let prior = unit_prior(keyframes[0].clone());
+    for (gyro, accel, stale) in [(0.01, 0.0, false), (0.03, 0.0, true), (0.0, 0.03, true)] {
+        let mut kf = keyframes[0].clone();
+        kf.bias.gyro.x += gyro;
+        kf.bias.accel.z += accel;
+        assert_eq!(prior.is_stale(&kf), stale, "gyro {gyro} accel {accel}");
+    }
+}
