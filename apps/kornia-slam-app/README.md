@@ -19,7 +19,7 @@ cargo run --release -p kornia-slam-app -- --config run.ron
 ```
 
 - **`source`** is one of `Euroc`, `Hilti`, `Lamaria`, `TumVi`, `Mcap`, `Oakd` or `Uvc`, with the dataset path or device settings, frame range (`start_frame`, `max_frames`; 0 = all) and, where needed, a calibration file. Each source's options are documented in its module under [`src/source/`](src/source).
-- **`system`** selects the sensors, ORB settings, keyframe policy, local-mapping execution and loop closing. Omitted, the default monocular pipeline runs. Lower-level algorithm thresholds are not part of the file; library users set them in Rust.
+- **`system`** selects the sensors, ORB settings, keyframe policy, local mapping (execution and the local BA window, `mapping.local_ba`) and loop closing. Omitted, the default monocular pipeline runs. Lower-level algorithm thresholds are not part of the file; library users set them in Rust.
 - `system.version` is required; other omitted fields keep their defaults. Unknown fields and invalid values are rejected before any data is read, and selecting a sensor the source cannot provide fails with an explicit error.
 - Relative paths (datasets, recordings, calibration, vocabulary) resolve against the run file's directory.
 - Loop closing needs an ORB vocabulary (DBoW2 `ORBvoc.txt`, or a `.bin` from `convert_orbvoc`) and stereo or IMU input.

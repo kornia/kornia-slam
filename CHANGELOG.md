@@ -10,6 +10,38 @@ written for users of the `kornia-slam` and `kornia-sensors` crates and the
 
 ## [Unreleased]
 
+**Default change: the local VI-BA always keeps one keyframe fixed (not scored on datasets).** A
+visual-inertial problem has a 4-DOF gauge, translation and yaw about gravity. When a local VI-BA window
+held every keyframe of its snapshot, all of them were free and only the Levenberg-Marquardt damping held
+that gauge, so the whole window could drift. The oldest snapshot keyframe now stays fixed, as in
+ORB-SLAM3 (`Nd = min(KFs - 2, maxOpt)`). Only a snapshot with at most `mapping.local_ba.active_keyframes`
+keyframes and no fixed context solves differently. On a default inertial run that needs a broken IMU chain:
+inertial initialization waits for 10 keyframes, and each active keyframe pulls its IMU predecessor into the
+window as fixed context. The visual-only local BA is unchanged.
+
+**Local BA settings in the configuration file.** `mapping.local_ba` holds `active_keyframes` (3),
+`max_iterations` (50) and `initial_lambda` (1.0): the window's active keyframes, and the VI-BA iteration cap
+and initial damping. The defaults are the previous constants, so default solves are unchanged bit for bit.
+`active_keyframes` must be in 1..=100 (the reduced system is `15 · active_keyframes` square, 18 MB at 100),
+`max_iterations` at least 1, and `initial_lambda` finite and positive. The config header prints a
+`local BA` line only when one is set. Library users pass `mapping::ba::LocalBaParams` to
+`run_local_ba_with`, `run_local_inertial_ba_with` and `local_window_of`; the old functions use its
+defaults.
+
+**Octave-weighted reprojection residuals (opt-in, not scored).** `mapping.local_ba.visual_information`
+(`Unit` by default, unchanged bit for bit) set to `OctaveScaled` weights each VI-BA reprojection residual by
+the pixel sigma of its keypoint's octave, `factor^octave` px from the map's `ScalePyramid` (ORB-SLAM3's
+`invSigma2`). Unit weights over-trust a keypoint found at a coarse level by `factor^(2·octave)`, 12.8 times
+at octave 7 for 1.2. The Huber knee then applies to the whitened residual. The visual-only local BA has no
+per-observation weight and ignores the setting. `ViBaParams::observation_sigma_px` carries the sigmas; a
+non-empty vector of the wrong length, or with a value that is not finite and positive, returns
+`ViBaError::InvalidObservationSigma` before the solve allocates anything.
+
+Breaking: `KeyframeJob` replaces `newest_marginal` with `local_ba: LocalBaParams` (whose `newest_marginal`
+it was). `MappingConfig` gains `local_ba` and is no longer `Eq`. `ViBaParams` gains
+`observation_sigma_px`, and `ViBaError` gains `InvalidObservationSigma`; a struct literal must set the new
+fields or use `..Default::default()`.
+
 **Relocalization can run on every lost frame, and draw its hypotheses on the whole rig (opt-in, not scored).**
 `tracking_loss.relocalization` holds three settings whose defaults are the previous behaviour, unchanged
 bit for bit. `while_lost` (`false`) also tries relocalization while the IMU is trusted. By default a lost
