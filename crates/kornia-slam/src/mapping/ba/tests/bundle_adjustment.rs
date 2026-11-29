@@ -931,3 +931,23 @@ fn a_coarse_octave_observation_is_tested_whitened_after_a_unit_solve() {
     let update = erase_solve(&fine, VisualInformation::Unit, chi_square_erase());
     assert_eq!(update.outlier_links.len(), 1, "{:?}", update.outlier_links);
 }
+
+/// After an `OctaveScaled` solve the residual is whitened once, by the solve:
+/// 6 px at octave 2 (sigma² 2.07) is an outlier after either solve. Whitened
+/// twice (sigma² 4.30, as octave 4 once) it would be kept.
+#[test]
+fn an_octave_scaled_solve_is_not_whitened_again_by_the_erase() {
+    let (map, landmark) = displaced_inertial_fixture(6.0, 2);
+    for information in [VisualInformation::Unit, VisualInformation::OctaveScaled] {
+        let update = erase_solve(&map, information, chi_square_erase());
+        assert_eq!(
+            update
+                .outlier_links
+                .iter()
+                .map(|link| (link.key.keyframe_idx, link.key.feature_idx, link.landmark))
+                .collect::<Vec<_>>(),
+            [(60, 5, landmark)],
+            "{information:?}"
+        );
+    }
+}
