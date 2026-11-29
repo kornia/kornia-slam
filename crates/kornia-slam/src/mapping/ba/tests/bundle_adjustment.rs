@@ -834,3 +834,100 @@ fn octave_scaled_information_weights_the_inertial_window() {
     let coarse_unit = solve(&map, VisualInformation::Unit);
     assert_ne!(solve(&map, VisualInformation::OctaveScaled), coarse_unit);
 }
+
+/// [`noisy_inertial_fixture`] with feature 5 of the newest keyframe (60)
+/// displaced down by `displace_px` and found at `octave`. Returns the map
+/// and the landmark that feature holds.
+fn displaced_inertial_fixture(displace_px: f32, octave: u8) -> (Map, usize) {
+    let mut map = noisy_inertial_fixture();
+    map.edit_keyframes_for_test(|_, kf| {
+        if kf.frame.idx == 60 {
+            kf.frame.features.keypoints_xy[5][1] += displace_px;
+            kf.frame.features.octaves[5] = octave;
+        }
+    });
+    let landmark = map.get_keyframe(60).unwrap().map_point(5).unwrap();
+    (map, landmark)
+}
+
+fn erase_solve(
+    map: &Map,
+    visual_information: VisualInformation,
+    outlier_erase: OutlierErase,
+) -> BaUpdate {
+    let params = LocalBaParams {
+        visual_information,
+        outlier_erase,
+        ..LocalBaParams::default()
+    };
+    run_local_inertial_ba_with(
+        map.ba_snapshot(&local_window_of(map, params.active_keyframes, [])),
+        &camera(),
+        None,
+        Vec3F64::ZERO,
+        &[],
+        &[],
+        &params,
+    )
+}
+
+fn chi_square_erase() -> OutlierErase {
+    OutlierErase::ChiSquare(Default::default())
+}
+
+/// The displaced observation is the only one listed, under its own keyframe
+/// feature; every window row is tested.
+#[test]
+fn the_erase_lists_exactly_the_displaced_observation() {
+    let (map, landmark) = displaced_inertial_fixture(20.0, 0);
+    let update = erase_solve(&map, VisualInformation::Unit, chi_square_erase());
+    assert!(update.solve_stats().is_some_and(|s| s.iterations > 0));
+    assert_eq!(
+        update.outlier_links,
+        [OutlierLink {
+            key: ObservationKey {
+                keyframe_idx: 60,
+                feature_idx: 5,
+            },
+            landmark,
+            newest: true,
+        }]
+    );
+    // The 12 landmarks of the active window, each seen by all 6 keyframes.
+    assert_eq!(update.erase_tested.tested, 72);
+    assert_eq!(update.erase_tested.tested_newest, 12);
+}
+
+/// Off, the solve lists and tests nothing and keeps the A0 bits; on, the
+/// residual report changes no solved value either.
+#[test]
+fn outlier_erase_off_unlinks_nothing() {
+    let map = noisy_inertial_fixture();
+    let off = erase_solve(&map, VisualInformation::Unit, OutlierErase::Off);
+    assert!(off.outlier_links.is_empty());
+    assert_eq!(off.erase_tested, Default::default());
+    assert_eq!(merged_fingerprint(&map, off), 0x246d_ce69_82ce_a9c1);
+    let on = erase_solve(&map, VisualInformation::Unit, chi_square_erase());
+    assert!(on.erase_tested.tested > 0);
+    assert_eq!(merged_fingerprint(&map, on), 0x246d_ce69_82ce_a9c1);
+}
+
+/// R053 at the window: 6 px at octave 7 (sigma 1.2^7 = 3.58 px) is an inlier
+/// of the whitened test after either solve; the raw test of a unit solve
+/// would erase it. At octave 0 the same 6 px is an outlier.
+#[test]
+fn a_coarse_octave_observation_is_tested_whitened_after_a_unit_solve() {
+    let (coarse, _) = displaced_inertial_fixture(6.0, 7);
+    for information in [VisualInformation::Unit, VisualInformation::OctaveScaled] {
+        let update = erase_solve(&coarse, information, chi_square_erase());
+        assert!(update.erase_tested.tested > 0);
+        assert!(
+            update.outlier_links.is_empty(),
+            "{information:?}: {:?}",
+            update.outlier_links
+        );
+    }
+    let (fine, _) = displaced_inertial_fixture(6.0, 0);
+    let update = erase_solve(&fine, VisualInformation::Unit, chi_square_erase());
+    assert_eq!(update.outlier_links.len(), 1, "{:?}", update.outlier_links);
+}

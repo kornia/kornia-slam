@@ -133,6 +133,7 @@ impl LocalBaConfig {
             initial_lambda: self.initial_lambda,
             newest_marginal: false,
             visual_information: self.visual_information,
+            outlier_erase: self.outlier_erase,
         }
     }
 }

@@ -10,6 +10,7 @@ use crate::initialization::two_view::TwoViewInitConfig;
 use crate::loop_closure::{LoopClosingConfig, LoopGraphInformation, LoopGraphSettings};
 use crate::mapping::LocalMappingMode;
 use crate::mapping::ba::LocalBaParams;
+use crate::mapping::ba::outlier_erase::OutlierErase;
 use crate::mapping::ba::visual_information::VisualInformation;
 use crate::tracking::optical_flow::LkKernel;
 use crate::tracking::pose_estimation::map_projection::MapProjectionConfig;
@@ -457,6 +458,11 @@ pub struct LocalBaConfig {
     pub initial_lambda: f64,
     /// Reprojection weight by keypoint octave; VI-BA only.
     pub visual_information: VisualInformation,
+    /// After an accepted VI-BA merge, unlink the window observations whose
+    /// residual at the solution fails ORB-SLAM3's 95 % χ² test, whitened by
+    /// the keypoint's octave sigma under either `visual_information`. Needs
+    /// an IMU; a visual-only solve erases nothing.
+    pub outlier_erase: OutlierErase,
 }
 
 /// Cap of `mapping.local_ba.active_keyframes`: the reduced system is
@@ -471,6 +477,7 @@ impl Default for LocalBaConfig {
             max_iterations: params.max_iterations,
             initial_lambda: params.initial_lambda,
             visual_information: params.visual_information,
+            outlier_erase: params.outlier_erase,
         }
     }
 }
@@ -720,6 +727,9 @@ impl fmt::Display for SystemConfig {
                 "  local BA: {} active keyframes, {} iterations from lambda {}, visual information {:?}",
                 ba.active_keyframes, ba.max_iterations, ba.initial_lambda, ba.visual_information,
             )?;
+        }
+        if ba.outlier_erase != OutlierErase::default() {
+            writeln!(f, "  local BA outlier erase: {:?}", ba.outlier_erase)?;
         }
         if let LoopClosingMode::Enabled {
             vocabulary,

@@ -770,6 +770,65 @@ fn local_ba_settings_out_of_range_are_refused_by_name() {
     assert!(largest.validate().is_ok());
 }
 
+/// The erase is off by default and out of the header; on, it is named, needs
+/// an IMU, and its thresholds are range checked.
+#[test]
+fn the_outlier_erase_is_named_in_the_header_and_range_checked() {
+    use crate::mapping::ba::outlier_erase::{ChiSquareErase, OutlierErase};
+    assert_eq!(LocalBaConfig::default().outlier_erase, OutlierErase::Off);
+    let with = |outlier_erase, imu| {
+        let mut config = SystemConfig::default();
+        config.sensors.cameras = CameraSelection::Stereo;
+        config.sensors.imu = imu;
+        orb_mut(&mut config).mapping.local_ba.outlier_erase = outlier_erase;
+        config
+    };
+    assert!(
+        !with(OutlierErase::Off, true)
+            .to_string()
+            .contains("outlier erase")
+    );
+    let on = with(OutlierErase::ChiSquare(ChiSquareErase::default()), true);
+    assert_eq!(on.validate(), Ok(()));
+    assert!(
+        on.to_string().contains(
+            "  local BA outlier erase: ChiSquare(ChiSquareErase { reprojection_chi2: 5.991,"
+        ),
+        "{on}"
+    );
+    assert_eq!(
+        with(OutlierErase::ChiSquare(ChiSquareErase::default()), false).validate(),
+        Err(ConfigError::InertialKnobWithoutImu(
+            "mapping.local_ba.outlier_erase"
+        ))
+    );
+    let default = ChiSquareErase::default();
+    for rule in [
+        ChiSquareErase {
+            reprojection_chi2: 0.0,
+            ..default
+        },
+        ChiSquareErase {
+            stereo_chi2: f64::NAN,
+            ..default
+        },
+        ChiSquareErase {
+            close_factor: 0.5,
+            ..default
+        },
+        ChiSquareErase {
+            close_range_m: -1.0,
+            ..default
+        },
+    ] {
+        assert_eq!(
+            invalid_setting(&with(OutlierErase::ChiSquare(rule), true)).as_deref(),
+            Some("mapping.local_ba.outlier_erase"),
+            "{rule:?}"
+        );
+    }
+}
+
 /// The literals the base used before the knobs existed: relocalization only
 /// while the IMU is not trusted, EPnP, and `RELOCALIZATION_MAX_JUMP_M`.
 #[test]
@@ -1775,6 +1834,34 @@ mod ron_files {
             Err(LoadError::Invalid(ConfigError::InvalidSetting { setting, .. }))
                 if setting == "tracking_loss.grace.timeout_imu_sec"
         ));
+    }
+
+    #[test]
+    fn the_outlier_erase_parses_to_orb_slam3s_thresholds() {
+        use crate::mapping::ba::outlier_erase::{ChiSquareErase, OutlierErase};
+        let config = parse(
+            "(version: 1, sensors: (cameras: Stereo, imu: true), pipeline: OrbSlam((mapping: (local_ba: (outlier_erase: ChiSquare(()))))))",
+        )
+        .unwrap();
+        assert_eq!(
+            orb(&config).mapping.local_ba.outlier_erase,
+            OutlierErase::ChiSquare(ChiSquareErase {
+                reprojection_chi2: 5.991,
+                stereo_chi2: 7.815,
+                close_factor: 1.5,
+                close_range_m: 10.0,
+            })
+        );
+        assert_eq!(
+            orb(&parse(&ron(&config)).unwrap()).mapping,
+            orb(&config).mapping
+        );
+        assert!(
+            parse(
+                "(version: 1, sensors: (cameras: Stereo, imu: true), pipeline: OrbSlam((mapping: (local_ba: (outlier_erase: ChiSquare((chi2: 3.0)))))))",
+            )
+            .is_err()
+        );
     }
 
     #[test]

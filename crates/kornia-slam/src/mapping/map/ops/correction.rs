@@ -8,6 +8,7 @@
 
 use super::snapshot::KeyframeBaState;
 use crate::features::Descriptor;
+use crate::mapping::ba::outlier_erase::EraseReport;
 use crate::mapping::map::{BaUpdate, Map};
 use crate::pose_conversion::rigid;
 use kornia_3d::pose::Pose3d;
@@ -569,6 +570,8 @@ pub struct LocalBaMergeResult {
     /// The map's world epoch the merge wrote into: the world
     /// `newest_marginal` is expressed in.
     pub world_epoch: u64,
+    /// What the outlier erase after this merge did; zero when it is off.
+    pub erase: EraseReport,
 }
 
 impl<D: Descriptor> Map<D> {
