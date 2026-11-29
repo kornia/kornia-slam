@@ -566,8 +566,8 @@ impl<D: Descriptor> LoopAcceptance<D> {
     /// Drops the loops whose keyframes left the map, as a reset or a keyframe removal leaves
     /// them: a graph built from the map has no node for them, so they would refuse every later
     /// solve. A departed keyframe's gap moves to the next live keyframe, whose edge now spans it,
-    /// and a relocalization whose found keyframe departed points at a live neighbour of it, or
-    /// with none becomes a re-seed at the jump's sigmas.
+    /// and a relocalization whose found keyframe departed points at a live keyframe of the same
+    /// odometry chain, or with none becomes a re-seed at the jump's sigmas.
     fn forget_departed_loops(&mut self, map: &Map<D>) {
         let live = |kf: usize| map.get_keyframe(kf).is_some();
         self.verified_loops
@@ -594,6 +594,10 @@ impl<D: Descriptor> LoopAcceptance<D> {
         // Newest first, so a gap already moved to `next` is always the newer one it follows:
         // the map iterates in no order.
         departed.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        // Chain bounds as noted: a culled segment start moves its gap into its own chain. One
+        // entry per gap, which the map already holds.
+        let mut chain_starts: Vec<usize> = self.gaps.keys().copied().collect();
+        chain_starts.sort_unstable();
         self.gaps.retain(|&kf, _| live(kf));
         for (kf, gap) in departed {
             // Keyframe indices grow in map order; past the last keyframe nothing spans the gap.
@@ -610,21 +614,17 @@ impl<D: Descriptor> LoopAcceptance<D> {
                 .and_modify(|kept| *kept = gap.followed_by(*kept))
                 .or_insert(gap);
         }
-        // The measurement is rebuilt from map poses at each solve, so any live keyframe older
-        // than the gap's own serves: the nearest one before the departed keyframe, else after it.
+        // The measurement is rebuilt from map poses at each solve, so any live keyframe of the
+        // found keyframe's own odometry chain serves; another chain drifted on its own.
         let indices = || map.keyframes().iter().map(|keyframe| keyframe.frame.idx);
-        for (&kf, gap) in self.gaps.iter_mut() {
+        for gap in self.gaps.values_mut() {
             let KeyframeGap::Relocalized { found_kf, .. } = gap else {
                 continue;
             };
             if live(*found_kf) {
                 continue;
             }
-            let neighbour = indices()
-                .rev()
-                .find(|&idx| idx < *found_kf)
-                .or_else(|| indices().find(|&idx| idx > *found_kf && idx < kf));
-            match neighbour {
+            match chain_neighbour(&chain_starts, *found_kf, indices) {
                 Some(idx) => *found_kf = idx,
                 None => *gap = gap.without_found_keyframe(),
             }
@@ -1327,6 +1327,25 @@ impl KeyframeGap {
             reseeded => reseeded,
         }
     }
+}
+
+/// The nearest live keyframe of `found_kf`'s odometry chain, newer first. A chain runs from the
+/// gap key at or below `found_kf` (ascending `chain_starts`) to just before the next one;
+/// `indices` yields the live keyframes in map order.
+fn chain_neighbour<I>(
+    chain_starts: &[usize],
+    found_kf: usize,
+    indices: impl Fn() -> I,
+) -> Option<usize>
+where
+    I: DoubleEndedIterator<Item = usize>,
+{
+    let above = chain_starts.partition_point(|&start| start <= found_kf);
+    let end = chain_starts.get(above).copied().unwrap_or(usize::MAX);
+    let start = above.checked_sub(1).map_or(0, |i| chain_starts[i]);
+    indices()
+        .find(|&idx| idx > found_kf && idx < end)
+        .or_else(|| indices().rev().find(|&idx| idx >= start && idx < found_kf))
 }
 
 /// The edge `gap` makes into its keyframe at world-to-camera `pose`, in `graph` as built so far;

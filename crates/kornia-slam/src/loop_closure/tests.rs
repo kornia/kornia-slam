@@ -2401,8 +2401,8 @@ fn a_loop_on_the_given_up_segment_leaves_the_relocalized_keyframes() {
 }
 
 /// A relocalized gap's measurement is rebuilt from map poses at each solve, so when its found
-/// keyframe leaves the map it points at the nearest older live keyframe, else the nearest newer
-/// one before its own keyframe; with neither it becomes a re-seed at the jump's sigmas.
+/// keyframe leaves the map it points at the nearest live keyframe of the found keyframe's own
+/// chain, newer first; with none it becomes a re-seed at the jump's sigmas.
 #[test]
 fn a_relocalized_gap_follows_its_found_keyframe_out_of_the_map() {
     let (mut closer, mut map) = closing_fixture(closing_config(), false);
@@ -2423,38 +2423,40 @@ fn a_relocalized_gap_follows_its_found_keyframe_out_of_the_map() {
     closer.forget_departed_loops_for_test(&map);
     assert_eq!(
         closer.gaps_for_test(),
-        &HashMap::from([(13, relocalized(10))])
+        &HashMap::from([(13, relocalized(12))]),
+        "newer first"
     );
 
     closer.note_keyframe_gap(13, relocalized(1));
     closer.forget_departed_loops_for_test(&map);
     assert_eq!(
         closer.gaps_for_test(),
-        &HashMap::from([(13, relocalized(0))])
+        &HashMap::from([(13, relocalized(10))])
     );
 
+    let degraded = KeyframeGap::Reseeded {
+        sigma_m: 30.0,
+        sigma_rad: 0.1,
+    };
     closer.note_keyframe_gap(12, relocalized(5));
     closer.note_keyframe_gap(13, relocalized(12));
     map.remove_keyframe(12).unwrap();
     closer.forget_departed_loops_for_test(&map);
     assert_eq!(
         closer.gaps_for_test(),
-        &HashMap::from([(13, relocalized(10))]),
-        "the departed gap moves to 13, where the newer relocalization wins"
+        &HashMap::from([(13, degraded)]),
+        "the departed gap moves to 13, where the newer relocalization wins; keyframe 12's own \
+         chain ended at 13"
     );
 
     closer.note_keyframe_gap(10, relocalized(0));
     closer.note_keyframe_gap(13, relocalized(0));
     map.remove_keyframe(0).unwrap();
     closer.forget_departed_loops_for_test(&map);
-    let degraded = KeyframeGap::Reseeded {
-        sigma_m: 30.0,
-        sigma_rad: 0.1,
-    };
     assert_eq!(
         closer.gaps_for_test(),
-        &HashMap::from([(10, degraded), (13, relocalized(10))]),
-        "nothing lies between keyframe 0 and keyframe 10: a re-seed at the jump's sigmas"
+        &HashMap::from([(10, degraded), (13, degraded)]),
+        "keyframe 0's chain ended at 10, and nothing of it is left"
     );
 }
 
@@ -2509,5 +2511,45 @@ fn two_departed_relocalized_gaps_keep_the_newer_one() {
                 "noted newer first: {newer_first}"
             );
         }
+    }
+}
+
+/// A departed found keyframe is re-pointed only within its own odometry chain, which runs from
+/// the gap key at or below it to just before the next one. Keyframe 11 starts a segment (a
+/// re-seed's gap) and keyframe 14 relocalized against 12; with 11 and 12 culled the link must
+/// stay in that segment, never on keyframe 10 of the earlier one, and with the whole segment
+/// culled it becomes a re-seed at the jump's sigmas.
+#[test]
+fn a_relocalized_gap_stays_in_its_found_keyframes_segment() {
+    let reseed = KeyframeGap::Reseeded {
+        sigma_m: 2.0,
+        sigma_rad: 0.05,
+    };
+    let degraded = KeyframeGap::Reseeded {
+        sigma_m: 30.0,
+        sigma_rad: 0.1,
+    };
+    for (culled, expected) in [
+        (&[11, 12][..], relocalized_to(13)),
+        (&[11, 12, 13][..], degraded),
+    ] {
+        let (mut closer, mut map) = closing_fixture(closing_config(), false);
+        let pose = map.get_keyframe(10).unwrap().frame.pose_world_to_cam;
+        for kf in [11, 12, 13, 14] {
+            map.insert_keyframe(Keyframe::from_frame(frame(kf, pose, &[], Vec::new())))
+                .unwrap();
+        }
+        closer.note_keyframe_gap(11, reseed);
+        closer.note_keyframe_gap(14, relocalized_to(12));
+        for &kf in culled {
+            map.remove_keyframe(kf).unwrap();
+        }
+        closer.forget_departed_loops_for_test(&map);
+        assert_eq!(
+            closer.gaps_for_test().get(&14),
+            Some(&expected),
+            "culled {culled:?}: {:?}",
+            closer.gaps_for_test()
+        );
     }
 }

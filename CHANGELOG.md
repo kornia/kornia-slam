@@ -20,8 +20,9 @@ relocalization's inlier count is the only check. A pose against the segment just
 is kept across the jump. The next keyframe gets no IMU edge from the keyframe before it. In the loop
 closer's pose graph it joins the keyframe it relocalized against by a loop edge at the loop sigmas, with no
 odometry edge across the jump, so a later loop that corrects the given-up segment no longer drags the
-keyframes after the jump with it. When that keyframe leaves the map, the edge starts at its nearest live
-neighbour instead; with none, the keyframe takes an odometry edge from the keyframe before at sigmas no
+keyframes after the jump with it. When that keyframe leaves the map, the edge starts at the nearest live
+keyframe of its own odometry chain instead (newer first, never across a re-seed or an earlier rejoin); with
+none, the keyframe takes an odometry edge from the keyframe before at sigmas no
 smaller than the jump from the coasted pose (and `relocalization.max_jump_m`) and its rotation. The keyframe also rejoins the older segment, so a loss before it leaves the segments as
 they were. The knob needs `reseed.keep_inertial` and loop closing's vocabulary, and validation refuses it
 without either. It fires only on the give-up frame and the frames of a stalled seed. On the first give-up
