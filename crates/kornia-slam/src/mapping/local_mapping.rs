@@ -8,7 +8,7 @@ use kornia_algebra::Vec3F64;
 
 use crate::mapping::ba::outlier_erase::{self, EraseReport};
 use crate::mapping::ba::{
-    LocalBaParams, local_window_of, run_local_ba_with, run_local_inertial_ba_with,
+    LocalBaParams, local_window_for, run_local_ba_with, run_local_inertial_ba_with,
 };
 use crate::mapping::map::{BaSnapshot, BaUpdate, BaUpdateError, LocalBaMergeResult, Map};
 
@@ -41,13 +41,29 @@ pub struct KeyframeJob {
     pub imu_t_bc: Option<Pose3d>,
     pub gravity_world: Vec3F64,
     pub local_ba: LocalBaParams,
+    /// PnP inliers the keyframe was tracked with, 0 when not tracked; selects
+    /// [`LargeWindow`](crate::mapping::ba::LargeWindow).
+    pub tracked_inliers: usize,
+}
+
+impl KeyframeJob {
+    /// The local-BA settings this job solves with: the large window applies
+    /// to VI-BA only, as ORB-SLAM3's `LocalInertialBA`.
+    fn ba_params(&self) -> LocalBaParams {
+        if self.imu_initialized && self.local_ba.large_window_applies(self.tracked_inliers) {
+            self.local_ba.large()
+        } else {
+            self.local_ba
+        }
+    }
 }
 
 fn capture_local_window(map: &Map, job: &KeyframeJob) -> BaSnapshot {
-    map.ba_snapshot(&local_window_of(map, job.local_ba.active_keyframes, []))
+    map.ba_snapshot(&local_window_for(map, &job.ba_params(), []))
 }
 
 fn solve_snapshot(snapshot: BaSnapshot, camera: &PinholeCamera, job: &KeyframeJob) -> BaUpdate {
+    let params = job.ba_params();
     if job.imu_initialized {
         run_local_inertial_ba_with(
             snapshot,
@@ -56,10 +72,10 @@ fn solve_snapshot(snapshot: BaSnapshot, camera: &PinholeCamera, job: &KeyframeJo
             job.gravity_world,
             &[],
             &[],
-            &job.local_ba,
+            &params,
         )
     } else {
-        run_local_ba_with(snapshot, camera, &job.local_ba)
+        run_local_ba_with(snapshot, camera, &params)
     }
 }
 
@@ -373,7 +389,39 @@ mod tests {
             imu_t_bc: None,
             gravity_world: Vec3F64::ZERO,
             local_ba: LocalBaParams::default(),
+            tracked_inliers: 0,
         }
+    }
+
+    /// The large window is a VI-BA setting: a strongly tracked keyframe gets
+    /// it only once the IMU is initialized, and a default job never does.
+    #[test]
+    fn a_strongly_tracked_inertial_job_solves_in_the_large_window() {
+        use crate::mapping::ba::LargeWindow;
+        let local_ba = LocalBaParams {
+            large_window: LargeWindow::Enabled {
+                min_tracked_inliers: 100,
+                active_keyframes: 25,
+                max_iterations: 4,
+                initial_lambda: 1e-2,
+            },
+            ..LocalBaParams::default()
+        };
+        let job = |imu_initialized, tracked_inliers| KeyframeJob {
+            imu_initialized,
+            local_ba,
+            tracked_inliers,
+            ..visual_job()
+        };
+        assert_eq!(job(true, 101).ba_params(), local_ba.large());
+        assert_eq!(job(true, 100).ba_params(), local_ba);
+        assert_eq!(job(false, 101).ba_params(), local_ba);
+        let default = KeyframeJob {
+            imu_initialized: true,
+            tracked_inliers: 10_000,
+            ..visual_job()
+        };
+        assert_eq!(default.ba_params(), LocalBaParams::default());
     }
 
     #[test]

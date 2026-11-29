@@ -951,3 +951,525 @@ fn an_octave_scaled_solve_is_not_whitened_again_by_the_erase() {
         );
     }
 }
+
+/// The prior the update would store.
+fn next_prior(update: &BaUpdate) -> Option<&MarginalPrior> {
+    match &update.prior_update {
+        PriorUpdate::Set(prior) => Some(prior.as_ref()),
+        PriorUpdate::Keep | PriorUpdate::Clear => None,
+    }
+}
+
+fn marginal_params(active_keyframes: usize) -> LocalBaParams {
+    LocalBaParams {
+        active_keyframes,
+        boundary: BoundaryPrior::Marginal(FrozenPoseSigma::default()),
+        ..LocalBaParams::default()
+    }
+}
+
+/// One `Marginal` solve of `map`'s window for `params`.
+fn marginal_solve(map: &Map, params: &LocalBaParams) -> BaUpdate {
+    run_local_inertial_ba_with(
+        map.ba_snapshot(&local_window_for(map, params, [])),
+        &camera(),
+        None,
+        Vec3F64::ZERO,
+        &[],
+        &[],
+        params,
+    )
+}
+
+/// `Marginal` with no stored prior solves exactly as the default, then
+/// starts a chain on the boundary's active keyframe at its merged state.
+#[test]
+fn scaled_edge_without_a_prior_is_the_default_solve() {
+    let map = noisy_inertial_fixture();
+    let update = marginal_solve(&map, &marginal_params(3));
+    let prior = next_prior(&update)
+        .cloned()
+        .expect("a prior at the boundary");
+    assert_eq!(
+        (prior.frame_idx, prior.world_epoch),
+        (30, map.world_epoch())
+    );
+    let mut merged = map.clone();
+    merged
+        .apply_ba_update(marginal_solve(&map, &marginal_params(3)))
+        .unwrap();
+    assert_eq!(merged_fingerprint(&map, update), 0x246d_ce69_82ce_a9c1);
+    let stored = merged.full_ba_snapshot();
+    let stored = stored.marginal_prior().expect("the merge stores it");
+    let kf = merged.get_keyframe(30).unwrap();
+    assert_eq!(
+        format!("{:?}", stored.lin_point),
+        format!(
+            "{:?}",
+            ViBaKeyframe {
+                pose: kf.frame.pose_world_to_cam,
+                velocity: kf.velocity_world,
+                bias: kf.imu_bias,
+                fixed: false,
+            }
+        )
+    );
+}
+
+/// A prior on the boundary's active keyframe enters the solve in place of
+/// the scaled edge, and is carried on as it was built.
+#[test]
+fn a_prior_on_the_boundary_keyframe_replaces_the_scaled_edge() {
+    let mut map = noisy_inertial_fixture();
+    map.apply_ba_update(marginal_solve(&map, &marginal_params(3)))
+        .unwrap();
+    let stored = map.full_ba_snapshot().marginal_prior().cloned().unwrap();
+    let with_prior = marginal_solve(&map, &marginal_params(3));
+    let carried = next_prior(&with_prior).cloned().expect("the carried prior");
+    assert_eq!(format!("{carried:?}"), format!("{stored:?}"));
+    let scaled = run_local_inertial_ba_with(
+        map.ba_snapshot(&local_window(&map)),
+        &camera(),
+        None,
+        Vec3F64::ZERO,
+        &[],
+        &[],
+        &LocalBaParams::default(),
+    );
+    assert_ne!(
+        merged_fingerprint(&map, with_prior),
+        merged_fingerprint(&map, scaled)
+    );
+}
+
+/// A stored prior older than the window's boundary (a job skipped, or a
+/// smaller window after a large one) is chained onto it over the fixed
+/// keyframes between: the carried prior is linearized at the captured
+/// state, not the solved one a fallback would start from.
+#[test]
+fn an_older_prior_is_chained_onto_the_boundary() {
+    let mut map = noisy_inertial_fixture_of(&[80, 10, 90, 30, 120, 60, 70]);
+    // Active 90..=70: the prior lands on keyframe 90.
+    map.apply_ba_update(marginal_solve(&map, &marginal_params(5)))
+        .unwrap();
+    let stored = map.full_ba_snapshot();
+    assert_eq!(stored.marginal_prior().map(|p| p.frame_idx), Some(90));
+    // Active 120..=70: boundary 30 -> 120, two keyframes past the prior.
+    let captured = map.get_keyframe(120).unwrap().frame.pose_world_to_cam;
+    let update = marginal_solve(&map, &marginal_params(3));
+    let carried = next_prior(&update).expect("the chained prior");
+    assert_eq!(carried.frame_idx, 120);
+    assert_eq!(carried.lin_point.pose, captured);
+    let slot = update
+        .snapshot
+        .keyframes()
+        .iter()
+        .position(|kf| kf.frame.idx == 120)
+        .unwrap();
+    assert_ne!(update.keyframes[slot].pose_world_to_cam, captured);
+}
+
+/// A large solve frees the keyframe the stored prior sits on, and the
+/// frozen states it was linearized at, and moves them: it solves with the
+/// scaled edge and starts a new chain at its own boundary, at the state the
+/// merge writes, rather than keep a prior on states that no longer exist.
+#[test]
+fn a_large_solve_replaces_the_prior_on_a_keyframe_it_freed() {
+    let mut map = noisy_inertial_fixture_of(&[80, 10, 90, 30, 120, 60, 70]);
+    let params = LocalBaParams {
+        active_keyframes: 3,
+        large_window: LargeWindow::Enabled {
+            min_tracked_inliers: 100,
+            active_keyframes: 5,
+            max_iterations: 50,
+            initial_lambda: 1.0,
+        },
+        ..marginal_params(3)
+    };
+    // Active 120..=70: the prior lands on keyframe 120.
+    map.apply_ba_update(marginal_solve(&map, &params)).unwrap();
+    let stored = map.full_ba_snapshot();
+    assert_eq!(stored.marginal_prior().map(|p| p.frame_idx), Some(120));
+    // Active 90..=70: boundary 10 -> 90, the prior's keyframe inside the set.
+    let large = marginal_solve(&map, &params.large());
+    assert!(large.solve_stats().is_some_and(|s| s.iterations > 0));
+    map.apply_ba_update(large).unwrap();
+    let stored = map.full_ba_snapshot();
+    let prior = stored
+        .marginal_prior()
+        .expect("a prior at the large boundary");
+    assert_eq!(prior.frame_idx, 90);
+    let kf = map.get_keyframe(90).unwrap();
+    assert_eq!(
+        format!("{:?}", prior.lin_point),
+        format!(
+            "{:?}",
+            ViBaKeyframe {
+                pose: kf.frame.pose_world_to_cam,
+                velocity: kf.velocity_world,
+                bias: kf.imu_bias,
+                fixed: false,
+            }
+        )
+    );
+    // The next small window walks the new chain forward over 90 and 30,
+    // which the large solve froze.
+    let captured = map.get_keyframe(120).unwrap().frame.pose_world_to_cam;
+    let small = marginal_solve(&map, &params);
+    let carried = next_prior(&small).expect("the chained prior");
+    assert_eq!(carried.frame_idx, 120);
+    assert_eq!(carried.lin_point.pose, captured);
+}
+
+fn large_window_params() -> LocalBaParams {
+    LocalBaParams {
+        active_keyframes: 10,
+        large_window: LargeWindow::Enabled {
+            min_tracked_inliers: 100,
+            active_keyframes: 25,
+            max_iterations: 4,
+            initial_lambda: 1e-2,
+        },
+        ..LocalBaParams::default()
+    }
+}
+
+/// ORB-SLAM3's `bLarge` is strict (`inliers > 100`), and only the window's
+/// size, iteration cap and initial damping change with it.
+#[test]
+fn the_large_window_applies_above_its_inlier_threshold() {
+    let params = large_window_params();
+    assert!(!params.large_window_applies(100));
+    assert!(params.large_window_applies(101));
+    assert!(!LocalBaParams::default().large_window_applies(10_000));
+
+    let large = params.large();
+    assert_eq!(
+        (
+            large.active_keyframes,
+            large.max_iterations,
+            large.initial_lambda
+        ),
+        (25, 4, 1e-2)
+    );
+    assert_eq!(
+        LocalBaParams {
+            active_keyframes: 10,
+            max_iterations: params.max_iterations,
+            initial_lambda: params.initial_lambda,
+            ..large
+        },
+        params
+    );
+    assert_eq!(LocalBaParams::default().large(), LocalBaParams::default());
+}
+
+/// Beside the boundary edge 90 -> 30, a second IMU edge runs from a fixed
+/// keyframe into the window (10 -> 120). The prior stands in for the
+/// boundary edge only, so the second edge still enters the solve.
+#[test]
+fn the_prior_replaces_only_its_own_boundary_edge() {
+    let mut map = noisy_inertial_fixture();
+    map.apply_ba_update(marginal_solve(&map, &marginal_params(3)))
+        .unwrap();
+    assert_eq!(
+        map.full_ba_snapshot().marginal_prior().map(|p| p.frame_idx),
+        Some(30)
+    );
+    let mut bridged = map.clone();
+    bridged
+        .apply_insertion(MapInsertion {
+            imu_factors: vec![sampled_imu_edge(10, 120)],
+            ..Default::default()
+        })
+        .unwrap();
+    let plain = marginal_solve(&map, &marginal_params(3));
+    let with_edge = marginal_solve(&bridged, &marginal_params(3));
+    assert!(matches!(next_prior(&plain), Some(p) if p.frame_idx == 30));
+    assert!(matches!(next_prior(&with_edge), Some(p) if p.frame_idx == 30));
+    assert_ne!(
+        format!("{:?}", plain.keyframes),
+        format!("{:?}", with_edge.keyframes)
+    );
+}
+
+/// The prior's constant is the cost of every factor it eliminated, and it
+/// grows over a run. It has no gradient, so the solve and its convergence
+/// test must not see it: a stored prior with its constant raised by 1e9
+/// solves the next window bit for bit as the original.
+#[test]
+fn the_prior_constant_does_not_enter_the_solve() {
+    let map = noisy_inertial_fixture();
+    let first = marginal_solve(&map, &marginal_params(3));
+    let mut raised = marginal_solve(&map, &marginal_params(3));
+    if let PriorUpdate::Set(prior) = &mut raised.prior_update {
+        prior.constant += 1e9;
+    }
+    let (mut plain, mut heavy) = (map.clone(), map.clone());
+    plain.apply_ba_update(first).unwrap();
+    heavy.apply_ba_update(raised).unwrap();
+    let constant = |map: &Map| map.full_ba_snapshot().marginal_prior().unwrap().constant;
+    assert!(constant(&heavy) - constant(&plain) > 9e8);
+    let (a, b) = (
+        marginal_solve(&plain, &marginal_params(3)),
+        marginal_solve(&heavy, &marginal_params(3)),
+    );
+    let stats = |u: &BaUpdate| u.solve_stats().map(|s| (s.iterations, s.converged));
+    assert_eq!(stats(&a), stats(&b));
+    assert_eq!(format!("{:?}", a.keyframes), format!("{:?}", b.keyframes));
+    assert_eq!(format!("{:?}", a.map_points), format!("{:?}", b.map_points));
+}
+
+/// [`noisy_inertial_fixture_of`] without the IMU edge `missing`.
+fn noisy_inertial_fixture_without(ids: &[usize], missing: (usize, usize)) -> Map {
+    noisy_inertial_fixture_with(
+        ids,
+        ids.windows(2)
+            .filter(|w| (w[0], w[1]) != missing)
+            .map(|w| sampled_imu_edge(w[0], w[1]))
+            .collect(),
+    )
+}
+
+/// [`noisy_inertial_fixture_of`]'s keyframes with the IMU edges `edges`.
+fn noisy_inertial_fixture_with(ids: &[usize], edges: Vec<ImuFactor>) -> Map {
+    let mut map = fixture_of(ids);
+    map.edit_keyframes_for_test(|slot, kf| {
+        let s = slot as f64;
+        kf.frame.pose_world_to_cam.translation.x += 0.01 * ((slot * 7 % 5) as f64 - 2.0);
+        kf.frame.pose_world_to_cam.translation.z += 0.004 * ((slot * 3 % 4) as f64 - 1.5);
+        kf.velocity_world = Vec3F64::new(2.0 + 0.05 * s, 0.03 * s, -0.01);
+        kf.imu_bias.accel.x = 0.05;
+        kf.imu_bias.gyro.z = 0.001 * s;
+    });
+    map.apply_insertion(MapInsertion {
+        imu_factors: edges,
+        ..Default::default()
+    })
+    .unwrap();
+    map
+}
+
+/// A `Marginal` window with no boundary edge (no IMU edge into its oldest
+/// active keyframe) builds no prior; the stored one sits on a keyframe this
+/// window frees and moves, so the merge clears it rather than keep it.
+#[test]
+fn a_window_without_a_boundary_edge_clears_a_prior_it_freed() {
+    let mut map = noisy_inertial_fixture_without(&[80, 10, 90, 30, 120, 60, 70], (10, 90));
+    // Active 120..=70: the prior lands on keyframe 120.
+    map.apply_ba_update(marginal_solve(&map, &marginal_params(3)))
+        .unwrap();
+    let stored = map.full_ba_snapshot();
+    assert_eq!(stored.marginal_prior().map(|p| p.frame_idx), Some(120));
+    // Active 90..=70: no edge 10 -> 90.
+    let update = marginal_solve(&map, &marginal_params(5));
+    assert!(update.solve_stats().is_some_and(|s| s.iterations > 0));
+    map.apply_ba_update(update).unwrap();
+    assert!(map.full_ba_snapshot().marginal_prior().is_none());
+}
+
+/// `map` with keyframe `id`'s observations all unlinked: it stays on the IMU
+/// chain but is covisible with nothing.
+fn without_observations(mut map: Map, id: usize) -> Map {
+    for feature in 0..12 {
+        map.unlink_observation(id, feature).unwrap();
+    }
+    map
+}
+
+/// After a large solve the stored prior is several keyframes behind the
+/// next small window, across keyframe 30, which no window keyframe sees.
+/// The window captures the keyframes between as fixed context, so the
+/// chain walks forward onto the boundary instead of restarting.
+#[test]
+fn the_chain_walks_across_keyframes_the_window_does_not_see() {
+    let mut map = without_observations(
+        noisy_inertial_fixture_of(&[80, 10, 90, 30, 120, 60, 70]),
+        30,
+    );
+    // Active 90..=70: the prior lands on keyframe 90.
+    map.apply_ba_update(marginal_solve(&map, &marginal_params(5)))
+        .unwrap();
+    let stored = map.full_ba_snapshot();
+    assert_eq!(stored.marginal_prior().map(|p| p.frame_idx), Some(90));
+    // Active 60..=70: boundary 120 -> 60, the chain runs 90 -> 30 -> 120 -> 60.
+    let captured = map.get_keyframe(60).unwrap().frame.pose_world_to_cam;
+    let update = marginal_solve(&map, &marginal_params(2));
+    let carried = next_prior(&update).expect("the chained prior");
+    assert_eq!(carried.frame_idx, 60);
+    assert_eq!(carried.lin_point.pose, captured);
+}
+
+/// The window captures a chain of at most [`MAX_PRIOR_CHAIN_KEYFRAMES`]
+/// keyframes, none for a prior inside the window, and nothing at all
+/// without `Marginal`.
+#[test]
+fn the_chain_capture_stops_at_its_cap() {
+    let ids: Vec<usize> = (0..MAX_PRIOR_CHAIN_KEYFRAMES + 3).collect();
+    let active = 2;
+    let active_start = ids.len() - active;
+    let with_prior_on = |slot: usize| {
+        let mut map = fixture_of(&ids);
+        let kf = &map.keyframes()[slot];
+        let prior = MarginalPrior {
+            frame_idx: kf.frame.idx,
+            world_epoch: map.world_epoch(),
+            lin_point: ViBaKeyframe {
+                pose: kf.frame.pose_world_to_cam,
+                velocity: kf.velocity_world,
+                bias: kf.imu_bias,
+                fixed: false,
+            },
+            info: [0.0; 225],
+            rhs: [0.0; 15],
+            constant: 0.0,
+        };
+        let mut update = map.full_ba_snapshot().into_update();
+        update.prior_update = PriorUpdate::Set(Box::new(prior));
+        map.apply_ba_update(update).unwrap();
+        map
+    };
+    let at_cap = with_prior_on(active_start - MAX_PRIOR_CHAIN_KEYFRAMES);
+    assert_eq!(
+        prior_chain_slots(&at_cap, active),
+        active_start - MAX_PRIOR_CHAIN_KEYFRAMES..active_start
+    );
+    assert!(
+        prior_chain_slots(
+            &with_prior_on(active_start - MAX_PRIOR_CHAIN_KEYFRAMES - 1),
+            active
+        )
+        .is_empty()
+    );
+    assert!(prior_chain_slots(&with_prior_on(active_start), active).is_empty());
+    let scaled = LocalBaParams {
+        active_keyframes: active,
+        ..LocalBaParams::default()
+    };
+    assert_eq!(
+        local_window_for(&at_cap, &scaled, []).keyframe_slots,
+        local_window_of(&at_cap, active, []).keyframe_slots
+    );
+}
+
+/// `map` after a first `Marginal` solve of 3 active keyframes merged with
+/// `edit` applied to the prior it stores (on keyframe 30).
+fn with_stored_prior(edit: impl FnOnce(&mut MarginalPrior)) -> Map {
+    let mut map = noisy_inertial_fixture();
+    let mut update = marginal_solve(&map, &marginal_params(3));
+    if let PriorUpdate::Set(prior) = &mut update.prior_update {
+        edit(prior);
+    }
+    map.apply_ba_update(update).unwrap();
+    map
+}
+
+/// A stored prior already on the boundary keyframe is re-checked before it
+/// is reused: a non-finite one is not, and the solve starts a new chain.
+#[test]
+fn a_non_finite_stored_prior_is_not_reused() {
+    let map = with_stored_prior(|prior| prior.info[0] = f64::NAN);
+    let update = marginal_solve(&map, &marginal_params(3));
+    let next = next_prior(&update).expect("a new chain");
+    assert!(next.info.iter().chain(&next.rhs).all(|v| v.is_finite()));
+}
+
+/// A reused prior was eliminated over the boundary edge's preintegration.
+/// When this solve repropagates that edge (the from-keyframe's bias moved
+/// past 0.02), the prior's edge is gone: the solve starts a new chain.
+#[test]
+fn a_repropagated_boundary_edge_is_not_reused_through_the_old_prior() {
+    let mut map = with_stored_prior(|_| {});
+    let stored = map.full_ba_snapshot().marginal_prior().cloned().unwrap();
+    map.edit_keyframes_for_test(|_, kf| {
+        if kf.frame.idx == 90 {
+            kf.imu_bias.accel.y += 0.05;
+        }
+    });
+    let update = marginal_solve(&map, &marginal_params(3));
+    let next = next_prior(&update).expect("a new chain");
+    assert_eq!(next.frame_idx, 30);
+    assert_ne!(
+        format!("{:?}", next.lin_point),
+        format!("{:?}", stored.lin_point)
+    );
+}
+
+/// A solve that fails after repropagating the boundary edge returns the
+/// refreshed preintegration (the documented default), so the stored prior
+/// on the boundary keyframe, which absorbed the old one, is cleared: the
+/// next solve no longer repropagates that edge and would reuse it.
+#[test]
+fn a_failed_solve_clears_a_prior_whose_boundary_edge_it_repropagated() {
+    let mut map = with_stored_prior(|_| {});
+    assert_eq!(
+        map.full_ba_snapshot().marginal_prior().map(|p| p.frame_idx),
+        Some(30)
+    );
+    map.edit_keyframes_for_test(|_, kf| {
+        kf.frame.ensure_undistorted(&camera());
+        if kf.frame.idx == 90 {
+            kf.imu_bias.accel.y += 0.05;
+        }
+    });
+    let mut invalid_camera = camera();
+    invalid_camera.fx = f64::NAN;
+    let params = marginal_params(3);
+    let update = run_local_inertial_ba_with(
+        map.ba_snapshot(&local_window_for(&map, &params, [])),
+        &invalid_camera,
+        None,
+        Vec3F64::ZERO,
+        &[],
+        &[],
+        &params,
+    );
+    assert!(update.solve_stats().is_none(), "the solve must fail");
+    let edge = update
+        .snapshot
+        .imu_factors()
+        .iter()
+        .position(|f| (f.prev_kf_idx, f.curr_kf_idx) == (90, 30))
+        .unwrap();
+    assert_eq!(update.imu_preintegrations[edge].bias.accel.y, 0.05);
+    map.apply_ba_update(update).unwrap();
+    assert!(map.full_ba_snapshot().marginal_prior().is_none());
+}
+
+/// [`sampled_imu_edge`] over `[t0, t0 + 0.1]`, so a chain of them is
+/// contiguous in time and a keyframe between two can be removed.
+fn timed_imu_edge(prev: usize, curr: usize, t0: f64) -> ImuFactor {
+    let mut edge = sampled_imu_edge(prev, curr);
+    for sample in &mut edge.raw_samples {
+        sample.timestamp += t0;
+    }
+    (edge.t0, edge.t1) = (t0, t0 + 0.1);
+    edge
+}
+
+/// A keyframe removed between a solve's capture and its merge may be one the
+/// captured prior was eliminated over: here the removal clears the stored
+/// prior on 30 (the edge 90 -> 30 into it is merged away), and the merge must
+/// not write the captured prior back.
+#[test]
+fn a_merge_does_not_restore_a_prior_a_removal_cleared() {
+    let ids = [80, 10, 90, 30, 120, 60];
+    let timed = ids
+        .windows(2)
+        .enumerate()
+        .map(|(k, w)| timed_imu_edge(w[0], w[1], 0.1 * k as f64))
+        .collect();
+    let mut map = noisy_inertial_fixture_with(&ids, timed);
+    map.apply_ba_update(marginal_solve(&map, &marginal_params(3)))
+        .unwrap();
+    assert_eq!(
+        map.full_ba_snapshot().marginal_prior().map(|p| p.frame_idx),
+        Some(30)
+    );
+    let update = marginal_solve(&map, &marginal_params(3));
+    assert!(matches!(next_prior(&update), Some(p) if p.frame_idx == 30));
+    map.remove_keyframe(90).unwrap();
+    assert!(map.full_ba_snapshot().marginal_prior().is_none());
+    map.apply_ba_update(update).unwrap();
+    assert!(map.full_ba_snapshot().marginal_prior().is_none());
+}

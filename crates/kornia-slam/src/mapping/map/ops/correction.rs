@@ -9,7 +9,7 @@
 use super::snapshot::KeyframeBaState;
 use crate::features::Descriptor;
 use crate::mapping::ba::outlier_erase::EraseReport;
-use crate::mapping::map::{BaUpdate, Map};
+use crate::mapping::map::{BaUpdate, Map, PriorUpdate};
 use crate::pose_conversion::rigid;
 use kornia_3d::pose::Pose3d;
 use kornia_algebra::{Mat15F64, SO3F64, Vec3F64};
@@ -588,8 +588,10 @@ impl<D: Descriptor> Map<D> {
     /// unchanged but valid update is still a successful completion.
     pub fn apply_ba_update(
         &mut self,
-        update: BaUpdate<D>,
+        mut update: BaUpdate<D>,
     ) -> Result<LocalBaMergeResult, BaUpdateError> {
+        let prior_update = std::mem::take(&mut update.prior_update);
+        let snapshot_removals = update.snapshot.keyframe_removals;
         let snapshot = &update.snapshot;
         if self.world_epoch != snapshot.world_epoch {
             return Err(BaUpdateError::ObsoleteWorldFrame);
@@ -693,6 +695,14 @@ impl<D: Descriptor> Map<D> {
             }) {
                 live.preintegrated = preintegrated.clone();
             }
+        }
+        match prior_update {
+            PriorUpdate::Keep => {}
+            // A keyframe removed since capture may be one the prior was
+            // eliminated over.
+            PriorUpdate::Set(_) if self.keyframe_removals != snapshot_removals => {}
+            PriorUpdate::Set(prior) => self.marginal_prior = Some(*prior),
+            PriorUpdate::Clear => self.marginal_prior = None,
         }
         Ok(result)
     }

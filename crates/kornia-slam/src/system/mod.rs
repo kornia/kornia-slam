@@ -1430,7 +1430,7 @@ impl SlamSystem {
         // try_insert_keyframe), they don't gate resuming tracking.
         self.state.mode = SystemMode::Tracking;
         self.state.imu_init_timestamp_sec = Some(timestamp_sec);
-        if !self.local_mapping.submit(self.keyframe_job(true)) {
+        if !self.local_mapping.submit(self.keyframe_job(true, 0)) {
             self.dbg("[local_mapping] worker is unavailable".into());
         }
         self.apply_local_mapping_results();
@@ -1676,7 +1676,7 @@ impl SlamSystem {
             // A flow frame found due is inserted on its first verdict.
             let pose = self.state.pose_world_to_cam;
             let inserted = if flow_due {
-                self.insert_keyframe(frame, timestamp_sec, &matches)
+                self.insert_keyframe(frame, timestamp_sec, tracked_inliers, &matches)
             } else {
                 self.try_insert_keyframe(frame, &pose, timestamp_sec, tracked_inliers, &matches)
             };
@@ -1926,7 +1926,7 @@ impl SlamSystem {
                 frame.idx,
                 self.runaway.speed_mps().unwrap_or(f64::NAN)
             ));
-        } else if due && self.insert_keyframe(&frame, timestamp_sec, &[]) {
+        } else if due && self.insert_keyframe(&frame, timestamp_sec, 0, &[]) {
             self.dbg(format!(
                 "[lost] frame={} keyframe inserted at the inertial prediction",
                 frame.idx
@@ -2722,8 +2722,9 @@ impl SlamSystem {
         self.imu_trust(timestamp_sec).trusted
     }
 
-    /// The local-mapping job for the newest keyframe.
-    fn keyframe_job(&self, imu_initialized: bool) -> KeyframeJob {
+    /// The local-mapping job for the newest keyframe, tracked with
+    /// `tracked_inliers` PnP inliers.
+    fn keyframe_job(&self, imu_initialized: bool, tracked_inliers: usize) -> KeyframeJob {
         KeyframeJob {
             imu_initialized,
             imu_t_bc: self.rig.camera_to_body(),
@@ -2732,6 +2733,7 @@ impl SlamSystem {
                 newest_marginal: self.wants_newest_marginal(),
                 ..self.local_ba
             },
+            tracked_inliers,
         }
     }
 
@@ -2923,15 +2925,17 @@ impl SlamSystem {
         if !self.keyframe_due(&evidence, image, timestamp_sec) {
             return false;
         }
-        self.insert_keyframe(frame, timestamp_sec, matches)
+        self.insert_keyframe(frame, timestamp_sec, tracked_inliers, matches)
     }
 
     /// Publishes `frame` as a keyframe at the current tracking pose and runs
-    /// the mapping work it earns.
+    /// the mapping work it earns; `tracked_inliers` is the frame's PnP
+    /// inliers, 0 when not tracked.
     fn insert_keyframe(
         &mut self,
         frame: &Frame,
         timestamp_sec: f64,
+        tracked_inliers: usize,
         matches: &[(usize, usize)],
     ) -> bool {
         // Guard: reference KF must exist before we can triangulate.
@@ -3056,7 +3060,7 @@ impl SlamSystem {
 
         if !self
             .local_mapping
-            .submit(self.keyframe_job(imu_initialized))
+            .submit(self.keyframe_job(imu_initialized, tracked_inliers))
         {
             self.dbg("[local_mapping] worker is unavailable".into());
         }
@@ -3232,7 +3236,7 @@ impl SlamSystem {
         if outcome.pgo_applied {
             self.tracker.reset_tracks();
             if self.state.imu_initialized {
-                if !self.local_mapping.submit(self.keyframe_job(true)) {
+                if !self.local_mapping.submit(self.keyframe_job(true, 0)) {
                     self.dbg("[local_mapping] worker is unavailable after PGO".into());
                 }
                 self.apply_local_mapping_results();

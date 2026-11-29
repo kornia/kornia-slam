@@ -16,6 +16,8 @@ use crate::loop_closure::{
     LoopClosingConfig, LoopGraphInformation, LoopOdometryGate, LoopTemporalConsistency,
     OdometryRandomWalk,
 };
+use crate::mapping::ba::LargeWindow;
+use crate::mapping::ba::marginalization::BoundaryPrior;
 use crate::mapping::ba::outlier_erase::OutlierErase;
 use crate::tracking::KeyframePolicy;
 use crate::tracking::optical_flow::LkKernel;
@@ -127,6 +129,16 @@ impl OrbSlamPipeline {
         if self.mapping.local_ba.outlier_erase.is_enabled() && !sensors.imu {
             return Err(ConfigError::InertialKnobWithoutImu(
                 "mapping.local_ba.outlier_erase",
+            ));
+        }
+        if self.mapping.local_ba.boundary != BoundaryPrior::ScaledEdge && !sensors.imu {
+            return Err(ConfigError::InertialKnobWithoutImu(
+                "mapping.local_ba.boundary",
+            ));
+        }
+        if self.mapping.local_ba.large_window != LargeWindow::Off && !sensors.imu {
+            return Err(ConfigError::InertialKnobWithoutImu(
+                "mapping.local_ba.large_window",
             ));
         }
         validate_loop_closing(&self.loop_closing, sensors)?;
@@ -345,6 +357,38 @@ fn validate_local_ba(config: &LocalBaConfig) -> Result<(), ConfigError> {
         AT_LEAST_ONE,
     )?;
     check(at("initial_lambda"), config.initial_lambda, POSITIVE)?;
+    if let BoundaryPrior::Marginal(sigma) = config.boundary {
+        // The pose pseudo-prior's information is sigma^-2: it must be finite
+        // and positive too (1e-200 overflows it, 1e200 makes it 0).
+        for value in [sigma.frozen_pose_sigma_m, sigma.frozen_pose_sigma_rad] {
+            check(at("boundary"), value, POSITIVE)?;
+            check(at("boundary"), value.powi(-2), POSITIVE)?;
+        }
+    }
+    if let LargeWindow::Enabled {
+        active_keyframes,
+        max_iterations,
+        initial_lambda,
+        ..
+    } = config.large_window
+    {
+        // The large reduced system is `15 · active` square, as the window's.
+        let active = at("large_window.active_keyframes");
+        check(active.clone(), active_keyframes as f64, ACTIVE_KEYFRAMES)?;
+        if active_keyframes < config.active_keyframes {
+            return Err(ConfigError::InvalidSetting {
+                setting: active,
+                value: active_keyframes as f64,
+                requirement: "at least mapping.local_ba.active_keyframes",
+            });
+        }
+        check(
+            at("large_window.max_iterations"),
+            max_iterations as f64,
+            AT_LEAST_ONE,
+        )?;
+        check(at("large_window.initial_lambda"), initial_lambda, POSITIVE)?;
+    }
     if let OutlierErase::ChiSquare(rule) = config.outlier_erase {
         check(at("outlier_erase"), rule.reprojection_chi2, POSITIVE)?;
         check(at("outlier_erase"), rule.stereo_chi2, POSITIVE)?;

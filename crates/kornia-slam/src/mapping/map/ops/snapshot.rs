@@ -6,6 +6,7 @@
 use crate::features::Descriptor;
 use crate::features::RBrief;
 use crate::features::ScalePyramid;
+use crate::mapping::ba::marginalization::MarginalPrior;
 use crate::mapping::ba::outlier_erase::{ErasedTested, OutlierLink};
 use crate::mapping::map::{ImuFactor, Keyframe, Map, MapPoint};
 use kornia_3d::pose::Pose3d;
@@ -35,6 +36,8 @@ pub struct BaSnapshot<D = RBrief> {
     pub(super) imu_factors: Vec<ImuFactor>,
     pub(super) world_epoch: u64,
     pub(super) scale_pyramid: ScalePyramid,
+    pub(super) marginal_prior: Option<MarginalPrior>,
+    pub(super) keyframe_removals: u64,
 }
 
 /// Estimated quantities for a captured keyframe; identity stays in the snapshot.
@@ -64,6 +67,20 @@ pub struct BaUpdate<D = RBrief> {
     /// accepted merge; empty unless the solve was asked to test them.
     pub(crate) outlier_links: Vec<OutlierLink>,
     pub(crate) erase_tested: ErasedTested,
+    /// What the merge does with the map's marginal prior.
+    pub(crate) prior_update: PriorUpdate,
+}
+
+/// What merging a local solve does with the map's marginal prior.
+#[derive(Debug, Clone, Default)]
+pub(crate) enum PriorUpdate {
+    /// Leave it as it is.
+    #[default]
+    Keep,
+    /// Store this one; boxed, as the prior is 2 kB.
+    Set(Box<MarginalPrior>),
+    /// Drop it: it sits on a keyframe the solve freed and moved.
+    Clear,
 }
 
 /// What a local solve did, for the caller to log; set by
@@ -143,6 +160,16 @@ impl<D> BaSnapshot<D> {
         self.scale_pyramid
     }
 
+    /// The map's marginal prior at capture, if it was built in this world epoch.
+    pub fn marginal_prior(&self) -> Option<&MarginalPrior> {
+        self.marginal_prior.as_ref()
+    }
+
+    /// The snapshot's world epoch.
+    pub(crate) fn world_epoch(&self) -> u64 {
+        self.world_epoch
+    }
+
     /// Starts an unchanged numeric result, including the original IMU edges.
     /// Solvers replace estimates in this result without changing their inputs.
     pub(crate) fn into_update(self) -> BaUpdate<D> {
@@ -167,6 +194,7 @@ impl<D> BaSnapshot<D> {
             newest_marginal: None,
             outlier_links: Vec::new(),
             erase_tested: ErasedTested::default(),
+            prior_update: PriorUpdate::Keep,
         }
     }
 }
@@ -207,6 +235,11 @@ impl<D: Descriptor> Map<D> {
             imu_factors,
             world_epoch: self.world_epoch,
             scale_pyramid: self.scale_pyramid,
+            marginal_prior: self
+                .marginal_prior
+                .clone()
+                .filter(|prior| prior.world_epoch == self.world_epoch),
+            keyframe_removals: self.keyframe_removals,
         }
     }
 

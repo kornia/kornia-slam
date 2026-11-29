@@ -134,6 +134,8 @@ impl LocalBaConfig {
             newest_marginal: false,
             visual_information: self.visual_information,
             outlier_erase: self.outlier_erase,
+            boundary: self.boundary,
+            large_window: self.large_window,
         }
     }
 }

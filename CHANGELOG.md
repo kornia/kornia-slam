@@ -57,10 +57,43 @@ erases nothing. Refused without an IMU; the thresholds must be finite and positi
 reports what the erase did. `ChiSquareErase`, `ObservationResidual`, `EraseReport` and `ErasedTested` are
 `#[non_exhaustive]`: from Rust, set `ChiSquareErase`'s fields on `ChiSquareErase::default()`.
 
+**Marginal prior on the local VI-BA boundary (opt-in, not scored).** `mapping.local_ba.boundary`
+(`ScaledEdge` by default, unchanged bit for bit) set to `Marginal(())` replaces ORB-SLAM3's 1e-2-scaled
+boundary IMU edge with a 15x15 marginal prior on the oldest active keyframe. As a keyframe freezes, it is
+eliminated from the prior on it, its IMU edge and a pose pseudo-prior of `frozen_pose_sigma_m` (0.002) and
+`frozen_pose_sigma_rad` (0.001), as in OKVIS; visual factors never enter it. The edge enters with the Huber
+weight the solve gave it, so an outlier edge is not counted at full information (the fallback's boundary
+edge with the weight of its scaled information), and it replaces only that
+one edge: another IMU edge from a fixed keyframe into the window stays in the solve. The prior's constant
+(the cost of everything it eliminated) stays out of the solve's cost and convergence test. The map keeps the
+prior with its world epoch: a later window chains an older prior onto its boundary over the keyframes
+between, which the window then captures as fixed context, at most 100 (`MAX_PRIOR_CHAIN_KEYFRAMES`);
+`local_window_for` selects that window. A window with no usable prior (none yet, another world epoch, a
+longer chain, not finite, moved over 0.5 m or 10 degrees or a bias over 0.02 from its linearization point,
+on a keyframe the window frees, or on the boundary keyframe after this solve repropagated the boundary edge)
+solves with the scaled edge and starts a new chain from its own result; one that builds no prior clears a
+stored prior inside its active set, and one that fails after repropagating the boundary edge clears the
+prior that edge's old preintegration went into. A prior from a solve captured before a keyframe removal is
+not stored. With a prior applied the convergence test divides the decrease by `max(|cost|, 1)`, as the
+prior's part of the cost can be negative. Refused without an IMU; both sigmas and their information `sigma^-2`
+must be finite and positive. The config header names it when set.
+
+**Larger local VI-BA window for strongly tracked keyframes (opt-in, not scored).**
+`mapping.local_ba.large_window` (`Off` by default) set to
+`Enabled(min_tracked_inliers, active_keyframes, max_iterations, initial_lambda)` solves a keyframe tracked
+with more than `min_tracked_inliers` PnP inliers in a window of its own size, iteration cap and initial
+damping (ORB-SLAM3's `bLarge`: 100 inliers, 25 keyframes, 4 iterations). VI-BA only, so refused without
+an IMU. Its `active_keyframes` is capped at 100 like the window's and must not be below it; `max_iterations`
+at least 1, `initial_lambda` finite and positive. With `boundary: Marginal`, a large window with more active
+keyframes than the window's can take the stored prior's keyframe into its active set; it then starts a new
+chain at its own boundary rather than keep that prior. At the window's own size the boundary keyframe is
+unchanged and the prior is carried.
+
 Breaking: `KeyframeJob` replaces `newest_marginal` with `local_ba: LocalBaParams` (whose `newest_marginal`
 it was). `MappingConfig` gains `local_ba` and is no longer `Eq`. `ViBaParams` gains
 `observation_sigma_px` and `report_residuals`, `ViBaResult` gains `residuals`, `LocalBaParams` and
-`LocalBaConfig` gain `outlier_erase`, `LocalBaMergeResult` gains `erase`, and `ViBaError` gains
+`LocalBaConfig` gain `outlier_erase`, `boundary` and `large_window`, `ViBaParams` also gains `boundary`
+and `prior`, `KeyframeJob` gains `tracked_inliers`, `LocalBaMergeResult` gains `erase`, and `ViBaError` gains
 `InvalidObservationSigma`; a struct literal must set the new fields or use `..Default::default()`.
 
 **After a give-up, a re-seeding frame can relocalize into an older part of the map (opt-in, not scored).**
