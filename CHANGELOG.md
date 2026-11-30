@@ -10,6 +10,14 @@ written for users of the `kornia-slam` and `kornia-sensors` crates and the
 
 ## [Unreleased]
 
+**Opt-in keyframe growth on the mapping worker and a per-camera baseline gate.** `mapping.keyframe_growth:
+Mapping` moves keyframe growth (pair triangulation of new landmarks) from the tracking thread to the
+local-mapping worker, queued ahead of local BA; the default `Tracking` grows inline as before.
+`mapping.growth_neighbours: OrbSlam3(covisible: n)` grows against the n most covisible keyframes instead of
+the ten most recent. `mapping.growth_min_baseline_ratio` (default 0.0, off) skips a pair whose baseline is
+below that fraction of the scene depth, measured per rig camera. A poisoned map lock during growth is
+recovered instead of panicking. Defaults are unchanged bit for bit.
+
 **Pose-inertial weights follow the map's ORB scale factor.** The pose-inertial solve weighted a keypoint
 at octave `o` by `1.2^(-2o)` from a hard-coded constant; it now reads the map's `ScalePyramid`, as the
 stereo overlap matcher does. The default pyramid is 1.2, so default solves are unchanged bit for bit.
