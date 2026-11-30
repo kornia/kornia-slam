@@ -131,6 +131,7 @@ impl FrameSource for UvcSource {
         Ok(Some(FrameItem {
             idx,
             timestamp_sec,
+            timestamp_ns: None,
             image,
             right_image: None,
             rig_images: Vec::new(),

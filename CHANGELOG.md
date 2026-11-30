@@ -120,6 +120,44 @@ re-integrates its own (the gyro state); the solve falls back. Needs an IMU; the 
 a state on, as it carries no estimate. No clock-offset state: it needs midpoint re-integration, which is
 not in this release.
 
+**Session recording and an offline global visual-inertial BA (opt-in, not scored).** The CLI's
+`--session-out <file>` records the run (`SlamSystem::set_session_recording`; off by default, when a
+run keeps nothing for it). The file is created when the run starts, so a path that cannot be written fails
+before the run; a failed write at shutdown is reported after the summary and evaluation, which still
+print, and the run then exits non-zero. The dump is a versioned CBOR `SessionDump` (version 2): the live
+keyframes, each stamped with the seconds its frame was processed at and an integer `timestamp_ns` (the
+source's own stamp for EuRoC and Hilti files, else the nearest ns), tagged with the map seed it was built
+after, whether that seed's world was the inertially aligned one at the dump, and whether the online IMU
+chain restarted at it (a relocalization jump); their undistorted observations with octave and stereo
+depth; the landmarks; the rig, with no camera-to-IMU extrinsic when it has none; the pyramid factor;
+gravity; and the IMU samples the live buffer kept. `kornia-slam --config <run> offline-ba --session <file>
+--trajectory-out <file>` then solves one global VI-BA over it (`mapping::global_vi_ba`, after
+ORB-SLAM3's `FullInertialBA`: landmarks eliminated by Schur, a sparse keyframe system, an IMU edge per
+consecutive keyframe pair of one IMU-initialised seed with no chain restart between them, re-integrated
+once its bias moves past the first-order range; a gauge prior per connected component on position and
+yaw, and on roll, pitch and, without a depth row, scale for a component with no IMU edge, rebuilt when
+an outlier stage splits a component; a 10 px then a 3 px outlier stage, the second within any iteration
+budget) and writes each keyframe's solved body pose, `timestamp_ns tx ty tz qx qy qz qw`, the stamp
+exactly as the dump holds it; `--report` adds the counters as JSON. A session with no stamped keyframe,
+a failed report write, or an online-only flag (`--session-out`, `--evaluate`, `--eval-out`, `--debug`,
+`--write-rig-calibration`) with the subcommand is an error. Its settings are the run file's `offline_ba`
+section, which the online run never uses but which is validated with the run file: `max_iterations`,
+`relative_cost_tolerance`, `outlier_px`, `tight_outlier_px`, `tighten_from_iteration`,
+`landmark_damping_floor`, and `calibration` with `time_slices` and the optional states `camera_rotation`
+and `camera_focal` (one per camera and time slice, a value prior per slice and a random walk between
+slices; a focal scale at or below zero in any slice is refused) and `gyro_intrinsics`, on the online
+states' prior types. The observations are weighted by `mapping.local_ba.visual_information` and the depths
+as in the local VI-BA (dropped only with a focal state). A dump of another version, a non-finite or
+degenerate value (named by field), an observation naming a landmark or camera the dump does not hold, a
+dump without an IMU extrinsic, more than 10 000 keyframes, more than 2^25 landmark observer pairs, or a
+reduced system, factor or calibration border past 2^25 entries is refused; the factor's nonzeros are
+counted from the elimination tree before faer builds its symbolic structure. A truncated or malformed
+file is an error. Each capped array holds at most 2^25 values (256 MB), but several are live at once
+(the reduced system, its factor, the border and its solve), so a solve at the caps can peak at a few GB.
+The solve runs on one thread with faer's `Par::Seq` passed to every call; faer's global parallelism is
+not touched. The dump holds no tracked frames, so the output has keyframe poses only, and no clock-offset
+state (it needs midpoint re-integration).
+
 Breaking: `KeyframeJob` replaces `newest_marginal` with `local_ba: LocalBaParams` (whose `newest_marginal`
 it was). `MappingConfig` gains `local_ba` and is no longer `Eq`. `ViBaParams` gains
 `observation_sigma_px` and `report_residuals`, `ViBaResult` gains `residuals`, `LocalBaParams` and

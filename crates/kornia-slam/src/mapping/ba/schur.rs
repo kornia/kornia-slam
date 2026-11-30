@@ -841,7 +841,7 @@ pub(super) fn accum_jt_omega_j(
 }
 
 /// Huber weight and cost `½ρ(chi2)` of a reprojection or depth residual.
-fn visual_huber(chi2: f64, chi2_threshold: f64) -> (f64, f64) {
+pub(crate) fn visual_huber(chi2: f64, chi2_threshold: f64) -> (f64, f64) {
     if chi2_threshold > 0.0 {
         (
             HuberKernel.weight(chi2, chi2_threshold),

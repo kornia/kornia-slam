@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use kornia_image::ImageSize;
 use kornia_sensors::rig_calibration::{RigCalibration, RigCalibrationError};
 use kornia_sensors::{ImuCalibration, SensorRig};
+use kornia_slam::mapping::global_vi_ba::OfflineBaConfig;
 use kornia_slam::system::ConfigError;
 use kornia_slam::{CameraSelection, SystemConfig};
 use serde::Deserialize;
@@ -34,6 +35,10 @@ pub struct RunConfig {
     /// source's own calibration is used.
     #[serde(default)]
     pub rig_calibration: Option<PathBuf>,
+    /// Settings of the `offline-ba` subcommand; the online run never reads
+    /// them, but an invalid section refuses the run file.
+    #[serde(default)]
+    pub offline_ba: OfflineBaConfig,
     /// How a raw stereo pair is rectified.
     #[serde(default)]
     pub rectification: Rectification,
@@ -56,6 +61,8 @@ pub enum RunConfigError {
     System { path: PathBuf, source: ConfigError },
     #[error("{}: source: {message}", path.display())]
     Source { path: PathBuf, message: String },
+    #[error("{}: {source}", path.display())]
+    OfflineBa { path: PathBuf, source: ConfigError },
 }
 
 /// A rig calibration file that cannot replace the source's calibration.
@@ -144,6 +151,7 @@ impl RunConfig {
         SystemConfig::check_version(probe.system.version).map_err(Invalid::System)?;
         let run: Self = ron.from_str(text).map_err(parse_error)?;
         run.system.validate().map_err(Invalid::System)?;
+        run.offline_ba.validate().map_err(Invalid::OfflineBa)?;
         run.source
             .validate(run.system.sensors)
             .map_err(Invalid::Source)?;
@@ -228,6 +236,7 @@ pub enum Invalid {
     Parse(Box<ron::error::SpannedError>),
     System(ConfigError),
     Source(String),
+    OfflineBa(ConfigError),
 }
 
 impl Invalid {
@@ -237,6 +246,7 @@ impl Invalid {
             Self::Parse(source) => RunConfigError::Parse { path, source },
             Self::System(source) => RunConfigError::System { path, source },
             Self::Source(message) => RunConfigError::Source { path, message },
+            Self::OfflineBa(source) => RunConfigError::OfflineBa { path, source },
         }
     }
 }

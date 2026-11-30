@@ -41,6 +41,9 @@ pub struct FrameItem {
     pub idx: usize,
     /// Capture timestamp in seconds (host clock for live sources).
     pub timestamp_sec: f64,
+    /// The source's own integer stamp (ns) when it has one (dataset files),
+    /// for output that must match it exactly.
+    pub timestamp_ns: Option<i64>,
     /// Grayscale image (rectified left view when the source is stereo).
     pub image: Image<u8, 1>,
     /// Rectified right view, when the source provides a stereo pair.

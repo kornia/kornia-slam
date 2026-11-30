@@ -224,6 +224,7 @@ impl FrameSource for OakdSource {
         Ok(Some(FrameItem {
             idx,
             timestamp_sec,
+            timestamp_ns: None,
             image,
             right_image,
             rig_images: Vec::new(),

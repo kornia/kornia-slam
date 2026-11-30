@@ -2405,6 +2405,44 @@ mod recovery_after_loss {
         assert_ne!(system.segments.of(40), system.segments.latest());
     }
 
+    /// The recording follows a lost relocalization back into the older
+    /// segment from the first keyframe after the jump, as the online
+    /// segments do.
+    #[test]
+    fn the_recording_follows_a_lost_relocalization_into_the_older_segment() {
+        let (mut system, _vocabulary) = given_up_with_closer("session-rejoin", true);
+        system.set_session_recording(true);
+        let log = system.session.as_mut().unwrap();
+        log.begin_segment(0, true);
+        log.begin_segment(100, true);
+        let pose = system.state.pose_world_to_cam;
+        system.bootstrap_step_with(seeding_frame(141, pose), 11.6, relocalized_far);
+
+        assert!(system.insert_keyframe(&stereo_frame(142), 11.65, 0, &[]));
+
+        let log = system.session.as_ref().unwrap();
+        assert_eq!(log.segment_of(142), (0, true));
+        assert_eq!(log.segment_of(120), (1, true));
+    }
+
+    /// A relocalization jump inside one segment restarts the online IMU
+    /// chain: the recording marks the first keyframe after it.
+    #[test]
+    fn the_recording_marks_the_imu_chain_restart_after_a_jump() {
+        let (mut system, _vocabulary) = with_imu_and_closer("session-chain");
+        system.relocalization.while_lost = true;
+        system.set_session_recording(true);
+        system.session.as_mut().unwrap().begin_segment(0, true);
+        system.adopt_relocalized_pose(centred_at(1.4), 40, 11.9, false);
+
+        assert!(system.insert_keyframe(&stereo_frame(141), 12.0, 0, &[]));
+
+        assert_eq!(system.map.lock().unwrap().imu_factors().len(), 0);
+        let log = system.session.as_ref().unwrap();
+        assert!(log.starts_chain(141));
+        assert!(!log.starts_chain(40));
+    }
+
     /// Gravity, biases and scale are kept, so the camera-frame velocity
     /// survives a lost relocalization even with `while_lost` off.
     #[test]
@@ -3007,7 +3045,7 @@ mod recovery_after_loss {
         system.give_up(&stereo_frame(140), 0.5);
         let epoch = system.map.lock().unwrap().world_epoch();
 
-        system.finish_bootstrap(141, 15.0);
+        system.finish_bootstrap(141, 141, 15.0);
         for t in [20.5, 30.5, 45.0] {
             system.refine_inertial_init(t);
         }
@@ -3546,5 +3584,194 @@ mod relocalization_while_lost {
         let system = system(|_| {});
         assert_eq!(system.run_counters().relocalizations_while_lost, 0);
         assert_eq!(system.run_counters(), RunCounters::default());
+    }
+}
+
+mod session_recording {
+    use super::*;
+
+    /// A synchronous stereo system run over `frames` frames of a camera
+    /// sliding sideways over a textured plane, recording when `record`.
+    fn stereo_run(frames: usize, record: bool) -> SlamSystem {
+        let config = config(CameraSelection::Stereo, false, LoopClosingMode::Disabled);
+        let mut system = SlamSystem::build(
+            config,
+            SensorRig::rectified_stereo(camera(), IMAGE_SIZE, 0.11),
+        )
+        .unwrap();
+        // The default run leaves the setting as `build` made it.
+        if record {
+            system.set_session_recording(true);
+        }
+        for k in 0..frames {
+            system
+                .process_stereo(stamp(k), &textured(k), &textured(k + 8))
+                .unwrap();
+        }
+        system
+    }
+
+    #[test]
+    fn a_default_run_records_nothing() {
+        let system = stereo_run(12, false);
+        assert!(system.session.is_none());
+        assert!(system.session_dump(Vec::new(), |_| None).is_none());
+    }
+
+    /// Recording stamps every keyframe and leaves the map as a default run's.
+    #[test]
+    fn a_recorded_run_stamps_every_keyframe_and_moves_nothing() {
+        let plain = stereo_run(12, false);
+        let recorded = stereo_run(12, true);
+        let dump = recorded.session_dump(Vec::new(), |_| None).unwrap();
+        assert!(!dump.keyframes.is_empty());
+        for kf in &dump.keyframes {
+            assert_eq!(
+                kf.timestamp_sec,
+                stamp(kf.kf_idx as usize),
+                "kf {}",
+                kf.kf_idx
+            );
+            assert_eq!(
+                kf.timestamp_ns,
+                crate::mapping::session::nearest_ns(kf.timestamp_sec)
+            );
+            assert_eq!(kf.segment, 0);
+            assert!(!kf.imu_initialized, "no IMU, so no alignment");
+        }
+        // The source's own stamp wins where the caller has one.
+        let exact = recorded.session_dump(Vec::new(), |_| Some(42)).unwrap();
+        assert!(exact.keyframes.iter().all(|kf| kf.timestamp_ns == Some(42)));
+        assert!(dump.keyframes.iter().any(|kf| !kf.observations.is_empty()));
+        assert_eq!(dump.version, crate::mapping::session::SESSION_DUMP_VERSION);
+        assert_eq!(dump.rig.cameras.len(), 2);
+        assert_eq!(dump.rig.camera_to_body, None, "a stereo rig without an IMU");
+        let fingerprint =
+            |system: &SlamSystem| system.map.lock().unwrap().state_fingerprint_for_test();
+        assert_eq!(fingerprint(&recorded), fingerprint(&plain));
+    }
+
+    /// A mono run that seeds, is reset cold, and seeds again: both seed
+    /// keyframes of the second map, the two-view reference included, belong
+    /// to the second segment, in the recording and online.
+    #[test]
+    fn a_mono_reseed_tags_its_reference_keyframe_with_the_new_segment() {
+        let mut system = SlamSystem::build(mono(), mono_rig()).unwrap();
+        system.recovery.relocalize_when_lost = true;
+        system.set_session_recording(true);
+        let mut frame = 0;
+        let mut run_until_seeded = |system: &mut SlamSystem| loop {
+            let status = system
+                .process_image(stamp(frame), &textured(3 * frame))
+                .unwrap()
+                .status;
+            frame += 1;
+            assert!(frame < 40, "no seed");
+            if status == TrackingStatus::KeyframeAccepted {
+                break;
+            }
+        };
+        run_until_seeded(&mut system);
+        let first_map = system.map.lock().unwrap().keyframes().len();
+        system.reset_tracking();
+        run_until_seeded(&mut system);
+        let seeds: Vec<usize> = {
+            let map = system.map.lock().unwrap();
+            map.keyframes()[first_map..]
+                .iter()
+                .map(|kf| kf.frame.idx)
+                .collect()
+        };
+        assert_eq!(seeds.len(), 2, "{seeds:?}");
+        let log = system.session.as_ref().unwrap();
+        for &kf in &seeds {
+            assert_eq!(log.segment_of(kf).0, 1, "recorded segment of keyframe {kf}");
+            assert_eq!(system.segments.of(kf), 1, "online segment of keyframe {kf}");
+        }
+    }
+
+    /// End to end: a recorded stereo-inertial run, dumped and solved offline,
+    /// gives one finite pose per dump keyframe, a solve over every stamped
+    /// one, and a cost no higher than the start's.
+    #[test]
+    fn a_recorded_run_solves_offline() {
+        use crate::mapping::ba::visual_information::VisualInformation;
+        use crate::mapping::global_vi_ba::{OfflineBaConfig, offline_visual_inertial_ba};
+        use crate::mapping::session::ImuSample;
+
+        let config = config(CameraSelection::Stereo, true, LoopClosingMode::Disabled);
+        let mut system = SlamSystem::build(config, stereo_imu_rig()).unwrap();
+        system.set_session_recording(true);
+        let mut imu = Vec::new();
+        for k in 0..12 {
+            let samples: Vec<ImuMeasurement> = (0..10)
+                .map(|i| ImuMeasurement {
+                    timestamp: stamp(k) - 0.045 + i as f64 * 0.005,
+                    gyro: Vec3F64::ZERO,
+                    accel: Vec3F64::new(0.0, 0.0, 9.81),
+                })
+                .collect();
+            system.process_imu(&samples);
+            imu.extend(samples.iter().map(|s| ImuSample {
+                t: s.timestamp,
+                gyro: s.gyro.to_array(),
+                accel: s.accel.to_array(),
+            }));
+            system
+                .process_stereo(stamp(k), &textured(k), &textured(k + 8))
+                .unwrap();
+        }
+        let dump = system.session_dump(imu, |_| None).unwrap();
+        let stamped = dump
+            .keyframes
+            .iter()
+            .filter(|kf| kf.timestamp_sec.is_finite())
+            .count();
+        assert!(stamped >= 2, "{stamped} stamped keyframes");
+
+        let result =
+            offline_visual_inertial_ba(&dump, VisualInformation::Unit, &OfflineBaConfig::default())
+                .unwrap();
+        assert_eq!(result.report.keyframes, stamped);
+        assert_eq!(result.body_poses.len(), dump.keyframes.len());
+        assert!(
+            result
+                .body_poses
+                .iter()
+                .all(|p| { p.translation.to_array().iter().all(|v| v.is_finite()) })
+        );
+        assert!(
+            result.report.final_cost <= result.report.initial_cost,
+            "{}",
+            result.report
+        );
+    }
+
+    /// Recording turned on after the seed of an IMU-initialised map: the
+    /// keyframes stamped from then on carry the map's initialisation.
+    #[test]
+    fn recording_started_after_the_seed_carries_the_imu_state() {
+        let config = config(CameraSelection::Stereo, true, LoopClosingMode::Disabled);
+        let mut system = SlamSystem::build(config, stereo_imu_rig()).unwrap();
+        let run = |system: &mut SlamSystem, frames: std::ops::Range<usize>| {
+            for k in frames {
+                system
+                    .process_stereo(stamp(k), &textured(k), &textured(k + 8))
+                    .unwrap();
+            }
+        };
+        run(&mut system, 0..4);
+        assert!(system.state.current_keyframe_idx.is_some(), "no seed");
+        system.state.imu_initialized = true;
+        system.set_session_recording(true);
+        run(&mut system, 4..16);
+        let dump = system.session_dump(Vec::new(), |_| None).unwrap();
+        let stamped: Vec<_> = dump
+            .keyframes
+            .iter()
+            .filter(|kf| kf.timestamp_sec.is_finite())
+            .collect();
+        assert!(!stamped.is_empty());
+        assert!(stamped.iter().all(|kf| kf.imu_initialized), "{stamped:?}");
     }
 }

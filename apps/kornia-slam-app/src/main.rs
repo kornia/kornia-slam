@@ -11,6 +11,7 @@
 mod config;
 mod datasets;
 mod evaluation;
+mod session;
 mod source;
 mod tui;
 mod utils;
@@ -64,6 +65,39 @@ struct Args {
     /// path, then exit
     #[argh(option)]
     write_rig_calibration: Option<String>,
+
+    /// record the session (keyframes, landmarks, IMU samples) and write it at
+    /// shutdown to this file (CBOR), for `offline-ba`
+    #[argh(option)]
+    session_out: Option<String>,
+
+    #[argh(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(argh::FromArgs)]
+#[argh(subcommand)]
+enum Command {
+    OfflineBa(OfflineBaArgs),
+}
+
+/// Offline global visual-inertial BA over a recorded session, with the run
+/// file's `offline_ba` settings; no online run happens.
+#[derive(argh::FromArgs)]
+#[argh(subcommand, name = "offline-ba")]
+struct OfflineBaArgs {
+    /// session file written by --session-out
+    #[argh(option)]
+    session: String,
+
+    /// write each solved keyframe's body pose here, as
+    /// `timestamp_ns tx ty tz qx qy qz qw` (world from body)
+    #[argh(option)]
+    trajectory_out: String,
+
+    /// write the solve's counters to this JSON file
+    #[argh(option)]
+    report: Option<String>,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -75,6 +109,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tui_active = !args.no_tui;
 
     let run = RunConfig::from_ron_file(&args.config)?;
+    if let Some(Command::OfflineBa(offline)) = &args.command {
+        refuse_online_flags(&args)?;
+        return run_offline_ba(&run, offline);
+    }
+    // Created now: a path that cannot be written fails before the run.
+    let session_recorder = args
+        .session_out
+        .as_deref()
+        .map(|path| {
+            session::SessionRecorder::create(std::path::Path::new(path))
+                .map_err(|error| format!("--session-out {path}: {error}"))
+        })
+        .transpose()?;
     if !tui_active {
         eprint!("{}", run.system);
     }
@@ -110,6 +157,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let klt_first = frontend.klt_first.min_tracks().is_some();
     let mut system = SlamSystem::build(run.system, rig).map_err(|e| e.to_string())?;
     system.set_debug(args.debug);
+    let mut session_recorder = session_recorder.inspect(|_| system.set_session_recording(true));
     let camera = system.rig().primary().pinhole();
     if let Some(path) = vocabulary {
         eprintln!(
@@ -154,7 +202,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut processed: usize = 0;
     let mut repeated_stamps: usize = 0;
 
-    while let Some(item) = source.next_frame()? {
+    // An error that ends the loop: with a recording, the session so far is
+    // still written before it is returned.
+    let mut loop_error: Option<Box<dyn std::error::Error>> = None;
+    loop {
+        let item = match source.next_frame() {
+            Ok(Some(item)) => item,
+            Ok(None) => break,
+            Err(error) => {
+                loop_error = Some(error.into());
+                break;
+            }
+        };
         let now = Instant::now();
         let elapsed = now.duration_since(last_frame_walltime);
 
@@ -167,6 +226,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let FrameItem {
             idx,
             timestamp_sec,
+            timestamp_ns,
             image,
             right_image,
             rig_images,
@@ -179,6 +239,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         system.process_imu(&imu_samples);
+        if let Some(recorder) = session_recorder.as_mut() {
+            recorder.record(&imu_samples);
+            recorder.note_frame(timestamp_sec, timestamp_ns);
+        }
         let tracked = match right_image.as_ref() {
             Some(right) => system.process_stereo(timestamp_sec, &image, right),
             None if !rig_images.is_empty() => {
@@ -188,8 +252,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             None => system.process_image(timestamp_sec, &image),
         };
-        let Some(result) = skip_repeated_stamp(tracked, idx, &mut repeated_stamps)? else {
-            continue;
+        let result = match skip_repeated_stamp(tracked, idx, &mut repeated_stamps) {
+            Ok(Some(result)) => result,
+            Ok(None) => continue,
+            Err(error) => {
+                loop_error = Some(error.into());
+                break;
+            }
         };
         let frame_ms = system.tracking_duration().as_secs_f64() * 1000.0;
         let frontend_ms = system.frontend_observation().duration.as_secs_f64() * 1000.0;
@@ -267,12 +336,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    let session_path = args.session_out.as_deref().unwrap_or_default();
+    if let Some(error) = loop_error {
+        // Without a recording the error returns as it always did.
+        if let Some(recorder) = session_recorder {
+            if let Some((mut term, _, _guard)) = tui_state.take() {
+                restore_or_report(&mut term);
+            }
+            return Err(end_run_early(error, recorder, &mut system, session_path));
+        }
+        return Err(error);
+    }
+
     // Restore terminal before printing the final summary.
     if let Some((mut term, _, _guard)) = tui_state.take() {
-        tui::restore_terminal(&mut term)?;
+        restore_or_report(&mut term);
     }
     system.finish();
     print_loop_closure_events(system.drain_loop_closure_events());
+    // A failed write must not cost the run its summary and evaluation: it is
+    // reported here and fails the run after them.
+    let session_failed =
+        session_recorder.and_then(|recorder| write_session(recorder, &system, session_path));
 
     let (total_pts, active_pts, obs_total, obs_max) = system.with_map_points(|map_points| {
         let mut active_pts: usize = 0;
@@ -322,7 +407,97 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::path::Path::new(&args.eval_out),
         )?;
     }
+    if let Some(error) = session_failed {
+        return Err(error.into());
+    }
     Ok(())
+}
+
+/// Restores the terminal; a failure is printed rather than returned, so the
+/// summary, the session write and the run's own error still follow.
+fn restore_or_report(term: &mut tui::Tui) {
+    if let Err(error) = tui::restore_terminal(term) {
+        eprintln!("[tui] terminal restore failed: {error}");
+    }
+}
+
+/// Writes the recorded session, printing where it went; the error message
+/// when the write failed.
+fn write_session(
+    recorder: session::SessionRecorder,
+    system: &SlamSystem,
+    path: &str,
+) -> Option<String> {
+    match recorder.write(system) {
+        Ok(keyframes) => {
+            eprintln!("[session] keyframes={keyframes} -> {path}");
+            None
+        }
+        Err(error) => {
+            eprintln!("[session] write failed: {error}");
+            Some(format!("--session-out {path}: {error}"))
+        }
+    }
+}
+
+/// A run ended by `error` with a recording: the system is finished and the
+/// session so far written, then `error` is returned as it was.
+fn end_run_early(
+    error: Box<dyn std::error::Error>,
+    recorder: session::SessionRecorder,
+    system: &mut SlamSystem,
+    path: &str,
+) -> Box<dyn std::error::Error> {
+    system.finish();
+    write_session(recorder, system, path);
+    error
+}
+
+/// `offline-ba`: one global VI-BA over a recorded session, with the run
+/// file's `offline_ba` settings and its local-BA visual error model.
+fn run_offline_ba(run: &RunConfig, args: &OfflineBaArgs) -> Result<(), Box<dyn std::error::Error>> {
+    use kornia_slam::mapping::global_vi_ba::offline_visual_inertial_ba;
+
+    let dump = session::read(std::path::Path::new(&args.session))?;
+    let PipelineDefinition::OrbSlam(orb) = &run.system.pipeline;
+    let visual = orb.mapping.local_ba.visual_information;
+    let result = offline_visual_inertial_ba(&dump, visual, &run.offline_ba)?;
+    eprint!("{}", result.report);
+    if result.report.keyframes == 0 {
+        return Err("offline-ba: the session has no stamped keyframe to solve".into());
+    }
+    let rows = session::write_keyframe_trajectory(
+        std::path::Path::new(&args.trajectory_out),
+        &dump,
+        &result.body_poses,
+    )?;
+    eprintln!(
+        "[offline_ba] rows={rows} session_keyframes={}",
+        dump.keyframes.len()
+    );
+    if let Some(path) = args.report.as_deref() {
+        session::write_report(std::path::Path::new(path), &result.report)?;
+    }
+    Ok(())
+}
+
+/// `offline-ba` runs no online pass, so the flags that only shape one are
+/// refused rather than ignored.
+fn refuse_online_flags(args: &Args) -> Result<(), String> {
+    let given = [
+        ("--session-out", args.session_out.is_some()),
+        ("--evaluate", args.evaluate),
+        ("--eval-out", args.eval_out != "."),
+        ("--debug", args.debug),
+        (
+            "--write-rig-calibration",
+            args.write_rig_calibration.is_some(),
+        ),
+    ];
+    match given.iter().find(|(_, set)| *set) {
+        Some((flag, _)) => Err(format!("offline-ba does not take {flag}")),
+        None => Ok(()),
+    }
 }
 
 /// A frame whose stamp does not advance past the previous one is skipped and
@@ -462,6 +637,96 @@ mod cli_tests {
         let args = parse(&["--config", "r.ron", "--evaluate", "--eval-out", "out"]).unwrap();
         assert!(args.evaluate);
         assert_eq!(args.eval_out, "out");
+    }
+
+    #[test]
+    fn session_out_and_offline_ba_are_optional() {
+        let args = parse(&["--config", "r.ron"]).unwrap();
+        assert!(args.session_out.is_none());
+        assert!(args.command.is_none());
+
+        let args = parse(&["--config", "r.ron", "--session-out", "s.cbor"]).unwrap();
+        assert_eq!(args.session_out.as_deref(), Some("s.cbor"));
+
+        let args = parse(&[
+            "--config",
+            "r.ron",
+            "offline-ba",
+            "--session",
+            "s.cbor",
+            "--trajectory-out",
+            "t.txt",
+        ])
+        .unwrap();
+        let Some(Command::OfflineBa(offline)) = args.command else {
+            panic!("offline-ba did not parse");
+        };
+        assert_eq!(offline.session, "s.cbor");
+        assert_eq!(offline.trajectory_out, "t.txt");
+        assert!(offline.report.is_none());
+        assert!(parse(&["--config", "r.ron", "offline-ba", "--session", "s.cbor"]).is_err());
+    }
+
+    #[test]
+    fn offline_ba_refuses_the_online_flags() {
+        let offline = [
+            "offline-ba",
+            "--session",
+            "s.cbor",
+            "--trajectory-out",
+            "t.txt",
+        ];
+        let with = |flags: &[&str]| {
+            let mut all = vec!["--config", "r.ron"];
+            all.extend_from_slice(flags);
+            all.extend_from_slice(&offline);
+            refuse_online_flags(&parse(&all).unwrap())
+        };
+        assert!(with(&[]).is_ok());
+        for flags in [
+            &["--session-out", "x.cbor"][..],
+            &["--evaluate"],
+            &["--eval-out", "out"],
+            &["--debug"],
+        ] {
+            let error = with(flags).unwrap_err();
+            assert!(error.contains(flags[0]), "{error}");
+        }
+    }
+
+    /// A run ended by an input error still writes its session, then returns
+    /// that error.
+    #[test]
+    fn an_early_error_still_writes_the_session() {
+        let camera = kornia_3d::camera::PinholeCamera {
+            fx: 400.0,
+            fy: 400.0,
+            cx: 188.0,
+            cy: 120.0,
+            k1: 0.0,
+            k2: 0.0,
+            p1: 0.0,
+            p2: 0.0,
+        };
+        let size = kornia_image::ImageSize {
+            width: 376,
+            height: 240,
+        };
+        let rig = kornia_sensors::SensorRig::mono(camera, size)
+            .with_imu(kornia_3d::pose::Pose3d::IDENTITY);
+        let mut config = kornia_slam::system::SystemConfig::default();
+        config.sensors.imu = true;
+        let mut system = SlamSystem::build(config, rig).unwrap();
+        system.set_session_recording(true);
+        let path = std::env::temp_dir().join(format!("early-{}.cbor", std::process::id()));
+        let recorder = session::SessionRecorder::create(&path).unwrap();
+
+        let error = end_run_early("image 7 unreadable".into(), recorder, &mut system, "early");
+
+        let dump = session::read(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(error.to_string(), "image 7 unreadable");
+        assert!(dump.unwrap().keyframes.is_empty());
     }
 
     #[test]

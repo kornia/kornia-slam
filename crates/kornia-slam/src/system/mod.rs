@@ -14,6 +14,7 @@ mod flow_counters;
 mod innovation;
 mod input;
 mod recovery;
+mod session_log;
 mod state;
 mod stillness;
 mod validation;
@@ -76,6 +77,9 @@ use crate::mapping::keyframe_mapping::{self, KeyframeGrowthResult, KeyframeInser
 use crate::mapping::map::{
     InertialAlignmentError, Keyframe, LocalBaMergeResult, Map, MapInsertion, MapMutationError,
     MapPoint,
+};
+use crate::mapping::session::{
+    ImuSample, SESSION_DUMP_VERSION, SessionDump, nearest_ns, session_rig, snapshot_map,
 };
 use crate::mapping::{KeyframeJob, LocalMapping};
 use build::{FlowSettings, SystemSettings};
@@ -196,6 +200,8 @@ pub struct SlamSystem {
     reseed_tracked_sec: f64,
     /// The map's segments, kept only with `recovery.relocalize_when_lost`.
     segments: Segments,
+    /// `None` unless a session is recorded.
+    session: Option<session_log::SessionLog>,
     tracking_config: TrackingConfig,
     pose_gate: PoseGate,
     estimator: estimator::EstimatorState,
@@ -327,6 +333,7 @@ impl SlamSystem {
             reseed_level_rad: 0.0,
             reseed_tracked_sec: 0.0,
             segments: Segments::default(),
+            session: None,
             tracking_config: settings.tracking,
             pose_gate: settings.pose_gate,
             estimator: estimator::EstimatorState::default(),
@@ -584,6 +591,9 @@ impl SlamSystem {
                 if self.tracker.flows_rig() {
                     self.retain_secondary_images(images.get(1..).unwrap_or_default());
                 }
+                if let Some(session) = self.session.as_mut() {
+                    session.record_frame(next_frame_idx, timestamp_sec);
+                }
                 Ok(result)
             }
             Err(error) => {
@@ -798,6 +808,61 @@ impl SlamSystem {
     /// Drain any debug messages accumulated since the last call.
     pub fn drain_debug_messages(&mut self) -> Vec<String> {
         std::mem::take(&mut self.debug_messages)
+    }
+
+    /// Records a session for an offline pass: a stamp per tracked frame and
+    /// the seeds of the map. The online run behaves as without it. Off after
+    /// [`SlamSystem::build`]; turning it off drops what was recorded.
+    pub fn set_session_recording(&mut self, on: bool) {
+        match (on, self.session.is_some()) {
+            (true, false) => {
+                let mut log = session_log::SessionLog::default();
+                // Started on a seeded map: its keyframes form one segment in
+                // the map's current inertial state. Those tracked before now
+                // are unstamped and stay out of an offline solve.
+                if self.state.current_keyframe_idx.is_some() {
+                    log.begin_segment(0, self.state.imu_initialized);
+                }
+                self.session = Some(log);
+            }
+            (false, true) => self.session = None,
+            _ => {}
+        }
+    }
+
+    /// The recorded session with `imu`, the samples fed to it; `None` unless
+    /// recording. `source_ns` gives the source's own stamp (ns) of a frame
+    /// processed at `t` seconds when the caller has one; otherwise the nearest
+    /// ns of `t` is kept. A keyframe tracked before recording began is
+    /// stamped NaN and `None`.
+    pub fn session_dump(
+        &self,
+        imu: Vec<ImuSample>,
+        source_ns: impl Fn(f64) -> Option<i64>,
+    ) -> Option<SessionDump> {
+        let log = self.session.as_ref()?;
+        let map = self
+            .map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (keyframes, landmarks) = snapshot_map(
+            &map,
+            &self.rig,
+            |kf| log.tag_of(kf),
+            |frame| {
+                let t = log.timestamp_of(frame);
+                (t, source_ns(t).or_else(|| nearest_ns(t)))
+            },
+        );
+        Some(SessionDump {
+            version: SESSION_DUMP_VERSION,
+            rig: session_rig(&self.rig),
+            scale_factor: map.scale_pyramid().factor,
+            keyframes,
+            landmarks,
+            imu,
+            gravity_world: self.inertial.gravity_world.to_array(),
+        })
     }
 
     /// Toggles per-frame diagnostics: bootstrap skip and reject reasons,
@@ -1056,7 +1121,7 @@ impl SlamSystem {
         // The map is already metric (stereo baseline), but gravity, velocities,
         // and the gyro bias still need the inertial init before IMU prediction
         // can run; the solve there keeps scale fixed at 1.
-        self.finish_bootstrap(curr_idx, timestamp_sec);
+        self.finish_bootstrap(curr_idx, curr_idx, timestamp_sec);
         self.prune_imu_before(timestamp_sec);
 
         self.frame_result(TrackingStatus::KeyframeAccepted)
@@ -1203,7 +1268,7 @@ impl SlamSystem {
             &self.state.pose_world_to_cam,
         ));
 
-        self.finish_bootstrap(curr_idx, timestamp_sec);
+        self.finish_bootstrap(prev_idx, curr_idx, timestamp_sec);
 
         self.frame_result(TrackingStatus::KeyframeAccepted)
     }
@@ -1236,12 +1301,17 @@ impl SlamSystem {
         Ok(())
     }
 
-    /// Leaves bootstrap with `kf_idx` as the reference keyframe. Inertial
-    /// initialization follows when the camera-to-body extrinsic is known, since
-    /// it relates IMU deltas to camera poses; otherwise tracking is visual-only.
-    fn finish_bootstrap(&mut self, kf_idx: usize, timestamp_sec: f64) {
+    /// Leaves bootstrap with `kf_idx` as the reference keyframe; the seed's
+    /// keyframes start at `first_kf_idx` (the two-view reference for a mono
+    /// seed), where its segment begins. Inertial initialization follows when
+    /// the camera-to-body extrinsic is known, since it relates IMU deltas to
+    /// camera poses; otherwise tracking is visual-only.
+    fn finish_bootstrap(&mut self, first_kf_idx: usize, kf_idx: usize, timestamp_sec: f64) {
         if self.recovery.relocalize_when_lost {
-            self.segments.begin(kf_idx);
+            self.segments.begin(first_kf_idx);
+        }
+        if let Some(session) = self.session.as_mut() {
+            session.begin_segment(first_kf_idx, self.state.imu_initialized);
         }
         self.state.current_keyframe_idx = Some(kf_idx);
         self.state.last_keyframe_idx = Some(kf_idx);
@@ -1411,6 +1481,9 @@ impl SlamSystem {
                 .correct_pose_before_loss(before, after, applied.scale);
         }
         self.state.adopt_inertial_initialization(applied.aligned);
+        if let Some(session) = self.session.as_mut() {
+            session.note_alignment();
+        }
         self.refresh_track_positions();
         Ok(applied)
     }
@@ -3023,12 +3096,18 @@ impl SlamSystem {
 
         self.inertial.last_keyframe_timestamp_sec = Some(timestamp_sec);
         if let Some(gap) = self.state.relocalization_jump.take() {
+            if let Some(session) = self.session.as_mut() {
+                session.break_chain(frame.idx);
+            }
             // The rejoin is recorded here, not at the relocalized frame: a loss
             // before this keyframe leaves the just-lost segment the latest.
             if let KeyframeGap::Relocalized { found_kf, .. } = gap {
                 let found = self.segments.of(found_kf);
                 if found != self.segments.latest() {
                     self.segments.resume(frame.idx, found);
+                }
+                if let Some(session) = self.session.as_mut() {
+                    session.rejoin(frame.idx, found_kf);
                 }
             }
             self.note_graph_gap(frame.idx, gap);

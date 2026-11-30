@@ -355,3 +355,27 @@ fn euroc_run_file_lists_the_system_defaults() {
         "configs/euroc.ron no longer lists the system defaults"
     );
 }
+
+/// The `offline_ba` section is optional, refuses unknown fields and is
+/// validated with its own field names.
+#[test]
+fn offline_ba_settings_default_and_are_checked() {
+    let run = parse(r#"(source: Euroc((data: "d")))"#).unwrap();
+    assert_eq!(run.offline_ba, OfflineBaConfig::default());
+    let run = parse(
+        r#"(source: Euroc((data: "d")), offline_ba: (max_iterations: 5,
+            calibration: (gyro_intrinsics: (sigma: 0.005))))"#,
+    )
+    .unwrap();
+    assert_eq!(run.offline_ba.max_iterations, 5);
+    assert!(run.offline_ba.calibration.gyro_intrinsics.is_some());
+    assert!(matches!(
+        parse_error(r#"(source: Euroc((data: "d")), offline_ba: (clock_offset: (sigma_ms: 2.0)))"#),
+        ron::Error::NoSuchStructField { found, .. } if found == "clock_offset"
+    ));
+    let err = parse(r#"(source: Euroc((data: "d")), offline_ba: (outlier_px: 0.0))"#).unwrap_err();
+    assert!(
+        matches!(&err, Invalid::OfflineBa(ConfigError::InvalidSetting { setting, .. }) if setting == "offline_ba.outlier_px"),
+        "{err:?}"
+    );
+}

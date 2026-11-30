@@ -45,6 +45,12 @@ pub const STEREO_DEPTH_REL_SIGMA: f32 = 0.05;
 /// Floor on the stereo depth sigma (metres) to avoid over-trusting very near
 /// points.
 pub const STEREO_DEPTH_MIN_SIGMA: f32 = 0.02;
+/// Bias change (rad/s for the gyro, m/s² for the accelerometer) past which a
+/// preintegration is re-integrated rather than corrected to first order by
+/// `delta_*_with_bias`. Without it, a solve that keeps re-optimizing the same
+/// edge while the bias moves compounds a purely numerical linearization error
+/// into what looks like more residual, which pushes the bias further.
+pub(crate) const REPROPAGATE_BIAS_THRESHOLD: f64 = 0.02;
 
 /// Local BA settings. The defaults are the solver's long-standing constants.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -663,12 +669,7 @@ fn run_local_inertial_ba_inner(
 
     // Repropagate any active edge whose current from-keyframe bias has
     // drifted past the point where `delta_*_with_bias`'s first-order
-    // correction stays valid. Without this, a sliding window that keeps
-    // re-optimizing the same edge across many calls while bias is still
-    // moving compounds a purely numerical linearization error into what
-    // looks like more residual, which pushes bias further — a feedback
-    // loop independent of whatever real motion originally nudged bias.
-    const REPROPAGATE_BIAS_THRESHOLD: f64 = 0.02;
+    // correction stays valid (`REPROPAGATE_BIAS_THRESHOLD`).
     let mut repropagated = HashSet::new();
     for (factor, preintegrated) in snapshot
         .imu_factors()
