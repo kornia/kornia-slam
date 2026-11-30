@@ -165,7 +165,7 @@ impl SourceConfig {
             Self::Hilti(hilti) => hilti.open(sensors.imu),
             Self::Lamaria(lamaria) => lamaria.open(sensors),
             Self::Mcap(mcap) => mcap.open(stereo, rectification),
-            Self::Oakd(oakd) => oakd.open(stereo, rectification),
+            Self::Oakd(oakd) => oakd.open(sensors, rectification),
             Self::TumVi(tumvi) => tumvi.open(sensors.imu),
             Self::Uvc(uvc) => uvc.open(),
         }

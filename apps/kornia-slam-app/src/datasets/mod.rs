@@ -10,3 +10,5 @@ pub mod stereo_calib;
 pub use euroc::{EurocDataset, rectifier_from_euroc};
 pub use kornia_3d::stereo::StereoRectifier;
 pub use stereo_calib::StereoCalib;
+#[cfg(feature = "oakd")]
+pub use stereo_calib::StereoEye;

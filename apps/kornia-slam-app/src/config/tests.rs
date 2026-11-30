@@ -119,6 +119,12 @@ fn source_settings_keep_their_defaults() {
         panic!("expected OAK-D, got {:?}", run.source);
     };
     assert_eq!((oakd.width, oakd.height, oakd.fps), (640, 400, 30.0));
+    assert_eq!(oakd.imu_hz, 200);
+    assert!(oakd.calib.is_none());
+
+    // Stereo and the IMU come from the device itself, so neither needs a file.
+    parse("(source: Oakd(()), system: (version: 1, sensors: (cameras: Stereo, imu: true)))")
+        .unwrap();
 
     let run = parse("(source: Uvc((fx: 600, fy: 600, cx: 320, cy: 240)))").unwrap();
     let SourceConfig::Uvc(uvc) = run.source else {
@@ -211,13 +217,12 @@ fn sources_are_checked_before_opening() {
     let uvc = "Uvc((fx: 600, fy: 600, cx: 320, cy: 240))";
     for (source, sensors, message) in [
         (mcap, stereo, "needs `calib`"),
-        ("Oakd(())", stereo, "needs `calib`"),
         (hilti, stereo, "monocular images only"),
         (uvc, stereo, "monocular images only"),
         (hilti, imu, "needs `rotate_180: false`"),
         (r#"TumVi((data: "d"))"#, stereo, "monocular images only"),
         (mcap, imu, "no IMU data"),
-        ("Oakd(())", imu, "no IMU data"),
+        ("Oakd((imu_hz: 0))", imu, "imu_hz is 0"),
         (uvc, imu, "no IMU data"),
         ("Oakd((fps: 0))", mono, "fps is 0"),
         ("Oakd((width: 0))", mono, "width is 0"),

@@ -166,10 +166,9 @@ jobs:
               -- -D warnings
 
           # NOTE: the `oakd` feature is intentionally not in this matrix.
-          # depthai-sys builds depthai-core from source (~5–10 min wall, GBs
-          # of artefacts) and pins LIBCLANG_PATH to a system clang. The
-          # build is too expensive for the default CI loop — gate it behind
-          # a dedicated workflow if/when we want it covered.
+          # It needs a depthai-core build (10–30 min, GBs of artefacts),
+          # too expensive for the default CI loop — gate it behind a
+          # dedicated workflow if/when we want it covered.
 
     steps:
       - uses: actions/checkout@v4

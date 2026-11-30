@@ -5,17 +5,16 @@ use std::path::{Path, PathBuf};
 use kornia_slam::SensorSelection;
 use serde::Deserialize;
 
-use super::{
-    OpenedSource, Rectification, SourceError, no_imu, positive, resolve, stereo_needs_calib,
-};
+use super::{OpenedSource, Rectification, SourceError, positive, resolve};
 
 #[cfg(feature = "oakd")]
 mod device;
 
 #[cfg(feature = "oakd")]
-use device::OakdSource;
+use device::{OakdRequest, OakdSource};
 
-/// A live OAK-D camera: CamB mono, or CamB+CamC stereo.
+/// A live OAK-D camera: CamB mono, or CamB+CamC stereo, optionally with the IMU.
+/// Both are rectified with the device's factory calibration unless `calib` is set.
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(not(feature = "oakd"), expect(dead_code))]
 #[serde(deny_unknown_fields)]
@@ -23,14 +22,17 @@ pub struct OakdConfig {
     /// 0 runs until stopped.
     #[serde(default)]
     pub max_frames: usize,
-    /// Mono resolution; stereo uses the calibration's.
+    /// Streamed resolution; a `calib` YAML's resolution wins.
     #[serde(default = "default_width")]
     pub width: u32,
     #[serde(default = "default_height")]
     pub height: u32,
     #[serde(default = "default_fps")]
     pub fps: f32,
-    /// Stereo calibration YAML; required with stereo cameras.
+    /// IMU rate (Hz) when the system uses the IMU; at most 400.
+    #[serde(default = "default_imu_hz")]
+    pub imu_hz: u32,
+    /// Stereo calibration YAML overriding the factory calibration.
     #[serde(default)]
     pub calib: Option<PathBuf>,
 }
@@ -47,11 +49,16 @@ fn default_fps() -> f32 {
     30.0
 }
 
+fn default_imu_hz() -> u32 {
+    200
+}
+
 impl OakdConfig {
     pub(super) fn validate(&self, sensors: SensorSelection) -> Result<(), String> {
-        stereo_needs_calib("Oakd", sensors, self.calib.as_deref())?;
-        no_imu("Oakd", sensors)?;
         positive("fps", self.fps.into())?;
+        if sensors.imu {
+            positive("imu_hz", self.imu_hz.into())?;
+        }
         positive("width", self.width.into())?;
         positive("height", self.height.into())
     }
@@ -65,15 +72,19 @@ impl OakdConfig {
     #[cfg(feature = "oakd")]
     pub(super) fn open(
         &self,
-        stereo: bool,
+        sensors: SensorSelection,
         rectification: Rectification,
     ) -> Result<OpenedSource, SourceError> {
-        let source = match (&self.calib, stereo) {
-            (Some(calib), true) => {
-                OakdSource::open_stereo(self.fps, calib, self.max_frames, rectification)?
-            }
-            _ => OakdSource::open(self.width, self.height, self.fps, self.max_frames)?,
+        let request = OakdRequest {
+            width: self.width,
+            height: self.height,
+            fps: self.fps,
+            imu_hz: if sensors.imu { self.imu_hz } else { 0 },
+            stereo: sensors.cameras == kornia_slam::CameraSelection::Stereo,
+            calib: self.calib.as_deref(),
+            max_frames: self.max_frames,
         };
+        let source = OakdSource::open(&request, rectification)?;
         Ok(OpenedSource {
             summary: None,
             source: Box::new(source),
@@ -83,7 +94,7 @@ impl OakdConfig {
     #[cfg(not(feature = "oakd"))]
     pub(super) fn open(
         &self,
-        _stereo: bool,
+        _sensors: SensorSelection,
         _rectification: Rectification,
     ) -> Result<OpenedSource, SourceError> {
         Err(SourceError::other(

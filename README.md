@@ -65,7 +65,7 @@ closing with the vocabulary from [Quick start](#quick-start):
 It is built with the default features: Rerun streaming (`--rerun-stream`, which
 needs the `rerun` 0.29.2 viewer on `PATH`, e.g. `pip install rerun-sdk==0.29.2`)
 is in, live OAK-D and UVC cameras are not. Build from source with
-`--features oakd` or `--features uvc` for those; OAK-D has extra prerequisites,
+`--features oakd-vendored` or `--features uvc` for those; OAK-D has extra prerequisites,
 see [apps/kornia-slam-app](apps/kornia-slam-app/README.md#oak-d-camera).
 
 ### From source

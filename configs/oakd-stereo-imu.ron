@@ -1,0 +1,13 @@
+// Live OAK-D stereo-inertial: CamB + CamC rectified with the factory
+// calibration, plus the on-board IMU at `imu_hz`; requires `--features oakd`.
+// The IMU noise model defaults to EuRoC's.
+(
+    source: Oakd((
+        fps: 30.0,
+        imu_hz: 200,
+    )),
+    system: (
+        version: 1,
+        sensors: ( cameras: Stereo, imu: true ),
+    ),
+)
