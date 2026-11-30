@@ -202,7 +202,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut processed: usize = 0;
     let mut repeated_stamps: usize = 0;
 
-    while let Some(item) = source.next_frame()? {
+    // An error that ends the loop: with a recording, the session so far is
+    // still written before it is returned.
+    let mut loop_error: Option<Box<dyn std::error::Error>> = None;
+    loop {
+        let item = match source.next_frame() {
+            Ok(Some(item)) => item,
+            Ok(None) => break,
+            Err(error) => {
+                loop_error = Some(error.into());
+                break;
+            }
+        };
         let now = Instant::now();
         let elapsed = now.duration_since(last_frame_walltime);
 
@@ -241,8 +252,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             None => system.process_image(timestamp_sec, &image),
         };
-        let Some(result) = skip_repeated_stamp(tracked, idx, &mut repeated_stamps)? else {
-            continue;
+        let result = match skip_repeated_stamp(tracked, idx, &mut repeated_stamps) {
+            Ok(Some(result)) => result,
+            Ok(None) => continue,
+            Err(error) => {
+                loop_error = Some(error.into());
+                break;
+            }
         };
         let frame_ms = system.tracking_duration().as_secs_f64() * 1000.0;
         let frontend_ms = system.frontend_observation().duration.as_secs_f64() * 1000.0;
@@ -320,6 +336,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    let session_path = args.session_out.as_deref().unwrap_or_default();
+    if let Some(error) = loop_error {
+        // Without a recording the error returns as it always did.
+        if let Some(recorder) = session_recorder {
+            if let Some((mut term, _, _guard)) = tui_state.take() {
+                tui::restore_terminal(&mut term)?;
+            }
+            return Err(end_run_early(error, recorder, &mut system, session_path));
+        }
+        return Err(error);
+    }
+
     // Restore terminal before printing the final summary.
     if let Some((mut term, _, _guard)) = tui_state.take() {
         tui::restore_terminal(&mut term)?;
@@ -328,19 +356,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     print_loop_closure_events(system.drain_loop_closure_events());
     // A failed write must not cost the run its summary and evaluation: it is
     // reported here and fails the run after them.
-    let session_failed = session_recorder.and_then(|recorder| {
-        let path = args.session_out.as_deref().unwrap_or_default();
-        match recorder.write(&system) {
-            Ok(keyframes) => {
-                eprintln!("[session] keyframes={keyframes} -> {path}");
-                None
-            }
-            Err(error) => {
-                eprintln!("[session] write failed: {error}");
-                Some(format!("--session-out {path}: {error}"))
-            }
-        }
-    });
+    let session_failed =
+        session_recorder.and_then(|recorder| write_session(recorder, &system, session_path));
 
     let (total_pts, active_pts, obs_total, obs_max) = system.with_map_points(|map_points| {
         let mut active_pts: usize = 0;
@@ -394,6 +411,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err(error.into());
     }
     Ok(())
+}
+
+/// Writes the recorded session, printing where it went; the error message
+/// when the write failed.
+fn write_session(
+    recorder: session::SessionRecorder,
+    system: &SlamSystem,
+    path: &str,
+) -> Option<String> {
+    match recorder.write(system) {
+        Ok(keyframes) => {
+            eprintln!("[session] keyframes={keyframes} -> {path}");
+            None
+        }
+        Err(error) => {
+            eprintln!("[session] write failed: {error}");
+            Some(format!("--session-out {path}: {error}"))
+        }
+    }
+}
+
+/// A run ended by `error` with a recording: the system is finished and the
+/// session so far written, then `error` is returned as it was.
+fn end_run_early(
+    error: Box<dyn std::error::Error>,
+    recorder: session::SessionRecorder,
+    system: &mut SlamSystem,
+    path: &str,
+) -> Box<dyn std::error::Error> {
+    system.finish();
+    write_session(recorder, system, path);
+    error
 }
 
 /// `offline-ba`: one global VI-BA over a recorded session, with the run
@@ -635,6 +684,41 @@ mod cli_tests {
             let error = with(flags).unwrap_err();
             assert!(error.contains(flags[0]), "{error}");
         }
+    }
+
+    /// A run ended by an input error still writes its session, then returns
+    /// that error.
+    #[test]
+    fn an_early_error_still_writes_the_session() {
+        let camera = kornia_3d::camera::PinholeCamera {
+            fx: 400.0,
+            fy: 400.0,
+            cx: 188.0,
+            cy: 120.0,
+            k1: 0.0,
+            k2: 0.0,
+            p1: 0.0,
+            p2: 0.0,
+        };
+        let size = kornia_image::ImageSize {
+            width: 376,
+            height: 240,
+        };
+        let rig = kornia_sensors::SensorRig::mono(camera, size)
+            .with_imu(kornia_3d::pose::Pose3d::IDENTITY);
+        let mut config = kornia_slam::system::SystemConfig::default();
+        config.sensors.imu = true;
+        let mut system = SlamSystem::build(config, rig).unwrap();
+        system.set_session_recording(true);
+        let path = std::env::temp_dir().join(format!("early-{}.cbor", std::process::id()));
+        let recorder = session::SessionRecorder::create(&path).unwrap();
+
+        let error = end_run_early("image 7 unreadable".into(), recorder, &mut system, "early");
+
+        let dump = session::read(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(error.to_string(), "image 7 unreadable");
+        assert!(dump.unwrap().keyframes.is_empty());
     }
 
     #[test]
