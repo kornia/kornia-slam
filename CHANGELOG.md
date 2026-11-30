@@ -10,6 +10,11 @@ written for users of the `kornia-slam` and `kornia-sensors` crates and the
 
 ## [Unreleased]
 
+**Rig calibration files carry wheel odometry.** `--write-rig-calibration` on a rig with wheels dropped the
+wheel kinematics, noise and base-to-camera extrinsic. `RigCalibration` now has an optional `wheels` field,
+written and read back bit for bit and validated on load; files without it still load. As for the IMU, the
+source decides whether the run has wheels and the file what they are.
+
 **Default change: the local VI-BA always keeps one keyframe fixed (not scored on datasets).** A
 visual-inertial problem has a 4-DOF gauge, translation and yaw about gravity. When a local VI-BA window
 held every keyframe of its snapshot, all of them were free and only the Levenberg-Marquardt damping held
