@@ -1171,6 +1171,7 @@ mod pose_inertial_guards {
             matches: (0..points.len()).map(|i| (i, i)).collect(),
             inliers: points.len(),
             most_voted_keyframe: None,
+            withheld: Vec::new(),
         };
         system.drain_debug_messages();
         let kept = match system.refine_pose_inertial(&frame, &mut estimate, t - 0.05, t) {
@@ -1326,6 +1327,7 @@ mod pose_inertial_guards {
             matches,
             inliers: points.len(),
             most_voted_keyframe: None,
+            withheld: Vec::new(),
         };
         let commit = system
             .refine_pose_inertial(&frame, &mut estimate, 0.45, 0.5)

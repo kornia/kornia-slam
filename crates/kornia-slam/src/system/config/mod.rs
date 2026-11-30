@@ -15,7 +15,7 @@ use crate::mapping::ba::outlier_erase::OutlierErase;
 use crate::mapping::ba::visual_information::VisualInformation;
 use crate::mapping::ba::{LargeWindow, LocalBaParams};
 use crate::tracking::optical_flow::LkKernel;
-use crate::tracking::pose_estimation::map_projection::MapProjectionConfig;
+use crate::tracking::pose_estimation::map_projection::{KeyframeObservations, MapProjectionConfig};
 use crate::tracking::pose_gate::PoseGate;
 use crate::tracking::relocalization::RelocalizationSolver;
 use crate::tracking::{KeyframePolicy, KeyframeRules, LocalMapRules, TrackingLossRecoveryPolicy};
@@ -472,6 +472,8 @@ pub struct MappingConfig {
     /// which makes runs replay identically.
     pub execution: LocalMappingMode,
     pub local_ba: LocalBaConfig,
+    /// Which tracked matches a new keyframe links; `AllMatches` by default.
+    pub keyframe_observations: KeyframeObservations,
 }
 
 /// The local BA / VI-BA window and its solve. The defaults are the
@@ -783,6 +785,13 @@ impl fmt::Display for SystemConfig {
             LocalMappingMode::Asynchronous => "asynchronous",
         };
         writeln!(f, "  local mapping: {execution}")?;
+        if orb.mapping.keyframe_observations != KeyframeObservations::AllMatches {
+            writeln!(
+                f,
+                "  keyframe observations: {:?}",
+                orb.mapping.keyframe_observations
+            )?;
+        }
         let ba = &orb.mapping.local_ba;
         if *ba != LocalBaConfig::default() {
             writeln!(

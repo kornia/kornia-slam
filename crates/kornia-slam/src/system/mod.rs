@@ -75,7 +75,9 @@ use crate::loop_closure::{
     KeyframeGap, LoopCloser, LoopClosingContext, LoopClosingOutcome, LoopClosureEvent, LoopTiming,
 };
 use crate::mapping::ba::LocalBaParams;
-use crate::mapping::keyframe_mapping::{self, KeyframeGrowthResult, KeyframeInsertion};
+use crate::mapping::keyframe_mapping::{
+    self, KeyframeGrowthResult, KeyframeInsertion, TrackedMatches,
+};
 use crate::mapping::map::{
     InertialAlignmentError, Keyframe, LocalBaMergeResult, Map, MapInsertion, MapMutationError,
     MapPoint,
@@ -1736,7 +1738,7 @@ impl SlamSystem {
         self.tracker.spawn_refills();
         self.flow_counters.flow_due_orb_rejected += u64::from(flow_due && result.is_err());
 
-        let (mut status, matches, tracked_inliers, reject_reason) = match result {
+        let (mut status, (matches, withheld), tracked_inliers, reject_reason) = match result {
             Ok(estimate) => {
                 self.state.pose_world_to_cam = estimate.pose;
                 // ORB-SLAM3 tracks against the most-voted keyframe
@@ -1757,7 +1759,7 @@ impl SlamSystem {
 
                 (
                     TrackingStatus::Tracked,
-                    estimate.matches,
+                    (estimate.matches, estimate.withheld),
                     estimate.inliers,
                     None,
                 )
@@ -1772,7 +1774,12 @@ impl SlamSystem {
                 // reality, making the projection search miss again and
                 // compounding a single bad frame into a full tracking loss.
                 self.state.pose_world_to_cam = candidate_pose;
-                (TrackingStatus::Skipped, Vec::new(), 0, Some(reason))
+                (
+                    TrackingStatus::Skipped,
+                    (Vec::new(), Vec::new()),
+                    0,
+                    Some(reason),
+                )
             }
         };
         if self.debug {
@@ -1797,10 +1804,14 @@ impl SlamSystem {
             self.count_visibility(frame, &matches, &candidate_pose);
             // A flow frame found due is inserted on its first verdict.
             let pose = self.state.pose_world_to_cam;
+            let tracked = TrackedMatches {
+                linked: &matches,
+                withheld: &withheld,
+            };
             let inserted = if flow_due {
-                self.insert_keyframe(frame, timestamp_sec, tracked_inliers, &matches)
+                self.insert_tracked_keyframe(frame, timestamp_sec, tracked_inliers, tracked)
             } else {
-                self.try_insert_keyframe(frame, &pose, timestamp_sec, tracked_inliers, &matches)
+                self.try_insert_keyframe(frame, &pose, timestamp_sec, tracked_inliers, tracked)
             };
             if inserted {
                 status = TrackingStatus::KeyframeAccepted;
@@ -3067,14 +3078,14 @@ impl SlamSystem {
         pose: &Pose3d,
         timestamp_sec: f64,
         tracked_inliers: usize,
-        matches: &[(usize, usize)],
+        tracked: TrackedMatches<'_>,
     ) -> bool {
-        let evidence = self.keyframe_evidence(frame, pose, tracked_inliers, matches);
-        let image = self.image_still_vote(frame, matches);
+        let evidence = self.keyframe_evidence(frame, pose, tracked_inliers, tracked.linked);
+        let image = self.image_still_vote(frame, tracked.linked);
         if !self.keyframe_due(&evidence, image, timestamp_sec) {
             return false;
         }
-        self.insert_keyframe(frame, timestamp_sec, tracked_inliers, matches)
+        self.insert_tracked_keyframe(frame, timestamp_sec, tracked_inliers, tracked)
     }
 
     /// Publishes `frame` as a keyframe at the current tracking pose and runs
@@ -3086,6 +3097,22 @@ impl SlamSystem {
         timestamp_sec: f64,
         tracked_inliers: usize,
         matches: &[(usize, usize)],
+    ) -> bool {
+        let tracked = TrackedMatches {
+            linked: matches,
+            withheld: &[],
+        };
+        self.insert_tracked_keyframe(frame, timestamp_sec, tracked_inliers, tracked)
+    }
+
+    /// [`Self::insert_keyframe`], with withheld matches whose features the
+    /// keyframe claims without linking them.
+    fn insert_tracked_keyframe(
+        &mut self,
+        frame: &Frame,
+        timestamp_sec: f64,
+        tracked_inliers: usize,
+        tracked: TrackedMatches<'_>,
     ) -> bool {
         // Guard: reference KF must exist before we can triangulate.
         if let Some(ki) = self.state.current_keyframe_idx {
@@ -3139,7 +3166,7 @@ impl SlamSystem {
             close_points: n_close,
         } = keyframe_mapping::keyframe_insertion(
             curr_kf,
-            matches,
+            tracked,
             self.stereo_close_depth,
             &self.camera,
             imu_edge,

@@ -749,6 +749,26 @@ fn the_snapback_fix_is_named_and_validated() {
     );
 }
 
+/// Keyframes link every tracked match by default, and the knob is named
+/// in the header only when set.
+#[test]
+fn keyframe_observations_default_to_all_matches_and_print_nothing() {
+    use crate::tracking::pose_estimation::map_projection::KeyframeObservations;
+    let mut config = SystemConfig::default();
+    assert_eq!(
+        orb_mut(&mut config).mapping.keyframe_observations,
+        KeyframeObservations::AllMatches
+    );
+    assert!(!config.to_string().contains("keyframe observations"));
+    orb_mut(&mut config).mapping.keyframe_observations = KeyframeObservations::PnpInliersClaimed;
+    assert!(
+        config
+            .to_string()
+            .contains("  keyframe observations: PnpInliersClaimed"),
+        "{config}"
+    );
+}
+
 /// ORB-SLAM3's rules are its inertial branches; a visual-only run would get
 /// the 0.5 s bound `c3`, which ORB-SLAM3 applies only with an IMU.
 #[test]

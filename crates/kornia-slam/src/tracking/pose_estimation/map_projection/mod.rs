@@ -119,6 +119,26 @@ pub struct MapProjectionConfig<D: Descriptor = RBrief> {
     pub min_inliers_with_prediction: usize,
     /// Fundamental-matrix RANSAC inlier threshold in pixels.
     pub geometric_filter_threshold_px: f64,
+    /// Which tracked matches the estimate hands on to the keyframe.
+    pub keyframe_observations: KeyframeObservations,
+}
+
+/// Which matches of an accepted pose become keyframe observations (and
+/// landmark found counts and optical-flow tracks).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum KeyframeObservations {
+    /// Every projection match, outliers of the final PnP gate included.
+    #[default]
+    AllMatches,
+    /// Only matches within the final PnP gate at the accepted pose, as
+    /// ORB-SLAM3 nulls pose-optimization outliers in `TrackLocalMap`; a
+    /// mismatch linked into a keyframe would stay in every later BA.
+    PnpInliers,
+    /// `PnpInliers`, and the dropped matches' features stay claimed at the
+    /// keyframe, so stereo seeding does not make them duplicates of the
+    /// landmarks they matched.
+    PnpInliersClaimed,
 }
 
 impl Default for MapProjectionConfig {
@@ -141,6 +161,7 @@ impl Default for MapProjectionConfig {
             search_widen_per_sec: 1.0,
             min_inliers_with_prediction: 15,
             geometric_filter_threshold_px: 1.0,
+            keyframe_observations: KeyframeObservations::AllMatches,
         }
     }
 }
@@ -302,10 +323,18 @@ impl<D: Descriptor> MapProjectionEstimator<D> {
                     inliers = local.inliers;
                 }
             }
+            let (matches, withheld) = self.keyframe_matches(
+                map.map_points(),
+                matches,
+                &curr_keypoints_undist,
+                &grids,
+                &pose,
+            );
             Ok(Estimate {
                 pose,
-                inliers,
+                inliers: self.capped_inliers(inliers, &matches),
                 matches,
+                withheld,
                 most_voted_keyframe,
             })
         };
@@ -399,12 +428,64 @@ impl<D: Descriptor> MapProjectionEstimator<D> {
         if inliers < pnp.min_inliers {
             return Err(MapProjectionRejectReason::LowPnpInliers);
         }
+        let (matches, withheld) =
+            self.keyframe_matches(map.map_points(), matches, &keypoints_undist, &grids, &pose);
         Ok(Estimate {
             pose,
-            inliers,
+            inliers: self.capped_inliers(inliers, &matches),
             matches,
+            withheld,
             most_voted_keyframe: None,
         })
+    }
+
+    /// `matches` split by `keyframe_observations` into the ones handed on and
+    /// the withheld ones; `AllMatches` hands on every match.
+    fn keyframe_matches(
+        &self,
+        map_points: &[MapPoint<D>],
+        matches: Vec<(usize, usize)>,
+        keypoints_undist: &[[f32; 2]],
+        grids: &[ViewGrid],
+        pose: &Pose3d,
+    ) -> (Vec<(usize, usize)>, Vec<(usize, usize)>) {
+        if self.config.keyframe_observations == KeyframeObservations::AllMatches {
+            return (matches, Vec::new());
+        }
+        let threshold_sq = self.config.pnp.final_reproj_threshold_px.powi(2);
+        let within_gate = |&(mp_idx, kp_idx): &(usize, usize)| {
+            let (Some(mp), Some(kp)) = (map_points.get(mp_idx), keypoints_undist.get(kp_idx))
+            else {
+                return false;
+            };
+            grids
+                .iter()
+                .find(|g| (g.offset..g.offset + g.len).contains(&kp_idx))
+                .and_then(|view| {
+                    view.camera.reprojection_error_sq_world(
+                        &view.pose(pose),
+                        &mp.position,
+                        kp[0] as f64,
+                        kp[1] as f64,
+                    )
+                })
+                .is_some_and(|error_sq| error_sq <= threshold_sq)
+        };
+        let (kept, dropped): (Vec<_>, Vec<_>) = matches.into_iter().partition(within_gate);
+        let withheld = match self.config.keyframe_observations {
+            KeyframeObservations::PnpInliersClaimed => dropped,
+            _ => Vec::new(),
+        };
+        (kept, withheld)
+    }
+
+    /// The PnP inlier count, at most the matches handed on when they were
+    /// filtered, so the keyframe policy compares counts from one gate.
+    fn capped_inliers(&self, inliers: usize, matches: &[(usize, usize)]) -> usize {
+        match self.config.keyframe_observations {
+            KeyframeObservations::AllMatches => inliers,
+            _ => inliers.min(matches.len()),
+        }
     }
 
     /// Reject matches that disagree with reference-to-current epipolar geometry.
@@ -531,6 +612,7 @@ impl<D: Descriptor> MapProjectionEstimator<D> {
             inliers,
             matches: global_matches,
             most_voted_keyframe: selection.most_voted_keyframe,
+            withheld: Vec::new(),
         })
     }
 
@@ -1111,6 +1193,51 @@ mod matching_tests {
         };
         assert_eq!(search(Some(raw)), vec![(0, 0)]);
         assert!(search(None).is_empty());
+    }
+
+    /// Map point 0 seen at its projection, map point 1 seen 30 px off (the
+    /// final PnP gate is 3 px), at the identity pose.
+    fn kept_and_withheld(
+        observations: KeyframeObservations,
+    ) -> (Vec<(usize, usize)>, Vec<(usize, usize)>, usize) {
+        let mut estimator = make_test_estimator();
+        estimator.config.keyframe_observations = observations;
+        let camera = test_camera();
+        let point = |x| MapPoint::new(Vec3F64::new(x, 0.0, 5.0), RBrief([0u8; 32]), 0, [0; 3], 0);
+        let map_points = vec![point(0.0), point(0.5)];
+        // 0.5 m at 5 m projects 20 px right of the centre.
+        let keypoints = vec![[320.0f32, 240.0], [370.0, 240.0]];
+        let grid = KeypointGrid::new(&keypoints, 640.0, 480.0, 64.0);
+        let grids = [single_view(grid, &camera, keypoints.len())];
+        let (kept, withheld) = estimator.keyframe_matches(
+            &map_points,
+            vec![(0, 0), (1, 1)],
+            &keypoints,
+            &grids,
+            &Pose3d::IDENTITY,
+        );
+        let inliers = estimator.capped_inliers(2, &kept);
+        (kept, withheld, inliers)
+    }
+
+    #[test]
+    fn all_matches_hands_on_every_match() {
+        assert_eq!(
+            kept_and_withheld(KeyframeObservations::AllMatches),
+            (vec![(0, 0), (1, 1)], vec![], 2)
+        );
+    }
+
+    #[test]
+    fn a_pnp_outlier_is_not_linked_into_the_keyframe() {
+        assert_eq!(
+            kept_and_withheld(KeyframeObservations::PnpInliers),
+            (vec![(0, 0)], vec![], 1)
+        );
+        assert_eq!(
+            kept_and_withheld(KeyframeObservations::PnpInliersClaimed),
+            (vec![(0, 0)], vec![(1, 1)], 1)
+        );
     }
 
     #[test]

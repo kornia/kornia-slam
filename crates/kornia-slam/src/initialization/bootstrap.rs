@@ -455,6 +455,7 @@ mod tests {
                 matches: vec![(10, 20), (10, 21), (11, 999), (12, 22)],
                 inliers: 4,
                 most_voted_keyframe: None,
+                withheld: Vec::new(),
             },
             points3d: vec![
                 Vec3F64::new(0.0, 0.0, 4.0),

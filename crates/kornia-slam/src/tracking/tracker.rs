@@ -818,6 +818,7 @@ impl Tracker {
             matches,
             inliers,
             most_voted_keyframe: None,
+            withheld: Vec::new(),
         };
         Some(
             self.accept(trusted_prediction, estimate)
@@ -1083,6 +1084,7 @@ mod tests {
             matches: (0..20).map(|i| (i, i)).collect(),
             inliers: 20,
             most_voted_keyframe: None,
+            withheld: Vec::new(),
         }
     }
 
