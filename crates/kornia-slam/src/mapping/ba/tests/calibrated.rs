@@ -1274,3 +1274,35 @@ fn a_gated_zero_gyro_solve_is_the_plain_solve() {
     }
     assert_eq!(gated.final_cost, plain.final_cost);
 }
+
+/// Gated, a carried focal scale `s` is applied as a constant, so a stereo
+/// depth measured under the factory focal reads `(1 + s) z` there, sigma
+/// too. With the true focal 0.5 % long and that estimate carried, every
+/// depth row agrees with the solution.
+#[test]
+fn a_gated_solve_reads_the_depths_at_the_carried_focal() {
+    let focal = 0.005;
+    let mut window = window(&Truth {
+        focal,
+        ..Truth::default()
+    });
+    with_stereo_depths(&mut window, focal);
+    window.params.report_residuals = true;
+    let config = config(false, true, false);
+    let carried = OnlineCalibrationState::default().advanced(
+        &config,
+        &Layout::online(&config, 1),
+        &Calibration {
+            values: vec![focal],
+        },
+        false,
+    );
+    let (result, outcome) = calibrated(&window, config, &carried, ACTIVE + 1);
+    assert!(outcome.gated);
+    let worst = result
+        .residuals
+        .iter()
+        .filter_map(|r| r.as_ref()?.depth_chi2)
+        .fold(0.0f64, f64::max);
+    assert!(worst < 0.1, "depth chi2 up to {worst:.3}");
+}

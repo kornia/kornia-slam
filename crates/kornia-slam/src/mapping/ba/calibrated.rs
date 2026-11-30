@@ -101,6 +101,8 @@ fn solve_calibrated(
     (solve, kf_local): (&CalibratedSolve<'_>, &[i64]),
 ) -> Result<(ViBaResult, CalibratedOutcome), ViBaError> {
     validate_inputs(keyframes.len(), observations, imu_edges, params)?;
+    let at_focal = solve.depths_at_applied_focal(observations, params);
+    let observations = at_focal.as_deref().unwrap_or(observations);
     let n_kf = keyframes.len();
     let point_local = free_point_slots(observations, points.len());
     let n_free_kf = kf_local.iter().filter(|&&x| x >= 0).count();
@@ -848,6 +850,47 @@ impl<'a> CalibratedSolve<'a> {
     /// solve estimates nothing, so its depth rows stay as the plain solve's.
     fn drops_depth_rows(&self) -> bool {
         self.free && self.layout.focal_states()
+    }
+
+    /// The observations with each stereo depth and its sigma read at the
+    /// applied focal: `f·B/d` measured under the factory focal is
+    /// `(1 + s) z` under `(1 + s) f`. `None` (the inputs as given) while the
+    /// rows are out or every carried scale is the factory one.
+    fn depths_at_applied_focal(
+        &self,
+        observations: &[BaObservation],
+        params: &ViBaParams,
+    ) -> Option<Vec<BaObservation>> {
+        let scale = |o: usize| {
+            let camera = params
+                .observation_views
+                .get(o)
+                .map_or(0, |&k| usize::from(k));
+            self.layout
+                .focal(camera)
+                .map_or(0.0, |at| self.previous.values[at])
+        };
+        let applies = !self.drops_depth_rows()
+            && (0..self.layout.cameras())
+                .filter_map(|camera| self.layout.focal(camera))
+                .any(|at| self.previous.values[at] != 0.0);
+        applies.then(|| {
+            observations
+                .iter()
+                .enumerate()
+                .map(|(o, obs)| {
+                    let s = scale(o);
+                    match obs.depth_meas.filter(|_| s != 0.0) {
+                        Some(depth) => BaObservation {
+                            depth_meas: Some((f64::from(depth) * (1.0 + s)) as f32),
+                            depth_sigma: (f64::from(obs.depth_sigma) * (1.0 + s)) as f32,
+                            ..*obs
+                        },
+                        None => *obs,
+                    }
+                })
+                .collect()
+        })
     }
 
     /// Columns the states add to the reduced system: none while gated.

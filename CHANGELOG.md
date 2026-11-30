@@ -105,7 +105,8 @@ like a rising cost. The states are estimated only when the oldest free keyframe 
 faster and the window holds `active_keyframes` free keyframes (VINS-Fusion's gate); otherwise the carried
 estimate enters as constants. While the focal state is estimated, stereo depth rows stay out of the solve
 (counted in `depth_rows_gated`), since a depth measured under the factory focal would pull the focal
-back; the rotation and gyro states and a gated solve keep them. The estimate lives on the local-mapping
+back; the rotation and gyro states and a gated solve keep them, a gated solve reading each depth and its sigma
+at the carried focal scale. The estimate lives on the local-mapping
 worker, is kept only when the solve's merge is accepted, and starts again from the factory value after a
 map reset or a give-up re-seed. It stays inside the local VI-BA: tracking, IMU initialization, full
 inertial BA and loop-closure BA keep the factory calibration, while the local VI-BA writes the map back
