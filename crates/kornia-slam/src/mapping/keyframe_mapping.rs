@@ -175,7 +175,7 @@ pub(crate) fn grow_keyframe<D: Descriptor>(
     };
 
     for &neighbor_keyframe_idx in &plan.neighbor_keyframe_indices {
-        let mut guard = map.lock().unwrap();
+        let mut guard = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(request) = growth::pair_growth_request(
             &guard,
             neighbor_keyframe_idx,
@@ -203,7 +203,7 @@ pub(crate) fn grow_keyframe<D: Descriptor>(
     // neighbours left it: a link refreshes the landmark's representative
     // descriptor, and the next neighbour's search must match against that,
     // not against the descriptor it had before fusion began.
-    let mut guard = map.lock().unwrap();
+    let mut guard = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     for &neighbor_keyframe_idx in &plan.neighbor_keyframe_indices {
         let links = growth::neighbor_fusion_links(
             &guard,
@@ -454,6 +454,32 @@ mod tests {
                 "feature {feature} should hold exactly one landmark"
             );
         }
+    }
+
+    /// A panic on another thread holding the map must not turn every later
+    /// growth into a second panic: each mutation is one complete batch, so the
+    /// poisoned guard still holds a consistent map.
+    #[test]
+    fn growth_recovers_a_poisoned_map_lock() {
+        let points = grid();
+        let mut map = Map::new();
+        map.insert_keyframe(Keyframe::from_frame(observing_frame(10, 0.0, &points)))
+            .unwrap();
+        let plan = prepare_keyframe_growth(&map, 30);
+        map.insert_keyframe(Keyframe::from_frame(observing_frame(30, 1.0, &points)))
+            .unwrap();
+        let map = std::sync::Arc::new(Mutex::new(map));
+        let holder = std::sync::Arc::clone(&map);
+        let _ = std::thread::spawn(move || {
+            let _guard = holder.lock().unwrap();
+            panic!("poisons the map");
+        })
+        .join();
+        assert!(map.is_poisoned());
+
+        let result = grow(&map, plan);
+
+        assert_eq!(result.landmarks_added, points.len());
     }
 
     /// A neighbour with nothing in common is a skip, not a failure, and the
