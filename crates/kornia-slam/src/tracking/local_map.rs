@@ -41,8 +41,9 @@ pub enum LocalMapRules {
     /// ORB-SLAM3's inertial `Tracking::UpdateLocalKeyFrames`
     /// (`Tracking.cc:3457-3606`), without children and parent: this map has
     /// no spanning tree. Tracking then takes the most-voted keyframe as its
-    /// reference. Costs up to 80 covisibility scans per frame (one per local
-    /// keyframe), against none for `Kornia` once points are tracked.
+    /// reference. Costs up to 2 x 80 covisibility scans per tracked frame
+    /// (one per local keyframe, in the refine and in the visibility count),
+    /// against none for `Kornia` once points are tracked.
     OrbSlam3,
 }
 

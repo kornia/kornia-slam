@@ -400,7 +400,9 @@ pub struct TrackingConfig {
     pub pose_inertial_min_inliers: PoseInertialMinInliers,
     /// How tracking picks its local keyframes and reference.
     pub local_map: LocalMapRules,
+    /// The velocity a frame's prediction starts from.
     pub frame_velocity: FrameVelocity,
+    /// What follows a local-BA write-back under `pose_inertial: Off`.
     pub snapback_fix: SnapbackFix,
 }
 
@@ -408,6 +410,7 @@ pub struct TrackingConfig {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum SnapbackFix {
+    /// Nothing: the next frame is tracked as any other.
     #[default]
     Off,
     /// On the first frame after a write-back, a `LastKeyframe` pose-inertial

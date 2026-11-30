@@ -106,7 +106,9 @@ impl Default for KeyframePolicy {
 
 /// What the tracker measured on the current frame, for
 /// [`KeyframePolicy::should_insert_with`]. `#[non_exhaustive]`: build it with
-/// [`Self::new`] or from [`Default`].
+/// [`Self::new`] or from [`Default`]. The fields after `median_parallax_px`
+/// are read only by [`KeyframeRules::OrbSlam3`] and left at their defaults
+/// otherwise.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 #[non_exhaustive]
 pub struct KeyframeEvidence {
@@ -122,9 +124,6 @@ pub struct KeyframeEvidence {
     /// the last keyframe, pixels (see [`super::median_parallax_px`]); `None`
     /// when it was not measured.
     pub median_parallax_px: Option<f64>,
-    /// The fields below are read only by [`KeyframeRules::OrbSlam3`] and
-    /// left at their defaults otherwise.
-    ///
     /// Reference-keyframe map points seen at least 3 times (2 while the map
     /// holds at most 2 keyframes): ORB-SLAM3's `nRefMatches`.
     pub ref_points_min_obs: usize,
@@ -134,9 +133,13 @@ pub struct KeyframeEvidence {
     pub untracked_close: usize,
     /// The first tracked frame after a loss (ORB-SLAM3's `RECENTLY_LOST`).
     pub recently_lost: bool,
+    /// The inertial state is initialized.
     pub imu_initialized: bool,
+    /// A monocular frame with an IMU: no stereo depth.
     pub mono_inertial: bool,
+    /// Seconds since the last keyframe's timestamp; `None` before one.
     pub secs_since_last_kf: Option<f64>,
+    /// `Frame::idx` steps since the last relocalization; `None` without one.
     pub frames_since_reloc: Option<usize>,
     /// Keyframes in the map (ORB-SLAM3's `nKFs`).
     pub map_keyframes: usize,
