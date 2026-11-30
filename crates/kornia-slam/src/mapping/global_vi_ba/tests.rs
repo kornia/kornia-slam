@@ -951,7 +951,12 @@ fn check_observation_rows(problem: &Problem, state: &State, layout: &Layout, o: 
             close(n[r], rows.j_point[(r, d)], &format!("point {d} row {r}"));
         }
     }
-    for (column, j) in rows.calibration() {
+    // Every layout column, so one the rows leave out compares as zero.
+    for column in 0..layout.len {
+        let j = rows
+            .calibration()
+            .find(|&(at, _)| at == column)
+            .map_or(kornia_algebra::SVecF64::<3>::zeros(), |(_, j)| *j);
         let at = |h: f64| {
             let mut dc = zero_calibration.clone();
             dc[column] = h;
