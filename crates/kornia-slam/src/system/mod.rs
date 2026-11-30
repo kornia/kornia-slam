@@ -14,6 +14,7 @@ mod flow_counters;
 mod innovation;
 mod input;
 mod recovery;
+mod session_log;
 mod state;
 mod stillness;
 mod validation;
@@ -76,6 +77,9 @@ use crate::mapping::keyframe_mapping::{self, KeyframeGrowthResult, KeyframeInser
 use crate::mapping::map::{
     InertialAlignmentError, Keyframe, LocalBaMergeResult, Map, MapInsertion, MapMutationError,
     MapPoint,
+};
+use crate::mapping::session::{
+    ImuSample, SESSION_DUMP_VERSION, SessionDump, session_rig, snapshot_map,
 };
 use crate::mapping::{KeyframeJob, LocalMapping};
 use build::{FlowSettings, SystemSettings};
@@ -196,6 +200,8 @@ pub struct SlamSystem {
     reseed_tracked_sec: f64,
     /// The map's segments, kept only with `recovery.relocalize_when_lost`.
     segments: Segments,
+    /// `None` unless a session is recorded.
+    session: Option<session_log::SessionLog>,
     tracking_config: TrackingConfig,
     pose_gate: PoseGate,
     estimator: estimator::EstimatorState,
@@ -327,6 +333,7 @@ impl SlamSystem {
             reseed_level_rad: 0.0,
             reseed_tracked_sec: 0.0,
             segments: Segments::default(),
+            session: None,
             tracking_config: settings.tracking,
             pose_gate: settings.pose_gate,
             estimator: estimator::EstimatorState::default(),
@@ -584,6 +591,9 @@ impl SlamSystem {
                 if self.tracker.flows_rig() {
                     self.retain_secondary_images(images.get(1..).unwrap_or_default());
                 }
+                if let Some(session) = self.session.as_mut() {
+                    session.record_frame(next_frame_idx, timestamp_sec);
+                }
                 Ok(result)
             }
             Err(error) => {
@@ -798,6 +808,42 @@ impl SlamSystem {
     /// Drain any debug messages accumulated since the last call.
     pub fn drain_debug_messages(&mut self) -> Vec<String> {
         std::mem::take(&mut self.debug_messages)
+    }
+
+    /// Records a session for an offline pass: a stamp per tracked frame and
+    /// the seeds of the map. The online run behaves as without it. Off after
+    /// [`SlamSystem::build`]; turning it off drops what was recorded.
+    pub fn set_session_recording(&mut self, on: bool) {
+        match (on, self.session.is_some()) {
+            (true, false) => self.session = Some(session_log::SessionLog::default()),
+            (false, true) => self.session = None,
+            _ => {}
+        }
+    }
+
+    /// The recorded session with `imu`, the samples fed to it; `None` unless
+    /// recording. A keyframe tracked before recording began is stamped NaN.
+    pub fn session_dump(&self, imu: Vec<ImuSample>) -> Option<SessionDump> {
+        let log = self.session.as_ref()?;
+        let map = self
+            .map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (keyframes, landmarks) = snapshot_map(
+            &map,
+            &self.rig,
+            |kf| log.segment_of(kf),
+            |frame| log.timestamp_of(frame),
+        );
+        Some(SessionDump {
+            version: SESSION_DUMP_VERSION,
+            rig: session_rig(&self.rig),
+            scale_factor: map.scale_pyramid().factor,
+            keyframes,
+            landmarks,
+            imu,
+            gravity_world: self.inertial.gravity_world.to_array(),
+        })
     }
 
     /// Toggles per-frame diagnostics: bootstrap skip and reject reasons,
@@ -1242,6 +1288,9 @@ impl SlamSystem {
     fn finish_bootstrap(&mut self, kf_idx: usize, timestamp_sec: f64) {
         if self.recovery.relocalize_when_lost {
             self.segments.begin(kf_idx);
+        }
+        if let Some(session) = self.session.as_mut() {
+            session.begin_segment(kf_idx);
         }
         self.state.current_keyframe_idx = Some(kf_idx);
         self.state.last_keyframe_idx = Some(kf_idx);

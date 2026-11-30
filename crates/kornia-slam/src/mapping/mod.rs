@@ -21,6 +21,7 @@ mod growth_reference_tests;
 pub(crate) mod keyframe_mapping;
 pub mod local_mapping;
 pub mod map;
+pub mod session;
 
 pub use local_mapping::{KeyframeJob, LocalMapping, LocalMappingMode};
 pub use map::{Keyframe, Map, MapPoint};

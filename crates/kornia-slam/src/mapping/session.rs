@@ -1,0 +1,230 @@
+//! A recorded session: the keyframes, landmarks and IMU samples of an online
+//! run, for an offline global VI-BA. Plain arrays keep serde off kornia-rs
+//! types; a reader refuses a dump whose [`SessionDump::version`] differs.
+
+use kornia_3d::pose::Pose3d;
+use kornia_algebra::{SO3F64, Vec3F64};
+use kornia_sensors::SensorRig;
+
+use super::map::{Keyframe, Map};
+
+/// Version of [`SessionDump`] this crate writes and reads.
+pub const SESSION_DUMP_VERSION: u32 = 1;
+
+/// Rotation as a unit quaternion `[x, y, z, w]` and translation, metres.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SessionPose {
+    pub rotation_xyzw: [f64; 4],
+    pub translation: [f64; 3],
+}
+
+impl SessionPose {
+    pub fn from_pose(pose: &Pose3d) -> Self {
+        Self {
+            rotation_xyzw: SO3F64::from_matrix(&pose.rotation).to_array(),
+            translation: pose.translation.to_array(),
+        }
+    }
+
+    pub fn to_pose(&self) -> Pose3d {
+        Pose3d::new(
+            SO3F64::from_array(self.rotation_xyzw).matrix(),
+            Vec3F64::from_array(self.translation),
+        )
+    }
+}
+
+/// One rig camera: the pinhole its undistorted keypoints are measured in.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SessionCamera {
+    pub fx: f64,
+    pub fy: f64,
+    pub cx: f64,
+    pub cy: f64,
+    pub width: u32,
+    pub height: u32,
+    /// `T_PC`, as `RigCamera::primary_from_camera`.
+    pub primary_from_camera: SessionPose,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SessionRig {
+    pub cameras: Vec<SessionCamera>,
+    /// Primary camera to body (IMU), `X_b = T_bc · X_c`.
+    pub camera_to_body: SessionPose,
+    /// `[gyro_noise, accel_noise, gyro_bias_noise, accel_bias_noise]`, as `ImuCalib`.
+    pub imu_noise: [f64; 4],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SessionObservation {
+    /// [`SessionLandmark::idx`] of the landmark seen.
+    pub landmark: u32,
+    pub camera: u8,
+    pub octave: u8,
+    /// Undistorted pixel in `camera`.
+    pub u: f32,
+    pub v: f32,
+    /// Stereo depth (m) when the frame had one.
+    pub depth: Option<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SessionKeyframe {
+    pub kf_idx: u64,
+    /// NaN for a keyframe tracked before recording began.
+    pub timestamp_sec: f64,
+    /// World to primary camera, `T_cw`.
+    pub pose_cw: SessionPose,
+    pub velocity_world: [f64; 3],
+    pub bias_gyro: [f64; 3],
+    pub bias_accel: [f64; 3],
+    /// The map seed the keyframe was built after: a re-seed starts a new one.
+    pub segment: u32,
+    pub observations: Vec<SessionObservation>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SessionLandmark {
+    pub idx: u32,
+    pub position_world: [f64; 3],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ImuSample {
+    pub t: f64,
+    pub gyro: [f64; 3],
+    pub accel: [f64; 3],
+}
+
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SessionDump {
+    /// Read first: [`SESSION_DUMP_VERSION`] when written by this crate.
+    pub version: u32,
+    pub rig: SessionRig,
+    /// Scale factor of the detection pyramid the octaves index into.
+    pub scale_factor: f64,
+    pub keyframes: Vec<SessionKeyframe>,
+    pub landmarks: Vec<SessionLandmark>,
+    /// Ordered by time, as fed to the system.
+    pub imu: Vec<ImuSample>,
+    /// The online world's gravity at the dump (m/s²); the IMU edges hold it fixed.
+    pub gravity_world: [f64; 3],
+}
+
+/// The rig of `rig` as a dump records it: each camera's measurement pinhole.
+pub fn session_rig(rig: &SensorRig) -> SessionRig {
+    let noise = rig.imu_noise();
+    SessionRig {
+        cameras: rig
+            .cameras()
+            .iter()
+            .map(|c| {
+                let pinhole = c.pinhole();
+                SessionCamera {
+                    fx: pinhole.fx,
+                    fy: pinhole.fy,
+                    cx: pinhole.cx,
+                    cy: pinhole.cy,
+                    width: c.size.width as u32,
+                    height: c.size.height as u32,
+                    primary_from_camera: SessionPose::from_pose(&c.primary_from_camera),
+                }
+            })
+            .collect(),
+        camera_to_body: SessionPose::from_pose(&rig.camera_to_body().unwrap_or(Pose3d::IDENTITY)),
+        imu_noise: [
+            noise.gyro_noise,
+            noise.accel_noise,
+            noise.gyro_bias_noise,
+            noise.accel_bias_noise,
+        ],
+    }
+}
+
+/// Live keyframes and landmarks of `map`, tagged by `segment_of` and stamped
+/// by `timestamp_of` (a keyframe holds no stamp of its own). Observations of
+/// a landmark the map no longer holds, or of a keypoint the camera cannot
+/// undistort, are left out.
+pub fn snapshot_map<D>(
+    map: &Map<D>,
+    rig: &SensorRig,
+    segment_of: impl Fn(usize) -> u32,
+    timestamp_of: impl Fn(usize) -> f64,
+) -> (Vec<SessionKeyframe>, Vec<SessionLandmark>) {
+    let points = map.map_points();
+    let live = |mp: usize| points.get(mp).is_some_and(|p| !p.culled);
+    let camera = rig.primary().pinhole();
+    let keyframes = map
+        .keyframes()
+        .iter()
+        .map(|kf| SessionKeyframe {
+            kf_idx: kf.frame.idx as u64,
+            timestamp_sec: timestamp_of(kf.frame.idx),
+            pose_cw: SessionPose::from_pose(&kf.frame.pose_world_to_cam),
+            velocity_world: kf.velocity_world.to_array(),
+            bias_gyro: kf.imu_bias.gyro.to_array(),
+            bias_accel: kf.imu_bias.accel.to_array(),
+            segment: segment_of(kf.frame.idx),
+            observations: observations(kf, &camera, &live),
+        })
+        .collect();
+    let landmarks = points
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| !p.culled)
+        .map(|(idx, p)| SessionLandmark {
+            idx: idx as u32,
+            position_world: p.position.to_array(),
+        })
+        .collect();
+    (keyframes, landmarks)
+}
+
+fn observations<D>(
+    kf: &Keyframe<D>,
+    camera: &kornia_3d::camera::PinholeCamera,
+    live: &impl Fn(usize) -> bool,
+) -> Vec<SessionObservation> {
+    kf.map_point_by_desc_idx
+        .iter()
+        .enumerate()
+        .filter_map(|(i, mp)| {
+            let landmark = mp.filter(|&mp| live(mp))?;
+            let [u, v] = kf.frame.undistorted_xy(i, camera)?;
+            Some(SessionObservation {
+                landmark: u32::try_from(landmark).ok()?,
+                camera: u8::try_from(kf.frame.camera_of(i)).ok()?,
+                octave: kf.frame.features.octaves.get(i).copied().unwrap_or(0),
+                u,
+                v,
+                depth: kf.frame.stereo_depth(i),
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pose_survives_the_quaternion_round_trip() {
+        let pose = Pose3d::new(
+            SO3F64::exp(Vec3F64::new(0.3, -0.2, 0.9)).matrix(),
+            Vec3F64::new(1.0, -2.0, 3.0),
+        );
+        let back = SessionPose::from_pose(&pose).to_pose();
+        let diff = (back.rotation - pose.rotation).to_cols_array();
+        assert!(diff.iter().all(|v| v.abs() < 1e-12), "{diff:?}");
+        assert_eq!(back.translation, pose.translation);
+    }
+}

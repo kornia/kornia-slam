@@ -3548,3 +3548,56 @@ mod relocalization_while_lost {
         assert_eq!(system.run_counters(), RunCounters::default());
     }
 }
+
+mod session_recording {
+    use super::*;
+
+    /// A synchronous stereo system run over `frames` frames of a camera
+    /// sliding sideways over a textured plane, recording when `record`.
+    fn stereo_run(frames: usize, record: bool) -> SlamSystem {
+        let config = config(CameraSelection::Stereo, false, LoopClosingMode::Disabled);
+        let mut system = SlamSystem::build(
+            config,
+            SensorRig::rectified_stereo(camera(), IMAGE_SIZE, 0.11),
+        )
+        .unwrap();
+        system.set_session_recording(record);
+        for k in 0..frames {
+            system
+                .process_stereo(stamp(k), &textured(k), &textured(k + 8))
+                .unwrap();
+        }
+        system
+    }
+
+    #[test]
+    fn a_default_run_records_nothing() {
+        let system = stereo_run(12, false);
+        assert!(system.session.is_none());
+        assert!(system.session_dump(Vec::new()).is_none());
+    }
+
+    /// Recording stamps every keyframe and leaves the map as a default run's.
+    #[test]
+    fn a_recorded_run_stamps_every_keyframe_and_moves_nothing() {
+        let plain = stereo_run(12, false);
+        let recorded = stereo_run(12, true);
+        let dump = recorded.session_dump(Vec::new()).unwrap();
+        assert!(!dump.keyframes.is_empty());
+        for kf in &dump.keyframes {
+            assert_eq!(
+                kf.timestamp_sec,
+                stamp(kf.kf_idx as usize),
+                "kf {}",
+                kf.kf_idx
+            );
+            assert_eq!(kf.segment, 0);
+        }
+        assert!(dump.keyframes.iter().any(|kf| !kf.observations.is_empty()));
+        assert_eq!(dump.version, crate::mapping::session::SESSION_DUMP_VERSION);
+        assert_eq!(dump.rig.cameras.len(), 2);
+        let fingerprint =
+            |system: &SlamSystem| system.map.lock().unwrap().state_fingerprint_for_test();
+        assert_eq!(fingerprint(&recorded), fingerprint(&plain));
+    }
+}
