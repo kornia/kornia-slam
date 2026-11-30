@@ -3599,7 +3599,10 @@ mod session_recording {
             SensorRig::rectified_stereo(camera(), IMAGE_SIZE, 0.11),
         )
         .unwrap();
-        system.set_session_recording(record);
+        // The default run leaves the setting as `build` made it.
+        if record {
+            system.set_session_recording(true);
+        }
         for k in 0..frames {
             system
                 .process_stereo(stamp(k), &textured(k), &textured(k + 8))
