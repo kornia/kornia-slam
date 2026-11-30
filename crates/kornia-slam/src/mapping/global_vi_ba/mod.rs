@@ -59,6 +59,8 @@ pub struct OfflineBaConfig {
     pub outlier_px: f64,
     /// The tighter threshold (px) used from `tighten_from_iteration` on.
     pub tight_outlier_px: f64,
+    /// First LM iteration (1-based) of the tight stage; a smaller
+    /// `max_iterations` runs it on the last iteration.
     pub tighten_from_iteration: usize,
     /// Landmark damping floor, a fraction of its largest Hessian diagonal entry.
     pub landmark_damping_floor: f64,
@@ -323,8 +325,9 @@ impl Solve<'_, '_> {
 
     /// Levenberg-Marquardt from `state`: observations past `outlier_px` were
     /// dropped before, those past `tight_outlier_px` go from
-    /// `tighten_from_iteration` on (visloc's two stages), or once the solve
-    /// stops before then: the tight stage always runs.
+    /// `tighten_from_iteration` on (visloc's two stages), or from the last
+    /// iteration, or once the solve stops before then: the tight stage
+    /// always runs.
     fn run(
         &self,
         pattern: &Pattern,
@@ -339,7 +342,8 @@ impl Solve<'_, '_> {
         let mut stop = OfflineStop::IterationCap;
         for iteration in 1..=config.max_iterations {
             let started = Instant::now();
-            if iteration >= config.tighten_from_iteration {
+            // The last iteration at the latest, so every budget has a tight solve.
+            if iteration >= config.tighten_from_iteration.min(config.max_iterations) {
                 self.tighten(&state, &pims, &mut cost, report);
                 tightened = true;
             }

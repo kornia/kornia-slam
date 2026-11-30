@@ -860,3 +860,18 @@ fn a_component_split_by_the_tight_stage_gets_its_own_gauge() {
     assert_eq!(report.dropped_tight_outlier, 1);
     assert_eq!(report.components, 2);
 }
+
+/// A budget below `tighten_from_iteration` still runs the tight stage, on
+/// its last iteration.
+#[test]
+fn the_last_iteration_runs_the_tight_stage() {
+    let mut session = synthetic_session(0.0);
+    session.keyframes[4].observations[7].u += 5.0;
+    let config = OfflineBaConfig {
+        max_iterations: 1,
+        ..OfflineBaConfig::default()
+    };
+    let report = solve(&session, &config).report;
+    assert_eq!(report.stop, OfflineStop::IterationCap);
+    assert_eq!(report.dropped_tight_outlier, 1);
+}
