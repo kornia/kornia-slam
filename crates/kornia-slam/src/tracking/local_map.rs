@@ -193,6 +193,55 @@ mod tests {
     use crate::mapping::map::tests::test_frame;
     use crate::mapping::map::{LandmarkSeed, ObservationKey};
 
+    /// Keyframes `0..n`, 40 features each: keyframe `k` seeds landmarks
+    /// `20k..20k+20` from features `0..20` and links features `20..40` to
+    /// keyframe `k - 1`'s, so neighbours share 20 landmarks.
+    fn chain_map(n: usize) -> Map {
+        let mut map = Map::new();
+        for k in 0..n {
+            map.insert_keyframe(Keyframe::from_frame(test_frame(k, vec![[0u8; 32]; 40])))
+                .unwrap();
+            if k > 0 {
+                for f in 0..20 {
+                    map.link_observation(k, 20 + f, (k - 1) * 20 + f).unwrap();
+                }
+            }
+            for f in 0..20 {
+                map.insert_landmark(LandmarkSeed {
+                    position: kornia_algebra::Vec3F64::new(f as f64 * 0.1, k as f64 * 0.1, 5.0),
+                    color: [0; 3],
+                    reference: ObservationKey {
+                        keyframe_idx: k,
+                        feature_idx: f,
+                    },
+                })
+                .unwrap();
+            }
+        }
+        map
+    }
+
+    /// Captured on the selection before `LocalMapRules` existed: the
+    /// reference, the 10 most-voted keyframes and the tracked points; with
+    /// no votes, the reference's covisibility neighbours.
+    #[test]
+    fn the_default_rules_select_what_main_selects() {
+        let map = chain_map(30);
+        let tracked: Vec<(usize, usize)> = (0..20).map(|i| (i, i)).collect();
+        let select = |tracked: &[(usize, usize)]| {
+            select_local_map_points(
+                &map,
+                tracked,
+                map.get_keyframe(29),
+                LocalMapSelectionConfig::default(),
+            )
+        };
+        let voted: Vec<usize> = (0..40).chain(560..600).collect();
+        assert_eq!(select(&tracked), voted);
+        let unvoted: Vec<usize> = (540..600).collect();
+        assert_eq!(select(&[]), unvoted);
+    }
+
     #[test]
     fn raw_fisheye_frustum_counts_wide_points() {
         let mut map = Map::new();
