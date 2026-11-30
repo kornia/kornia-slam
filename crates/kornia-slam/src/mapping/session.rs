@@ -27,9 +27,12 @@ impl SessionPose {
         }
     }
 
+    /// The pose, its quaternion normalized.
     pub fn to_pose(&self) -> Pose3d {
+        let q = self.rotation_xyzw;
+        let norm = q.iter().map(|v| v * v).sum::<f64>().sqrt();
         Pose3d::new(
-            SO3F64::from_array(self.rotation_xyzw).matrix(),
+            SO3F64::from_array(q.map(|v| v / norm)).matrix(),
             Vec3F64::from_array(self.translation),
         )
     }

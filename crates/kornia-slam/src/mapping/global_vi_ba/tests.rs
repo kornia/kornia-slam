@@ -543,3 +543,48 @@ fn offline_settings_are_checked_by_field() {
         "offline_ba.calibration.gyro_intrinsics.sigma",
     );
 }
+
+/// Non-finite or degenerate dump values are refused by field, before any solve.
+#[test]
+fn a_degenerate_session_is_refused_by_field() {
+    let refused = |edit: &dyn Fn(&mut SessionDump), field: &str| {
+        let mut session = synthetic_session(0.03);
+        edit(&mut session);
+        let error = try_solve(&session, &uncapped());
+        assert!(
+            matches!(&error, Err(OfflineBaError::InvalidSession(what)) if what.contains(field)),
+            "{field}: {error:?}"
+        );
+    };
+    refused(&|s| s.gravity_world = [0.0; 3], "gravity_world");
+    refused(&|s| s.gravity_world[1] = f64::NAN, "gravity_world");
+    refused(
+        &|s| s.imu[17].accel[0] = f64::NAN,
+        "imu (non-finite sample)",
+    );
+    refused(
+        &|s| s.imu[17].t = s.imu[16].t,
+        "imu (stamps not increasing)",
+    );
+    refused(&|s| s.rig.imu_noise[2] = 0.0, "imu_noise");
+    refused(&|s| s.rig.cameras[0].fx = 0.0, "camera intrinsics");
+    refused(&|s| s.rig.cameras[0].fy = f64::NAN, "camera intrinsics");
+    refused(
+        &|s| s.keyframes[3].pose_cw.translation[1] = f64::NAN,
+        "keyframe pose",
+    );
+    refused(
+        &|s| s.keyframes[3].pose_cw.rotation_xyzw = [0.0, 0.0, 0.0, 2.0],
+        "keyframe pose",
+    );
+    refused(&|s| s.keyframes[2].velocity_world[0] = f64::NAN, "velocity");
+    refused(&|s| s.keyframes[2].bias_accel[2] = f64::INFINITY, "bias");
+    refused(&|s| s.landmarks[4].position_world[0] = f64::NAN, "landmark");
+
+    // Within 1e-6 of unit norm the quaternion is normalized, not refused.
+    let mut session = synthetic_session(0.03);
+    for q in &mut session.keyframes[3].pose_cw.rotation_xyzw {
+        *q *= 1.0 + 1e-9;
+    }
+    assert!(try_solve(&session, &uncapped()).is_ok());
+}

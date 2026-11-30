@@ -8,7 +8,6 @@
 //! same right perturbation of every camera's `T_cw`, so each camera's
 //! Jacobian reads the body state directly.
 
-use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::HashMap;
 
@@ -22,7 +21,9 @@ use crate::mapping::ba::calibration_states::{Calibration, Layout};
 use crate::mapping::ba::schur::{ViBaParams, visual_huber};
 use crate::mapping::ba::visual_information::VisualInformation;
 use crate::mapping::ba::{STEREO_DEPTH_MIN_SIGMA, STEREO_DEPTH_REL_SIGMA};
-use crate::mapping::session::{ImuSample, SESSION_DUMP_VERSION, SessionDump, SessionKeyframe};
+use crate::mapping::session::{
+    ImuSample, SESSION_DUMP_VERSION, SessionDump, SessionKeyframe, SessionPose,
+};
 
 /// Depth clamp of a projection, as the online VI-BA's `MIN_Z`, so a point
 /// crossing the image plane mid-solve keeps a finite residual.
@@ -36,6 +37,9 @@ const GAUGE_YAW_SIGMA: f64 = 1e-4;
 const STATE_DOF: usize = 15;
 /// An observation names its camera by a `u8`.
 const MAX_CAMERAS: usize = u8::MAX as usize + 1;
+/// Largest distance of a dumped quaternion's norm from 1 that is normalized
+/// rather than refused: a written dump round-trips its f64 values exactly.
+const QUATERNION_NORM_TOLERANCE: f64 = 1e-6;
 
 /// Refuses a dump this build cannot read or that is too large to solve,
 /// before anything is sized by it.
@@ -54,7 +58,91 @@ pub(super) fn check_session(session: &SessionDump) -> Result<(), OfflineBaError>
     if !(session.scale_factor.is_finite() && session.scale_factor >= 1.0) {
         return Err(OfflineBaError::InvalidSession("scale_factor"));
     }
-    too_large("keyframes", session.keyframes.len(), MAX_KEYFRAMES)
+    too_large("keyframes", session.keyframes.len(), MAX_KEYFRAMES)?;
+    check_rig(session)?;
+    check_imu(&session.imu)?;
+    check_states(session)
+}
+
+fn finite(values: &[f64]) -> bool {
+    values.iter().all(|v| v.is_finite())
+}
+
+fn require(ok: bool, field: &'static str) -> Result<(), OfflineBaError> {
+    if ok {
+        Ok(())
+    } else {
+        Err(OfflineBaError::InvalidSession(field))
+    }
+}
+
+/// A finite pose whose quaternion is unit to [`QUATERNION_NORM_TOLERANCE`].
+fn check_pose(pose: &SessionPose, field: &'static str) -> Result<(), OfflineBaError> {
+    let q = pose.rotation_xyzw;
+    let norm = q.iter().map(|v| v * v).sum::<f64>().sqrt();
+    require(
+        finite(&q) && finite(&pose.translation) && (norm - 1.0).abs() <= QUATERNION_NORM_TOLERANCE,
+        field,
+    )
+}
+
+fn check_rig(session: &SessionDump) -> Result<(), OfflineBaError> {
+    let gravity = session.gravity_world;
+    require(
+        finite(&gravity) && Vec3F64::from_array(gravity).length() > 0.0,
+        "gravity_world",
+    )?;
+    require(
+        session
+            .rig
+            .imu_noise
+            .iter()
+            .all(|&n| n.is_finite() && n > 0.0),
+        "rig imu_noise",
+    )?;
+    check_pose(&session.rig.camera_to_body, "rig camera_to_body")?;
+    for camera in &session.rig.cameras {
+        require(
+            [camera.fx, camera.fy]
+                .iter()
+                .all(|&f| f.is_finite() && f > 0.0)
+                && finite(&[camera.cx, camera.cy]),
+            "rig camera intrinsics",
+        )?;
+        check_pose(
+            &camera.primary_from_camera,
+            "rig camera primary_from_camera",
+        )?;
+    }
+    Ok(())
+}
+
+/// Finite samples at strictly increasing stamps, as the recorder writes them.
+fn check_imu(imu: &[ImuSample]) -> Result<(), OfflineBaError> {
+    require(
+        imu.iter()
+            .all(|s| s.t.is_finite() && finite(&s.gyro) && finite(&s.accel)),
+        "imu (non-finite sample)",
+    )?;
+    require(
+        imu.windows(2).all(|w| w[0].t < w[1].t),
+        "imu (stamps not increasing)",
+    )
+}
+
+fn check_states(session: &SessionDump) -> Result<(), OfflineBaError> {
+    for kf in &session.keyframes {
+        check_pose(&kf.pose_cw, "keyframe pose_cw")?;
+        require(finite(&kf.velocity_world), "keyframe velocity_world")?;
+        require(
+            finite(&kf.bias_gyro) && finite(&kf.bias_accel),
+            "keyframe bias",
+        )?;
+    }
+    require(
+        session.landmarks.iter().all(|l| finite(&l.position_world)),
+        "landmark position_world",
+    )
 }
 
 /// Refuses a system whose dense parts would exceed [`MAX_SYSTEM_ENTRIES`]:
@@ -230,8 +318,8 @@ pub(super) struct Problem<'a> {
     pub(super) body_from_primary: Pose3d,
     pub(super) noise: ImuCalib,
     pub(super) gravity: Vec3F64,
-    /// Ordered by time, without repeated stamps.
-    pub(super) imu: Cow<'a, [ImuSample]>,
+    /// Strictly increasing in time ([`check_session`]).
+    pub(super) imu: &'a [ImuSample],
     /// Dump position of each solved keyframe; the solve orders them by time.
     pub(super) dump_index: Vec<usize>,
     pub(super) timestamps: Vec<f64>,
@@ -351,7 +439,7 @@ impl<'a> Problem<'a> {
                 accel_bias_noise,
             },
             gravity: Vec3F64::from_array(session.gravity_world),
-            imu: ordered_imu(&session.imu),
+            imu: &session.imu,
             dump_index,
             timestamps,
             segments: keyframes.iter().map(|kf| kf.segment).collect(),
@@ -701,17 +789,6 @@ fn start_state(kf: &SessionKeyframe, body_from_primary: &Pose3d) -> KeyframeStat
             accel: Vec3F64::from_array(kf.bias_accel),
         },
     }
-}
-
-/// The samples by time, the first of each repeated stamp kept.
-fn ordered_imu(samples: &[ImuSample]) -> Cow<'_, [ImuSample]> {
-    if samples.windows(2).all(|w| w[0].t < w[1].t) {
-        return Cow::Borrowed(samples);
-    }
-    let mut sorted = samples.to_vec();
-    sorted.sort_by(|a, b| a.t.total_cmp(&b.t));
-    sorted.dedup_by(|a, b| a.t == b.t);
-    Cow::Owned(sorted)
 }
 
 /// Slice of each keyframe when the recording is cut into `slices` equal spans.
