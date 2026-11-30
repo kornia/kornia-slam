@@ -418,6 +418,11 @@ impl Solve<'_, '_> {
                     factorised = true;
                     let dl = linearization.landmark_steps(*lambda, &dx, &dc);
                     let candidate = linearization.state.retracted(&dx, &dl, &dc);
+                    // A mirrored focal (`1 + s <= 0`) can still lower the cost.
+                    if !candidate.calibration.is_admissible(self.layout) {
+                        *lambda *= LAMBDA_FACTOR;
+                        continue;
+                    }
                     let candidate_pims = self
                         .imu
                         .reintegrates()

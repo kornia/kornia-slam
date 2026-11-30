@@ -209,7 +209,8 @@ impl Calibration {
     pub(crate) fn is_admissible(&self, layout: &Layout) -> bool {
         self.values.iter().all(|v| v.is_finite())
             && (0..layout.cameras)
-                .filter_map(|camera| layout.focal(camera))
+                .flat_map(|camera| (0..layout.slices()).map(move |slice| (camera, slice)))
+                .filter_map(|(camera, slice)| layout.focal_at(camera, slice))
                 .all(|at| 1.0 + self.values[at] > 0.0)
     }
 

@@ -588,3 +588,51 @@ fn a_degenerate_session_is_refused_by_field() {
     }
     assert!(try_solve(&session, &uncapped()).is_ok());
 }
+
+fn focal_config(time_slices: usize, value_sigma: f64) -> OfflineBaConfig {
+    OfflineBaConfig {
+        calibration: OfflineCalibrationConfig {
+            time_slices,
+            camera_focal: Some(FocalSlicePrior {
+                step_sigma: 1.0,
+                value_sigma,
+            }),
+            ..OfflineCalibrationConfig::default()
+        },
+        ..uncapped()
+    }
+}
+
+/// Every slice's focal is checked, not slice 0's alone.
+#[test]
+fn a_mirrored_focal_in_any_slice_is_inadmissible() {
+    let config = focal_config(2, 0.01).calibration;
+    let layout = Layout::offline(&config, 1);
+    let mut calibration = super::super::ba::calibration_states::Calibration::zero(&layout);
+    assert!(calibration.is_admissible(&layout));
+    calibration.values[layout.focal_at(0, 1).unwrap()] = -1.5;
+    assert!(!calibration.is_admissible(&layout));
+}
+
+/// Pixels mirrored through the principal point (`1 + s = -0.5`) under a
+/// loose prior: no accepted step crosses `1 + s = 0`.
+#[test]
+fn a_mirrored_focal_is_never_accepted() {
+    let mut session = synthetic_session(0.0);
+    for obs in session
+        .keyframes
+        .iter_mut()
+        .flat_map(|kf| &mut kf.observations)
+    {
+        obs.u = (CX - 0.5 * (f64::from(obs.u) - CX)) as f32;
+        obs.v = (CY - 0.5 * (f64::from(obs.v) - CY)) as f32;
+    }
+    let config = OfflineBaConfig {
+        outlier_px: 1e6,
+        tight_outlier_px: 1e6,
+        ..focal_config(2, 10.0)
+    };
+    let report = solve(&session, &config).report;
+    let focal = &report.camera_focal_pct[0];
+    assert!(focal.iter().all(|pct| *pct > -100.0), "{focal:?} %");
+}
