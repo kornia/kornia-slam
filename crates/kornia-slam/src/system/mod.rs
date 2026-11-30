@@ -21,12 +21,12 @@ mod validation;
 
 pub use build::BuildError;
 pub use config::{
-    CameraSelection, FlowPose, ForwardBackward, FrontendConfig, GyroGuess, KltFirst, KltPrediction,
-    KltRetry, KltRig, LocalBaConfig, LoopClosingExecution, LoopClosingMode, LostRelocalization,
-    MAX_ACTIVE_KEYFRAMES, MAX_FLOW_THREADS, MAX_KLT_WINDOW, MappingConfig, OrbFrontendConfig,
-    OrbSlamPipeline, OrbTuning, PipelineDefinition, PoseInertial, PoseInertialMinInliers,
-    SYSTEM_CONFIG_VERSION, SensorSelection, StereoCloseDepth, SystemConfig, TrackRefill,
-    TrackingConfig, TrackingLossConfig,
+    CameraSelection, FlowPose, ForwardBackward, FrameVelocity, FrontendConfig, GyroGuess, KltFirst,
+    KltPrediction, KltRetry, KltRig, LocalBaConfig, LoopClosingExecution, LoopClosingMode,
+    LostRelocalization, MAX_ACTIVE_KEYFRAMES, MAX_FLOW_THREADS, MAX_KLT_WINDOW, MappingConfig,
+    OrbFrontendConfig, OrbSlamPipeline, OrbTuning, PipelineDefinition, PoseInertial,
+    PoseInertialMinInliers, SYSTEM_CONFIG_VERSION, SensorSelection, SnapbackFix, StereoCloseDepth,
+    SystemConfig, TrackRefill, TrackingConfig, TrackingLossConfig,
 };
 pub use counters::{RunCounters, StillnessCounters};
 #[cfg(feature = "serde")]
@@ -46,8 +46,10 @@ use crate::tracking::{
 };
 
 use crate::tracking::flow_tracker::{FlowStepInput, RigFlow, RigFlowCamera, RigFlowSettings};
-use crate::tracking::local_map::{LocalMapSelectionConfig, select_local_map_points};
-use crate::tracking::motion::{InertialPrediction, body_to_world, predict_pose};
+use crate::tracking::local_map::{LocalMapRules, select_local_map_points};
+use crate::tracking::motion::{
+    InertialPrediction, body_to_world, predict_pose, propagate_keyframe_velocity,
+};
 use crate::tracking::optical_flow::{FlowSurvivor, LkKernel};
 use crate::tracking::parallax::{NoiseDisplacement, median_parallax_px_with};
 use crate::tracking::pose_estimation::Estimate;
@@ -73,7 +75,9 @@ use crate::loop_closure::{
     KeyframeGap, LoopCloser, LoopClosingContext, LoopClosingOutcome, LoopClosureEvent, LoopTiming,
 };
 use crate::mapping::ba::LocalBaParams;
-use crate::mapping::keyframe_mapping::{self, KeyframeGrowthResult, KeyframeInsertion};
+use crate::mapping::keyframe_mapping::{
+    self, KeyframeGrowthResult, KeyframeInsertion, TrackedMatches,
+};
 use crate::mapping::map::{
     InertialAlignmentError, Keyframe, LocalBaMergeResult, Map, MapInsertion, MapMutationError,
     MapPoint,
@@ -299,7 +303,8 @@ impl SlamSystem {
             .with_lk_kernel(settings.klt_kernel)
             .with_lk_window(flow.window)
             .with_track_refill(flow.refill)
-            .with_relocalization_solver(settings.relocalization.solver);
+            .with_relocalization_solver(settings.relocalization.solver)
+            .with_local_map_rules(settings.tracking.local_map);
         if flow.rig == KltRig::AllCameras
             && let Some(geometry) = frontend.rig_geometry()
         {
@@ -898,6 +903,8 @@ impl SlamSystem {
         }
         if !result.keyframe_corrections.is_empty() {
             self.estimator.map_changed = true;
+            self.estimator.anchor_next_frame =
+                self.tracking_config.snapback_fix == SnapbackFix::AnchorNextFrame;
         }
         let correction_of = |kf_idx: Option<usize>| {
             result
@@ -1533,12 +1540,23 @@ impl SlamSystem {
             return;
         };
         let map = self.map.lock().unwrap();
-        let Some(kf) = map.get_keyframe(kf_idx) else {
-            return;
-        };
-        if !self.reference_decoupled(kf_idx) {
-            self.state.velocity_world = kf.velocity_world;
+        if !self.reference_coasts(kf_idx) {
+            // ORB-SLAM3 predicts from `mpLastKeyFrame` whatever its reference.
+            let state_idx = match self.state.last_keyframe_idx {
+                Some(last) if self.tracking_config.local_map == LocalMapRules::OrbSlam3 => last,
+                _ => kf_idx,
+            };
+            let Some(kf) = map.get_keyframe(state_idx) else {
+                return;
+            };
+            // The propagation integrates with `inertial.bias`: the keyframe's.
             self.inertial.bias = kf.imu_bias;
+            self.state.velocity_world = self
+                .propagated_frame_velocity(kf, state_idx)
+                .unwrap_or(kf.velocity_world);
+            return;
+        }
+        if map.get_keyframe(kf_idx).is_none() {
             return;
         }
         if let Some(last) = self
@@ -1550,9 +1568,53 @@ impl SlamSystem {
         }
     }
 
-    /// Whether the reference `kf_idx` leaves the inertial state to the coast
-    /// and the last keyframe ([`Self::refresh_reference_inertial_state`]).
+    /// Under [`FrameVelocity::PropagatedFromKeyframe`], the velocity at the
+    /// previous frame: the reference keyframe's propagated over
+    /// `[t_kf, t_prev]` (ORB-SLAM3 `Tracking.cc:1746-1758`). `None` keeps the
+    /// keyframe's: the knob off, a pose-inertial mode, no initialized IMU, or
+    /// a reference that is not the last keyframe, whose samples are pruned.
+    fn propagated_frame_velocity(&self, kf: &Keyframe, kf_idx: usize) -> Option<Vec3F64> {
+        if self.tracking_config.frame_velocity != FrameVelocity::PropagatedFromKeyframe
+            || self.tracking_config.pose_inertial != PoseInertial::Off
+            || !self.state.imu_initialized
+            || Some(kf_idx) != self.state.last_keyframe_idx
+        {
+            return None;
+        }
+        let t_kf = self.inertial.last_keyframe_timestamp_sec?;
+        let t_prev = self.state.last_frame_timestamp_sec;
+        if t_prev <= t_kf {
+            return None;
+        }
+        let (preintegrated, _) =
+            self.inertial
+                .preintegrate_window(self.rig.imu_noise(), t_kf, t_prev);
+        (preintegrated.dt > 0.0).then(|| {
+            propagate_keyframe_velocity(
+                kf.frame.pose_world_to_cam,
+                kf.velocity_world,
+                self.inertial.gravity_world,
+                &preintegrated,
+                self.rig.camera_to_body(),
+            )
+        })
+    }
+
+    /// Whether a write-back of the reference `kf_idx` leaves the velocity
+    /// and bias alone: a relocalization candidate, or ORB-SLAM3's most-voted
+    /// reference, older than the last keyframe, whose state is not the one
+    /// tracking predicts from.
     fn reference_decoupled(&self, kf_idx: usize) -> bool {
+        self.reference_coasts(kf_idx)
+            || (self.tracking_config.local_map == LocalMapRules::OrbSlam3
+                && Some(kf_idx) != self.state.last_keyframe_idx)
+    }
+
+    /// Whether the reference `kf_idx` leaves the velocity to the coast and
+    /// takes only the last keyframe's bias
+    /// ([`Self::refresh_reference_inertial_state`]): a relocalization jump,
+    /// or a relocalization candidate older than the last keyframe.
+    fn reference_coasts(&self, kf_idx: usize) -> bool {
         self.state.relocalization_jump.is_some()
             || (self.relocalization.while_lost && Some(kf_idx) != self.state.last_keyframe_idx)
     }
@@ -1692,9 +1754,14 @@ impl SlamSystem {
         self.tracker.spawn_refills();
         self.flow_counters.flow_due_orb_rejected += u64::from(flow_due && result.is_err());
 
-        let (mut status, matches, tracked_inliers, reject_reason) = match result {
+        let (mut status, (matches, withheld), tracked_inliers, reject_reason) = match result {
             Ok(estimate) => {
                 self.state.pose_world_to_cam = estimate.pose;
+                // ORB-SLAM3 tracks against the most-voted keyframe
+                // (`Tracking.cc:3602-3606`); `None` under the default rules.
+                if let Some(kf_idx) = estimate.most_voted_keyframe {
+                    self.state.current_keyframe_idx = Some(kf_idx);
+                }
 
                 // When IMU-initialized, velocity_world was already updated by IMU
                 // preintegration (predict_pose_imu → pred_vel) before PnP ran; don't
@@ -1708,7 +1775,7 @@ impl SlamSystem {
 
                 (
                     TrackingStatus::Tracked,
-                    estimate.matches,
+                    (estimate.matches, estimate.withheld),
                     estimate.inliers,
                     None,
                 )
@@ -1723,7 +1790,12 @@ impl SlamSystem {
                 // reality, making the projection search miss again and
                 // compounding a single bad frame into a full tracking loss.
                 self.state.pose_world_to_cam = candidate_pose;
-                (TrackingStatus::Skipped, Vec::new(), 0, Some(reason))
+                (
+                    TrackingStatus::Skipped,
+                    (Vec::new(), Vec::new()),
+                    0,
+                    Some(reason),
+                )
             }
         };
         if self.debug {
@@ -1748,10 +1820,14 @@ impl SlamSystem {
             self.count_visibility(frame, &matches, &candidate_pose);
             // A flow frame found due is inserted on its first verdict.
             let pose = self.state.pose_world_to_cam;
+            let tracked = TrackedMatches {
+                linked: &matches,
+                withheld: &withheld,
+            };
             let inserted = if flow_due {
-                self.insert_keyframe(frame, timestamp_sec, tracked_inliers, &matches)
+                self.insert_tracked_keyframe(frame, timestamp_sec, tracked_inliers, tracked)
             } else {
-                self.try_insert_keyframe(frame, &pose, timestamp_sec, tracked_inliers, &matches)
+                self.try_insert_keyframe(frame, &pose, timestamp_sec, tracked_inliers, tracked)
             };
             if inserted {
                 status = TrackingStatus::KeyframeAccepted;
@@ -1870,7 +1946,7 @@ impl SlamSystem {
         timestamp_sec: f64,
     ) -> Result<Estimate, MapProjectionRejectReason> {
         let judged = gate.is_some() && self.pose_gate.innovation().is_some();
-        if self.tracking_config.pose_inertial == PoseInertial::Off && !judged {
+        if self.pose_inertial_mode() == PoseInertial::Off && !judged {
             return Ok(estimate);
         }
         let stand_in;
@@ -2061,6 +2137,8 @@ impl SlamSystem {
     /// [`SeedPlacement::Held`] the seed is always held. A give-up before VIBA2
     /// starts cold. Returns whether the inertial state was kept.
     fn give_up(&mut self, frame: &Frame, lost_for_sec: f64) -> bool {
+        // A write-back of the old map must not anchor the new one's first frame.
+        self.estimator.anchor_next_frame = false;
         let held = self.recovery.seed == SeedPlacement::Held;
         // The capture decides whether the map is metric: a give-up frame without
         // keypoints has no depth and reads monocular.
@@ -2154,6 +2232,7 @@ impl SlamSystem {
     fn reset_tracking(&mut self) {
         self.map.lock().unwrap().note_reset();
         self.state.reset();
+        self.estimator.anchor_next_frame = false;
     }
 
     /// Zeroes a bias a re-seed should not carry into the next map; returns
@@ -2304,8 +2383,9 @@ impl SlamSystem {
             &map_guard,
             matches,
             current_kf,
-            LocalMapSelectionConfig::default(),
-        );
+            self.tracker.local_map_config(),
+        )
+        .points;
         let visible = crate::tracking::local_map::landmarks_in_frame_frustum(
             &map_guard,
             &local_indices,
@@ -2709,13 +2789,16 @@ impl SlamSystem {
             .and_then(|(_, last)| {
                 median_parallax_px(&map, last, frame, pose, matches, &self.camera)
             });
-        KeyframeEvidence {
+        drop(map);
+        let evidence = KeyframeEvidence {
             curr_idx: frame.idx,
             last_keyframe_idx: self.state.last_keyframe_idx,
             tracked_inliers,
             n_ref_map_points,
             median_parallax_px,
-        }
+            ..KeyframeEvidence::default()
+        };
+        self.with_orb_slam3_evidence(evidence, frame, Some(matches))
     }
 
     /// [`Self::keyframe_evidence`] for a flow frame: its inliers can only be
@@ -2762,13 +2845,16 @@ impl SlamSystem {
                     primary_xy,
                 )
             });
-        KeyframeEvidence {
+        drop(map);
+        let evidence = KeyframeEvidence {
             curr_idx: idx,
             last_keyframe_idx: self.state.last_keyframe_idx,
             tracked_inliers: estimate.inliers,
             n_ref_map_points: self.tracker.followed_baseline(),
             median_parallax_px,
-        }
+            ..KeyframeEvidence::default()
+        };
+        self.with_orb_slam3_evidence(evidence, self.tracker.flow_stand_in(), None)
     }
 
     /// The policy's decision, or `max_interval_sec` elapsed since the last
@@ -2789,6 +2875,13 @@ impl SlamSystem {
                     timestamp_sec - last_ts,
                 )
             });
+        let evidence = &KeyframeEvidence {
+            secs_since_last_kf: self
+                .inertial
+                .last_keyframe_timestamp_sec
+                .map(|t| timestamp_sec - t),
+            ..*evidence
+        };
         let mut asks = self.keyframe_policy.asks(evidence);
         asks.bound |= interval_elapsed;
         if self.keyframe_policy.stillness.observes() {
@@ -2911,6 +3004,7 @@ impl SlamSystem {
             frame.idx, found.keyframe_idx, found.estimate.inliers
         ));
         self.adopt_relocalized_pose(found.estimate.pose, found.keyframe_idx, timestamp_sec, lost);
+        self.estimator.last_relocalization_frame = Some(frame.idx);
         true
     }
 
@@ -2981,6 +3075,7 @@ impl SlamSystem {
         self.state.velocity = None;
         self.estimator.last_relocalization_sec = Some(timestamp_sec);
         self.estimator.frame_prior = None;
+        self.estimator.anchor_next_frame = false;
     }
 
     /// Whether to extend the map from this frame while coasting on the IMU:
@@ -2999,14 +3094,14 @@ impl SlamSystem {
         pose: &Pose3d,
         timestamp_sec: f64,
         tracked_inliers: usize,
-        matches: &[(usize, usize)],
+        tracked: TrackedMatches<'_>,
     ) -> bool {
-        let evidence = self.keyframe_evidence(frame, pose, tracked_inliers, matches);
-        let image = self.image_still_vote(frame, matches);
+        let evidence = self.keyframe_evidence(frame, pose, tracked_inliers, tracked.linked);
+        let image = self.image_still_vote(frame, tracked.linked);
         if !self.keyframe_due(&evidence, image, timestamp_sec) {
             return false;
         }
-        self.insert_keyframe(frame, timestamp_sec, tracked_inliers, matches)
+        self.insert_tracked_keyframe(frame, timestamp_sec, tracked_inliers, tracked)
     }
 
     /// Publishes `frame` as a keyframe at the current tracking pose and runs
@@ -3018,6 +3113,22 @@ impl SlamSystem {
         timestamp_sec: f64,
         tracked_inliers: usize,
         matches: &[(usize, usize)],
+    ) -> bool {
+        let tracked = TrackedMatches {
+            linked: matches,
+            withheld: &[],
+        };
+        self.insert_tracked_keyframe(frame, timestamp_sec, tracked_inliers, tracked)
+    }
+
+    /// [`Self::insert_keyframe`], with withheld matches whose features the
+    /// keyframe claims without linking them.
+    fn insert_tracked_keyframe(
+        &mut self,
+        frame: &Frame,
+        timestamp_sec: f64,
+        tracked_inliers: usize,
+        tracked: TrackedMatches<'_>,
     ) -> bool {
         // Guard: reference KF must exist before we can triangulate.
         if let Some(ki) = self.state.current_keyframe_idx {
@@ -3071,7 +3182,7 @@ impl SlamSystem {
             close_points: n_close,
         } = keyframe_mapping::keyframe_insertion(
             curr_kf,
-            matches,
+            tracked,
             self.stereo_close_depth,
             &self.camera,
             imu_edge,

@@ -15,17 +15,20 @@ use crate::Frame;
 use crate::inertial::trust::{ImuTrust, ImuTrustMode};
 use crate::mapping::ba::schur::RigObservationCamera;
 use crate::mapping::map::ImuFactor;
-use crate::mapping::{Keyframe, Map};
+use crate::mapping::{Keyframe, Map, MapPoint};
 use crate::tracking::motion::{InertialPrediction, predict_pose};
 use crate::tracking::pose_estimation::Estimate;
-use crate::tracking::pose_estimation::map_projection::MapProjectionRejectReason;
+use crate::tracking::pose_estimation::map_projection::{
+    KeyframeObservations, MapProjectionRejectReason,
+};
 use crate::tracking::pose_estimation::pose_inertial::{
     Anchor, FrameNavState, NavPrior, PoseInertialObservation, solve_pose_inertial,
 };
 use crate::tracking::pose_gate::ConsistencyScale;
+use crate::tracking::{KeyframeEvidence, KeyframeRules};
 
 use super::stillness::StillnessState;
-use super::{PoseInertial, PoseInertialMinInliers, RunCounters, SlamSystem};
+use super::{PoseInertial, PoseInertialMinInliers, RunCounters, SlamSystem, SnapbackFix};
 
 /// ORB-SLAM3 stays visual for `mMaxFrames` frames after a relocalization
 /// (`Tracking.cc:2973`): one second at the camera rate.
@@ -47,12 +50,17 @@ pub(super) struct EstimatorState {
     pub(super) trusted_before: bool,
     /// Timestamp of the last relocalization.
     pub(super) last_relocalization_sec: Option<f64>,
+    /// `Frame::idx` of the last relocalization.
+    pub(super) last_relocalization_frame: Option<usize>,
     /// The last frame the pose-inertial solve tracked: its index, the map's
     /// world epoch then, and its prior for the next frame.
     pub(super) frame_prior: Option<(usize, u64, NavPrior)>,
     /// A local-BA write-back changed the map since the last solve
     /// (ORB-SLAM3's `mbMapUpdated`).
     pub(super) map_changed: bool,
+    /// `snapback_fix`: the next tracked frame is solved from the corrected
+    /// keyframe.
+    pub(super) anchor_next_frame: bool,
 }
 
 /// What an accepted pose-inertial solve writes into the state; applied only
@@ -364,7 +372,7 @@ impl SlamSystem {
         prev_timestamp: f64,
         timestamp_sec: f64,
     ) -> Result<Option<PoseInertialCommit>, MapProjectionRejectReason> {
-        let mode = self.tracking_config.pose_inertial;
+        let mode = self.pose_inertial_mode();
         if mode == PoseInertial::Off
             || !self.state.imu_initialized
             || self.recently_relocalized(timestamp_sec)
@@ -425,12 +433,35 @@ impl SlamSystem {
         // The solve's outliers leave the frame, as ORB-SLAM3 drops them
         // (`mvbOutlier`), so neither the tracks nor the keyframe decision
         // read them.
-        estimate.matches = match_of_row
+        let kept: Vec<(usize, usize)> = match_of_row
             .iter()
             .zip(&solution.inliers)
             .filter(|&(_, &inlier)| inlier)
             .map(|(&at, _)| estimate.matches[at])
             .collect();
+        // The solve's outliers stay claimed, as the PnP gate's do.
+        if self.tracker.map_projection_config().keyframe_observations
+            == KeyframeObservations::PnpInliersClaimed
+        {
+            let mut solved_inlier = vec![false; estimate.matches.len()];
+            for (&at, _) in match_of_row
+                .iter()
+                .zip(&solution.inliers)
+                .filter(|&(_, &inlier)| inlier)
+            {
+                if let Some(flag) = solved_inlier.get_mut(at) {
+                    *flag = true;
+                }
+            }
+            let dropped = estimate
+                .matches
+                .iter()
+                .zip(&solved_inlier)
+                .filter(|&(_, &inlier)| !inlier)
+                .map(|(&pair, _)| pair);
+            estimate.withheld.extend(dropped);
+        }
+        estimate.matches = kept;
         let epoch = self.map.lock().ok().map(|map| map.world_epoch());
         Ok(Some(PoseInertialCommit {
             velocity: solution.state.velocity,
@@ -446,6 +477,8 @@ impl SlamSystem {
     /// Writes an accepted frame's pose-inertial solve into the state; without
     /// one, the next frame has no prior to chain from.
     pub(super) fn apply_pose_inertial(&mut self, commit: Option<PoseInertialCommit>) {
+        // The anchor is the first accepted frame's; a rejected one keeps it.
+        self.estimator.anchor_next_frame = false;
         let Some(commit) = commit else {
             self.estimator.frame_prior = None;
             return;
@@ -457,6 +490,21 @@ impl SlamSystem {
         self.inertial.bias = commit.bias;
         self.estimator.frame_prior = commit.prior;
         self.estimator.map_changed = false;
+    }
+
+    /// The solve this frame runs: the configured one, or with `snapback_fix`
+    /// a `LastKeyframe` solve on the first tracked frame after a write-back
+    /// (`Tracking.cc:2982-2991` without the rest of `OrbSlam3`).
+    pub(super) fn pose_inertial_mode(&self) -> PoseInertial {
+        match self.tracking_config.pose_inertial {
+            PoseInertial::Off
+                if self.tracking_config.snapback_fix == SnapbackFix::AnchorNextFrame
+                    && self.estimator.anchor_next_frame =>
+            {
+                PoseInertial::LastKeyframe
+            }
+            mode => mode,
+        }
     }
 
     /// The inliers a pose-inertial solve must keep.
@@ -606,6 +654,126 @@ pub(super) fn rig_observation_cameras(frame: &Frame) -> Vec<RigObservationCamera
                 .collect()
         })
         .unwrap_or_default()
+}
+
+impl SlamSystem {
+    /// `evidence` with what ORB-SLAM3's keyframe rules read; unchanged under
+    /// the default rules, which ignore it. `tracked` is the frame and its
+    /// `(map point, keypoint)` matches, for the close-point counts; `None`
+    /// when the matches do not index the frame's keypoints.
+    pub(super) fn with_orb_slam3_evidence(
+        &self,
+        evidence: KeyframeEvidence,
+        frame: &Frame,
+        tracked: Option<&[(usize, usize)]>,
+    ) -> KeyframeEvidence {
+        if self.keyframe_policy.rules == KeyframeRules::Kornia {
+            return evidence;
+        }
+        let (ref_points_min_obs, map_keyframes) = {
+            let map = self
+                .map
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let map_keyframes = map.keyframes().len();
+            // `Tracking.cc:3097-3100`.
+            let min_observers = if map_keyframes <= 2 { 2 } else { 3 };
+            let ref_points = self
+                .state
+                .current_keyframe_idx
+                .and_then(|ki| map.get_keyframe(ki))
+                .map_or(0, |kf| {
+                    kf.map_point_by_desc_idx
+                        .iter()
+                        .flatten()
+                        .filter(|&&mp_idx| {
+                            map.map_points().get(mp_idx).is_some_and(|mp| {
+                                !mp.culled
+                                    && orb_slam3_observations(&map, mp, min_observers)
+                                        >= min_observers
+                            })
+                        })
+                        .count()
+                });
+            (ref_points, map_keyframes)
+        };
+        let (tracked_close, untracked_close) =
+            tracked.map_or((0, 0), |matches| self.close_point_counts(frame, matches));
+        KeyframeEvidence {
+            ref_points_min_obs,
+            tracked_close,
+            untracked_close,
+            recently_lost: self.state.lost_since_sec.is_some(),
+            imu_initialized: self.state.imu_initialized,
+            // From the capture: a flow stand-in frame carries no depth.
+            mono_inertial: self.rig.imu.is_some()
+                && self.stereo_baseline_m.is_none()
+                && !self.multi_camera,
+            // `curr_idx`: a windowed flow stand-in keeps a stale `idx`.
+            frames_since_reloc: self
+                .estimator
+                .last_relocalization_frame
+                .map(|reloc| evidence.curr_idx.saturating_sub(reloc)),
+            map_keyframes,
+            ..evidence
+        }
+    }
+
+    /// Primary-camera keypoints with a stereo depth closer than the close
+    /// depth (ORB-SLAM3's `mThDepth`), tracked and not (`Tracking.cc:3106-3127`).
+    /// Counted without a per-frame set: a keypoint matches at most one map
+    /// point (`match_by_projection` claims each keypoint once).
+    pub(super) fn close_point_counts(
+        &self,
+        frame: &Frame,
+        matches: &[(usize, usize)],
+    ) -> (usize, usize) {
+        let Some(close_depth) = self.stereo_close_depth else {
+            return (0, 0);
+        };
+        let primary = frame.camera_range(0);
+        let is_close = |i: usize| {
+            primary.contains(&i)
+                && frame
+                    .stereo_depth(i)
+                    .is_some_and(|z| f64::from(z) < close_depth)
+        };
+        let close = primary.clone().filter(|&i| is_close(i)).count();
+        let tracked_close = matches
+            .iter()
+            .filter(|&&(_, kp_idx)| is_close(kp_idx))
+            .count()
+            .min(close);
+        (tracked_close, close - tracked_close)
+    }
+}
+
+/// ORB-SLAM3's observation count of `mp` (`MapPoint.cc:162-165`): 2 for a
+/// keyframe whose feature has stereo depth, 1 otherwise; a rig keyframe
+/// counts once. Counting stops once it reaches `enough`.
+fn orb_slam3_observations(map: &Map, mp: &MapPoint, enough: usize) -> usize {
+    let observations = mp.observations();
+    let mut count = 0;
+    for (i, o) in observations.iter().enumerate() {
+        if count >= enough {
+            break;
+        }
+        let seen = observations[..i]
+            .iter()
+            .any(|p| p.key.keyframe_idx == o.key.keyframe_idx);
+        if seen {
+            continue;
+        }
+        count += match map.get_keyframe(o.key.keyframe_idx) {
+            Some(kf)
+                if !kf.frame.is_rig() && kf.frame.stereo_depth(o.key.feature_idx).is_some() =>
+            {
+                2
+            }
+            _ => 1,
+        };
+    }
+    count
 }
 
 #[cfg(test)]

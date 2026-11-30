@@ -10,6 +10,36 @@ written for users of the `kornia-slam` and `kornia-sensors` crates and the
 
 ## [Unreleased]
 
+**ORB-SLAM3 tracker rules, opt-in (not scored on datasets).** Five knobs, each off by default, so default
+runs are unchanged; the config header names one only when it is set.
+- `keyframes.rules: OrbSlam3(max_frames: N)`: ORB-SLAM3's inertial `NeedNewKeyFrame` (reference ratio
+  0.75/0.9, close stereo points, 0.5 s bound, 0.25 s before IMU initialization). After a relocalization a
+  map of more than `N` keyframes waits `N` frames, as in ORB-SLAM3. Needs an IMU and `N >= 1`; the 0.5 s
+  bound replaces `max_frames_between`/`max_interval_sec` as the IMU-edge bound.
+- `tracking.local_map: OrbSlam3`: ORB-SLAM3's inertial local keyframes (every voted keyframe, one new
+  covisible neighbour each, the 20 newest), and tracking against the most-voted keyframe. A write-back that
+  corrects an older most-voted reference moves the pose only; the frame takes the last keyframe's velocity
+  and bias, as ORB-SLAM3 does. Needs an IMU. Up to 2 x 80 covisibility scans per tracked frame; the
+  per-frame cost is not measured.
+- `tracking.frame_velocity: PropagatedFromKeyframe`: the frame prediction starts from the keyframe's
+  velocity propagated on the IMU to the previous frame, with the keyframe's bias. Needs an IMU and
+  `tracking.pose_inertial: Off`.
+- `tracking.snapback_fix: AnchorNextFrame`: the first frame after a local-BA write-back is solved from the
+  corrected keyframe held fixed. A reset, give-up or relocalization drops the pending anchor. Needs an IMU and
+  `tracking.pose_inertial: Off`.
+- `mapping.keyframe_observations: PnpInliers | PnpInliersClaimed`: a new keyframe links only the tracked
+  matches within the final PnP gate (`final_reproj_threshold_px`); `PnpInliersClaimed` also keeps the dropped
+  features from stereo seeding, including the outliers a pose-inertial solve drops. The frame's inlier count
+  is capped at the matches handed on.
+
+Library users: exhaustive struct literals need the new pub fields. `Estimate` gains `withheld` and
+`most_voted_keyframe`; `KeyframeEvidence` gains `ref_points_min_obs`, `tracked_close`, `untracked_close`,
+`recently_lost`, `imu_initialized`, `mono_inertial`, `secs_since_last_kf`, `frames_since_reloc` and
+`map_keyframes`; `KeyframePolicy` gains `rules`; `LocalMapSelectionConfig` gains `rules`;
+`MapProjectionConfig` gains `keyframe_observations`; `TrackingConfig` gains `local_map`, `frame_velocity` and
+`snapback_fix`; `MappingConfig` gains `keyframe_observations`. `select_local_map_points` returns a
+`LocalMapSelection`.
+
 **Pose-inertial weights follow the map's ORB scale factor.** The pose-inertial solve weighted a keypoint
 at octave `o` by `1.2^(-2o)` from a hard-coded constant; it now reads the map's `ScalePyramid`, as the
 stereo overlap matcher does. The default pyramid is 1.2, so default solves are unchanged bit for bit.

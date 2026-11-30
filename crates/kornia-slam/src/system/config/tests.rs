@@ -10,7 +10,7 @@ use crate::mapping::LocalMappingMode;
 use crate::system::ConfigError;
 #[cfg(feature = "serde")]
 use crate::system::LoadError;
-use crate::tracking::{KeyframePolicy, Stillness};
+use crate::tracking::{KeyframePolicy, KeyframeRules, LocalMapRules, Stillness};
 
 fn orb_mut(config: &mut SystemConfig) -> &mut OrbSlamPipeline {
     let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
@@ -668,6 +668,136 @@ fn invalid_setting(config: &SystemConfig) -> Option<String> {
         Err(ConfigError::InvalidSetting { setting, .. }) => Some(setting),
         _ => None,
     }
+}
+
+/// The local map keeps main's selection by default and is named only when
+/// set.
+#[test]
+fn local_map_defaults_to_kornia_and_prints_nothing() {
+    let mut config = SystemConfig::default();
+    assert_eq!(
+        orb_mut(&mut config).tracking.local_map,
+        LocalMapRules::Kornia
+    );
+    assert!(!config.to_string().contains("local map:"));
+    orb_mut(&mut config).tracking.local_map = LocalMapRules::OrbSlam3;
+    assert!(
+        config.to_string().contains("  local map: OrbSlam3"),
+        "{config}"
+    );
+    // The temporal keyframes are ORB-SLAM3's for IMU sensors.
+    assert_eq!(
+        config.validate(),
+        Err(ConfigError::InertialKnobWithoutImu("tracking.local_map"))
+    );
+    config.sensors.imu = true;
+    assert_eq!(config.validate(), Ok(()));
+}
+
+/// The propagated frame velocity is named in the header, needs an IMU and
+/// is refused beside a pose-inertial mode, which carries its own velocity.
+#[test]
+fn the_propagated_frame_velocity_is_named_and_validated() {
+    let with = |imu, pose_inertial| {
+        let mut config = SystemConfig::default();
+        config.sensors.imu = imu;
+        let orb = orb_mut(&mut config);
+        orb.tracking.frame_velocity = FrameVelocity::PropagatedFromKeyframe;
+        orb.tracking.pose_inertial = pose_inertial;
+        config
+    };
+    assert!(
+        !SystemConfig::default()
+            .to_string()
+            .contains("frame velocity")
+    );
+    let on = with(true, PoseInertial::Off);
+    assert_eq!(on.validate(), Ok(()));
+    assert!(
+        on.to_string()
+            .contains("  frame velocity: PropagatedFromKeyframe")
+    );
+    assert_eq!(
+        with(false, PoseInertial::Off).validate(),
+        Err(ConfigError::InertialKnobWithoutImu(
+            "tracking.frame_velocity"
+        ))
+    );
+    assert_eq!(
+        with(true, PoseInertial::OrbSlam3).validate(),
+        Err(ConfigError::FrameVelocityWithPoseInertial)
+    );
+}
+
+/// The snapback fix is named in the header, needs an IMU and is refused
+/// beside a pose-inertial mode, of which it is a part.
+#[test]
+fn the_snapback_fix_is_named_and_validated() {
+    let with = |imu, pose_inertial| {
+        let mut config = SystemConfig::default();
+        config.sensors.imu = imu;
+        let orb = orb_mut(&mut config);
+        orb.tracking.snapback_fix = SnapbackFix::AnchorNextFrame;
+        orb.tracking.pose_inertial = pose_inertial;
+        config
+    };
+    assert!(!SystemConfig::default().to_string().contains("snapback"));
+    let on = with(true, PoseInertial::Off);
+    assert_eq!(on.validate(), Ok(()));
+    assert!(on.to_string().contains("  snapback fix: AnchorNextFrame"));
+    assert_eq!(
+        with(false, PoseInertial::Off).validate(),
+        Err(ConfigError::InertialKnobWithoutImu("tracking.snapback_fix"))
+    );
+    assert_eq!(
+        with(true, PoseInertial::LastKeyframe).validate(),
+        Err(ConfigError::SnapbackFixWithPoseInertial)
+    );
+}
+
+/// Keyframes link every tracked match by default, and the knob is named
+/// in the header only when set.
+#[test]
+fn keyframe_observations_default_to_all_matches_and_print_nothing() {
+    use crate::tracking::pose_estimation::map_projection::KeyframeObservations;
+    let mut config = SystemConfig::default();
+    assert_eq!(
+        orb_mut(&mut config).mapping.keyframe_observations,
+        KeyframeObservations::AllMatches
+    );
+    assert!(!config.to_string().contains("keyframe observations"));
+    orb_mut(&mut config).mapping.keyframe_observations = KeyframeObservations::PnpInliersClaimed;
+    assert!(
+        config
+            .to_string()
+            .contains("  keyframe observations: PnpInliersClaimed"),
+        "{config}"
+    );
+}
+
+/// ORB-SLAM3's rules are its inertial branches; a visual-only run would get
+/// the 0.5 s bound `c3`, which ORB-SLAM3 applies only with an IMU.
+#[test]
+fn orb_slam3_keyframe_rules_need_an_imu_and_a_frame_count() {
+    let with = |max_frames, imu| {
+        let mut config = SystemConfig::default();
+        config.sensors.imu = imu;
+        orb_mut(&mut config).keyframes.rules = KeyframeRules::OrbSlam3 { max_frames };
+        config
+    };
+    assert_eq!(with(20, true).validate(), Ok(()));
+    assert_eq!(
+        with(20, false).validate(),
+        Err(ConfigError::InertialKnobWithoutImu("keyframes.rules"))
+    );
+    assert_eq!(
+        invalid_setting(&with(0, true)).as_deref(),
+        Some("keyframes.rules.max_frames")
+    );
+    // c3 bounds the IMU edge, so no Kornia bound is needed.
+    let mut unbounded = with(20, true);
+    orb_mut(&mut unbounded).keyframes.max_frames_between = usize::MAX;
+    assert_eq!(unbounded.validate(), Ok(()));
 }
 
 #[test]
@@ -1374,6 +1504,17 @@ fn the_pose_inertial_solve_needs_the_imu_and_its_bar_needs_the_solve() {
         config.validate(),
         Err(ConfigError::PoseInertialWithLockFreeFlow)
     );
+    // The snapback solve is a pose-inertial solve too.
+    let orb = orb_mut(&mut config);
+    orb.tracking.pose_inertial = PoseInertial::Off;
+    orb.tracking.snapback_fix = SnapbackFix::AnchorNextFrame;
+    assert_eq!(
+        config.validate(),
+        Err(ConfigError::SnapbackFixWithLockFreeFlow)
+    );
+    let FrontendConfig::Orb(frontend) = &mut orb_mut(&mut config).frontend;
+    frontend.flow_pose = FlowPose::RansacPnp;
+    assert_eq!(config.validate(), Ok(()));
 }
 
 #[test]
@@ -1647,6 +1788,7 @@ mod runtime_settings {
             min_parallax_px: Some(12.0),
             max_interval_sec: Some(0.5),
             stillness: Stillness::Observe,
+            rules: KeyframeRules::Kornia,
         };
         orb.mapping.execution = LocalMappingMode::Synchronous;
         orb.tuning.initialization.acceptance_config.min_inliers = 40;
@@ -1931,6 +2073,35 @@ mod ron_files {
             Err(LoadError::Parse(error)) => error.code,
             other => panic!("{text}: expected a parse error, got {other:?}"),
         }
+    }
+
+    /// A file without `keyframes.rules` keeps the default rules, and the
+    /// default header has no rules line.
+    #[test]
+    fn keyframe_rules_default_to_kornia_and_print_nothing() {
+        let config = parse(EXPLICIT_DEFAULTS).unwrap();
+        assert_eq!(orb(&config).keyframes, KeyframePolicy::default());
+        assert_eq!(orb(&config).keyframes.rules, KeyframeRules::Kornia);
+        assert!(!config.to_string().contains("keyframe rules"));
+        assert!(
+            !SystemConfig::default()
+                .to_string()
+                .contains("keyframe rules")
+        );
+        let orb_slam3 = parse(
+            "(version: 1, sensors: (imu: true), pipeline: OrbSlam((keyframes: (rules: OrbSlam3(max_frames: 20)))))",
+        )
+        .unwrap();
+        assert_eq!(
+            orb(&orb_slam3).keyframes.rules,
+            KeyframeRules::OrbSlam3 { max_frames: 20 }
+        );
+        assert!(
+            orb_slam3
+                .to_string()
+                .contains("  keyframe rules: OrbSlam3 { max_frames: 20 }"),
+            "{orb_slam3}"
+        );
     }
 
     fn rejects_field(text: &str, field: &str) -> bool {
