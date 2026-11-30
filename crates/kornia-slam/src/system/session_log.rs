@@ -26,6 +26,16 @@ impl SessionLog {
         self.initialized.push(imu_initialized);
     }
 
+    /// A lost relocalization into the keyframe `found_kf`: keyframes from
+    /// `first_kf_idx` on rejoin its segment, read from this copy, which is
+    /// kept whatever the recovery settings.
+    pub(super) fn rejoin(&mut self, first_kf_idx: usize, found_kf: usize) {
+        let found = self.segments.of(found_kf);
+        if found != self.segments.latest() {
+            self.segments.resume(first_kf_idx, found);
+        }
+    }
+
     /// An inertial alignment scales and rotates the whole map for the latest
     /// segment's data alone: every other segment leaves the aligned world.
     pub(super) fn note_alignment(&mut self) {

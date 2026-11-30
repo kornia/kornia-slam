@@ -3084,6 +3084,9 @@ impl SlamSystem {
                 if found != self.segments.latest() {
                     self.segments.resume(frame.idx, found);
                 }
+                if let Some(session) = self.session.as_mut() {
+                    session.rejoin(frame.idx, found_kf);
+                }
             }
             self.note_graph_gap(frame.idx, gap);
         }

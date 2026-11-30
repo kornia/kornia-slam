@@ -2405,6 +2405,26 @@ mod recovery_after_loss {
         assert_ne!(system.segments.of(40), system.segments.latest());
     }
 
+    /// The recording follows a lost relocalization back into the older
+    /// segment from the first keyframe after the jump, as the online
+    /// segments do.
+    #[test]
+    fn the_recording_follows_a_lost_relocalization_into_the_older_segment() {
+        let (mut system, _vocabulary) = given_up_with_closer("session-rejoin", true);
+        system.set_session_recording(true);
+        let log = system.session.as_mut().unwrap();
+        log.begin_segment(0, true);
+        log.begin_segment(100, true);
+        let pose = system.state.pose_world_to_cam;
+        system.bootstrap_step_with(seeding_frame(141, pose), 11.6, relocalized_far);
+
+        assert!(system.insert_keyframe(&stereo_frame(142), 11.65, 0, &[]));
+
+        let log = system.session.as_ref().unwrap();
+        assert_eq!(log.segment_of(142), (0, true));
+        assert_eq!(log.segment_of(120), (1, true));
+    }
+
     /// Gravity, biases and scale are kept, so the camera-frame velocity
     /// survives a lost relocalization even with `while_lost` off.
     #[test]
