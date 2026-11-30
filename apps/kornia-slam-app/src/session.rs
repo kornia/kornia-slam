@@ -108,7 +108,8 @@ fn write_to(mut out: BufWriter<File>, dump: &SessionDump) -> Result<(), Error> {
 }
 
 /// Writes `dump` as CBOR, creating the parent directory.
-pub fn write_dump(path: &Path, dump: &SessionDump) -> Result<(), Error> {
+#[cfg(test)]
+fn write_dump(path: &Path, dump: &SessionDump) -> Result<(), Error> {
     write_to(create_file(path)?, dump)
 }
 
