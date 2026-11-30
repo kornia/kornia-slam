@@ -13,13 +13,14 @@ use std::collections::BTreeMap;
 
 use faer::dyn_stack::{MemBuffer, MemStack, StackReq};
 use faer::linalg::cholesky::llt;
+use faer::linalg::matmul::matmul;
 use faer::sparse::linalg::amd;
 use faer::sparse::linalg::cholesky::{
     CholeskySymbolicParams, SymbolicCholesky, SymmetricOrdering, factorize_symbolic_cholesky,
     simplicial,
 };
 use faer::sparse::{SparseColMatRef, SymbolicSparseColMat, SymbolicSparseColMatRef};
-use faer::{Conj, Mat, Par, Side};
+use faer::{Accum, Conj, Mat, Par, Side};
 use kornia_algebra::{Mat15F64, SMatF64, SVecF64, Vec3F64};
 
 use super::gauge::{GaugeAnchor, GaugeRow};
@@ -686,12 +687,24 @@ impl System {
         // `S = D - Eᵀ M⁻¹ E` on the border, then `δx = M⁻¹ b - M⁻¹ E δc`.
         let mut y = self.border.clone();
         factor.solve_in_place_with_conj(Conj::No, y.as_mut(), PAR, MemStack::new(&mut solve_mem));
-        let s = Mat::from_fn(nc, nc, |i, j| {
-            self.border_diag[(i, j)] - (0..n).map(|r| self.border[(r, i)] * y[(r, j)]).sum::<f64>()
-        });
-        let rc = Mat::from_fn(nc, 1, |i, _| {
-            self.border_rhs[i] - (0..n).map(|r| self.border[(r, i)] * z[(r, 0)]).sum::<f64>()
-        });
+        let mut s = self.border_diag.clone();
+        matmul(
+            s.as_mut(),
+            Accum::Add,
+            self.border.transpose(),
+            y.as_ref(),
+            -1.0,
+            PAR,
+        );
+        let mut rc = Mat::from_fn(nc, 1, |i, _| self.border_rhs[i]);
+        matmul(
+            rc.as_mut(),
+            Accum::Add,
+            self.border.transpose(),
+            z.as_ref(),
+            -1.0,
+            PAR,
+        );
         let dc = dense_solve(s, rc)?;
         let dx = (0..n)
             .map(|r| z[(r, 0)] - (0..nc).map(|j| y[(r, j)] * dc[j]).sum::<f64>())
