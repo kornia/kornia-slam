@@ -3007,7 +3007,7 @@ mod recovery_after_loss {
         system.give_up(&stereo_frame(140), 0.5);
         let epoch = system.map.lock().unwrap().world_epoch();
 
-        system.finish_bootstrap(141, 15.0);
+        system.finish_bootstrap(141, 141, 15.0);
         for t in [20.5, 30.5, 45.0] {
             system.refine_inertial_init(t);
         }
@@ -3600,5 +3600,44 @@ mod session_recording {
         let fingerprint =
             |system: &SlamSystem| system.map.lock().unwrap().state_fingerprint_for_test();
         assert_eq!(fingerprint(&recorded), fingerprint(&plain));
+    }
+
+    /// A mono run that seeds, is reset cold, and seeds again: both seed
+    /// keyframes of the second map, the two-view reference included, belong
+    /// to the second segment, in the recording and online.
+    #[test]
+    fn a_mono_reseed_tags_its_reference_keyframe_with_the_new_segment() {
+        let mut system = SlamSystem::build(mono(), mono_rig()).unwrap();
+        system.recovery.relocalize_when_lost = true;
+        system.set_session_recording(true);
+        let mut frame = 0;
+        let mut run_until_seeded = |system: &mut SlamSystem| loop {
+            let status = system
+                .process_image(stamp(frame), &textured(3 * frame))
+                .unwrap()
+                .status;
+            frame += 1;
+            assert!(frame < 40, "no seed");
+            if status == TrackingStatus::KeyframeAccepted {
+                break;
+            }
+        };
+        run_until_seeded(&mut system);
+        let first_map = system.map.lock().unwrap().keyframes().len();
+        system.reset_tracking();
+        run_until_seeded(&mut system);
+        let seeds: Vec<usize> = {
+            let map = system.map.lock().unwrap();
+            map.keyframes()[first_map..]
+                .iter()
+                .map(|kf| kf.frame.idx)
+                .collect()
+        };
+        assert_eq!(seeds.len(), 2, "{seeds:?}");
+        let log = system.session.as_ref().unwrap();
+        for &kf in &seeds {
+            assert_eq!(log.segment_of(kf).0, 1, "recorded segment of keyframe {kf}");
+            assert_eq!(system.segments.of(kf), 1, "online segment of keyframe {kf}");
+        }
     }
 }

@@ -1102,7 +1102,7 @@ impl SlamSystem {
         // The map is already metric (stereo baseline), but gravity, velocities,
         // and the gyro bias still need the inertial init before IMU prediction
         // can run; the solve there keeps scale fixed at 1.
-        self.finish_bootstrap(curr_idx, timestamp_sec);
+        self.finish_bootstrap(curr_idx, curr_idx, timestamp_sec);
         self.prune_imu_before(timestamp_sec);
 
         self.frame_result(TrackingStatus::KeyframeAccepted)
@@ -1249,7 +1249,7 @@ impl SlamSystem {
             &self.state.pose_world_to_cam,
         ));
 
-        self.finish_bootstrap(curr_idx, timestamp_sec);
+        self.finish_bootstrap(prev_idx, curr_idx, timestamp_sec);
 
         self.frame_result(TrackingStatus::KeyframeAccepted)
     }
@@ -1282,15 +1282,17 @@ impl SlamSystem {
         Ok(())
     }
 
-    /// Leaves bootstrap with `kf_idx` as the reference keyframe. Inertial
-    /// initialization follows when the camera-to-body extrinsic is known, since
-    /// it relates IMU deltas to camera poses; otherwise tracking is visual-only.
-    fn finish_bootstrap(&mut self, kf_idx: usize, timestamp_sec: f64) {
+    /// Leaves bootstrap with `kf_idx` as the reference keyframe; the seed's
+    /// keyframes start at `first_kf_idx` (the two-view reference for a mono
+    /// seed), where its segment begins. Inertial initialization follows when
+    /// the camera-to-body extrinsic is known, since it relates IMU deltas to
+    /// camera poses; otherwise tracking is visual-only.
+    fn finish_bootstrap(&mut self, first_kf_idx: usize, kf_idx: usize, timestamp_sec: f64) {
         if self.recovery.relocalize_when_lost {
-            self.segments.begin(kf_idx);
+            self.segments.begin(first_kf_idx);
         }
         if let Some(session) = self.session.as_mut() {
-            session.begin_segment(kf_idx, self.state.imu_initialized);
+            session.begin_segment(first_kf_idx, self.state.imu_initialized);
         }
         self.state.current_keyframe_idx = Some(kf_idx);
         self.state.last_keyframe_idx = Some(kf_idx);
