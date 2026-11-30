@@ -687,6 +687,42 @@ fn local_map_defaults_to_kornia_and_prints_nothing() {
     );
 }
 
+/// The propagated frame velocity is named in the header, needs an IMU and
+/// is refused beside a pose-inertial mode, which carries its own velocity.
+#[test]
+fn the_propagated_frame_velocity_is_named_and_validated() {
+    let with = |imu, pose_inertial| {
+        let mut config = SystemConfig::default();
+        config.sensors.imu = imu;
+        let orb = orb_mut(&mut config);
+        orb.tracking.frame_velocity = FrameVelocity::PropagatedFromKeyframe;
+        orb.tracking.pose_inertial = pose_inertial;
+        config
+    };
+    assert_eq!(
+        SystemConfig::default()
+            .to_string()
+            .contains("frame velocity"),
+        false
+    );
+    let on = with(true, PoseInertial::Off);
+    assert_eq!(on.validate(), Ok(()));
+    assert!(
+        on.to_string()
+            .contains("  frame velocity: PropagatedFromKeyframe")
+    );
+    assert_eq!(
+        with(false, PoseInertial::Off).validate(),
+        Err(ConfigError::InertialKnobWithoutImu(
+            "tracking.frame_velocity"
+        ))
+    );
+    assert_eq!(
+        with(true, PoseInertial::OrbSlam3).validate(),
+        Err(ConfigError::FrameVelocityWithPoseInertial)
+    );
+}
+
 /// ORB-SLAM3's rules are its inertial branches; a visual-only run would get
 /// the 0.5 s bound `c3`, which ORB-SLAM3 applies only with an IMU.
 #[test]

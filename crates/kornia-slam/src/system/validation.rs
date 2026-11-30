@@ -2,8 +2,8 @@ use kornia_imgproc::features::OrbMatchConfig;
 use kornia_sensors::SensorRig;
 
 use super::config::{
-    CameraSelection, FlowPose, ForwardBackward, FrontendConfig, GyroGuess, KltFirst, KltRetry,
-    KltRig, LocalBaConfig, LoopClosingMode, LostRelocalization, MAX_ACTIVE_KEYFRAMES,
+    CameraSelection, FlowPose, ForwardBackward, FrameVelocity, FrontendConfig, GyroGuess, KltFirst,
+    KltRetry, KltRig, LocalBaConfig, LoopClosingMode, LostRelocalization, MAX_ACTIVE_KEYFRAMES,
     MAX_FLOW_THREADS, MAX_KLT_WINDOW, OrbFrontendConfig, OrbSlamPipeline, OrbTuning,
     PipelineDefinition, PoseInertial, PoseInertialMinInliers, SYSTEM_CONFIG_VERSION,
     SensorSelection, StereoCloseDepth, SystemConfig, TrackRefill, TrackingConfig,
@@ -77,6 +77,11 @@ pub enum ConfigError {
          Off: it is the bar after the pose-inertial solve"
     )]
     PoseInertialMinInliersWithoutSolve,
+    #[error(
+        "tracking.frame_velocity PropagatedFromKeyframe has no effect with tracking.pose_inertial: \
+         the pose-inertial solve carries its own velocity; set one of them"
+    )]
+    FrameVelocityWithPoseInertial,
     #[error(
         "tracking.pose_inertial needs descriptors on every frame it can reject, but with \
          frontend.klt_first, klt_kernel WindowedU8 and flow_pose AnalyticGn a flow frame has \
@@ -527,6 +532,16 @@ fn validate_estimator(tracking: &TrackingConfig, imu: bool) -> Result<(), Config
         if tracking.imu_trust != ImuTrustMode::TimeSinceInit {
             return Err(ConfigError::InertialKnobWithoutImu("tracking.imu_trust"));
         }
+        if tracking.frame_velocity != FrameVelocity::KeyframeVelocity {
+            return Err(ConfigError::InertialKnobWithoutImu(
+                "tracking.frame_velocity",
+            ));
+        }
+    }
+    if tracking.frame_velocity != FrameVelocity::KeyframeVelocity
+        && tracking.pose_inertial != PoseInertial::Off
+    {
+        return Err(ConfigError::FrameVelocityWithPoseInertial);
     }
     if tracking.pose_inertial_min_inliers != PoseInertialMinInliers::Visual
         && tracking.pose_inertial == PoseInertial::Off

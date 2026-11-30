@@ -3491,6 +3491,134 @@ mod stillness {
     }
 }
 
+mod frame_velocity {
+    use super::*;
+    use crate::tracking::parallax::tests::map_with_keyframe_at;
+
+    const ACCEL_X: f64 = 0.3;
+    const V_KF_X: f64 = 1.0;
+
+    fn v_kf() -> Vec3F64 {
+        Vec3F64::new(V_KF_X, 0.0, 0.0)
+    }
+
+    /// A monocular-inertial system tracking against keyframe 0 (t = 0) at
+    /// `v_kf()`, with an initialized IMU, no gravity and 2 s of
+    /// constant-acceleration samples buffered.
+    fn propagating(frame_velocity: FrameVelocity) -> SlamSystem {
+        let config = config(CameraSelection::Mono, true, LoopClosingMode::Disabled);
+        let rig = SensorRig::mono(camera(), IMAGE_SIZE).with_imu(Pose3d::IDENTITY);
+        let mut system = SlamSystem::build(config, rig).unwrap();
+        system.tracking_config.frame_velocity = frame_velocity;
+        let mut map = map_with_keyframe_at(Pose3d::IDENTITY);
+        map.edit_keyframes_for_test(|_, kf| kf.velocity_world = v_kf());
+        *system.map.lock().unwrap() = map;
+        system.state.current_keyframe_idx = Some(0);
+        system.state.last_keyframe_idx = Some(0);
+        system.state.imu_initialized = true;
+        system.inertial.last_keyframe_timestamp_sec = Some(0.0);
+        system.inertial.gravity_world = Vec3F64::ZERO;
+        let samples: Vec<ImuMeasurement> = (0..=400)
+            .map(|i| ImuMeasurement {
+                timestamp: i as f64 * 0.005,
+                gyro: Vec3F64::ZERO,
+                accel: Vec3F64::new(ACCEL_X, 0.0, 0.0),
+            })
+            .collect();
+        system.process_imu(&samples);
+        system
+    }
+
+    /// The velocity the refresh leaves before a prediction from `t_prev`; a
+    /// prediction then overwrites it, as on a real frame.
+    fn refreshed_velocity(system: &mut SlamSystem, t_prev: f64) -> Vec3F64 {
+        system.state.last_frame_timestamp_sec = t_prev;
+        system.refresh_reference_inertial_state();
+        let v = system.state.velocity_world;
+        system.predict_frame_pose(Pose3d::IDENTITY, t_prev, t_prev + 0.05);
+        v
+    }
+
+    /// With the knob on, the frame velocity is the keyframe's propagated to
+    /// the previous frame, `v_kf + a (t_prev - t_kf)`.
+    #[test]
+    fn the_frame_velocity_is_propagated_from_the_keyframe_to_the_previous_frame() {
+        let mut system = propagating(FrameVelocity::PropagatedFromKeyframe);
+        for k in 1..=6 {
+            let t_prev = k as f64 * 0.05;
+            let v = refreshed_velocity(&mut system, t_prev);
+            let expected = V_KF_X + ACCEL_X * t_prev;
+            assert!(
+                (v.x - expected).abs() < 1e-9,
+                "frame {k}: {v:?} vs {expected}"
+            );
+            assert!(v.y.abs() < 1e-12 && v.z.abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn the_knob_off_resets_the_frame_velocity_to_the_keyframes() {
+        let mut system = propagating(FrameVelocity::KeyframeVelocity);
+        for k in 1..=6 {
+            assert_eq!(refreshed_velocity(&mut system, k as f64 * 0.05), v_kf());
+        }
+    }
+
+    /// The knob is read only with `pose_inertial: Off` and a reference that is
+    /// the last keyframe; otherwise the result is the knob-off one, bit for bit.
+    #[test]
+    fn a_pose_inertial_mode_or_an_older_reference_keeps_the_keyframe_velocity() {
+        let mut orbslam3 = propagating(FrameVelocity::PropagatedFromKeyframe);
+        orbslam3.tracking_config.pose_inertial = PoseInertial::OrbSlam3;
+        assert_eq!(refreshed_velocity(&mut orbslam3, 0.2), v_kf());
+
+        let older_reference = |frame_velocity| {
+            let mut system = propagating(frame_velocity);
+            system.state.last_keyframe_idx = Some(8);
+            refreshed_velocity(&mut system, 0.5)
+        };
+        let on = older_reference(FrameVelocity::PropagatedFromKeyframe);
+        assert_eq!(on, older_reference(FrameVelocity::KeyframeVelocity));
+        assert_eq!(on, v_kf());
+    }
+
+    /// Samples before the keyframe are pruned every frame; the window starts
+    /// at the keyframe, so the result is unchanged.
+    #[test]
+    fn the_propagation_survives_pruning_before_the_keyframe() {
+        let mut system = propagating(FrameVelocity::PropagatedFromKeyframe);
+        let t_kf = 0.1;
+        system.inertial.last_keyframe_timestamp_sec = Some(t_kf);
+        system.prune_imu_before(t_kf);
+        for k in 1..=6 {
+            let t_prev = t_kf + k as f64 * 0.05;
+            let v = refreshed_velocity(&mut system, t_prev);
+            let expected = V_KF_X + ACCEL_X * (t_prev - t_kf);
+            assert!(
+                (v.x - expected).abs() < 1e-9,
+                "frame {k}: {v:?} vs {expected}"
+            );
+        }
+    }
+
+    /// The propagation integrates with the keyframe's bias, not the one left
+    /// in the inertial state.
+    #[test]
+    fn the_propagation_uses_the_keyframes_bias() {
+        let mut system = propagating(FrameVelocity::PropagatedFromKeyframe);
+        let accel_bias = 0.1;
+        system.map.lock().unwrap().edit_keyframes_for_test(|_, kf| {
+            kf.imu_bias.accel = Vec3F64::new(accel_bias, 0.0, 0.0)
+        });
+        system.inertial.bias.accel = Vec3F64::new(2.0, 0.0, 0.0);
+        let t_prev = 0.3;
+        let v = refreshed_velocity(&mut system, t_prev);
+        let expected = V_KF_X + (ACCEL_X - accel_bias) * t_prev;
+        assert!((v.x - expected).abs() < 1e-9, "{v:?} vs {expected}");
+        assert_eq!(system.inertial.bias.accel.x, accel_bias);
+    }
+}
+
 mod relocalization_while_lost {
     use super::*;
     use crate::tracking::parallax::tests::{frame_seeing_points, map_with_keyframe_at};

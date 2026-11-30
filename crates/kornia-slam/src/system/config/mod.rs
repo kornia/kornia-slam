@@ -400,6 +400,23 @@ pub struct TrackingConfig {
     pub pose_inertial_min_inliers: PoseInertialMinInliers,
     /// How tracking picks its local keyframes and reference.
     pub local_map: LocalMapRules,
+    pub frame_velocity: FrameVelocity,
+}
+
+/// The velocity a frame's prediction starts from when the reference is the
+/// last keyframe. Read only with [`PoseInertial::Off`]; the pose-inertial
+/// modes carry their own frame state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum FrameVelocity {
+    /// The keyframe's velocity, at the keyframe's timestamp, every frame.
+    #[default]
+    KeyframeVelocity,
+    /// The keyframe's velocity propagated on the IMU over `[t_kf, t_prev]`
+    /// with the keyframe's bias, so a one-frame prediction from the previous
+    /// frame starts at that frame's velocity (ORB-SLAM3 `Tracking.cc:1746-1758`).
+    /// Needs an IMU.
+    PropagatedFromKeyframe,
 }
 
 /// A pose-inertial solve per frame (the idea of PR #195, credit Astik):
@@ -679,6 +696,9 @@ impl fmt::Display for SystemConfig {
         }
         if orb.tracking.local_map != LocalMapRules::Kornia {
             writeln!(f, "  local map: {:?}", orb.tracking.local_map)?;
+        }
+        if orb.tracking.frame_velocity != FrameVelocity::KeyframeVelocity {
+            writeln!(f, "  frame velocity: {:?}", orb.tracking.frame_velocity)?;
         }
         if k.stillness.observes() {
             writeln!(

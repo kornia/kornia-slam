@@ -21,12 +21,12 @@ mod validation;
 
 pub use build::BuildError;
 pub use config::{
-    CameraSelection, FlowPose, ForwardBackward, FrontendConfig, GyroGuess, KltFirst, KltPrediction,
-    KltRetry, KltRig, LocalBaConfig, LoopClosingExecution, LoopClosingMode, LostRelocalization,
-    MAX_ACTIVE_KEYFRAMES, MAX_FLOW_THREADS, MAX_KLT_WINDOW, MappingConfig, OrbFrontendConfig,
-    OrbSlamPipeline, OrbTuning, PipelineDefinition, PoseInertial, PoseInertialMinInliers,
-    SYSTEM_CONFIG_VERSION, SensorSelection, StereoCloseDepth, SystemConfig, TrackRefill,
-    TrackingConfig, TrackingLossConfig,
+    CameraSelection, FlowPose, ForwardBackward, FrameVelocity, FrontendConfig, GyroGuess, KltFirst,
+    KltPrediction, KltRetry, KltRig, LocalBaConfig, LoopClosingExecution, LoopClosingMode,
+    LostRelocalization, MAX_ACTIVE_KEYFRAMES, MAX_FLOW_THREADS, MAX_KLT_WINDOW, MappingConfig,
+    OrbFrontendConfig, OrbSlamPipeline, OrbTuning, PipelineDefinition, PoseInertial,
+    PoseInertialMinInliers, SYSTEM_CONFIG_VERSION, SensorSelection, StereoCloseDepth, SystemConfig,
+    TrackRefill, TrackingConfig, TrackingLossConfig,
 };
 pub use counters::{RunCounters, StillnessCounters};
 #[cfg(feature = "serde")]
@@ -47,7 +47,9 @@ use crate::tracking::{
 
 use crate::tracking::flow_tracker::{FlowStepInput, RigFlow, RigFlowCamera, RigFlowSettings};
 use crate::tracking::local_map::{LocalMapRules, select_local_map_points};
-use crate::tracking::motion::{InertialPrediction, body_to_world, predict_pose};
+use crate::tracking::motion::{
+    InertialPrediction, body_to_world, predict_pose, propagate_keyframe_velocity,
+};
 use crate::tracking::optical_flow::{FlowSurvivor, LkKernel};
 use crate::tracking::parallax::{NoiseDisplacement, median_parallax_px_with};
 use crate::tracking::pose_estimation::Estimate;
@@ -1538,8 +1540,11 @@ impl SlamSystem {
             return;
         };
         if !self.reference_decoupled(kf_idx) {
-            self.state.velocity_world = kf.velocity_world;
+            // The propagation integrates with `inertial.bias`: the keyframe's.
             self.inertial.bias = kf.imu_bias;
+            self.state.velocity_world = self
+                .propagated_frame_velocity(kf, kf_idx)
+                .unwrap_or(kf.velocity_world);
             return;
         }
         if let Some(last) = self
@@ -1549,6 +1554,38 @@ impl SlamSystem {
         {
             self.inertial.bias = last.imu_bias;
         }
+    }
+
+    /// Under [`FrameVelocity::PropagatedFromKeyframe`], the velocity at the
+    /// previous frame: the reference keyframe's propagated over
+    /// `[t_kf, t_prev]` (ORB-SLAM3 `Tracking.cc:1746-1758`). `None` keeps the
+    /// keyframe's: the knob off, a pose-inertial mode, no initialized IMU, or
+    /// a reference that is not the last keyframe, whose samples are pruned.
+    fn propagated_frame_velocity(&self, kf: &Keyframe, kf_idx: usize) -> Option<Vec3F64> {
+        if self.tracking_config.frame_velocity != FrameVelocity::PropagatedFromKeyframe
+            || self.tracking_config.pose_inertial != PoseInertial::Off
+            || !self.state.imu_initialized
+            || Some(kf_idx) != self.state.last_keyframe_idx
+        {
+            return None;
+        }
+        let t_kf = self.inertial.last_keyframe_timestamp_sec?;
+        let t_prev = self.state.last_frame_timestamp_sec;
+        if t_prev <= t_kf {
+            return None;
+        }
+        let (preintegrated, _) =
+            self.inertial
+                .preintegrate_window(self.rig.imu_noise(), t_kf, t_prev);
+        (preintegrated.dt > 0.0).then(|| {
+            propagate_keyframe_velocity(
+                kf.frame.pose_world_to_cam,
+                kf.velocity_world,
+                self.inertial.gravity_world,
+                &preintegrated,
+                self.rig.camera_to_body(),
+            )
+        })
     }
 
     /// Whether the reference `kf_idx` leaves the inertial state to the coast

@@ -81,6 +81,25 @@ fn predict_pose_imu(
     (rigid(pred_cam_to_world.inverse()), v_j)
 }
 
+/// World velocity at the end of `edge`, from a keyframe's pose and velocity
+/// (ORB-SLAM3 `Tracking.cc:1746-1762`).
+pub(crate) fn propagate_keyframe_velocity(
+    last_pose_w2c: Pose3d,
+    last_velocity_world: Vec3F64,
+    gravity_world: Vec3F64,
+    edge: &PreintegratedImu,
+    camera_to_body: Option<Pose3d>,
+) -> Vec3F64 {
+    predict_pose_imu(
+        last_pose_w2c,
+        last_velocity_world,
+        gravity_world,
+        edge,
+        camera_to_body,
+    )
+    .1
+}
+
 pub(crate) fn body_to_world(pose_w2c: &Pose3d, camera_to_body: Option<Pose3d>) -> Pose3d {
     let cam_to_world = pose_w2c.inverse();
     match &camera_to_body {
