@@ -4,6 +4,8 @@
 
 use std::f64::consts::PI;
 
+use faer::prelude::Solve;
+
 use super::*;
 use crate::mapping::ba::calibration_states::GyroIntrinsics;
 use crate::mapping::ba::online_calibration::{
@@ -1061,6 +1063,48 @@ fn the_trial_cheirality_reads_the_trial_offsets() {
 /// the dense, unreduced joint system. The joint keyframe and state blocks
 /// come from the same window with its points held, the point blocks and
 /// their keyframe and state couplings from the free build.
+/// `m⁻¹ v` by faer's `llt` + `solve`.
+fn solve_dense(m: &Mat<f64>, v: &[f64]) -> Vec<f64> {
+    let rhs = Mat::<f64>::from_fn(v.len(), 1, |i, _| v[i]);
+    let x = m.llt(faer::Side::Lower).unwrap().solve(&rhs);
+    (0..v.len()).map(|i| x[(i, 0)]).collect()
+}
+
+/// `damped_step` is faer's `llt` + `solve` of the damped, symmetrized
+/// matrix, bit for bit: the identity a swap of the factor must keep. Four
+/// free keyframes and six calibration columns, slightly asymmetric as an
+/// assembled system is.
+#[test]
+fn damped_step_is_faers_llt_bit_for_bit() {
+    let dim = 4 * 15 + 6;
+    let mut m_mat = super::super::reduced_system_tests::mixed_scale_spd(dim, 11);
+    for i in 0..dim {
+        for j in 0..i {
+            m_mat[(i, j)] *= 1.0 + 1e-13 * ((i + j) % 5) as f64;
+        }
+    }
+    let m_vec: Vec<f64> = (0..dim).map(|i| (i as f64 * 0.7).sin()).collect();
+    let lambda = 1e-3;
+    let mut dense = DenseLlt::new(dim, faer::get_global_parallelism());
+    let got = damped_step(&mut dense, m_mat.clone(), &m_vec, lambda).unwrap();
+    let mut damped = m_mat;
+    for d in 0..dim {
+        damped[(d, d)] += lambda * damped[(d, d)].max(MIN_DAMPING_FLOOR);
+    }
+    for i in 0..dim {
+        for j in (i + 1)..dim {
+            let avg = 0.5 * (damped[(i, j)] + damped[(j, i)]);
+            damped[(i, j)] = avg;
+            damped[(j, i)] = avg;
+        }
+    }
+    let expected = solve_dense(&damped, &m_vec);
+    assert_eq!(
+        got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+}
+
 #[test]
 fn the_bordered_step_is_the_joint_step_with_free_landmarks() {
     let mut window = window(&Truth {
@@ -1215,11 +1259,6 @@ fn the_bordered_step_is_the_joint_step_with_free_landmarks() {
             }
         }
     }
-    let solve_dense = |m: &Mat<f64>, v: &[f64]| {
-        let rhs = Mat::<f64>::from_fn(v.len(), 1, |i, _| v[i]);
-        let x = m.llt(faer::Side::Lower).unwrap().solve(&rhs);
-        (0..v.len()).map(|i| x[(i, 0)]).collect::<Vec<f64>>()
-    };
     let dense = solve_dense(&h, &g);
     let d_full = solve_dense(&reduced.m_mat, &reduced.m_vec);
     let d_point = back_substitute(vis, &reduced.c_inv, Some(&border), &d_full, n_free_pts);

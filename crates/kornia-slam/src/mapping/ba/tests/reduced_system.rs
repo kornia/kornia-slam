@@ -1,4 +1,5 @@
 use super::*;
+use faer::prelude::Solve;
 use kornia_algebra::Mat3F64;
 use kornia_factors::inertial::stationary::StationaryFactor;
 use kornia_factors::wheel_odometry::WheelOdomMeasurement;
@@ -208,9 +209,9 @@ fn the_visual_inertial_solve_matches_its_golden_fingerprint() {
         (plain.iterations, parked.iterations, wheeled.iterations),
         (20, 20, 13)
     );
-    assert_eq!(solve_fingerprint(&plain), 0xea2c_1ef3_7e1f_863d);
-    assert_eq!(solve_fingerprint(&parked), 0xfd48_c48c_1cb4_db92);
-    assert_eq!(solve_fingerprint(&wheeled), 0x91cc_2254_fb3d_3345);
+    assert_eq!(solve_fingerprint(&plain), 0x15f5_a98a_1344_54d7);
+    assert_eq!(solve_fingerprint(&parked), 0xaeb8_9ad7_28ab_d4ce);
+    assert_eq!(solve_fingerprint(&wheeled), 0x5ba2_95bc_09b1_403b);
 }
 
 /// The newest marginal is the undamped system at the solution, so it does
@@ -250,7 +251,43 @@ fn asking_for_the_marginal_leaves_the_solve_bits_alone() {
     assert!(without.newest_marginal.is_none());
     assert!(with.newest_marginal.is_some());
     assert_eq!(solve_fingerprint(&with), solve_fingerprint(&without));
-    assert_eq!(solve_fingerprint(&without), 0xea2c_1ef3_7e1f_863d);
+    assert_eq!(solve_fingerprint(&without), 0x15f5_a98a_1344_54d7);
+}
+
+/// `D (BᵀB + I) D` with `B` from a fixed LCG and `D` spanning 1 to 1e7, as a
+/// reduced system mixes pixel curvature with IMU bias information.
+pub(super) fn mixed_scale_spd(n: usize, seed: u64) -> Mat<f64> {
+    let mut state = seed;
+    let b = Mat::<f64>::from_fn(n, n, |_, _| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 11) as f64 / (1u64 << 53) as f64 - 0.5
+    });
+    let mut a = b.transpose() * &b;
+    for i in 0..n {
+        a[(i, i)] += 1.0;
+    }
+    let scale = |i: usize| 10f64.powi((i % 8) as i32).sqrt();
+    Mat::<f64>::from_fn(n, n, |r, c| scale(r) * a[(r, c)] * scale(c))
+}
+
+/// The marginal covariance is faer's `llt` + `solve` of the unit block,
+/// bit for bit: the identity a swap of the factor must keep. 75 columns
+/// (five keyframes) reach faer's blocked factor.
+#[test]
+fn the_newest_marginal_is_faers_llt_bit_for_bit() {
+    let information = mixed_scale_spd(75, 7);
+    let base = 45;
+    let got = newest_marginal_covariance(&information, base).unwrap();
+    let unit = Mat::<f64>::from_fn(75, 15, |r, c| if r == base + c { 1.0 } else { 0.0 });
+    let solved = information.llt(faer::Side::Lower).unwrap().solve(&unit);
+    for r in 0..15 {
+        for c in 0..15 {
+            let expected = 0.5 * (solved[(base + r, c)] + solved[(base + c, r)]);
+            assert_eq!(got[(r, c)].to_bits(), expected.to_bits(), "[{r},{c}]");
+        }
+    }
 }
 
 #[test]
@@ -481,7 +518,7 @@ fn reported_residuals_are_of_the_solution_and_leave_the_solve_alone() {
     };
     let with = reporting(Vec::new());
     assert_eq!(solve_fingerprint(&with), solve_fingerprint(&plain));
-    assert_eq!(solve_fingerprint(&with), 0xea2c_1ef3_7e1f_863d);
+    assert_eq!(solve_fingerprint(&with), 0x15f5_a98a_1344_54d7);
     assert_eq!(with.residuals.len(), window.observations.len());
 
     let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * b.abs() + 1e-6;
