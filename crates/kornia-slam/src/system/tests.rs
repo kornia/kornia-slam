@@ -1187,6 +1187,72 @@ mod pose_inertial_guards {
         (line.is_some(), kept, line)
     }
 
+    /// [`system`] with `pose_inertial: Off` and `snapback_fix` set or not.
+    fn snapback(fix: SnapbackFix) -> SlamSystem {
+        let mut system = system();
+        system.tracking_config.pose_inertial = PoseInertial::Off;
+        system.tracking_config.snapback_fix = fix;
+        system
+    }
+
+    /// A local-BA write-back that corrected keyframe 0.
+    fn write_back(system: &mut SlamSystem) {
+        let result = crate::mapping::map::LocalBaMergeResult {
+            keyframe_corrections: vec![crate::mapping::map::KeyframeBaCorrection {
+                kf_idx: 0,
+                pose_before: Pose3d::IDENTITY,
+                pose_after: Pose3d::IDENTITY,
+                velocity_world: Vec3F64::ZERO,
+                imu_bias: Default::default(),
+            }],
+            ..Default::default()
+        };
+        system.apply_local_mapping_result(0, &result);
+    }
+
+    #[test]
+    fn snapback_fix_off_never_runs_a_pose_inertial_solve() {
+        let mut system = snapback(SnapbackFix::Off);
+        write_back(&mut system);
+        assert!(!system.estimator.anchor_next_frame);
+        assert_eq!(system.pose_inertial_mode(), PoseInertial::Off);
+        assert!(!solved(&mut system, 10, 0.5));
+    }
+
+    /// `Tracking.cc:2982-2991`: the first frame after a write-back is solved
+    /// from the corrected keyframe held fixed.
+    #[test]
+    fn the_first_tracked_frame_after_a_write_back_is_solved_from_the_keyframe() {
+        let mut system = snapback(SnapbackFix::AnchorNextFrame);
+        assert!(!solved(&mut system, 10, 0.5), "no write-back yet");
+        write_back(&mut system);
+        assert_eq!(system.pose_inertial_mode(), PoseInertial::LastKeyframe);
+        let (ran, _, line) = refine_logged(&mut system, 11, 0.55);
+        assert!(ran);
+        assert!(line.is_some_and(|l| l.contains("anchor=kf")));
+    }
+
+    #[test]
+    fn the_flag_clears_after_one_solve() {
+        let mut system = snapback(SnapbackFix::AnchorNextFrame);
+        write_back(&mut system);
+        assert!(solved(&mut system, 10, 0.5));
+        assert!(!system.estimator.anchor_next_frame);
+        assert_eq!(system.pose_inertial_mode(), PoseInertial::Off);
+        assert!(!solved(&mut system, 11, 0.55));
+    }
+
+    /// A write-back of the old map is not the new map's: a reset drops the
+    /// pending anchor before any frame of the next map is solved.
+    #[test]
+    fn a_reset_clears_the_pending_anchor() {
+        let mut system = snapback(SnapbackFix::AnchorNextFrame);
+        write_back(&mut system);
+        system.reset_tracking();
+        assert!(!system.estimator.anchor_next_frame);
+        assert_eq!(system.pose_inertial_mode(), PoseInertial::Off);
+    }
+
     /// A solve that keeps fewer than `min_inliers` fails the frame, as
     /// ORB-SLAM3 does, and is counted; it does not keep the visual pose
     /// silently.

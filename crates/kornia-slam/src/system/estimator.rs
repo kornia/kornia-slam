@@ -26,7 +26,7 @@ use crate::tracking::pose_gate::ConsistencyScale;
 use crate::tracking::{KeyframeEvidence, KeyframeRules};
 
 use super::stillness::StillnessState;
-use super::{PoseInertial, PoseInertialMinInliers, RunCounters, SlamSystem};
+use super::{PoseInertial, PoseInertialMinInliers, RunCounters, SlamSystem, SnapbackFix};
 
 /// ORB-SLAM3 stays visual for `mMaxFrames` frames after a relocalization
 /// (`Tracking.cc:2973`): one second at the camera rate.
@@ -58,6 +58,9 @@ pub(super) struct EstimatorState {
     /// A local-BA write-back changed the map since the last solve
     /// (ORB-SLAM3's `mbMapUpdated`).
     pub(super) map_changed: bool,
+    /// `snapback_fix`: the next tracked frame is solved from the corrected
+    /// keyframe.
+    pub(super) anchor_next_frame: bool,
 }
 
 /// What an accepted pose-inertial solve writes into the state; applied only
@@ -369,7 +372,8 @@ impl SlamSystem {
         prev_timestamp: f64,
         timestamp_sec: f64,
     ) -> Result<Option<PoseInertialCommit>, MapProjectionRejectReason> {
-        let mode = self.tracking_config.pose_inertial;
+        let mode = self.pose_inertial_mode();
+        self.estimator.anchor_next_frame = false;
         if mode == PoseInertial::Off
             || !self.state.imu_initialized
             || self.recently_relocalized(timestamp_sec)
@@ -462,6 +466,21 @@ impl SlamSystem {
         self.inertial.bias = commit.bias;
         self.estimator.frame_prior = commit.prior;
         self.estimator.map_changed = false;
+    }
+
+    /// The solve this frame runs: the configured one, or with `snapback_fix`
+    /// a `LastKeyframe` solve on the first tracked frame after a write-back
+    /// (`Tracking.cc:2982-2991` without the rest of `OrbSlam3`).
+    pub(super) fn pose_inertial_mode(&self) -> PoseInertial {
+        match self.tracking_config.pose_inertial {
+            PoseInertial::Off
+                if self.tracking_config.snapback_fix == SnapbackFix::AnchorNextFrame
+                    && self.estimator.anchor_next_frame =>
+            {
+                PoseInertial::LastKeyframe
+            }
+            mode => mode,
+        }
     }
 
     /// The inliers a pose-inertial solve must keep.

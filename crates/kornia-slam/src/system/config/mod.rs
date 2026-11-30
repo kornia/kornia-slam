@@ -401,6 +401,19 @@ pub struct TrackingConfig {
     /// How tracking picks its local keyframes and reference.
     pub local_map: LocalMapRules,
     pub frame_velocity: FrameVelocity,
+    pub snapback_fix: SnapbackFix,
+}
+
+/// What follows a local-BA write-back that moved the reference keyframe.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum SnapbackFix {
+    #[default]
+    Off,
+    /// On the first frame after a write-back, a `LastKeyframe` pose-inertial
+    /// solve anchored at the corrected keyframe (`Tracking.cc:2982-2991`).
+    /// Needs an IMU and `pose_inertial: Off`.
+    AnchorNextFrame,
 }
 
 /// The velocity a frame's prediction starts from when the reference is the
@@ -699,6 +712,9 @@ impl fmt::Display for SystemConfig {
         }
         if orb.tracking.frame_velocity != FrameVelocity::KeyframeVelocity {
             writeln!(f, "  frame velocity: {:?}", orb.tracking.frame_velocity)?;
+        }
+        if orb.tracking.snapback_fix != SnapbackFix::Off {
+            writeln!(f, "  snapback fix: {:?}", orb.tracking.snapback_fix)?;
         }
         if k.stillness.observes() {
             writeln!(

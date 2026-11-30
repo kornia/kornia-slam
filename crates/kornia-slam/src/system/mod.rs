@@ -25,8 +25,8 @@ pub use config::{
     KltPrediction, KltRetry, KltRig, LocalBaConfig, LoopClosingExecution, LoopClosingMode,
     LostRelocalization, MAX_ACTIVE_KEYFRAMES, MAX_FLOW_THREADS, MAX_KLT_WINDOW, MappingConfig,
     OrbFrontendConfig, OrbSlamPipeline, OrbTuning, PipelineDefinition, PoseInertial,
-    PoseInertialMinInliers, SYSTEM_CONFIG_VERSION, SensorSelection, StereoCloseDepth, SystemConfig,
-    TrackRefill, TrackingConfig, TrackingLossConfig,
+    PoseInertialMinInliers, SYSTEM_CONFIG_VERSION, SensorSelection, SnapbackFix, StereoCloseDepth,
+    SystemConfig, TrackRefill, TrackingConfig, TrackingLossConfig,
 };
 pub use counters::{RunCounters, StillnessCounters};
 #[cfg(feature = "serde")]
@@ -901,6 +901,8 @@ impl SlamSystem {
         }
         if !result.keyframe_corrections.is_empty() {
             self.estimator.map_changed = true;
+            self.estimator.anchor_next_frame =
+                self.tracking_config.snapback_fix == SnapbackFix::AnchorNextFrame;
         }
         let correction_of = |kf_idx: Option<usize>| {
             result
@@ -1917,7 +1919,7 @@ impl SlamSystem {
         timestamp_sec: f64,
     ) -> Result<Estimate, MapProjectionRejectReason> {
         let judged = gate.is_some() && self.pose_gate.innovation().is_some();
-        if self.tracking_config.pose_inertial == PoseInertial::Off && !judged {
+        if self.pose_inertial_mode() == PoseInertial::Off && !judged {
             return Ok(estimate);
         }
         let stand_in;
@@ -2108,6 +2110,8 @@ impl SlamSystem {
     /// [`SeedPlacement::Held`] the seed is always held. A give-up before VIBA2
     /// starts cold. Returns whether the inertial state was kept.
     fn give_up(&mut self, frame: &Frame, lost_for_sec: f64) -> bool {
+        // A write-back of the old map must not anchor the new one's first frame.
+        self.estimator.anchor_next_frame = false;
         let held = self.recovery.seed == SeedPlacement::Held;
         // The capture decides whether the map is metric: a give-up frame without
         // keypoints has no depth and reads monocular.
@@ -2201,6 +2205,7 @@ impl SlamSystem {
     fn reset_tracking(&mut self) {
         self.map.lock().unwrap().note_reset();
         self.state.reset();
+        self.estimator.anchor_next_frame = false;
     }
 
     /// Zeroes a bias a re-seed should not carry into the next map; returns
@@ -3043,6 +3048,7 @@ impl SlamSystem {
         self.state.velocity = None;
         self.estimator.last_relocalization_sec = Some(timestamp_sec);
         self.estimator.frame_prior = None;
+        self.estimator.anchor_next_frame = false;
     }
 
     /// Whether to extend the map from this frame while coasting on the IMU:

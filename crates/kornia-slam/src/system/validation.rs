@@ -6,7 +6,7 @@ use super::config::{
     KltRetry, KltRig, LocalBaConfig, LoopClosingMode, LostRelocalization, MAX_ACTIVE_KEYFRAMES,
     MAX_FLOW_THREADS, MAX_KLT_WINDOW, OrbFrontendConfig, OrbSlamPipeline, OrbTuning,
     PipelineDefinition, PoseInertial, PoseInertialMinInliers, SYSTEM_CONFIG_VERSION,
-    SensorSelection, StereoCloseDepth, SystemConfig, TrackRefill, TrackingConfig,
+    SensorSelection, SnapbackFix, StereoCloseDepth, SystemConfig, TrackRefill, TrackingConfig,
     TrackingLossConfig,
 };
 use super::recovery::{RecoveryConfig, SeedPlacement};
@@ -77,6 +77,10 @@ pub enum ConfigError {
          Off: it is the bar after the pose-inertial solve"
     )]
     PoseInertialMinInliersWithoutSolve,
+    #[error(
+        "tracking.snapback_fix AnchorNextFrame is part of tracking.pose_inertial: set one of them"
+    )]
+    SnapbackFixWithPoseInertial,
     #[error(
         "tracking.frame_velocity PropagatedFromKeyframe has no effect with tracking.pose_inertial: \
          the pose-inertial solve carries its own velocity; set one of them"
@@ -537,6 +541,12 @@ fn validate_estimator(tracking: &TrackingConfig, imu: bool) -> Result<(), Config
                 "tracking.frame_velocity",
             ));
         }
+        if tracking.snapback_fix != SnapbackFix::Off {
+            return Err(ConfigError::InertialKnobWithoutImu("tracking.snapback_fix"));
+        }
+    }
+    if tracking.snapback_fix != SnapbackFix::Off && tracking.pose_inertial != PoseInertial::Off {
+        return Err(ConfigError::SnapbackFixWithPoseInertial);
     }
     if tracking.frame_velocity != FrameVelocity::KeyframeVelocity
         && tracking.pose_inertial != PoseInertial::Off
