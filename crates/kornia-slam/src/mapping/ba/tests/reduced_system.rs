@@ -253,6 +253,42 @@ fn asking_for_the_marginal_leaves_the_solve_bits_alone() {
     assert_eq!(solve_fingerprint(&without), 0x15f5_a98a_1344_54d7);
 }
 
+/// `D (BᵀB + I) D` with `B` from a fixed LCG and `D` spanning 1 to 1e7, as a
+/// reduced system mixes pixel curvature with IMU bias information.
+pub(super) fn mixed_scale_spd(n: usize, seed: u64) -> Mat<f64> {
+    let mut state = seed;
+    let b = Mat::<f64>::from_fn(n, n, |_, _| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 11) as f64 / (1u64 << 53) as f64 - 0.5
+    });
+    let mut a = b.transpose() * &b;
+    for i in 0..n {
+        a[(i, i)] += 1.0;
+    }
+    let scale = |i: usize| 10f64.powi((i % 8) as i32).sqrt();
+    Mat::<f64>::from_fn(n, n, |r, c| scale(r) * a[(r, c)] * scale(c))
+}
+
+/// The marginal covariance is faer's `llt` + `solve` of the unit block,
+/// bit for bit: the identity a swap of the factor must keep. 75 columns
+/// (five keyframes) reach faer's blocked factor.
+#[test]
+fn the_newest_marginal_is_faers_llt_bit_for_bit() {
+    let information = mixed_scale_spd(75, 7);
+    let base = 45;
+    let got = newest_marginal_covariance(&information, base).unwrap();
+    let unit = Mat::<f64>::from_fn(75, 15, |r, c| if r == base + c { 1.0 } else { 0.0 });
+    let solved = information.llt(faer::Side::Lower).unwrap().solve(&unit);
+    for r in 0..15 {
+        for c in 0..15 {
+            let expected = 0.5 * (solved[(base + r, c)] + solved[(base + c, r)]);
+            assert_eq!(got[(r, c)].to_bits(), expected.to_bits(), "[{r},{c}]");
+        }
+    }
+}
+
 #[test]
 fn a_marginal_outside_the_system_is_none() {
     let information = Mat::<f64>::identity(30, 30);

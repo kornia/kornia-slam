@@ -586,3 +586,106 @@ fn a_prior_solve_converges_through_a_negative_cost() {
     assert!(result.converged, "iterations {}", result.iterations);
     assert!((v - (v0 - 10.0)).abs() < 1e-2, "v - v0 = {}", v - v0);
 }
+
+/// The elimination `eliminate_frozen` ran inline before it called
+/// `kornia_3d::linalg::schur::schur_complement`, kept as the reference
+/// that call must reproduce bit for bit.
+fn inline_elimination(
+    prior: Option<&MarginalPrior>,
+    frozen: &ViBaKeyframe,
+    edge: &EdgeLinearization,
+    pseudo: FrozenPoseSigma,
+) -> ([f64; 225], [f64; 15], f64) {
+    let mut joint_cost = edge.cost;
+    let mut h = Mat::<f64>::zeros(2 * DOF, 2 * DOF);
+    let mut m = vec![0.0; 2 * DOF];
+    let blocks = [(0, &edge.j_frozen), (DOF, &edge.j_next)];
+    for &(row, j_row) in &blocks {
+        for &(col, j_col) in &blocks {
+            accum_jt_omega_j(
+                &mut h,
+                &mut m,
+                row,
+                col,
+                j_row,
+                j_col,
+                &edge.omega,
+                &edge.res,
+                row == col,
+            );
+        }
+    }
+    if let Some(prior) = prior {
+        joint_cost += prior.constant + accumulate_prior(&mut h, &mut m, 0, prior, frozen);
+    }
+    for d in 0..3 {
+        h[(d, d)] += pseudo.frozen_pose_sigma_m.powi(-2);
+        h[(3 + d, 3 + d)] += pseudo.frozen_pose_sigma_rad.powi(-2);
+    }
+    let h11 = Mat::<f64>::from_fn(DOF, DOF, |r, c| h[(r, c)]);
+    let chol = h11.llt(faer::Side::Lower).unwrap();
+    let rhs = Mat::<f64>::from_fn(DOF, DOF + 1, |r, c| match c {
+        DOF => m[r],
+        _ => h[(r, DOF + c)],
+    });
+    let x = chol.solve(&rhs);
+    let schur = |r: usize, c: usize| (0..DOF).map(|k| h[(DOF + r, k)] * x[(k, c)]).sum::<f64>();
+    let mut info = [0.0; 225];
+    for r in 0..DOF {
+        for c in 0..DOF {
+            info[idx15(r, c)] = h[(DOF + r, DOF + c)] - schur(r, c);
+        }
+    }
+    for r in 0..DOF {
+        for c in (r + 1)..DOF {
+            let avg = 0.5 * (info[idx15(r, c)] + info[idx15(c, r)]);
+            info[idx15(r, c)] = avg;
+            info[idx15(c, r)] = avg;
+        }
+    }
+    let rhs: [f64; 15] = std::array::from_fn(|r| -(m[DOF + r] - schur(r, DOF)));
+    let constant = joint_cost - 0.5 * (0..DOF).map(|k| m[k] * x[(k, DOF)]).sum::<f64>();
+    (info, rhs, constant)
+}
+
+/// The prior is the inline elimination bit for bit, with and without an
+/// incoming prior on the frozen keyframe.
+#[test]
+fn the_prior_is_the_inline_elimination_bit_for_bit() {
+    let (keyframes, edges, params) = chain();
+    let pseudo = FrozenPoseSigma::default();
+    let first = full_information(&keyframes[0], &keyframes[1], &edges[0], &params);
+    let incoming = eliminate_frozen(None, &keyframes[0], &keyframes[1], &first, pseudo).unwrap();
+    let second = full_information(&keyframes[1], &keyframes[2], &edges[1], &params);
+    for (prior, frozen, next, edge) in [
+        (None, &keyframes[0], &keyframes[1], &first),
+        (Some(&incoming), &keyframes[1], &keyframes[2], &second),
+    ] {
+        let got = eliminate_frozen(prior, frozen, next, edge, pseudo).unwrap();
+        let (info, rhs, constant) = inline_elimination(prior, frozen, edge, pseudo);
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&got.info), bits(&info));
+        assert_eq!(bits(&got.rhs), bits(&rhs));
+        assert_eq!(got.constant.to_bits(), constant.to_bits());
+    }
+}
+
+/// An indefinite frozen block (a sign error upstream) is refused, not
+/// eliminated through a pseudo-inverse.
+#[test]
+fn an_indefinite_frozen_block_is_refused() {
+    let (keyframes, edges, params) = chain();
+    let mut edge = full_information(&keyframes[0], &keyframes[1], &edges[0], &params);
+    edge.omega = -edge.omega;
+    let prior = eliminate_frozen(
+        None,
+        &keyframes[0],
+        &keyframes[1],
+        &edge,
+        FrozenPoseSigma::default(),
+    );
+    assert!(matches!(
+        prior,
+        Err(MarginalizationError::NotPositiveDefinite)
+    ));
+}

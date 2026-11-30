@@ -714,7 +714,7 @@ impl System {
 }
 
 /// `s⁻¹ rhs` by a dense Cholesky of the calibration block.
-fn dense_solve(mut s: Mat<f64>, mut rhs: Mat<f64>) -> Result<Vec<f64>, OfflineBaError> {
+pub(super) fn dense_solve(mut s: Mat<f64>, mut rhs: Mat<f64>) -> Result<Vec<f64>, OfflineBaError> {
     let nc = s.nrows();
     let mut mem = buffer(StackReq::any_of(&[
         llt::factor::cholesky_in_place_scratch::<f64>(nc, PAR, Default::default()),
