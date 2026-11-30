@@ -319,12 +319,8 @@ impl<D: Descriptor> MapProjectionEstimator<D> {
                 &pose,
                 search_scale,
             ) {
-                matches = local.matches;
                 most_voted_keyframe = local.most_voted_keyframe;
-                if local.inliers >= self.config.pnp.min_inliers {
-                    pose = local.pose;
-                    inliers = local.inliers;
-                }
+                (pose, inliers, matches) = self.adopt_local((pose, inliers, matches), local);
             }
             let (matches, withheld) = self.keyframe_matches(
                 map.map_points(),
@@ -440,6 +436,26 @@ impl<D: Descriptor> MapProjectionEstimator<D> {
             withheld,
             most_voted_keyframe: None,
         })
+    }
+
+    /// The pose, inlier count and matches after the local refinement `local`:
+    /// its own when it keeps `min_inliers`. Refused, the first stage's pose
+    /// and count stay; under `AllMatches` with the local matches, as before,
+    /// otherwise with the first stage's, so the filter judges the matches of
+    /// the pose it keeps.
+    fn adopt_local(
+        &self,
+        first: (Pose3d, usize, MatchPairs),
+        local: Estimate,
+    ) -> (Pose3d, usize, MatchPairs) {
+        let (pose, inliers, matches) = first;
+        if local.inliers >= self.config.pnp.min_inliers {
+            (local.pose, local.inliers, local.matches)
+        } else if self.config.keyframe_observations == KeyframeObservations::AllMatches {
+            (pose, inliers, local.matches)
+        } else {
+            (pose, inliers, matches)
+        }
     }
 
     /// `matches` split by `keyframe_observations` into the ones handed on and
@@ -1219,6 +1235,37 @@ mod matching_tests {
         );
         let inliers = estimator.capped_inliers(2, &kept);
         (kept, withheld, inliers)
+    }
+
+    /// A refused local refinement (10 inliers, below 30): the first stage's
+    /// pose and count stay; `AllMatches` keeps the local matches as main
+    /// does, the filtering variants the first stage's.
+    #[test]
+    fn a_refused_refinement_keeps_the_first_stages_matches_when_filtering() {
+        let adopt = |observations| {
+            let mut estimator = make_test_estimator();
+            estimator.config.keyframe_observations = observations;
+            let local_pose = Pose3d::new(Mat3F64::IDENTITY, Vec3F64::new(1.0, 0.0, 0.0));
+            let local = Estimate {
+                pose: local_pose,
+                matches: vec![(7, 7)],
+                withheld: Vec::new(),
+                inliers: 10,
+                most_voted_keyframe: None,
+            };
+            estimator.adopt_local((Pose3d::IDENTITY, 20, vec![(1, 1), (2, 2)]), local)
+        };
+        let first_pose = Pose3d::IDENTITY;
+        assert_eq!(
+            adopt(KeyframeObservations::AllMatches),
+            (first_pose, 20, vec![(7, 7)])
+        );
+        for observations in [
+            KeyframeObservations::PnpInliers,
+            KeyframeObservations::PnpInliersClaimed,
+        ] {
+            assert_eq!(adopt(observations), (first_pose, 20, vec![(1, 1), (2, 2)]));
+        }
     }
 
     #[test]
