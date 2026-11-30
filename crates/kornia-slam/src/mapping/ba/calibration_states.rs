@@ -1,16 +1,19 @@
-//! Calibration states of the online local VI-BA, each block present only
-//! when its knob is on: per camera an IMU-camera rotation offset and a focal
-//! scale (visloc's drift states), and the symmetric gyro correction. OpenVINS
-//! keeps one flag per state (`StateOptions.h:47-56`); so does this layout.
+//! Calibration states of the online local VI-BA and the offline global
+//! VI-BA, each block present only when its knob is on: per camera an
+//! IMU-camera rotation offset and a focal scale (visloc's drift states, one
+//! slice online, one per time slice offline), and the symmetric gyro
+//! correction. OpenVINS keeps one flag per state (`StateOptions.h:47-56`);
+//! so does this layout.
 
 use kornia_3d::pose::Pose3d;
 use kornia_algebra::{SO3F64, Vec3F64};
 use kornia_sensors::imu::ImuMeasurement;
 
 use crate::mapping::ba::online_calibration::OnlineCalibrationConfig;
+use crate::mapping::global_vi_ba::OfflineCalibrationConfig;
 
 /// Central-difference step of the gyro-intrinsics columns.
-pub(super) const GYRO_STEP: f64 = 1e-6;
+pub(crate) const GYRO_STEP: f64 = 1e-6;
 /// Central-difference step of the primary camera's rotation columns, which
 /// enter only the IMU residual.
 pub(super) const ROTATION_STEP_RAD: f64 = 1e-6;
@@ -42,10 +45,11 @@ impl GyroIntrinsics {
 }
 
 /// Column of every calibration state in the border of the reduced system:
-/// one slice per camera.
+/// per camera, `slices` time slices of each camera state.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Layout {
     cameras: usize,
+    slices: usize,
     rotation: Option<usize>,
     focal: Option<usize>,
     gyro: Option<usize>,
@@ -57,6 +61,33 @@ impl Layout {
     /// extrinsic; camera `k ≥ 1`'s that of its extrinsic to camera 0.
     /// Columns in the order rotation, focal, gyro.
     pub(crate) fn online(config: &OnlineCalibrationConfig, cameras: usize) -> Self {
+        Self::with(
+            cameras,
+            1,
+            [
+                config.camera_rotation.is_some(),
+                config.camera_focal.is_some(),
+                config.gyro_intrinsics.is_some(),
+            ],
+        )
+    }
+
+    /// The offline layout: `time_slices` slices of each camera state, every
+    /// camera's rotation offset on its own extrinsic to the body.
+    pub(crate) fn offline(config: &OfflineCalibrationConfig, cameras: usize) -> Self {
+        Self::with(
+            cameras,
+            config.time_slices.max(1),
+            [
+                config.camera_rotation.is_some(),
+                config.camera_focal.is_some(),
+                config.gyro_intrinsics.is_some(),
+            ],
+        )
+    }
+
+    /// Columns in the order rotation, focal, gyro; `on` is that order.
+    fn with(cameras: usize, slices: usize, on: [bool; 3]) -> Self {
         let mut len = 0;
         let mut take = |on: bool, columns: usize| {
             on.then(|| {
@@ -65,11 +96,12 @@ impl Layout {
                 at
             })
         };
-        let rotation = take(config.camera_rotation.is_some(), cameras * 3);
-        let focal = take(config.camera_focal.is_some(), cameras);
-        let gyro = take(config.gyro_intrinsics.is_some(), 6);
+        let rotation = take(on[0], cameras * slices * 3);
+        let focal = take(on[1], cameras * slices);
+        let gyro = take(on[2], 6);
         Self {
             cameras,
+            slices,
             rotation,
             focal,
             gyro,
@@ -81,17 +113,30 @@ impl Layout {
         self.cameras
     }
 
-    /// First of the three rotation-offset columns of `camera`.
+    pub(crate) fn slices(&self) -> usize {
+        self.slices
+    }
+
+    /// First of the three rotation-offset columns of `camera`, first slice.
     pub(crate) fn rotation(&self, camera: usize) -> Option<usize> {
-        self.rotation
-            .filter(|_| camera < self.cameras)
-            .map(|at| at + camera * 3)
+        self.rotation_at(camera, 0)
     }
 
     pub(crate) fn focal(&self, camera: usize) -> Option<usize> {
+        self.focal_at(camera, 0)
+    }
+
+    /// First of the three rotation-offset columns of `camera` in `slice`.
+    pub(crate) fn rotation_at(&self, camera: usize, slice: usize) -> Option<usize> {
+        self.rotation
+            .filter(|_| camera < self.cameras && slice < self.slices)
+            .map(|at| at + (camera * self.slices + slice) * 3)
+    }
+
+    pub(crate) fn focal_at(&self, camera: usize, slice: usize) -> Option<usize> {
         self.focal
-            .filter(|_| camera < self.cameras)
-            .map(|at| at + camera)
+            .filter(|_| camera < self.cameras && slice < self.slices)
+            .map(|at| at + camera * self.slices + slice)
     }
 
     /// First of the six gyro columns: three scales, then shear xy, xz, yz.
@@ -113,6 +158,19 @@ impl Layout {
     /// the first-order bias correction.
     pub(crate) fn imu_reintegrates(&self) -> bool {
         self.gyro.is_some()
+    }
+
+    /// Offline: a rotation or focal state is on. Each camera's offset turns
+    /// that camera about its centre, so it moves camera-0 depths as well.
+    pub(crate) fn camera_states(&self) -> bool {
+        self.rotation.is_some() || self.focal.is_some()
+    }
+
+    /// Offline: with any state on, the IMU edges are re-integrated from the
+    /// raw stream at every state (ORB-SLAM3 `Preintegrated::Reintegrate`,
+    /// `ImuTypes.cc:168-175`) instead of corrected to first order.
+    pub(crate) fn reintegrates(&self) -> bool {
+        self.len > 0
     }
 }
 
@@ -223,6 +281,62 @@ pub(crate) fn online_prior_rows(
     rows
 }
 
+/// The offline priors: per slice of each camera state a value row to the
+/// factory value and a random-walk row to the previous slice; the gyro state
+/// a value row.
+pub(crate) fn offline_prior_rows(
+    layout: &Layout,
+    config: &OfflineCalibrationConfig,
+    calibration: &Calibration,
+) -> Vec<PriorRow> {
+    let v = &calibration.values;
+    let row = |terms: Vec<(usize, f64)>| PriorRow {
+        residual: terms.iter().map(|&(at, w)| w * v[at]).sum(),
+        terms,
+    };
+    let mut rows = Vec::new();
+    let mut drift = |column: &dyn Fn(usize, usize) -> Option<usize>,
+                     width: usize,
+                     value_sigma: f64,
+                     step_sigma: f64| {
+        for camera in 0..layout.cameras {
+            for slice in 0..layout.slices {
+                let Some(at) = column(camera, slice) else {
+                    continue;
+                };
+                let previous = slice.checked_sub(1).and_then(|s| column(camera, s));
+                for d in 0..width {
+                    rows.push(row(vec![(at + d, 1.0 / value_sigma)]));
+                    if let Some(prev) = previous {
+                        let w = 1.0 / step_sigma;
+                        rows.push(row(vec![(at + d, w), (prev + d, -w)]));
+                    }
+                }
+            }
+        }
+    };
+    if let Some(prior) = config.camera_rotation {
+        drift(
+            &|c, s| layout.rotation_at(c, s),
+            3,
+            prior.value_sigma_deg.to_radians(),
+            prior.step_sigma_deg.to_radians(),
+        );
+    }
+    if let Some(prior) = config.camera_focal {
+        drift(
+            &|c, s| layout.focal_at(c, s),
+            1,
+            prior.value_sigma,
+            prior.step_sigma,
+        );
+    }
+    if let (Some(prior), Some(at)) = (config.gyro_intrinsics, layout.gyro()) {
+        rows.extend((0..6).map(|d| row(vec![(at + d, 1.0 / prior.sigma)])));
+    }
+    rows
+}
+
 /// `imu_t_bc · Exp(−θ)` (`X_body = T_bc · X_cam`): the IMU-camera extrinsic
 /// with the primary camera's rotation offset `θ` applied about the camera
 /// centre, so its translation is unchanged; `None` is the identity extrinsic.
@@ -314,6 +428,58 @@ mod tests {
             Layout::online(&OnlineCalibrationConfig::default(), 4).len,
             0
         );
+    }
+
+    /// Offline, each camera state takes one block per slice, camera-major;
+    /// with one slice the columns are the online ones.
+    #[test]
+    fn the_offline_layout_places_one_block_per_slice() {
+        use crate::mapping::global_vi_ba::OfflineCalibrationConfig;
+        let all = all_states();
+        let offline = OfflineCalibrationConfig {
+            time_slices: 4,
+            camera_rotation: all.camera_rotation,
+            camera_focal: all.camera_focal,
+            gyro_intrinsics: all.gyro_intrinsics,
+        };
+        let layout = Layout::offline(&offline, 2);
+        assert_eq!(layout.len, 2 * 4 * 3 + 2 * 4 + 6);
+        assert_eq!(layout.rotation_at(1, 2), Some((4 + 2) * 3));
+        assert_eq!(layout.focal_at(0, 3), Some(24 + 3));
+        assert_eq!(layout.focal_at(1, 0), Some(24 + 4));
+        assert_eq!(layout.gyro(), Some(32));
+        assert_eq!(layout.rotation_at(0, 4), None);
+        let one = Layout::offline(
+            &OfflineCalibrationConfig {
+                time_slices: 1,
+                ..offline
+            },
+            2,
+        );
+        assert_eq!(one, Layout::online(&all, 2));
+    }
+
+    /// Offline, a value row per slice and a random-walk row to the previous
+    /// slice, which reads both columns.
+    #[test]
+    fn offline_prior_rows_walk_between_slices() {
+        use crate::mapping::global_vi_ba::OfflineCalibrationConfig;
+        let config = OfflineCalibrationConfig {
+            time_slices: 3,
+            camera_focal: all_states().camera_focal,
+            ..OfflineCalibrationConfig::default()
+        };
+        let layout = Layout::offline(&config, 1);
+        let values = Calibration {
+            values: vec![0.01, 0.02, 0.04],
+        };
+        let rows = offline_prior_rows(&layout, &config, &values);
+        assert_eq!(rows.len(), 3 + 2);
+        let (w_value, w_step) = (1.0 / 0.01, 1.0 / 5e-4);
+        assert_eq!(rows[0].terms, vec![(0, w_value)]);
+        assert_eq!(rows[2].terms, vec![(1, w_step), (0, -w_step)]);
+        assert!((rows[2].residual - w_step * 0.01).abs() < 1e-9);
+        assert!((rows[4].residual - w_step * 0.02).abs() < 1e-9);
     }
 
     /// Each camera state has a value row `value / value_sigma` and a step row

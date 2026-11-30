@@ -20,6 +20,7 @@ use crate::mapping::ba::LargeWindow;
 use crate::mapping::ba::marginalization::BoundaryPrior;
 use crate::mapping::ba::online_calibration::OnlineCalibrationConfig;
 use crate::mapping::ba::outlier_erase::OutlierErase;
+use crate::mapping::global_vi_ba::{OfflineBaConfig, OfflineCalibrationConfig};
 use crate::tracking::KeyframePolicy;
 use crate::tracking::optical_flow::LkKernel;
 use crate::tracking::pose_estimation::map_projection::ProjectionMatchConfig;
@@ -848,6 +849,67 @@ fn validate_correction(config: &LoopClosingConfig) -> Result<(), ConfigError> {
         pgo.initial_lambda.into(),
         POSITIVE,
     )
+}
+
+impl OfflineBaConfig {
+    /// Checks the offline pass's settings on their own.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let at = |field| format!("offline_ba.{field}");
+        check(
+            at("relative_cost_tolerance"),
+            self.relative_cost_tolerance,
+            POSITIVE,
+        )?;
+        check(at("outlier_px"), self.outlier_px, POSITIVE)?;
+        check(at("tight_outlier_px"), self.tight_outlier_px, POSITIVE)?;
+        if self.tight_outlier_px > self.outlier_px {
+            return Err(ConfigError::InvalidSetting {
+                setting: at("tight_outlier_px"),
+                value: self.tight_outlier_px,
+                requirement: "<= offline_ba.outlier_px",
+            });
+        }
+        check(
+            at("tighten_from_iteration"),
+            self.tighten_from_iteration as f64,
+            AT_LEAST_ONE,
+        )?;
+        check(
+            at("landmark_damping_floor"),
+            self.landmark_damping_floor,
+            OPEN_UNIT_UPPER,
+        )?;
+        validate_offline_calibration(&self.calibration)
+    }
+}
+
+/// As the online sigmas: each sigma and its information `sigma^-2`
+/// (rotation in radians) finite and positive.
+fn validate_offline_calibration(config: &OfflineCalibrationConfig) -> Result<(), ConfigError> {
+    let at = |field| format!("offline_ba.calibration.{field}");
+    check(
+        at("time_slices"),
+        config.time_slices as f64,
+        Requirement("in 1..=64", |v| (1.0..=64.0).contains(&v)),
+    )?;
+    let sigma = |field, value: f64, in_solve: f64| {
+        check(at(field), value, POSITIVE)?;
+        check(at(field), in_solve.powi(-2), POSITIVE)
+    };
+    if let Some(prior) = config.camera_rotation {
+        let (step, value) = (prior.step_sigma_deg, prior.value_sigma_deg);
+        sigma("camera_rotation.step_sigma_deg", step, step.to_radians())?;
+        sigma("camera_rotation.value_sigma_deg", value, value.to_radians())?;
+    }
+    if let Some(prior) = config.camera_focal {
+        let (step, value) = (prior.step_sigma, prior.value_sigma);
+        sigma("camera_focal.step_sigma", step, step)?;
+        sigma("camera_focal.value_sigma", value, value)?;
+    }
+    if let Some(prior) = config.gyro_intrinsics {
+        sigma("gyro_intrinsics.sigma", prior.sigma, prior.sigma)?;
+    }
+    Ok(())
 }
 
 /// A predicate on a finite value, with its description for error messages.

@@ -1,0 +1,545 @@
+use kornia_3d::pose::Pose3d;
+use kornia_algebra::Vec3F64;
+
+use super::synthetic_walk::{Sampling, body_position, body_rotation, body_velocity, exact_reading};
+use super::*;
+use crate::mapping::session::{
+    ImuSample, SESSION_DUMP_VERSION, SessionCamera, SessionDump, SessionKeyframe, SessionLandmark,
+    SessionObservation, SessionPose, SessionRig,
+};
+
+const FX: f64 = 400.0;
+const CX: f64 = 320.0;
+const CY: f64 = 240.0;
+const GRAVITY: [f64; 3] = [0.0, 9.81, 0.0];
+/// IMU sample period (s) of the synthetic stream.
+const DT: f64 = 0.005;
+
+/// A camera at the IMU accelerating past a wall of landmarks, with exact
+/// pixels and an exact IMU stream (specific force `a - g`, no rotation).
+/// `offset` moves the dumped landmarks and every keyframe but the first off
+/// the truth.
+fn synthetic_session(offset: f64) -> SessionDump {
+    sampled_session(offset, Sampling::IntervalMean)
+}
+
+fn wall() -> Vec<Vec3F64> {
+    (0..5)
+        .flat_map(|i| (0..3).flat_map(move |j| (0..2).map(move |k| (i, j, k))))
+        .map(|(i, j, k)| Vec3F64::new(i as f64 - 1.0, j as f64 - 1.0, 4.0 + 2.0 * k as f64))
+        .collect()
+}
+
+fn observations(landmarks: &[Vec3F64], pose_cw: &Pose3d) -> Vec<SessionObservation> {
+    landmarks
+        .iter()
+        .enumerate()
+        .map(|(l, x)| {
+            let c = pose_cw.transform_point(x);
+            SessionObservation {
+                landmark: l as u32,
+                camera: 0,
+                octave: 0,
+                u: (FX * c.x / c.z + CX) as f32,
+                v: (FX * c.y / c.z + CY) as f32,
+                depth: None,
+            }
+        })
+        .collect()
+}
+
+fn keyframe(k: usize, pose_cw: Pose3d, observations: Vec<SessionObservation>) -> SessionKeyframe {
+    let t = 0.25 * k as f64;
+    SessionKeyframe {
+        kf_idx: 10 * k as u64,
+        timestamp_sec: t,
+        pose_cw: SessionPose::from_pose(&pose_cw),
+        velocity_world: body_velocity(t),
+        bias_gyro: [0.0; 3],
+        bias_accel: [0.0; 3],
+        segment: 0,
+        observations,
+    }
+}
+
+fn rig() -> SessionRig {
+    let identity = SessionPose::from_pose(&Pose3d::IDENTITY);
+    SessionRig {
+        cameras: vec![SessionCamera {
+            fx: FX,
+            fy: FX,
+            cx: CX,
+            cy: CY,
+            width: 640,
+            height: 480,
+            primary_from_camera: identity,
+        }],
+        camera_to_body: identity,
+        imu_noise: [1.7e-4, 2.0e-3, 1.9e-5, 3.0e-3],
+    }
+}
+
+fn sampled_session(offset: f64, sampling: Sampling) -> SessionDump {
+    let landmarks = wall();
+    let keyframes = (0..9)
+        .map(|k| {
+            let t = 0.25 * k as f64;
+            let p = body_position(t);
+            let r_bw = body_rotation(t, sampling).transpose();
+            let truth = Pose3d::new(r_bw, r_bw * -p);
+            let shift = if k == 0 {
+                Vec3F64::ZERO
+            } else {
+                Vec3F64::new(offset, -offset, 0.5 * offset)
+            };
+            let start = Pose3d::new(r_bw, r_bw * -(p + shift));
+            keyframe(k, start, observations(&landmarks, &truth))
+        })
+        .collect();
+    let imu = (0..=400)
+        .map(|i| {
+            let t = i as f64 * DT;
+            let (gyro, accel) = exact_reading(t, DT, sampling, Vec3F64::from_array(GRAVITY));
+            ImuSample { t, gyro, accel }
+        })
+        .collect();
+    SessionDump {
+        version: SESSION_DUMP_VERSION,
+        rig: rig(),
+        scale_factor: 1.2,
+        keyframes,
+        landmarks: landmarks
+            .iter()
+            .enumerate()
+            .map(|(l, x)| SessionLandmark {
+                idx: l as u32,
+                position_world: (*x + Vec3F64::new(offset, offset, -offset)).to_array(),
+            })
+            .collect(),
+        imu,
+        gravity_world: GRAVITY,
+    }
+}
+
+fn try_solve(
+    session: &SessionDump,
+    config: &OfflineBaConfig,
+) -> Result<OfflineBaResult, OfflineBaError> {
+    offline_visual_inertial_ba(session, VisualInformation::Unit, config)
+}
+
+fn solve(session: &SessionDump, config: &OfflineBaConfig) -> OfflineBaResult {
+    try_solve(session, config).unwrap()
+}
+
+fn uncapped() -> OfflineBaConfig {
+    OfflineBaConfig {
+        tighten_from_iteration: 100,
+        ..OfflineBaConfig::default()
+    }
+}
+
+/// With no iteration the dumped keyframes come back as `T_bc · T_cw`.
+#[test]
+fn zero_iterations_write_the_start_back_out() {
+    let session = synthetic_session(0.0);
+    let config = OfflineBaConfig {
+        max_iterations: 0,
+        ..OfflineBaConfig::default()
+    };
+    let result = solve(&session, &config);
+    for (pose, kf) in result.body_poses.iter().zip(&session.keyframes) {
+        let start = kf.pose_cw.to_pose();
+        assert!((pose.translation - start.translation).length() < 1e-12);
+    }
+    assert_eq!(result.report.iterations, 0);
+    assert_eq!(result.report.keyframes, 9);
+}
+
+/// Exact measurements from a perturbed start: the solve returns to the
+/// truth, which holds the first keyframe where the gauge prior keeps it.
+#[test]
+fn a_perturbed_start_converges_to_the_truth() {
+    let session = synthetic_session(0.03);
+    let result = solve(&session, &uncapped());
+    let report = &result.report;
+    assert!(report.iterations > 0);
+    assert!(
+        report.final_cost < 1e-6 * report.initial_cost,
+        "cost {} -> {}",
+        report.initial_cost,
+        report.final_cost
+    );
+    assert_eq!(report.components, 1);
+    assert_eq!(report.dropped_outlier, 0);
+    for (pose, kf) in result.body_poses.iter().zip(&session.keyframes) {
+        let truth = -body_position(kf.timestamp_sec);
+        let error = (pose.translation - truth).length();
+        assert!(
+            error < 1e-4,
+            "keyframe at {} s off by {error} m",
+            kf.timestamp_sec
+        );
+    }
+}
+
+/// A gyro-intrinsics and a focal state on exact data stay near zero and the
+/// solve still converges: the border Schur complement and the numeric columns.
+#[test]
+fn a_calibration_state_on_exact_data_stays_near_zero() {
+    let session = synthetic_session(0.03);
+    let config = OfflineBaConfig {
+        calibration: OfflineCalibrationConfig {
+            gyro_intrinsics: Some(GyroIntrinsicsPrior { sigma: 0.005 }),
+            camera_focal: Some(FocalSlicePrior {
+                step_sigma: 5e-4,
+                value_sigma: 0.01,
+            }),
+            ..OfflineCalibrationConfig::default()
+        },
+        ..uncapped()
+    };
+    let report = solve(&session, &config).report;
+    assert!(report.final_cost < 1e-3 * report.initial_cost);
+    let (scale, shear) = (
+        report.gyro_scale_pct.unwrap(),
+        report.gyro_shear_mrad.unwrap(),
+    );
+    // 1e-4 as a percentage and in milliradians.
+    assert!(scale.iter().all(|s| s.abs() < 1e-2), "{scale:?}");
+    assert!(shear.iter().all(|s| s.abs() < 1e-1), "{shear:?}");
+    assert_eq!(report.camera_focal_pct.len(), 1);
+    assert!(
+        report.camera_focal_pct[0].iter().all(|s| s.abs() < 1e-2),
+        "{:?}",
+        report.camera_focal_pct
+    );
+}
+
+#[test]
+fn an_older_dump_is_refused() {
+    let mut session = synthetic_session(0.0);
+    session.version = SESSION_DUMP_VERSION + 1;
+    let error = try_solve(&session, &OfflineBaConfig::default());
+    assert!(matches!(error, Err(OfflineBaError::VersionMismatch(_))));
+}
+
+/// An observation naming a landmark the dump does not hold, or a camera the
+/// rig does not have, refuses the session instead of being skipped.
+#[test]
+fn a_session_with_an_index_out_of_range_is_refused() {
+    let mut session = synthetic_session(0.0);
+    session.keyframes[3].observations[2].landmark = 999;
+    let error = try_solve(&session, &OfflineBaConfig::default());
+    assert!(
+        matches!(
+            error,
+            Err(OfflineBaError::IndexOutOfRange {
+                keyframe: 30,
+                what: "landmark",
+                index: 999
+            })
+        ),
+        "{error:?}"
+    );
+    let mut session = synthetic_session(0.0);
+    session.keyframes[5].observations[0].camera = 1;
+    let error = try_solve(&session, &OfflineBaConfig::default());
+    assert!(
+        matches!(
+            error,
+            Err(OfflineBaError::IndexOutOfRange { what: "camera", .. })
+        ),
+        "{error:?}"
+    );
+    let mut session = synthetic_session(0.0);
+    session.landmarks[4].idx = session.landmarks[3].idx;
+    assert!(matches!(
+        try_solve(&session, &OfflineBaConfig::default()),
+        Err(OfflineBaError::InvalidSession(_))
+    ));
+}
+
+/// More keyframes than the cap, a single landmark every keyframe sees (a
+/// quadratic reduced system), and a calibration border past the cap are
+/// refused before the system is allocated.
+#[test]
+fn an_oversized_session_is_refused() {
+    let mut session = synthetic_session(0.0);
+    let template = session.keyframes[0].clone();
+    session.keyframes = (0..=MAX_KEYFRAMES)
+        .map(|k| SessionKeyframe {
+            kf_idx: k as u64,
+            observations: Vec::new(),
+            ..template.clone()
+        })
+        .collect();
+    let error = try_solve(&session, &OfflineBaConfig::default());
+    assert!(
+        matches!(
+            error,
+            Err(OfflineBaError::TooLarge {
+                what: "keyframes",
+                ..
+            })
+        ),
+        "{error:?}"
+    );
+
+    // 2000 keyframes sharing one landmark: about 2e6 pose blocks, 7e7 nonzeros.
+    let mut session = synthetic_session(0.0);
+    let seen = session.keyframes[0].observations[0];
+    session.keyframes = (0..2000)
+        .map(|k| SessionKeyframe {
+            kf_idx: k as u64,
+            timestamp_sec: 1e-3 * k as f64,
+            observations: vec![seen],
+            ..template.clone()
+        })
+        .collect();
+    let error = try_solve(&session, &OfflineBaConfig::default());
+    assert!(
+        matches!(
+            error,
+            Err(OfflineBaError::TooLarge {
+                what: "reduced-system nonzeros",
+                ..
+            })
+        ),
+        "{error:?}"
+    );
+
+    // 64 slices of rotation and focal per camera on 9 999 keyframes: a
+    // 149 985 × 256 border.
+    let mut session = synthetic_session(0.0);
+    session.keyframes = (0..MAX_KEYFRAMES - 1)
+        .map(|k| SessionKeyframe {
+            kf_idx: k as u64,
+            observations: Vec::new(),
+            ..template.clone()
+        })
+        .collect();
+    let config = OfflineBaConfig {
+        calibration: OfflineCalibrationConfig {
+            time_slices: 64,
+            camera_rotation: Some(RotationSlicePrior {
+                step_sigma_deg: 0.05,
+                value_sigma_deg: 1.0,
+            }),
+            camera_focal: Some(FocalSlicePrior {
+                step_sigma: 5e-4,
+                value_sigma: 0.01,
+            }),
+            gyro_intrinsics: None,
+        },
+        ..OfflineBaConfig::default()
+    };
+    let error = try_solve(&session, &config);
+    assert!(
+        matches!(
+            error,
+            Err(OfflineBaError::TooLarge {
+                what: "calibration border entries",
+                ..
+            })
+        ),
+        "{error:?}"
+    );
+}
+
+/// The yaw gauge row is the derivative of `up · Log(R₀ᵀ R)` under the
+/// solver's right perturbation, `J_r⁻ᵀ(φ) up`, also at a tilted keyframe
+/// (roll and pitch are free).
+#[test]
+fn the_yaw_gauge_row_is_its_residual_derivative() {
+    let session = synthetic_session(0.0);
+    let layout = Layout::offline(&OfflineCalibrationConfig::default(), 1);
+    let (problem, start) = Problem::new(&session, VisualInformation::Unit, &layout).unwrap();
+    let observers = problem.observers();
+    let anchors = problem.gauge_anchors(&[], &observers, &start);
+    let anchor = &anchors[0];
+    let step = |d: usize, h: f64| {
+        let mut dx = vec![0.0; 15 * start.keyframes.len()];
+        dx[d] = h;
+        dx
+    };
+    let landmarks = vec![Vec3F64::ZERO; start.landmarks.len()];
+    let mut tilt = step(3, 0.4);
+    tilt[4..6].copy_from_slice(&[0.1, -0.3]);
+    let tilted = start.retracted(&tilt, &landmarks, &[]);
+    let (_, rows) = problem.gauge_rows(anchor, &tilted);
+    let h = 1e-6;
+    for (d, &analytic) in rows[3].1.iter().enumerate().skip(3) {
+        let at = |h: f64| {
+            let state = tilted.retracted(&step(d, h), &landmarks, &[]);
+            problem.gauge_rows(anchor, &state).1[3].0
+        };
+        let numeric = (at(h) - at(-h)) / (2.0 * h);
+        assert!(
+            (numeric - analytic).abs() <= 1e-4 * numeric.abs().max(1.0),
+            "ω{}: numeric {numeric:.6e}, row {analytic:.6e}",
+            d - 3
+        );
+    }
+}
+
+/// A solve that converges before `tighten_from_iteration` still runs the
+/// tight stage: a 5 px outlier goes there.
+#[test]
+fn the_tight_stage_runs_even_after_an_early_convergence() {
+    let mut session = synthetic_session(0.03);
+    session.keyframes[4].observations[7].u += 5.0;
+    let config = OfflineBaConfig {
+        relative_cost_tolerance: 1e-4,
+        tighten_from_iteration: 50,
+        ..OfflineBaConfig::default()
+    };
+    let report = solve(&session, &config).report;
+    assert!(report.iterations < 50, "{} iterations", report.iterations);
+    assert_eq!(report.dropped_outlier, 0);
+    assert_eq!(report.dropped_tight_outlier, 1);
+}
+
+/// The solve observes gravity: told the wrong sign, it cannot reach the cost
+/// of the truth on a rotating walk.
+#[test]
+fn a_flipped_gravity_is_not_absorbed_by_the_accel_bias() {
+    let truth = solve(&sampled_session(0.0, Sampling::Rotating), &uncapped()).report;
+    let mut flipped = sampled_session(0.0, Sampling::Rotating);
+    flipped.gravity_world = GRAVITY.map(|g| -g);
+    let flipped = solve(&flipped, &uncapped()).report;
+    assert!(
+        flipped.final_cost > 1e3 * truth.final_cost.max(1e-6),
+        "final cost {:.3e} with gravity flipped, {:.3e} at the truth",
+        flipped.final_cost,
+        truth.final_cost
+    );
+}
+
+#[test]
+fn a_perturbed_rotating_start_converges_to_the_truth() {
+    let session = sampled_session(0.03, Sampling::Rotating);
+    let result = solve(&session, &uncapped());
+    assert!(result.report.final_cost < 1e-6 * result.report.initial_cost);
+    for (pose, kf) in result.body_poses.iter().zip(&session.keyframes) {
+        let truth = body_position(kf.timestamp_sec);
+        let error = (pose.inverse().translation - truth).length();
+        assert!(
+            error < 1e-4,
+            "keyframe at {} s off by {error} m",
+            kf.timestamp_sec
+        );
+    }
+}
+
+/// Keyframes of two seeds get no IMU edge between them: each is its own
+/// component with its own gauge.
+#[test]
+fn no_imu_edge_crosses_a_reseed() {
+    let mut session = synthetic_session(0.0);
+    for (k, kf) in session.keyframes.iter_mut().enumerate() {
+        kf.segment = u32::from(k >= 5);
+        kf.observations.clear();
+    }
+    let config = OfflineBaConfig {
+        max_iterations: 0,
+        ..OfflineBaConfig::default()
+    };
+    assert_eq!(solve(&session, &config).report.components, 2);
+}
+
+/// The report says why the LM loop ended and counts the accepted steps
+/// apart from the iteration index.
+#[test]
+fn the_report_names_why_the_solve_stopped() {
+    let session = synthetic_session(0.03);
+    let observations: usize = session
+        .keyframes
+        .iter()
+        .map(|kf| kf.observations.len())
+        .sum();
+    let with = |config: OfflineBaConfig| solve(&session, &config).report;
+    let not_run = with(OfflineBaConfig {
+        max_iterations: 0,
+        ..OfflineBaConfig::default()
+    });
+    assert_eq!(not_run.stop, OfflineStop::NotRun);
+    assert_eq!(not_run.accepted_steps, 0);
+    assert_eq!(not_run.observations, observations);
+
+    let capped = with(OfflineBaConfig {
+        max_iterations: 1,
+        ..OfflineBaConfig::default()
+    });
+    assert_eq!(capped.stop, OfflineStop::IterationCap);
+    assert_eq!(capped.accepted_steps, 1);
+
+    // Exact data: the cost reaches its floor and no damping lowers it.
+    let floor = with(uncapped());
+    assert_eq!(floor.stop, OfflineStop::NoDescent);
+    assert!(floor.accepted_steps > 0);
+
+    // A tolerance of 1 ends each stage at its first accepted step.
+    let converged = with(OfflineBaConfig {
+        relative_cost_tolerance: 1.0,
+        ..uncapped()
+    });
+    assert_eq!(converged.stop, OfflineStop::Converged);
+    assert!(converged.accepted_steps > 0);
+    assert!(converged.accepted_steps <= converged.iterations);
+    let line = converged.to_string();
+    assert!(
+        line.contains(&format!(
+            "observations={observations} accepted={} stop=converged",
+            converged.accepted_steps
+        )),
+        "{line}"
+    );
+}
+
+/// The solve depends on the dump alone: two runs give the same bits.
+#[test]
+fn two_solves_of_one_session_agree_bit_for_bit() {
+    let session = synthetic_session(0.03);
+    let (a, b) = (solve(&session, &uncapped()), solve(&session, &uncapped()));
+    assert_eq!(a.report.final_cost.to_bits(), b.report.final_cost.to_bits());
+    for (pa, pb) in a.body_poses.iter().zip(&b.body_poses) {
+        assert_eq!(pa.translation, pb.translation);
+    }
+}
+
+#[test]
+fn offline_settings_are_checked_by_field() {
+    assert!(OfflineBaConfig::default().validate().is_ok());
+    let refused = |config: OfflineBaConfig, field: &str| {
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains(field), "{error}");
+    };
+    refused(
+        OfflineBaConfig {
+            tight_outlier_px: 20.0,
+            ..OfflineBaConfig::default()
+        },
+        "offline_ba.tight_outlier_px",
+    );
+    refused(
+        OfflineBaConfig {
+            calibration: OfflineCalibrationConfig {
+                time_slices: 65,
+                ..OfflineCalibrationConfig::default()
+            },
+            ..OfflineBaConfig::default()
+        },
+        "offline_ba.calibration.time_slices",
+    );
+    refused(
+        OfflineBaConfig {
+            calibration: OfflineCalibrationConfig {
+                gyro_intrinsics: Some(GyroIntrinsicsPrior { sigma: 1e-200 }),
+                ..OfflineCalibrationConfig::default()
+            },
+            ..OfflineBaConfig::default()
+        },
+        "offline_ba.calibration.gyro_intrinsics.sigma",
+    );
+}

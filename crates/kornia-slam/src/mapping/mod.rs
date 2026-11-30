@@ -15,6 +15,7 @@
 
 pub mod ba;
 pub mod culling;
+pub mod global_vi_ba;
 pub mod growth;
 #[cfg(test)]
 mod growth_reference_tests;
