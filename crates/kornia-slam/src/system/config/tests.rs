@@ -897,7 +897,8 @@ fn online_calibration_is_off_by_default_and_checked() {
         );
     }
     let field = "mapping.local_ba.online_calibration.";
-    for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+    // A prior's information is sigma^-2: 1e-200 overflows it, 1e200 makes it 0.
+    for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, 1e-200, 1e200] {
         for (config, name) in [
             (
                 OnlineCalibrationConfig {

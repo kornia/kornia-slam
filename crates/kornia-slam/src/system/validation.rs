@@ -404,27 +404,34 @@ fn validate_local_ba(config: &LocalBaConfig) -> Result<(), ConfigError> {
     validate_online_calibration(&config.online_calibration)
 }
 
-/// Every online calibration sigma: each is the divisor of a prior row.
+/// Every online calibration sigma: each is the divisor of a prior row, and
+/// its information `sigma^-2` (rotation in radians) enters the solve, so that
+/// must be finite and positive too (1e-200 overflows it, 1e200 makes it 0).
 fn validate_online_calibration(config: &OnlineCalibrationConfig) -> Result<(), ConfigError> {
     let at = |field| format!("mapping.local_ba.online_calibration.{field}");
+    let sigma = |field, value: f64, in_solve: f64| {
+        check(at(field), value, POSITIVE)?;
+        check(at(field), in_solve.powi(-2), POSITIVE)
+    };
     if let Some(prior) = config.camera_rotation {
-        check(
-            at("camera_rotation.step_sigma_deg"),
-            prior.step_sigma_deg,
-            POSITIVE,
-        )?;
-        check(
-            at("camera_rotation.value_sigma_deg"),
-            prior.value_sigma_deg,
-            POSITIVE,
-        )?;
+        let (step, value) = (prior.step_sigma_deg, prior.value_sigma_deg);
+        sigma("camera_rotation.step_sigma_deg", step, step.to_radians())?;
+        sigma("camera_rotation.value_sigma_deg", value, value.to_radians())?;
     }
     if let Some(prior) = config.camera_focal {
-        check(at("camera_focal.step_sigma"), prior.step_sigma, POSITIVE)?;
-        check(at("camera_focal.value_sigma"), prior.value_sigma, POSITIVE)?;
+        sigma(
+            "camera_focal.step_sigma",
+            prior.step_sigma,
+            prior.step_sigma,
+        )?;
+        sigma(
+            "camera_focal.value_sigma",
+            prior.value_sigma,
+            prior.value_sigma,
+        )?;
     }
     if let Some(prior) = config.gyro_intrinsics {
-        check(at("gyro_intrinsics.sigma"), prior.sigma, POSITIVE)?;
+        sigma("gyro_intrinsics.sigma", prior.sigma, prior.sigma)?;
     }
     Ok(())
 }
