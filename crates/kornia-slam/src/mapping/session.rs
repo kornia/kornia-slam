@@ -93,6 +93,9 @@ pub struct SessionKeyframe {
     /// (gravity [`SessionDump::gravity_world`], metric): a later alignment
     /// of another segment moves the whole map.
     pub imu_initialized: bool,
+    /// No IMU edge joins it to the keyframe before it: the online IMU chain
+    /// restarted here, after a relocalization jump.
+    pub imu_chain_start: bool,
     pub observations: Vec<SessionObservation>,
 }
 
@@ -157,15 +160,25 @@ pub fn session_rig(rig: &SensorRig) -> SessionRig {
     }
 }
 
-/// Live keyframes and landmarks of `map`, tagged by `segment_of` (segment and
-/// its IMU initialisation) and stamped by `timestamp_of` (a keyframe holds no
-/// stamp of its own). Observations of
+/// What a recording knows of a keyframe beyond the map.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyframeTag {
+    /// [`SessionKeyframe::segment`].
+    pub segment: u32,
+    /// [`SessionKeyframe::imu_initialized`].
+    pub imu_initialized: bool,
+    /// [`SessionKeyframe::imu_chain_start`].
+    pub imu_chain_start: bool,
+}
+
+/// Live keyframes and landmarks of `map`, tagged by `tag_of` and stamped by
+/// `timestamp_of` (a keyframe holds no stamp of its own). Observations of
 /// a landmark the map no longer holds, or of a keypoint the camera cannot
 /// undistort, are left out.
 pub fn snapshot_map<D>(
     map: &Map<D>,
     rig: &SensorRig,
-    segment_of: impl Fn(usize) -> (u32, bool),
+    tag_of: impl Fn(usize) -> KeyframeTag,
     timestamp_of: impl Fn(usize) -> f64,
 ) -> (Vec<SessionKeyframe>, Vec<SessionLandmark>) {
     let points = map.map_points();
@@ -175,7 +188,7 @@ pub fn snapshot_map<D>(
         .keyframes()
         .iter()
         .map(|kf| {
-            let (segment, imu_initialized) = segment_of(kf.frame.idx);
+            let tag = tag_of(kf.frame.idx);
             SessionKeyframe {
                 kf_idx: kf.frame.idx as u64,
                 timestamp_sec: timestamp_of(kf.frame.idx),
@@ -183,8 +196,9 @@ pub fn snapshot_map<D>(
                 velocity_world: kf.velocity_world.to_array(),
                 bias_gyro: kf.imu_bias.gyro.to_array(),
                 bias_accel: kf.imu_bias.accel.to_array(),
-                segment,
-                imu_initialized,
+                segment: tag.segment,
+                imu_initialized: tag.imu_initialized,
+                imu_chain_start: tag.imu_chain_start,
                 observations: observations(kf, &camera, &live),
             }
         })

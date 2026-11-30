@@ -166,6 +166,7 @@ mod tests {
                     bias_accel: [0.0; 3],
                     segment: 0,
                     imu_initialized: true,
+                    imu_chain_start: false,
                     observations: vec![observation(k), observation(k + 1)],
                 })
                 .collect(),

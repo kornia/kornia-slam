@@ -31,7 +31,8 @@ pub(super) struct ImuEdge {
 }
 
 /// The edges of `problem`: consecutive keyframes of one IMU-initialised
-/// segment, at most 10 s apart, with at least two samples between them.
+/// segment, at most 10 s apart, with at least two samples between them, and
+/// no online chain restart (a relocalization jump) between them.
 pub(super) fn build_edges(problem: &Problem) -> Vec<ImuEdge> {
     let pairs = problem
         .timestamps
@@ -44,7 +45,12 @@ pub(super) fn build_edges(problem: &Problem) -> Vec<ImuEdge> {
             let samples = problem.imu.partition_point(|s| s.t <= t1)
                 - problem.imu.partition_point(|s| s.t < t0);
             let initialized = problem.imu_initialized.get(from) == Some(&true);
-            (segment[0] == segment[1] && initialized && t1 - t0 <= MAX_EDGE_GAP_SEC && samples >= 2)
+            let restarted = problem.imu_chain_start.get(from + 1) == Some(&true);
+            (segment[0] == segment[1]
+                && initialized
+                && !restarted
+                && t1 - t0 <= MAX_EDGE_GAP_SEC
+                && samples >= 2)
                 .then_some(ImuEdge {
                     from,
                     to: from + 1,

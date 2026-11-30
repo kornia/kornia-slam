@@ -2425,6 +2425,24 @@ mod recovery_after_loss {
         assert_eq!(log.segment_of(120), (1, true));
     }
 
+    /// A relocalization jump inside one segment restarts the online IMU
+    /// chain: the recording marks the first keyframe after it.
+    #[test]
+    fn the_recording_marks_the_imu_chain_restart_after_a_jump() {
+        let (mut system, _vocabulary) = with_imu_and_closer("session-chain");
+        system.relocalization.while_lost = true;
+        system.set_session_recording(true);
+        system.session.as_mut().unwrap().begin_segment(0, true);
+        system.adopt_relocalized_pose(centred_at(1.4), 40, 11.9, false);
+
+        assert!(system.insert_keyframe(&stereo_frame(141), 12.0, 0, &[]));
+
+        assert_eq!(system.map.lock().unwrap().imu_factors().len(), 0);
+        let log = system.session.as_ref().unwrap();
+        assert!(log.starts_chain(141));
+        assert!(!log.starts_chain(40));
+    }
+
     /// Gravity, biases and scale are kept, so the camera-frame velocity
     /// survives a lost relocalization even with `while_lost` off.
     #[test]

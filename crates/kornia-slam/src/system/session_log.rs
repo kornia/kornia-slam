@@ -2,6 +2,7 @@
 //! (a keyframe holds none of its own) and the seeds the map was built from.
 
 use super::recovery::{SegmentId, Segments};
+use crate::mapping::session::KeyframeTag;
 
 /// Kept only while [`super::SlamSystem::set_session_recording`] is on.
 #[derive(Debug, Default)]
@@ -13,6 +14,9 @@ pub(super) struct SessionLog {
     /// Per segment, in begin order: whether its world is the inertially
     /// aligned one. One entry per seed.
     initialized: Vec<bool>,
+    /// Ascending keyframes where the online IMU chain restarted. One per
+    /// relocalization jump.
+    chain_starts: Vec<usize>,
 }
 
 impl SessionLog {
@@ -33,6 +37,25 @@ impl SessionLog {
         let found = self.segments.of(found_kf);
         if found != self.segments.latest() {
             self.segments.resume(first_kf_idx, found);
+        }
+    }
+
+    /// The online IMU chain restarts at `kf_idx`: no edge joins it to the
+    /// keyframe before it.
+    pub(super) fn break_chain(&mut self, kf_idx: usize) {
+        self.chain_starts.push(kf_idx);
+    }
+
+    pub(super) fn starts_chain(&self, kf_idx: usize) -> bool {
+        self.chain_starts.binary_search(&kf_idx).is_ok()
+    }
+
+    pub(super) fn tag_of(&self, kf_idx: usize) -> KeyframeTag {
+        let (segment, imu_initialized) = self.segment_of(kf_idx);
+        KeyframeTag {
+            segment,
+            imu_initialized,
+            imu_chain_start: self.starts_chain(kf_idx),
         }
     }
 

@@ -315,6 +315,8 @@ pub(super) struct Problem<'a> {
     pub(super) segments: Vec<u32>,
     /// Whether each keyframe's segment is IMU-initialised.
     pub(super) imu_initialized: Vec<bool>,
+    /// Whether the online IMU chain restarted at each keyframe.
+    pub(super) imu_chain_start: Vec<bool>,
     /// Calibration time slice of each keyframe.
     pub(super) slices: Vec<usize>,
     pub(super) observations: Vec<Observation>,
@@ -438,6 +440,7 @@ impl<'a> Problem<'a> {
             timestamps,
             segments: keyframes.iter().map(|kf| kf.segment).collect(),
             imu_initialized: keyframes.iter().map(|kf| kf.imu_initialized).collect(),
+            imu_chain_start: keyframes.iter().map(|kf| kf.imu_chain_start).collect(),
             slices,
             observations,
             by_landmark,

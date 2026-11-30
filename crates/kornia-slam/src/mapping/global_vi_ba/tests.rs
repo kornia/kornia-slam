@@ -59,6 +59,7 @@ fn keyframe(k: usize, pose_cw: Pose3d, observations: Vec<SessionObservation>) ->
         bias_accel: [0.0; 3],
         segment: 0,
         imu_initialized: true,
+        imu_chain_start: false,
         observations,
     }
 }
@@ -1102,4 +1103,17 @@ fn a_gyro_scale_error_is_recovered() {
         calibrated.imu_rot_whitened,
         plain.imu_rot_whitened
     );
+}
+
+/// The online IMU chain restarted at keyframe 6 (a relocalization jump): no
+/// edge joins it to keyframe 5.
+#[test]
+fn no_imu_edge_joins_a_chain_restart() {
+    let mut session = synthetic_session(0.0);
+    session.keyframes[6].imu_chain_start = true;
+    let layout = Layout::offline(&OfflineCalibrationConfig::default(), 1);
+    let (problem, _) = Problem::new(&session, VisualInformation::Unit, &layout).unwrap();
+    let edges = super::imu_edges::build_edges(&problem);
+    assert_eq!(edges.len(), 7);
+    assert!(edges.iter().all(|e| e.to != 6));
 }

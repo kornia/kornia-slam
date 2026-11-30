@@ -832,7 +832,7 @@ impl SlamSystem {
         let (keyframes, landmarks) = snapshot_map(
             &map,
             &self.rig,
-            |kf| log.segment_of(kf),
+            |kf| log.tag_of(kf),
             |frame| log.timestamp_of(frame),
         );
         Some(SessionDump {
@@ -3077,6 +3077,9 @@ impl SlamSystem {
 
         self.inertial.last_keyframe_timestamp_sec = Some(timestamp_sec);
         if let Some(gap) = self.state.relocalization_jump.take() {
+            if let Some(session) = self.session.as_mut() {
+                session.break_chain(frame.idx);
+            }
             // The rejoin is recorded here, not at the relocalized frame: a loss
             // before this keyframe leaves the just-lost segment the latest.
             if let KeyframeGap::Relocalized { found_kf, .. } = gap {
