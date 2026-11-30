@@ -18,7 +18,9 @@ use crate::mapping::map::ImuFactor;
 use crate::mapping::{Keyframe, Map, MapPoint};
 use crate::tracking::motion::{InertialPrediction, predict_pose};
 use crate::tracking::pose_estimation::Estimate;
-use crate::tracking::pose_estimation::map_projection::MapProjectionRejectReason;
+use crate::tracking::pose_estimation::map_projection::{
+    KeyframeObservations, MapProjectionRejectReason,
+};
 use crate::tracking::pose_estimation::pose_inertial::{
     Anchor, FrameNavState, NavPrior, PoseInertialObservation, solve_pose_inertial,
 };
@@ -432,12 +434,35 @@ impl SlamSystem {
         // The solve's outliers leave the frame, as ORB-SLAM3 drops them
         // (`mvbOutlier`), so neither the tracks nor the keyframe decision
         // read them.
-        estimate.matches = match_of_row
+        let kept: Vec<(usize, usize)> = match_of_row
             .iter()
             .zip(&solution.inliers)
             .filter(|&(_, &inlier)| inlier)
             .map(|(&at, _)| estimate.matches[at])
             .collect();
+        // The solve's outliers stay claimed, as the PnP gate's do.
+        if self.tracker.map_projection_config().keyframe_observations
+            == KeyframeObservations::PnpInliersClaimed
+        {
+            let mut solved_inlier = vec![false; estimate.matches.len()];
+            for (&at, _) in match_of_row
+                .iter()
+                .zip(&solution.inliers)
+                .filter(|&(_, &inlier)| inlier)
+            {
+                if let Some(flag) = solved_inlier.get_mut(at) {
+                    *flag = true;
+                }
+            }
+            let dropped = estimate
+                .matches
+                .iter()
+                .zip(&solved_inlier)
+                .filter(|&(_, &inlier)| !inlier)
+                .map(|(&pair, _)| pair);
+            estimate.withheld.extend(dropped);
+        }
+        estimate.matches = kept;
         let epoch = self.map.lock().ok().map(|map| map.world_epoch());
         Ok(Some(PoseInertialCommit {
             velocity: solution.state.velocity,

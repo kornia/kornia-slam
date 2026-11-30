@@ -1125,11 +1125,19 @@ mod pose_inertial_guards {
         map_with_keyframe_seeing,
     };
     use crate::tracking::pose_estimation::Estimate;
+    use crate::tracking::pose_estimation::map_projection::KeyframeObservations;
 
     /// A monocular-inertial system solving every tracked frame from its last
     /// keyframe 0 (t = 0), with 2 s of IMU at rest and the debug log on.
     fn system() -> SlamSystem {
-        let config = config(CameraSelection::Mono, true, LoopClosingMode::Disabled);
+        system_from(config(
+            CameraSelection::Mono,
+            true,
+            LoopClosingMode::Disabled,
+        ))
+    }
+
+    fn system_from(config: SystemConfig) -> SlamSystem {
         let rig = mono_rig().with_imu(Pose3d::IDENTITY);
         let mut system = SlamSystem::build(config, rig).unwrap();
         system.tracking_config.pose_inertial = PoseInertial::LastKeyframe;
@@ -1299,6 +1307,55 @@ mod pose_inertial_guards {
         };
         assert_eq!(with(PoseInertialMinInliers::Visual), (false, 1));
         assert_eq!(with(PoseInertialMinInliers::WithPrediction), (true, 0));
+    }
+
+    /// [`an_accepted_solve_keeps_only_its_inlier_matches`] under `observations`:
+    /// what the solve leaves in `withheld`.
+    fn withheld_after_a_solve(observations: KeyframeObservations) -> Vec<(usize, usize)> {
+        let points: Vec<Vec3F64> = (0..40)
+            .map(|i| {
+                Vec3F64::new(
+                    (i % 8) as f64 * 0.3 - 1.05,
+                    (i / 8) as f64 * 0.25 - 0.5,
+                    4.0,
+                )
+            })
+            .collect();
+        let mut config = config(CameraSelection::Mono, true, LoopClosingMode::Disabled);
+        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
+        orb.mapping.keyframe_observations = observations;
+        let mut system = system_from(config);
+        system.camera = parallax_camera();
+        *system.map.lock().unwrap() = map_with_keyframe_seeing(Pose3d::IDENTITY, points.clone());
+        system.inertial.gravity_world = Vec3F64::ZERO;
+        let frame = frame_seeing_points(10, Pose3d::IDENTITY, &points);
+        let mut matches: Vec<(usize, usize)> = (0..points.len()).map(|i| (i, i)).collect();
+        matches[0] = (0, 1);
+        matches[1] = (1, 0);
+        let mut estimate = Estimate {
+            pose: Pose3d::IDENTITY,
+            matches,
+            inliers: points.len(),
+            most_voted_keyframe: None,
+            withheld: Vec::new(),
+        };
+        let commit = system
+            .refine_pose_inertial(&frame, &mut estimate, 0.45, 0.5)
+            .unwrap();
+        assert!(commit.is_some());
+        assert_eq!(estimate.matches.len(), 38);
+        estimate.withheld
+    }
+
+    /// Under `PnpInliersClaimed` the solve's outliers stay claimed, as the
+    /// PnP gate's do, so stereo seeding does not duplicate their landmarks.
+    #[test]
+    fn a_pose_inertial_outlier_stays_claimed_under_pnp_inliers_claimed() {
+        assert_eq!(
+            withheld_after_a_solve(KeyframeObservations::PnpInliersClaimed),
+            vec![(0, 1), (1, 0)]
+        );
+        assert!(withheld_after_a_solve(KeyframeObservations::AllMatches).is_empty());
     }
 
     /// The solve's outliers leave the frame's matches, as ORB-SLAM3 drops
