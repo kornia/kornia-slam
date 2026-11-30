@@ -3166,7 +3166,7 @@ impl SlamSystem {
             KeyframeGrowth::Mapping => {
                 self.local_mapping.submit_growth(GrowthJob {
                     plan: growth_plan,
-                    match_config: self.two_view_init_config.match_config.clone(),
+                    match_config: self.two_view_init_config.match_config,
                     triangulation_config: self.two_view_init_config.triangulation_config.clone(),
                     min_baseline_ratio: self.growth_min_baseline_ratio,
                 });
