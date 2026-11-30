@@ -39,6 +39,7 @@ pub struct BaSnapshot<D = RBrief> {
     pub(super) scale_pyramid: ScalePyramid,
     pub(super) marginal_prior: Option<MarginalPrior>,
     pub(super) keyframe_removals: u64,
+    pub(super) map_resets: u64,
 }
 
 /// Estimated quantities for a captured keyframe; identity stays in the snapshot.
@@ -178,6 +179,11 @@ impl<D> BaSnapshot<D> {
         self.marginal_prior.as_ref()
     }
 
+    /// The map's count of tracking resets at capture.
+    pub(crate) fn map_resets(&self) -> u64 {
+        self.map_resets
+    }
+
     /// The snapshot's world epoch.
     pub(crate) fn world_epoch(&self) -> u64 {
         self.world_epoch
@@ -254,6 +260,7 @@ impl<D: Descriptor> Map<D> {
                 .clone()
                 .filter(|prior| prior.world_epoch == self.world_epoch),
             keyframe_removals: self.keyframe_removals,
+            map_resets: self.resets,
         }
     }
 

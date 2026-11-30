@@ -94,6 +94,9 @@ pub struct Map<D = RBrief> {
     /// Keyframes removed so far. A merge captured before a removal drops the
     /// prior it carries: it may have been eliminated over the removed keyframe.
     keyframe_removals: u64,
+    /// Tracking resets and give-up re-seeds so far: local mapping starts the
+    /// online calibration of the map that follows one from the factory value.
+    resets: u64,
 }
 
 impl Default for Map {
@@ -113,6 +116,7 @@ impl<D> Map<D> {
             scale_pyramid,
             marginal_prior: None,
             keyframe_removals: 0,
+            resets: 0,
         }
     }
 
@@ -186,6 +190,11 @@ impl<D> Map<D> {
     /// belongs to another world.
     pub(crate) fn world_epoch(&self) -> u64 {
         self.world_epoch
+    }
+
+    /// Counts a tracking reset or give-up re-seed.
+    pub(crate) fn note_reset(&mut self) {
+        self.resets = self.resets.wrapping_add(1);
     }
 
     /// The stored marginal prior, if it was built in the current world epoch.

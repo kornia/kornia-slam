@@ -127,9 +127,9 @@ it was). `MappingConfig` gains `local_ba` and is no longer `Eq`. `ViBaParams` ga
 and `prior`, `KeyframeJob` gains `tracked_inliers`, `LocalBaMergeResult` gains `erase`, and `ViBaError` gains
 `InvalidObservationSigma`. `LocalBaParams` and `LocalBaConfig` also gain `online_calibration`,
 `LocalBaStats` gains `calibration_gated`, `calibration_columns` and `calibration_edges_without_samples`,
-`MarginalPrior` gains `calibration` and `KeyframeJob` gains `map_resets`; a struct literal must set the
-new fields or use `..Default::default()`. A `Rig` selection refuses a rig of more than 256 cameras (an
-observation's camera index is a `u8`).
+and `MarginalPrior` gains `calibration`; a struct literal must set the new fields or use
+`..Default::default()`. A `Rig` selection refuses a rig of more than 256 cameras (an observation's camera
+index is a `u8`).
 
 **After a give-up, a re-seeding frame can relocalize into an older part of the map (opt-in, not scored).**
 `tracking_loss.reseed.relocalize_when_lost` (`false` by default, unchanged bit for bit) makes each frame of
