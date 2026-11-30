@@ -1,8 +1,9 @@
 //! The gauge prior of the offline solve: per connected component, its
 //! earliest keyframe's position and yaw held at the start. A component with
 //! no IMU edge has roll and pitch unobserved too, and without a depth row or
-//! a camera across a known baseline its scale as well; those get prior rows
-//! of their own.
+//! two cameras across a known baseline its scale as well; those get prior
+//! rows of their own. The anchors are rebuilt when an outlier stage drops
+//! observations, so what a component holds follows its active rows.
 
 use kornia_algebra::{Mat3F64, SO3F64, Vec3F64};
 
@@ -27,7 +28,7 @@ pub(super) struct GaugeAnchor {
     rotation_bw: Mat3F64,
     /// No IMU edge: roll and pitch are held too.
     full_rotation: bool,
-    /// No IMU edge and no metric row (depth, or a camera across a baseline):
+    /// No IMU edge and no metric rows (depth, or two cameras across a baseline):
     /// the keyframe farthest from the anchor and its starting distance (m),
     /// which a scale row holds.
     scale: Option<(usize, f64)>,
@@ -56,9 +57,20 @@ fn root(parent: &mut [usize], mut k: usize) -> usize {
 #[derive(Clone, Copy, Default)]
 struct Component {
     inertial: bool,
-    /// A depth row, or a pixel row of a camera off the primary by a known
-    /// baseline: either fixes metric scale.
+    /// A depth row, or active rows of two cameras with distinct centres:
+    /// either fixes metric scale. One camera alone does not, wherever it sits:
+    /// `X' = b + s (X − b)` about its centre `b` moves none of its pixels.
     metric: bool,
+    /// Centre of the first camera seen, until a second centre makes it metric.
+    centre: Option<Vec3F64>,
+}
+
+impl Component {
+    fn observe(&mut self, centre: Vec3F64, depth: bool) {
+        let across = self.centre.is_some_and(|first| first != centre);
+        self.metric |= depth || across;
+        self.centre.get_or_insert(centre);
+    }
 }
 
 impl Problem<'_> {
@@ -87,9 +99,9 @@ impl Problem<'_> {
             components[root(&mut parent, a)].inertial = true;
         }
         for (o, obs) in self.observations.iter().enumerate() {
-            let baseline = self.cameras.get(obs.camera).is_some_and(|c| c.off_primary);
-            if (obs.depth.is_some() || baseline) && self.is_active(o) {
-                components[root(&mut parent, obs.keyframe)].metric = true;
+            if let (Some(camera), true) = (self.cameras.get(obs.camera), self.is_active(o)) {
+                components[root(&mut parent, obs.keyframe)]
+                    .observe(camera.centre, obs.depth.is_some());
             }
         }
         let position = |k: usize| state.keyframes[k].pose_bw.inverse().translation;

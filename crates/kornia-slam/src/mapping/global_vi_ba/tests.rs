@@ -1239,10 +1239,9 @@ fn a_clamped_projection_turns_the_actual_point() {
     check_observation_rows(&problem, &start, &layout, o);
 }
 
-/// A second camera 0.1 m from the primary fixes metric scale through its
-/// pixel rows, as a depth row does: no scale row for that component.
-#[test]
-fn a_component_seen_across_a_baseline_holds_no_scale() {
+/// The synthetic session with a second camera 0.1 m from the primary seeing
+/// every landmark the primary sees.
+fn two_camera_session() -> SessionDump {
     let mut session = synthetic_session(0.0);
     let mut second = session.rig.cameras[0].clone();
     second.primary_from_camera.translation = [0.1, 0.0, 0.0];
@@ -1259,12 +1258,58 @@ fn a_component_seen_across_a_baseline_holds_no_scale() {
             .collect();
         kf.observations.extend(seen);
     }
+    session
+}
+
+/// The gauge of a single-component session's problem.
+fn only_anchor(problem: &Problem, start: &State) -> super::gauge::GaugeAnchor {
+    let mut anchors = problem.gauge_anchors(&[], &problem.observers(), start);
+    assert_eq!(anchors.len(), 1);
+    anchors.swap_remove(0)
+}
+
+/// Two cameras 0.1 m apart fix metric scale through their pixel rows, as a
+/// depth row does: no scale row for that component.
+#[test]
+fn a_component_seen_across_a_baseline_holds_no_scale() {
+    let session = two_camera_session();
     let layout = Layout::offline(&OfflineCalibrationConfig::default(), 2);
     let (problem, start) = Problem::new(&session, VisualInformation::Unit, &layout).unwrap();
-    let anchors = problem.gauge_anchors(&[], &problem.observers(), &start);
-    assert_eq!(anchors.len(), 1);
-    assert!(!anchors[0].holds_scale());
-    assert_eq!(gauge_row_count(&problem, &anchors[0], &start), 6);
+    let anchor = only_anchor(&problem, &start);
+    assert!(!anchor.holds_scale());
+    assert_eq!(gauge_row_count(&problem, &anchor, &start), 6);
+}
+
+/// One camera alone observes no scale wherever it sits (a scale about its
+/// centre moves none of its pixels): a component seen only by the secondary
+/// camera, or left so by an outlier stage, keeps its scale row.
+#[test]
+fn a_component_seen_by_one_secondary_camera_holds_its_scale() {
+    let mut session = two_camera_session();
+    for kf in &mut session.keyframes {
+        kf.observations.retain(|o| o.camera == 1);
+    }
+    let layout = Layout::offline(&OfflineCalibrationConfig::default(), 2);
+    let (problem, start) = Problem::new(&session, VisualInformation::Unit, &layout).unwrap();
+    let anchor = only_anchor(&problem, &start);
+    assert!(anchor.holds_scale());
+    assert_eq!(gauge_row_count(&problem, &anchor, &start), 7);
+
+    // Both cameras, every primary observation an outlier.
+    let mut session = two_camera_session();
+    for o in session
+        .keyframes
+        .iter_mut()
+        .flat_map(|kf| &mut kf.observations)
+    {
+        if o.camera == 0 {
+            o.u += 50.0;
+        }
+    }
+    let (problem, start) = Problem::new(&session, VisualInformation::Unit, &layout).unwrap();
+    assert!(!only_anchor(&problem, &start).holds_scale());
+    problem.drop_outliers(&start, &layout, 10.0);
+    assert!(only_anchor(&problem, &start).holds_scale());
 }
 
 /// No accepted step raises the objective the solve tracks: the descent test

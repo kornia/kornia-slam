@@ -192,9 +192,9 @@ pub(super) struct Camera {
     pub(super) cx: f64,
     pub(super) cy: f64,
     pub(super) camera_from_body: Pose3d,
-    /// Offset from the primary camera by a known baseline: its rows observe
-    /// metric scale.
-    pub(super) off_primary: bool,
+    /// Optical centre in the primary camera's frame (m): two cameras with
+    /// distinct centres seeing one component observe its metric scale.
+    pub(super) centre: Vec3F64,
 }
 
 /// A keyframe's 15-DoF state: `T_bw`, world velocity (m/s) and IMU bias.
@@ -755,7 +755,7 @@ fn cameras(session: &SessionDump, body_from_primary: &Pose3d) -> Vec<Camera> {
                 .to_pose()
                 .inverse()
                 .compose(&primary_from_body),
-            off_primary: Vec3F64::from_array(c.primary_from_camera.translation).length() > 0.0,
+            centre: Vec3F64::from_array(c.primary_from_camera.translation),
         })
         .collect()
 }
