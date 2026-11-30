@@ -1148,3 +1148,49 @@ fn a_non_finite_observation_is_refused() {
         );
     }
 }
+
+/// 750 landmarks each seen by the same 300 keyframes: 3.4e7 observer pairs
+/// whose blocks repeat (1.6e6 nonzeros, under the cap), so only the pair
+/// count bounds the pattern loop.
+#[test]
+fn a_session_with_too_many_observer_pairs_is_refused() {
+    let mut session = synthetic_session(0.0);
+    let template = session.keyframes[0].clone();
+    let seen: Vec<SessionObservation> = (0..750u32)
+        .map(|landmark| SessionObservation {
+            landmark,
+            u: CX as f32,
+            v: CY as f32,
+            ..template.observations[0]
+        })
+        .collect();
+    session.keyframes = (0..300)
+        .map(|k| SessionKeyframe {
+            kf_idx: k as u64,
+            timestamp_sec: 1e-3 * k as f64,
+            observations: seen.clone(),
+            ..template.clone()
+        })
+        .collect();
+    session.landmarks = (0..750u32)
+        .map(|idx| SessionLandmark {
+            idx,
+            position_world: [0.0, 0.0, 4.0],
+        })
+        .collect();
+    let config = OfflineBaConfig {
+        max_iterations: 1,
+        ..OfflineBaConfig::default()
+    };
+    let error = try_solve(&session, &config);
+    assert!(
+        matches!(
+            error,
+            Err(OfflineBaError::TooLarge {
+                what: "landmark observer pairs",
+                ..
+            })
+        ),
+        "{error:?}"
+    );
+}

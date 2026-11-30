@@ -109,6 +109,13 @@ impl Pattern {
         imu_pairs: &[(usize, usize)],
         observers: &[Vec<usize>],
     ) -> Result<Self, OfflineBaError> {
+        // Every pair of a landmark's observers is visited below, even when its
+        // block exists already: the nonzero cap bounds memory, this the time.
+        let pairs = observers
+            .iter()
+            .map(|kfs| kfs.len() * kfs.len().saturating_sub(1) / 2)
+            .fold(0usize, usize::saturating_add);
+        too_large("landmark observer pairs", pairs, MAX_SYSTEM_ENTRIES)?;
         let mut blocks = Blocks::new(keyframes)?;
         for &(a, b) in imu_pairs {
             if a != b {
