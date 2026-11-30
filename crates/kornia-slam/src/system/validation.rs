@@ -129,6 +129,11 @@ impl OrbSlamPipeline {
         }
         validate_keyframes(&self.keyframes, sensors.imu)?;
         validate_local_ba(&self.mapping.local_ba)?;
+        check(
+            "mapping.growth_min_baseline_ratio",
+            self.mapping.growth_min_baseline_ratio,
+            NON_NEGATIVE,
+        )?;
         if let GrowthNeighbours::OrbSlam3 { covisible } = self.mapping.growth_neighbours {
             check(
                 "mapping.growth_neighbours.covisible",

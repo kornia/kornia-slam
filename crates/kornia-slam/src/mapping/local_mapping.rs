@@ -335,6 +335,7 @@ pub(crate) struct GrowthJob {
     pub plan: KeyframeGrowthPlan,
     pub match_config: <RBrief as Descriptor>::MatchConfig,
     pub triangulation_config: TriangulationConfig,
+    pub min_baseline_ratio: f64,
 }
 
 impl GrowthJob {
@@ -346,6 +347,7 @@ impl GrowthJob {
             camera,
             &self.match_config,
             &self.triangulation_config,
+            self.min_baseline_ratio,
         );
         GrowthOutcome {
             keyframe_idx,

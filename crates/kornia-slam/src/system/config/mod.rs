@@ -444,6 +444,10 @@ pub struct MappingConfig {
     pub growth_neighbours: GrowthNeighbours,
     /// The thread keyframe growth and forward fusion run on.
     pub keyframe_growth: KeyframeGrowth,
+    /// Smallest baseline, as a fraction of a camera's median scene depth in
+    /// the new keyframe, from which a keyframe pair grows map points in that
+    /// camera; `0.0` is off.
+    pub growth_min_baseline_ratio: f64,
 }
 
 /// The local BA / VI-BA window and its solve. The defaults are the
@@ -751,6 +755,13 @@ impl fmt::Display for SystemConfig {
                 f,
                 "  growth neighbours: {:?}",
                 orb.mapping.growth_neighbours
+            )?;
+        }
+        if orb.mapping.growth_min_baseline_ratio > 0.0 {
+            writeln!(
+                f,
+                "  growth: pairs under baseline/depth {} skipped",
+                orb.mapping.growth_min_baseline_ratio
             )?;
         }
         let ba = &orb.mapping.local_ba;

@@ -125,6 +125,10 @@ pub fn rig_seeds<D>(
 /// A rig keyframe pair grows in each camera separately: camera `c`'s features
 /// of both keyframes, triangulated from camera `c`'s poses, so a landmark
 /// may be seen by a secondary camera only.
+///
+/// A camera's pair grows nothing when its baseline is under
+/// `min_baseline_ratio` times the median depth of the landmarks that camera
+/// sees in the current keyframe; `0.0` turns the gate off.
 pub fn pair_growth_request<D: Descriptor>(
     map: &Map<D>,
     prev_kf_idx: usize,
@@ -132,10 +136,12 @@ pub fn pair_growth_request<D: Descriptor>(
     match_config: &D::MatchConfig,
     triangulation_config: &TriangulationConfig,
     camera: &PinholeCamera,
+    min_baseline_ratio: f64,
 ) -> Option<MapInsertion<D>> {
     let prev_kf = map.get_keyframe(prev_kf_idx)?;
     let curr_kf = map.get_keyframe(curr_kf_idx)?;
     let scale_factor = map.scale_pyramid().factor;
+    let gated = min_baseline_ratio > 0.0;
     let geometry = curr_kf
         .frame
         .rig
@@ -143,6 +149,14 @@ pub fn pair_growth_request<D: Descriptor>(
         .as_ref()
         .filter(|_| curr_kf.frame.is_rig() && prev_kf.frame.is_rig());
     let Some(geometry) = geometry else {
+        let poses = (
+            &prev_kf.frame.pose_world_to_cam,
+            &curr_kf.frame.pose_world_to_cam,
+        );
+        let depth_m = gated.then(|| map.scene_median_depth(curr_kf_idx)).flatten();
+        if !baseline_admitted(poses, min_baseline_ratio, depth_m) {
+            return None;
+        }
         return pair_growth_in_camera(
             (prev_kf, curr_kf),
             0,
@@ -171,6 +185,14 @@ pub fn pair_growth_request<D: Descriptor>(
                 view.pose(&curr_kf.frame.pose_world_to_cam),
             )
         };
+        // Its own scene: a side camera facing a near wall is not gated by
+        // the primary's far one.
+        let depth_m = gated
+            .then(|| map.camera_median_depth(curr_kf_idx, c, &curr_pose))
+            .flatten();
+        if !baseline_admitted((&prev_pose, &curr_pose), min_baseline_ratio, depth_m) {
+            continue;
+        }
         let Some(request) = pair_growth_in_camera(
             (prev_kf, curr_kf),
             c,
@@ -198,6 +220,22 @@ pub fn pair_growth_request<D: Descriptor>(
         );
     }
     (!merged.landmarks.is_empty()).then_some(merged)
+}
+
+/// Whether a pair with world-to-camera poses `(prev, curr)` is wide enough:
+/// its baseline at least `min_ratio` times `scene_depth_m`. Without a depth
+/// or with the gate off, every pair is.
+fn baseline_admitted(
+    (prev_pose, curr_pose): (&Pose3d, &Pose3d),
+    min_ratio: f64,
+    scene_depth_m: Option<f64>,
+) -> bool {
+    match scene_depth_m {
+        Some(depth) if min_ratio > 0.0 => {
+            Pose3d::between(prev_pose, curr_pose).translation.length() >= min_ratio * depth
+        }
+        _ => true,
+    }
 }
 
 /// [`pair_growth_request`] over the features of rig camera `camera_idx`,
@@ -612,6 +650,7 @@ mod tests {
             &kornia_imgproc::features::OrbMatchConfig::default(),
             &TriangulationConfig::default(),
             &camera(),
+            0.0,
         );
         let _ = neighbor_fusion_links(&map, 10, &[10], &camera());
 
@@ -656,6 +695,7 @@ mod tests {
             &kornia_imgproc::features::OrbMatchConfig::default(),
             &TriangulationConfig::default(),
             &camera,
+            0.0,
         )
         .expect("a well-conditioned pair should propose landmarks");
         assert_eq!(request.landmarks.len(), points.len());
@@ -680,6 +720,7 @@ mod tests {
                 &kornia_imgproc::features::OrbMatchConfig::default(),
                 &TriangulationConfig::default(),
                 &camera,
+                0.0,
             )
             .is_none(),
             "every feature is claimed, so nothing is left to propose"
@@ -728,6 +769,7 @@ mod tests {
             &kornia_imgproc::features::OrbMatchConfig::default(),
             &TriangulationConfig::default(),
             &camera,
+            0.0,
         )
         .expect("a well-conditioned pair should propose landmarks");
         assert_eq!(request.landmarks.len(), points.len());
@@ -814,6 +856,94 @@ mod tests {
         assert_eq!(links.len(), 1);
         assert_eq!(links[0].landmark, LandmarkTarget::Existing(landmark));
         assert_eq!(links[0].observation.feature_idx, 0);
+    }
+
+    /// Each rig camera's baseline gate uses that camera's own median depth.
+    /// Camera 0 sees landmarks 30 m away, the side camera a wall 3 m away;
+    /// keyframes 0.3 m apart under a 0.02 ratio. Measured against camera 0's
+    /// scene (0.3 < 0.6) the side camera would grow nothing; against its own
+    /// (0.3 >= 0.06) its 20 unlinked features grow.
+    #[test]
+    fn a_side_camera_is_gated_by_its_own_scene_depth() {
+        let rig = std::sync::Arc::new(crate::rig::tests::two_camera_rig(90.0));
+        let primary = rig.view(0).unwrap().pinhole.clone();
+        let side = rig.view(1).unwrap().pinhole.clone();
+        let in_camera = |c: usize, depth: f64, n: usize| -> Vec<Vec3F64> {
+            let to_world = rig.view(c).unwrap().pose(&Pose3d::IDENTITY).inverse();
+            (0..n)
+                .map(|i| {
+                    let local = Vec3F64::new(
+                        (i % 5) as f64 * 0.5 - 1.0,
+                        (i / 5) as f64 * 0.3 - 0.6,
+                        depth,
+                    );
+                    to_world.transform_point(&local)
+                })
+                .collect()
+        };
+        let far = in_camera(0, 30.0, 20);
+        let near = in_camera(1, 3.0, 25);
+        let frame = |idx: usize, y_m: f64| {
+            let mut frame = test_frame(idx, (0..45).map(|i| [i as u8; 32]).collect());
+            frame.pose_world_to_cam.translation = Vec3F64::new(0.0, -y_m, 0.0);
+            let pixel = |camera: &PinholeCamera, c: usize, p: &Vec3F64| {
+                let p = rig
+                    .view(c)
+                    .unwrap()
+                    .pose(&frame.pose_world_to_cam)
+                    .transform_point(p);
+                let px = camera.project_to_pixel(&p, 0.0).unwrap();
+                [px.x as f32, px.y as f32]
+            };
+            frame.features.keypoints_xy = far
+                .iter()
+                .map(|p| pixel(&primary, 0, p))
+                .chain(near.iter().map(|p| pixel(&side, 1, p)))
+                .collect();
+            frame.rig = crate::frame::RigFeatures {
+                geometry: Some(std::sync::Arc::clone(&rig)),
+                camera_ranges: vec![0..20, 20..45],
+                ..Default::default()
+            };
+            frame
+        };
+        let mut map = Map::new();
+        map.insert_keyframe(Keyframe::from_frame(frame(10, 0.0)))
+            .unwrap();
+        map.insert_keyframe(Keyframe::from_frame(frame(20, 0.3)))
+            .unwrap();
+        for (feature_idx, position) in far.iter().chain(&near[..5]).enumerate() {
+            map.insert_landmark(LandmarkSeed {
+                position: *position,
+                color: [0; 3],
+                reference: ObservationKey {
+                    keyframe_idx: 20,
+                    feature_idx,
+                },
+            })
+            .unwrap();
+        }
+
+        let request = pair_growth_request(
+            &map,
+            10,
+            20,
+            &kornia_imgproc::features::OrbMatchConfig::default(),
+            &TriangulationConfig::default(),
+            &primary,
+            0.02,
+        );
+
+        let grown: Vec<usize> = request
+            .map(|r| {
+                r.landmarks
+                    .iter()
+                    .map(|s| s.reference.feature_idx)
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(grown.len(), 20, "{grown:?}");
+        assert!(grown.iter().all(|f| (25..45).contains(f)), "{grown:?}");
     }
 
     #[test]
@@ -957,8 +1087,15 @@ mod tests {
                 &triangulation_config,
                 scale_factor,
             );
-            let got =
-                pair_growth_request(map, 10, 20, &match_config, &triangulation_config, &camera);
+            let got = pair_growth_request(
+                map,
+                10,
+                20,
+                &match_config,
+                &triangulation_config,
+                &camera,
+                0.0,
+            );
             let (Some(expected), Some(got)) = (expected, got) else {
                 panic!("case {case}: both bodies must propose landmarks");
             };

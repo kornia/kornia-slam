@@ -50,6 +50,7 @@ pub(crate) struct SystemSettings {
     pub local_ba: LocalBaParams,
     pub growth_neighbours: GrowthNeighbours,
     pub keyframe_growth: KeyframeGrowth,
+    pub growth_min_baseline_ratio: f64,
     /// Metric baseline of the rectified pair under [`CameraSelection::Stereo`];
     /// `None` for every other selection, whatever the rig could offer.
     pub stereo_baseline_m: Option<f64>,
@@ -174,6 +175,7 @@ impl SystemConfig {
             local_ba: orb.mapping.local_ba.params(),
             growth_neighbours: orb.mapping.growth_neighbours,
             keyframe_growth: orb.mapping.keyframe_growth,
+            growth_min_baseline_ratio: orb.mapping.growth_min_baseline_ratio,
             stereo_baseline_m,
             multi_camera,
             stereo_close_depth_m: close_depth_baseline_m

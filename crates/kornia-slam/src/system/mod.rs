@@ -219,6 +219,7 @@ pub struct SlamSystem {
     local_ba: LocalBaParams,
     growth_neighbours: GrowthNeighbours,
     keyframe_growth: KeyframeGrowth,
+    growth_min_baseline_ratio: f64,
     // The newest keyframe whose queued growth has come back (`KeyframeGrowth::Mapping`).
     growth_done_through: Option<usize>,
     // Place recognition for every keyframe, and loop closing when configured.
@@ -342,6 +343,7 @@ impl SlamSystem {
             tracking_config: settings.tracking,
             growth_neighbours: settings.growth_neighbours,
             keyframe_growth: settings.keyframe_growth,
+            growth_min_baseline_ratio: settings.growth_min_baseline_ratio,
             growth_done_through: None,
             pose_gate: settings.pose_gate,
             estimator: estimator::EstimatorState::default(),
@@ -3157,6 +3159,7 @@ impl SlamSystem {
                     &self.camera,
                     &self.two_view_init_config.match_config,
                     &self.two_view_init_config.triangulation_config,
+                    self.growth_min_baseline_ratio,
                 );
                 self.report_growth(frame.idx, &growth);
             }
@@ -3165,6 +3168,7 @@ impl SlamSystem {
                     plan: growth_plan,
                     match_config: self.two_view_init_config.match_config.clone(),
                     triangulation_config: self.two_view_init_config.triangulation_config.clone(),
+                    min_baseline_ratio: self.growth_min_baseline_ratio,
                 });
                 // Synchronous mapping has grown it already, in the inline order.
                 self.apply_growth_results();

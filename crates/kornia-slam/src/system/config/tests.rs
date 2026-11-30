@@ -1640,6 +1640,40 @@ fn the_keyframe_growth_is_named_in_the_header_only_when_set() {
 }
 
 #[test]
+fn the_growth_baseline_ratio_defaults_off_and_is_range_checked() {
+    assert_eq!(MappingConfig::default().growth_min_baseline_ratio, 0.0);
+    let ratio = |growth_min_baseline_ratio| {
+        let mut config = SystemConfig::default();
+        orb_mut(&mut config).mapping.growth_min_baseline_ratio = growth_min_baseline_ratio;
+        config.validate()
+    };
+    assert_eq!(ratio(0.0), Ok(()));
+    assert_eq!(ratio(0.0175), Ok(()));
+    for value in [-1.0, f64::NAN, f64::INFINITY] {
+        assert!(
+            matches!(
+                ratio(value),
+                Err(ConfigError::InvalidSetting { setting, .. })
+                    if setting == "mapping.growth_min_baseline_ratio"
+            ),
+            "ratio {value}"
+        );
+    }
+    assert!(
+        !SystemConfig::default()
+            .to_string()
+            .contains("baseline/depth")
+    );
+    let mut config = SystemConfig::default();
+    orb_mut(&mut config).mapping.growth_min_baseline_ratio = 0.0175;
+    assert!(
+        config
+            .to_string()
+            .contains("  growth: pairs under baseline/depth 0.0175 skipped\n")
+    );
+}
+
+#[test]
 fn orb_slam3_growth_needs_a_covisible_neighbour() {
     use crate::mapping::GrowthNeighbours;
     let covisible = |covisible| {
@@ -1978,7 +2012,7 @@ mod ron_files {
         use crate::mapping::{GrowthNeighbours, KeyframeGrowth};
         let config = parse(
             "(version: 1, pipeline: OrbSlam((mapping: (keyframe_growth: Mapping, \
-             growth_neighbours: OrbSlam3(covisible: 10)))))",
+             growth_neighbours: OrbSlam3(covisible: 10), growth_min_baseline_ratio: 0.0175))))",
         )
         .unwrap();
         assert_eq!(
@@ -1989,6 +2023,7 @@ mod ron_files {
             orb(&config).mapping.growth_neighbours,
             GrowthNeighbours::OrbSlam3 { covisible: 10 }
         );
+        assert_eq!(orb(&config).mapping.growth_min_baseline_ratio, 0.0175);
         assert_eq!(ron(&config), ron(&parse(&ron(&config)).unwrap()));
     }
 

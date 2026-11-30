@@ -287,6 +287,7 @@ pub(crate) fn grow_keyframe<D: Descriptor>(
     camera: &PinholeCamera,
     match_config: &D::MatchConfig,
     triangulation_config: &TriangulationConfig,
+    min_baseline_ratio: f64,
 ) -> KeyframeGrowthResult {
     let mut result = KeyframeGrowthResult {
         neighbor_count: plan.triangulation_neighbours.len(),
@@ -302,6 +303,7 @@ pub(crate) fn grow_keyframe<D: Descriptor>(
             match_config,
             triangulation_config,
             camera,
+            min_baseline_ratio,
         ) else {
             continue;
         };
@@ -500,6 +502,7 @@ mod tests {
             &camera(),
             &kornia_imgproc::features::OrbMatchConfig::default(),
             &TriangulationConfig::default(),
+            0.0,
         )
     }
 
@@ -736,6 +739,46 @@ mod tests {
         );
     }
 
+    /// Keyframe 30 is 1 m from keyframe 10 and holds one landmark 5 m deep, so
+    /// its pair's baseline/depth is 0.2: a 0.25 ratio skips it, 0.15 grows it.
+    #[test]
+    fn the_baseline_ratio_reaches_each_pair() {
+        let added = |ratio: f64| {
+            let mut points = grid();
+            let mut map = Map::new();
+            map.insert_keyframe(Keyframe::from_frame(observing_frame(10, 0.0, &points)))
+                .unwrap();
+            points.push(Vec3F64::new(1.0, 0.0, 5.0));
+            map.insert_keyframe(Keyframe::from_frame(observing_frame(30, 1.0, &points)))
+                .unwrap();
+            map.insert_landmark(crate::mapping::map::LandmarkSeed {
+                position: points[20],
+                color: [0; 3],
+                reference: crate::mapping::map::ObservationKey {
+                    keyframe_idx: 30,
+                    feature_idx: 20,
+                },
+            })
+            .unwrap();
+            let plan = KeyframeGrowthPlan {
+                keyframe_idx: 30,
+                triangulation_neighbours: vec![10],
+                fusion_neighbours: vec![],
+            };
+            grow_keyframe(
+                &Mutex::new(map),
+                plan,
+                &camera(),
+                &kornia_imgproc::features::OrbMatchConfig::default(),
+                &TriangulationConfig::default(),
+                ratio,
+            )
+            .landmarks_added
+        };
+        assert_eq!(added(0.25), 0);
+        assert_eq!(added(0.15), 20);
+    }
+
     mod queued {
         //! `keyframe_growth: Mapping`: growth queued to the local-mapping thread.
         use std::sync::{Arc, Mutex};
@@ -751,6 +794,7 @@ mod tests {
                 plan,
                 match_config: kornia_imgproc::features::OrbMatchConfig::default(),
                 triangulation_config: TriangulationConfig::default(),
+                min_baseline_ratio: 0.0,
             }
         }
 
