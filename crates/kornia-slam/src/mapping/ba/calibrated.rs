@@ -8,6 +8,7 @@
 #[cfg(test)]
 use std::cell::Cell;
 
+use faer::prelude::Solve;
 use kornia_algebra::SO3F64;
 
 use super::*;

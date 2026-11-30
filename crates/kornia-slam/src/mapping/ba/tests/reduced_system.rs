@@ -1,4 +1,5 @@
 use super::*;
+use faer::prelude::Solve;
 use kornia_algebra::Mat3F64;
 use kornia_factors::inertial::stationary::StationaryFactor;
 use kornia_factors::wheel_odometry::WheelOdomMeasurement;

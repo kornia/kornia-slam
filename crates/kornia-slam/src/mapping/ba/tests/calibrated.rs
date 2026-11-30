@@ -4,6 +4,8 @@
 
 use std::f64::consts::PI;
 
+use faer::prelude::Solve;
+
 use super::*;
 use crate::mapping::ba::calibration_states::GyroIntrinsics;
 use crate::mapping::ba::online_calibration::{
