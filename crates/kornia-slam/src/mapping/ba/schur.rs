@@ -66,7 +66,6 @@
 //! which catches a fling but not a slow walk.
 
 use faer::Mat;
-use faer::prelude::Solve;
 use kornia_algebra::{Mat6F64, Mat15F64, SE3F32, SMatF64, SVecF64, Vec3F64, Vec6F64, Vec15F64};
 use thiserror::Error;
 
@@ -81,6 +80,7 @@ use kornia_factors::wheel_odometry::{self, WheelOdomFactor};
 
 use kornia_3d::ba::{BaError, BaObservation};
 use kornia_3d::camera::PinholeCamera;
+use kornia_3d::linalg::dense_llt::DenseLlt;
 use kornia_3d::pose::Pose3d;
 use kornia_3d::ransac::{HuberKernel, RobustKernel};
 use kornia_sensors::imu::{ImuBias, PreintegratedImu};
@@ -1743,6 +1743,9 @@ pub fn visual_inertial_bundle_adjust(
         prior,
     };
 
+    // faer's global parallelism, as `Mat::llt` reads it; buffers reused
+    // across iterations.
+    let mut dense = DenseLlt::new(n_free_kf * KF_DOF, faer::get_global_parallelism());
     for _iter in 0..params.max_iterations {
         iters_done += 1;
         let is_first_iter = iters_done == 1;
@@ -1796,8 +1799,14 @@ pub fn visual_inertial_bundle_adjust(
             }
         }
 
-        let chol = match m_mat.llt(faer::Side::Lower) {
-            Ok(c) => c,
+        let Some(rhs) = m_vec.get(..dim) else {
+            return Err(ViBaError::CholeskyFailed(format!(
+                "reduced right-hand side has {} of {dim} rows",
+                m_vec.len()
+            )));
+        };
+        let d_full: Vec<f64> = match dense.factor(&m_mat).and_then(|()| dense.solve_column(rhs)) {
+            Ok(d) => d.to_vec(),
             Err(e) => {
                 lambda *= 10.0;
                 if lambda > 1e10 {
@@ -1806,10 +1815,6 @@ pub fn visual_inertial_bundle_adjust(
                 continue;
             }
         };
-
-        let m_col = Mat::<f64>::from_fn(dim, 1, |i, _| m_vec[i]);
-        let d_full_col = chol.solve(&m_col);
-        let d_full: Vec<f64> = (0..dim).map(|i| d_full_col[(i, 0)]).collect();
 
         // ── 5. Point back-substitution (uses pose-DOF slice only) ────────
         let mut d_point = vec![SVecF64::<3>::zeros(); n_free_pts];
@@ -2148,15 +2153,16 @@ fn newest_marginal_covariance(information: &Mat<f64>, base: usize) -> Option<Mat
     if information.ncols() != dim || base.checked_add(KF_DOF)? > dim {
         return None;
     }
-    let chol = information.llt(faer::Side::Lower).ok()?;
-    let unit = Mat::<f64>::from_fn(
+    let mut chol = DenseLlt::new(dim, faer::get_global_parallelism());
+    chol.factor(information).ok()?;
+    let mut solved = Mat::<f64>::from_fn(
         dim,
         KF_DOF,
         |row, col| {
             if row == base + col { 1.0 } else { 0.0 }
         },
     );
-    let solved = chol.solve(&unit);
+    chol.solve_in_place(&mut solved).ok()?;
     let covariance =
         Mat15F64::from_fn(|row, col| 0.5 * (solved[(base + row, col)] + solved[(base + col, row)]));
     covariance

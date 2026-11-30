@@ -31,6 +31,26 @@ runs are unchanged; the config header names one only when it is set.
   `Estimate` gains `withheld` and `most_voted_keyframe`, and `select_local_map_points` returns a
   `LocalMapSelection`.
 
+**Pose-inertial weights follow the map's ORB scale factor.** The pose-inertial solve weighted a keypoint
+at octave `o` by `1.2^(-2o)` from a hard-coded constant; it now reads the map's `ScalePyramid`, as the
+stereo overlap matcher does. The default pyramid is 1.2, so default solves are unchanged bit for bit.
+
+**Rig calibration files carry wheel odometry.** `--write-rig-calibration` on a rig with wheels dropped the
+wheel kinematics, noise and base-to-camera extrinsic. `RigCalibration` now has an optional `wheels` field,
+written and read back bit for bit and validated on load; files without it still load. As for the IMU, the
+source decides whether the run has wheels and the file what they are.
+
+**faer 0.24, one dense factor and one Schur elimination from kornia-3d.** kornia-slam now uses faer 0.24,
+as the pinned kornia-3d does, so the build holds one faer. The local VI-BA's reduced-system factor, its
+newest-keyframe covariance, the calibrated damped step and the offline BA's calibration border now run on
+`kornia_3d::linalg::dense_llt::DenseLlt`. The marginal boundary prior eliminates the frozen keyframe through
+`kornia_3d::linalg::schur::schur_complement`. Each swap is bit-equal to the faer solve it replaces. The local
+VI-BA still reads faer's global parallelism and never sets it; the offline BA stays sequential. The faer 0.24
+kernels themselves move the local VI-BA's default solves in the last bits (largest relative difference
+6e-14 on the test fixtures, iteration counts unchanged), so its golden fingerprints were re-pinned. The
+pose-graph solve is unchanged. A frozen block that is not positive definite is still refused. A non-finite
+one now reports `MarginalizationError::NonFinite` instead of `NotPositiveDefinite`; both drop the prior.
+
 **Default change: the local VI-BA always keeps one keyframe fixed (not scored on datasets).** A
 visual-inertial problem has a 4-DOF gauge, translation and yaw about gravity. When a local VI-BA window
 held every keyframe of its snapshot, all of them were free and only the Levenberg-Marquardt damping held

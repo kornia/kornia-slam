@@ -1356,3 +1356,35 @@ fn centres_apart_only_across_keyframes_keep_the_scale_row() {
     assert!(anchor.holds_scale());
     assert_eq!(gauge_row_count(&problem, &anchor, &start), 7);
 }
+
+/// The calibration border's solve is faer's `llt` + `solve`, bit for bit:
+/// the identity a swap of the factor must keep. Two cameras, four slices
+/// of rotation and focal and the gyro state give 38 columns.
+#[test]
+fn the_border_solve_is_faers_llt_bit_for_bit() {
+    use faer::Mat;
+    use faer::prelude::Solve;
+    let config = OfflineCalibrationConfig {
+        gyro_intrinsics: Some(GyroIntrinsicsPrior { sigma: 0.005 }),
+        ..rotation_and_focal(4)
+    };
+    let nc = Layout::offline(&config, 2).len;
+    assert_eq!(nc, 38);
+    let mut state = 13u64;
+    let b = Mat::<f64>::from_fn(nc, nc, |_, _| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 11) as f64 / (1u64 << 53) as f64 - 0.5
+    });
+    let mut s = b.transpose() * &b;
+    for i in 0..nc {
+        s[(i, i)] += 1.0 + 10f64.powi((i % 6) as i32);
+    }
+    let rhs = Mat::<f64>::from_fn(nc, 1, |i, _| (i as f64 * 0.7).sin());
+    let expected = s.llt(faer::Side::Lower).unwrap().solve(&rhs);
+    let got = super::reduced::dense_solve(s, rhs).unwrap();
+    for (i, v) in got.iter().enumerate() {
+        assert_eq!(v.to_bits(), expected[(i, 0)].to_bits(), "entry {i}");
+    }
+}
