@@ -3744,16 +3744,16 @@ mod relocalization_while_lost {
         assert_eq!(system.inertial.bias.accel, Vec3F64::new(0.5, 0.0, 0.0));
     }
 
-    /// ORB-SLAM3's most-voted reference is older than the last keyframe; its
-    /// velocity is `v(t_ref)`, so the propagated velocity stays, with the
-    /// last keyframe's bias.
+    /// ORB-SLAM3 predicts from `mpLastKeyFrame` whatever its reference: an
+    /// older most-voted reference takes the last keyframe's velocity and
+    /// bias, not its own stale ones nor the coasted velocity.
     #[test]
-    fn a_most_voted_reference_leaves_the_inertial_state_to_the_last_keyframe() {
+    fn a_most_voted_reference_takes_the_last_keyframes_velocity_and_bias() {
         let mut system = system(|system| {
             system.tracking_config.local_map = crate::tracking::LocalMapRules::OrbSlam3
         });
         system.refresh_reference_inertial_state();
-        assert_eq!(system.state.velocity_world, propagated());
+        assert_eq!(system.state.velocity_world, Vec3F64::new(2.0, 0.0, 0.0));
         assert_eq!(system.inertial.bias.accel, Vec3F64::new(0.5, 0.0, 0.0));
     }
 

@@ -1540,15 +1540,23 @@ impl SlamSystem {
             return;
         };
         let map = self.map.lock().unwrap();
-        let Some(kf) = map.get_keyframe(kf_idx) else {
-            return;
-        };
-        if !self.reference_decoupled(kf_idx) {
+        if !self.reference_coasts(kf_idx) {
+            // ORB-SLAM3 predicts from `mpLastKeyFrame` whatever its reference.
+            let state_idx = match self.state.last_keyframe_idx {
+                Some(last) if self.tracking_config.local_map == LocalMapRules::OrbSlam3 => last,
+                _ => kf_idx,
+            };
+            let Some(kf) = map.get_keyframe(state_idx) else {
+                return;
+            };
             // The propagation integrates with `inertial.bias`: the keyframe's.
             self.inertial.bias = kf.imu_bias;
             self.state.velocity_world = self
-                .propagated_frame_velocity(kf, kf_idx)
+                .propagated_frame_velocity(kf, state_idx)
                 .unwrap_or(kf.velocity_world);
+            return;
+        }
+        if map.get_keyframe(kf_idx).is_none() {
             return;
         }
         if let Some(last) = self
@@ -1592,15 +1600,23 @@ impl SlamSystem {
         })
     }
 
-    /// Whether the reference `kf_idx` leaves the inertial state to the coast
-    /// and the last keyframe ([`Self::refresh_reference_inertial_state`]):
-    /// a relocalization candidate, or ORB-SLAM3's most-voted reference, older
-    /// than the last keyframe.
+    /// Whether a write-back of the reference `kf_idx` leaves the velocity
+    /// and bias alone: a relocalization candidate, or ORB-SLAM3's most-voted
+    /// reference, older than the last keyframe, whose state is not the one
+    /// tracking predicts from.
     fn reference_decoupled(&self, kf_idx: usize) -> bool {
-        self.state.relocalization_jump.is_some()
-            || ((self.relocalization.while_lost
-                || self.tracking_config.local_map == LocalMapRules::OrbSlam3)
+        self.reference_coasts(kf_idx)
+            || (self.tracking_config.local_map == LocalMapRules::OrbSlam3
                 && Some(kf_idx) != self.state.last_keyframe_idx)
+    }
+
+    /// Whether the reference `kf_idx` leaves the velocity to the coast and
+    /// takes only the last keyframe's bias
+    /// ([`Self::refresh_reference_inertial_state`]): a relocalization jump,
+    /// or a relocalization candidate older than the last keyframe.
+    fn reference_coasts(&self, kf_idx: usize) -> bool {
+        self.state.relocalization_jump.is_some()
+            || (self.relocalization.while_lost && Some(kf_idx) != self.state.last_keyframe_idx)
     }
 
     fn tracking_step(
