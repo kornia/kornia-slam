@@ -815,7 +815,16 @@ impl SlamSystem {
     /// [`SlamSystem::build`]; turning it off drops what was recorded.
     pub fn set_session_recording(&mut self, on: bool) {
         match (on, self.session.is_some()) {
-            (true, false) => self.session = Some(session_log::SessionLog::default()),
+            (true, false) => {
+                let mut log = session_log::SessionLog::default();
+                // Started on a seeded map: its keyframes form one segment in
+                // the map's current inertial state. Those tracked before now
+                // are unstamped and stay out of an offline solve.
+                if self.state.current_keyframe_idx.is_some() {
+                    log.begin_segment(0, self.state.imu_initialized);
+                }
+                self.session = Some(log);
+            }
             (false, true) => self.session = None,
             _ => {}
         }

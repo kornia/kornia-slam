@@ -3746,4 +3746,32 @@ mod session_recording {
             result.report
         );
     }
+
+    /// Recording turned on after the seed of an IMU-initialised map: the
+    /// keyframes stamped from then on carry the map's initialisation.
+    #[test]
+    fn recording_started_after_the_seed_carries_the_imu_state() {
+        let config = config(CameraSelection::Stereo, true, LoopClosingMode::Disabled);
+        let mut system = SlamSystem::build(config, stereo_imu_rig()).unwrap();
+        let run = |system: &mut SlamSystem, frames: std::ops::Range<usize>| {
+            for k in frames {
+                system
+                    .process_stereo(stamp(k), &textured(k), &textured(k + 8))
+                    .unwrap();
+            }
+        };
+        run(&mut system, 0..4);
+        assert!(system.state.current_keyframe_idx.is_some(), "no seed");
+        system.state.imu_initialized = true;
+        system.set_session_recording(true);
+        run(&mut system, 4..16);
+        let dump = system.session_dump(Vec::new(), |_| None).unwrap();
+        let stamped: Vec<_> = dump
+            .keyframes
+            .iter()
+            .filter(|kf| kf.timestamp_sec.is_finite())
+            .collect();
+        assert!(!stamped.is_empty());
+        assert!(stamped.iter().all(|kf| kf.imu_initialized), "{stamped:?}");
+    }
 }
