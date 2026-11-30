@@ -346,7 +346,6 @@ impl<'a> Problem<'a> {
         visual: VisualInformation,
         layout: &Layout,
     ) -> Result<(Self, State), OfflineBaError> {
-        let landmark_slot = landmark_slots(session)?;
         let body_from_primary = session
             .rig
             .camera_to_body
@@ -355,84 +354,23 @@ impl<'a> Problem<'a> {
         let cameras = cameras(session, &body_from_primary);
         let [gyro_noise, accel_noise, gyro_bias_noise, accel_bias_noise] = session.rig.imu_noise;
 
-        let mut dump_index: Vec<usize> = session
-            .keyframes
-            .iter()
-            .enumerate()
-            .filter(|(_, kf)| kf.timestamp_sec.is_finite())
-            .map(|(i, _)| i)
-            .collect();
-        dump_index.sort_by(|&a, &b| {
-            let t = |i: usize| session.keyframes.get(i).map_or(0.0, |kf| kf.timestamp_sec);
-            t(a).total_cmp(&t(b))
-        });
+        let dump_index = stamped_by_time(session);
         let keyframes: Vec<&SessionKeyframe> = dump_index
             .iter()
             .filter_map(|&i| session.keyframes.get(i))
             .collect();
         let timestamps: Vec<f64> = keyframes.iter().map(|kf| kf.timestamp_sec).collect();
         let slices = time_slices(&timestamps, layout.slices());
+        let (observations, by_landmark) =
+            observations(session, &keyframes, cameras.len(), visual, layout)?;
         // A segment without IMU initialisation has no IMU edge, so its
         // velocity and bias enter no residual; inside an initialised one a
         // zero velocity is the estimate (a re-seed held at rest).
-        let states: Vec<KeyframeState> = keyframes
-            .iter()
-            .map(|kf| start_state(kf, &body_from_primary))
-            .collect();
-
-        let pyramid = ScalePyramid {
-            factor: session.scale_factor,
-            ..ScalePyramid::ORB
-        };
-        let mut observations = Vec::new();
-        let mut by_landmark = vec![Vec::new(); session.landmarks.len()];
-        for (keyframe, kf) in keyframes.iter().enumerate() {
-            for obs in &kf.observations {
-                let camera = usize::from(obs.camera);
-                let landmark =
-                    *landmark_slot
-                        .get(&obs.landmark)
-                        .ok_or(OfflineBaError::IndexOutOfRange {
-                            keyframe: kf.kf_idx,
-                            what: "landmark",
-                            index: u64::from(obs.landmark),
-                        })?;
-                if camera >= cameras.len() {
-                    return Err(OfflineBaError::IndexOutOfRange {
-                        keyframe: kf.kf_idx,
-                        what: "camera",
-                        index: u64::from(obs.camera),
-                    });
-                }
-                let pixel_sigma = f64::from(visual.sigma_px(obs.octave, pyramid));
-                // `f·B/d` reads the depth under the factory focal, so a focal
-                // state would be pulled back by it; a rotation offset turns
-                // the camera about its centre and the row still measures `z`.
-                let depth = obs
-                    .depth
-                    .filter(|&z| camera == 0 && !layout.focal_states() && z > 0.0)
-                    .map(|z| {
-                        let sigma = (STEREO_DEPTH_REL_SIGMA * z).max(STEREO_DEPTH_MIN_SIGMA);
-                        (f64::from(z), 1.0 / f64::from(sigma))
-                    });
-                if let Some(list) = by_landmark.get_mut(landmark) {
-                    list.push(observations.len());
-                }
-                observations.push(Observation {
-                    keyframe,
-                    landmark,
-                    camera,
-                    pixel: [f64::from(obs.u), f64::from(obs.v)],
-                    inv_sigma: 1.0 / pixel_sigma,
-                    depth,
-                    active: Cell::new(true),
-                });
-            }
-        }
-        // The online VI-BA's kernels, so both weight an observation alike.
-        let online = ViBaParams::default();
         let state = State {
-            keyframes: states,
+            keyframes: keyframes
+                .iter()
+                .map(|kf| start_state(kf, &body_from_primary))
+                .collect(),
             landmarks: session
                 .landmarks
                 .iter()
@@ -440,6 +378,8 @@ impl<'a> Problem<'a> {
                 .collect(),
             calibration: Calibration::zero(layout),
         };
+        // The online VI-BA's kernels, so both weight an observation alike.
+        let online = ViBaParams::default();
         let problem = Self {
             cameras,
             body_from_primary,
@@ -699,6 +639,85 @@ fn pinhole_point_jacobian(fx: f64, fy: f64, point_cam: Vec3F64) -> [Vec3F64; 2] 
         Vec3F64::new(fx * iz, 0.0, -fx * point_cam.x * iz * iz),
         Vec3F64::new(0.0, fy * iz, -fy * point_cam.y * iz * iz),
     ]
+}
+
+/// Dump positions of the stamped keyframes, by time: the solve's order.
+fn stamped_by_time(session: &SessionDump) -> Vec<usize> {
+    let mut dump_index: Vec<usize> = session
+        .keyframes
+        .iter()
+        .enumerate()
+        .filter(|(_, kf)| kf.timestamp_sec.is_finite())
+        .map(|(i, _)| i)
+        .collect();
+    dump_index.sort_by(|&a, &b| {
+        let t = |i: usize| session.keyframes.get(i).map_or(0.0, |kf| kf.timestamp_sec);
+        t(a).total_cmp(&t(b))
+    });
+    dump_index
+}
+
+/// The observations of `keyframes` (solve order) and, per dump landmark, the
+/// indices of its observations; a landmark id or camera the dump does not
+/// hold refuses the session.
+fn observations(
+    session: &SessionDump,
+    keyframes: &[&SessionKeyframe],
+    cameras: usize,
+    visual: VisualInformation,
+    layout: &Layout,
+) -> Result<(Vec<Observation>, Vec<Vec<usize>>), OfflineBaError> {
+    let landmark_slot = landmark_slots(session)?;
+    let pyramid = ScalePyramid {
+        factor: session.scale_factor,
+        ..ScalePyramid::ORB
+    };
+    let mut observations = Vec::new();
+    let mut by_landmark = vec![Vec::new(); session.landmarks.len()];
+    for (keyframe, kf) in keyframes.iter().enumerate() {
+        for obs in &kf.observations {
+            let camera = usize::from(obs.camera);
+            let landmark =
+                *landmark_slot
+                    .get(&obs.landmark)
+                    .ok_or(OfflineBaError::IndexOutOfRange {
+                        keyframe: kf.kf_idx,
+                        what: "landmark",
+                        index: u64::from(obs.landmark),
+                    })?;
+            if camera >= cameras {
+                return Err(OfflineBaError::IndexOutOfRange {
+                    keyframe: kf.kf_idx,
+                    what: "camera",
+                    index: u64::from(obs.camera),
+                });
+            }
+            let pixel_sigma = f64::from(visual.sigma_px(obs.octave, pyramid));
+            // `f·B/d` reads the depth under the factory focal, so a focal
+            // state would be pulled back by it; a rotation offset turns the
+            // camera about its centre and the row still measures `z`.
+            let depth = obs
+                .depth
+                .filter(|&z| camera == 0 && !layout.focal_states() && z > 0.0)
+                .map(|z| {
+                    let sigma = (STEREO_DEPTH_REL_SIGMA * z).max(STEREO_DEPTH_MIN_SIGMA);
+                    (f64::from(z), 1.0 / f64::from(sigma))
+                });
+            if let Some(list) = by_landmark.get_mut(landmark) {
+                list.push(observations.len());
+            }
+            observations.push(Observation {
+                keyframe,
+                landmark,
+                camera,
+                pixel: [f64::from(obs.u), f64::from(obs.v)],
+                inv_sigma: 1.0 / pixel_sigma,
+                depth,
+                active: Cell::new(true),
+            });
+        }
+    }
+    Ok((observations, by_landmark))
 }
 
 /// Slot of each dump landmark by its id; a repeated id is refused, since
