@@ -33,22 +33,30 @@ impl SessionRecorder {
         })
     }
 
-    /// Records the samples fed with one frame; a sample at or before the last
-    /// recorded one is skipped, so the stream stays ordered.
+    /// Records the samples fed with one frame as the live buffer keeps them:
+    /// a non-finite stamp or reading is skipped and a late sample goes in at
+    /// its sorted position. Of equal stamps the first stays, the one the
+    /// integrator uses, so the stream stays strictly increasing.
     pub fn record(&mut self, samples: &[ImuMeasurement]) {
-        for sample in samples {
-            if self
-                .imu
-                .last()
-                .is_some_and(|last| sample.timestamp <= last.t)
-            {
+        let finite = |m: &&ImuMeasurement| {
+            m.timestamp.is_finite()
+                && [m.gyro, m.accel]
+                    .iter()
+                    .all(|v| v.to_array().iter().all(|c| c.is_finite()))
+        };
+        for sample in samples.iter().filter(finite) {
+            let at = self.imu.partition_point(|s| s.t < sample.timestamp);
+            if self.imu.get(at).is_some_and(|s| s.t == sample.timestamp) {
                 continue;
             }
-            self.imu.push(ImuSample {
-                t: sample.timestamp,
-                gyro: sample.gyro.to_array(),
-                accel: sample.accel.to_array(),
-            });
+            self.imu.insert(
+                at,
+                ImuSample {
+                    t: sample.timestamp,
+                    gyro: sample.gyro.to_array(),
+                    accel: sample.accel.to_array(),
+                },
+            );
         }
     }
 
@@ -286,6 +294,29 @@ mod tests {
         bytes.push(0x01);
         let error = parse(&bytes).unwrap_err().to_string();
         assert!(error.contains("version 1"), "{error}");
+    }
+
+    /// The recorder keeps what the live buffer keeps: a non-finite stamp or
+    /// reading is skipped, a late sample goes in at its sorted position, and
+    /// of equal stamps the first stays (the one the integrator uses).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_recorder_keeps_the_samples_the_live_buffer_keeps() {
+        let sample = |timestamp: f64, ax: f64| ImuMeasurement {
+            timestamp,
+            gyro: kornia_algebra::Vec3F64::ZERO,
+            accel: kornia_algebra::Vec3F64::new(ax, 0.0, 9.81),
+        };
+        let mut recorder = SessionRecorder::create(Path::new("/dev/null")).unwrap();
+        recorder.record(&[sample(1.0, 0.0), sample(f64::NAN, 0.0), sample(3.0, 0.0)]);
+        recorder.record(&[
+            sample(2.0, 0.0),
+            sample(3.0, 7.0),
+            sample(4.0, f64::INFINITY),
+        ]);
+        let stamps: Vec<f64> = recorder.imu.iter().map(|s| s.t).collect();
+        assert_eq!(stamps, [1.0, 2.0, 3.0]);
+        assert_eq!(recorder.imu[2].accel[0], 0.0);
     }
 
     /// A report that cannot be written in full is an error.
