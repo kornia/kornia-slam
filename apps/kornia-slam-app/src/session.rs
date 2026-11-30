@@ -165,6 +165,7 @@ mod tests {
                     bias_gyro: [0.0; 3],
                     bias_accel: [0.0; 3],
                     segment: 0,
+                    imu_initialized: true,
                     observations: vec![observation(k), observation(k + 1)],
                 })
                 .collect(),
@@ -220,7 +221,7 @@ mod tests {
     fn a_dump_declaring_a_huge_count_is_an_error() {
         let mut bytes = vec![0xa2, 0x67];
         bytes.extend_from_slice(b"version");
-        bytes.push(0x01);
+        bytes.push(SESSION_DUMP_VERSION as u8);
         bytes.push(0x69);
         bytes.extend_from_slice(b"keyframes");
         bytes.push(0x9b);
@@ -237,9 +238,9 @@ mod tests {
         // Only the version is read: the rest need not be a dump at all.
         let mut bytes = vec![0xa1, 0x67];
         bytes.extend_from_slice(b"version");
-        bytes.push(0x02);
+        bytes.push(0x01);
         let error = parse(&bytes).unwrap_err().to_string();
-        assert!(error.contains("version 2"), "{error}");
+        assert!(error.contains("version 1"), "{error}");
     }
 
     #[test]

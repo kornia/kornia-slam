@@ -3592,6 +3592,7 @@ mod session_recording {
                 kf.kf_idx
             );
             assert_eq!(kf.segment, 0);
+            assert!(!kf.imu_initialized, "no IMU, so no alignment");
         }
         assert!(dump.keyframes.iter().any(|kf| !kf.observations.is_empty()));
         assert_eq!(dump.version, crate::mapping::session::SESSION_DUMP_VERSION);

@@ -1290,7 +1290,7 @@ impl SlamSystem {
             self.segments.begin(kf_idx);
         }
         if let Some(session) = self.session.as_mut() {
-            session.begin_segment(kf_idx);
+            session.begin_segment(kf_idx, self.state.imu_initialized);
         }
         self.state.current_keyframe_idx = Some(kf_idx);
         self.state.last_keyframe_idx = Some(kf_idx);
@@ -1460,6 +1460,9 @@ impl SlamSystem {
                 .correct_pose_before_loss(before, after, applied.scale);
         }
         self.state.adopt_inertial_initialization(applied.aligned);
+        if let Some(session) = self.session.as_mut() {
+            session.note_alignment();
+        }
         self.refresh_track_positions();
         Ok(applied)
     }

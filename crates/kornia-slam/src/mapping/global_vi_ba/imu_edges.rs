@@ -2,6 +2,9 @@
 //! segment, preintegrated from the raw stream (ORB-SLAM3 `FullInertialBA`,
 //! `Optimizer.cc:532-563`: `EdgeInertial` plus the bias random walk). No
 //! edge crosses a re-seed: the new seed's world is not tied to the old one.
+//! A segment that never initialised the IMU gets none (ORB-SLAM3 runs
+//! `FullInertialBA` only on an `isImuInitialized()` map): its world is
+//! neither gravity-aligned nor metric.
 
 use kornia_algebra::{Mat15F64, Vec3F64, Vec15F64};
 use kornia_factors::inertial::NavState;
@@ -26,8 +29,8 @@ pub(super) struct ImuEdge {
     pub(super) t1: f64,
 }
 
-/// The edges of `problem`: consecutive keyframes of one segment, at most
-/// 10 s apart, with at least two samples between them.
+/// The edges of `problem`: consecutive keyframes of one IMU-initialised
+/// segment, at most 10 s apart, with at least two samples between them.
 pub(super) fn build_edges(problem: &Problem) -> Vec<ImuEdge> {
     let pairs = problem
         .timestamps
@@ -39,14 +42,14 @@ pub(super) fn build_edges(problem: &Problem) -> Vec<ImuEdge> {
             let (t0, t1) = (t[0], t[1]);
             let samples = problem.imu.partition_point(|s| s.t <= t1)
                 - problem.imu.partition_point(|s| s.t < t0);
-            (segment[0] == segment[1] && t1 - t0 <= MAX_EDGE_GAP_SEC && samples >= 2).then_some(
-                ImuEdge {
+            let initialized = problem.imu_initialized.get(from) == Some(&true);
+            (segment[0] == segment[1] && initialized && t1 - t0 <= MAX_EDGE_GAP_SEC && samples >= 2)
+                .then_some(ImuEdge {
                     from,
                     to: from + 1,
                     t0,
                     t1,
-                },
-            )
+                })
         })
         .collect()
 }

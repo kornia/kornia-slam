@@ -58,6 +58,7 @@ fn keyframe(k: usize, pose_cw: Pose3d, observations: Vec<SessionObservation>) ->
         bias_gyro: [0.0; 3],
         bias_accel: [0.0; 3],
         segment: 0,
+        imu_initialized: true,
         observations,
     }
 }
@@ -219,7 +220,7 @@ fn a_calibration_state_on_exact_data_stays_near_zero() {
 #[test]
 fn an_older_dump_is_refused() {
     let mut session = synthetic_session(0.0);
-    session.version = SESSION_DUMP_VERSION + 1;
+    session.version = SESSION_DUMP_VERSION - 1;
     let error = try_solve(&session, &OfflineBaConfig::default());
     assert!(matches!(error, Err(OfflineBaError::VersionMismatch(_))));
 }
@@ -682,4 +683,20 @@ fn only_a_focal_state_drops_the_depth_rows() {
         ..OfflineCalibrationConfig::default()
     });
     assert_eq!(kept, 0);
+}
+
+/// A segment that never initialised the IMU gets no IMU edge: 4 edges in
+/// segment 0 (k 0..4), none in segment 1 (k 5..8).
+#[test]
+fn a_segment_without_imu_initialisation_gets_no_imu_edge() {
+    let mut session = synthetic_session(0.0);
+    for (k, kf) in session.keyframes.iter_mut().enumerate() {
+        kf.segment = u32::from(k >= 5);
+        kf.imu_initialized = k < 5;
+    }
+    let layout = Layout::offline(&OfflineCalibrationConfig::default(), 1);
+    let (problem, _) = Problem::new(&session, VisualInformation::Unit, &layout).unwrap();
+    let edges = super::imu_edges::build_edges(&problem);
+    assert_eq!(edges.len(), 4);
+    assert!(edges.iter().all(|e| e.to < 5));
 }

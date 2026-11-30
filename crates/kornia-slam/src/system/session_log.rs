@@ -10,6 +10,9 @@ pub(super) struct SessionLog {
     frame_stamps: Vec<(usize, f64)>,
     /// Its own copy: the system keeps segments only to relocalize while lost.
     segments: Segments,
+    /// Per segment, in begin order: whether its world is the inertially
+    /// aligned one. One entry per seed.
+    initialized: Vec<bool>,
 }
 
 impl SessionLog {
@@ -17,8 +20,19 @@ impl SessionLog {
         self.frame_stamps.push((frame_idx, timestamp_sec));
     }
 
-    pub(super) fn begin_segment(&mut self, first_kf_idx: usize) {
+    /// A seed that keeps the inertial state begins `imu_initialized`.
+    pub(super) fn begin_segment(&mut self, first_kf_idx: usize, imu_initialized: bool) {
         self.segments.begin(first_kf_idx);
+        self.initialized.push(imu_initialized);
+    }
+
+    /// An inertial alignment scales and rotates the whole map for the latest
+    /// segment's data alone: every other segment leaves the aligned world.
+    pub(super) fn note_alignment(&mut self) {
+        let latest = self.segments.latest() as usize;
+        for (segment, initialized) in self.initialized.iter_mut().enumerate() {
+            *initialized = segment == latest;
+        }
     }
 
     /// NaN for a frame tracked before recording began.
@@ -30,7 +44,32 @@ impl SessionLog {
             .map_or(f64::NAN, |&(_, t)| t)
     }
 
-    pub(super) fn segment_of(&self, kf_idx: usize) -> SegmentId {
-        self.segments.of(kf_idx)
+    /// The keyframe's segment and whether that segment is IMU-initialised.
+    pub(super) fn segment_of(&self, kf_idx: usize) -> (SegmentId, bool) {
+        let segment = self.segments.of(kf_idx);
+        let initialized = self.initialized.get(segment as usize).copied();
+        (segment, initialized.unwrap_or(false))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An alignment applied while segment 1 is the latest moves the whole
+    /// map: segment 1 joins the aligned world and segment 0 leaves it.
+    #[test]
+    fn an_alignment_marks_the_latest_segment_alone() {
+        let mut log = SessionLog::default();
+        log.begin_segment(0, false);
+        log.note_alignment();
+        assert_eq!(log.segment_of(3), (0, true));
+        log.begin_segment(10, false);
+        assert_eq!(log.segment_of(12), (1, false));
+        log.note_alignment();
+        assert_eq!(log.segment_of(3), (0, false));
+        assert_eq!(log.segment_of(12), (1, true));
+        log.begin_segment(20, true);
+        assert_eq!(log.segment_of(25), (2, true));
     }
 }

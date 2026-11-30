@@ -9,7 +9,7 @@ use kornia_sensors::SensorRig;
 use super::map::{Keyframe, Map};
 
 /// Version of [`SessionDump`] this crate writes and reads.
-pub const SESSION_DUMP_VERSION: u32 = 1;
+pub const SESSION_DUMP_VERSION: u32 = 2;
 
 /// Rotation as a unit quaternion `[x, y, z, w]` and translation, metres.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -89,6 +89,10 @@ pub struct SessionKeyframe {
     pub bias_accel: [f64; 3],
     /// The map seed the keyframe was built after: a re-seed starts a new one.
     pub segment: u32,
+    /// Whether its segment's world was the inertially aligned one at the dump
+    /// (gravity [`SessionDump::gravity_world`], metric): a later alignment
+    /// of another segment moves the whole map.
+    pub imu_initialized: bool,
     pub observations: Vec<SessionObservation>,
 }
 
@@ -153,14 +157,15 @@ pub fn session_rig(rig: &SensorRig) -> SessionRig {
     }
 }
 
-/// Live keyframes and landmarks of `map`, tagged by `segment_of` and stamped
-/// by `timestamp_of` (a keyframe holds no stamp of its own). Observations of
+/// Live keyframes and landmarks of `map`, tagged by `segment_of` (segment and
+/// its IMU initialisation) and stamped by `timestamp_of` (a keyframe holds no
+/// stamp of its own). Observations of
 /// a landmark the map no longer holds, or of a keypoint the camera cannot
 /// undistort, are left out.
 pub fn snapshot_map<D>(
     map: &Map<D>,
     rig: &SensorRig,
-    segment_of: impl Fn(usize) -> u32,
+    segment_of: impl Fn(usize) -> (u32, bool),
     timestamp_of: impl Fn(usize) -> f64,
 ) -> (Vec<SessionKeyframe>, Vec<SessionLandmark>) {
     let points = map.map_points();
@@ -169,15 +174,19 @@ pub fn snapshot_map<D>(
     let keyframes = map
         .keyframes()
         .iter()
-        .map(|kf| SessionKeyframe {
-            kf_idx: kf.frame.idx as u64,
-            timestamp_sec: timestamp_of(kf.frame.idx),
-            pose_cw: SessionPose::from_pose(&kf.frame.pose_world_to_cam),
-            velocity_world: kf.velocity_world.to_array(),
-            bias_gyro: kf.imu_bias.gyro.to_array(),
-            bias_accel: kf.imu_bias.accel.to_array(),
-            segment: segment_of(kf.frame.idx),
-            observations: observations(kf, &camera, &live),
+        .map(|kf| {
+            let (segment, imu_initialized) = segment_of(kf.frame.idx);
+            SessionKeyframe {
+                kf_idx: kf.frame.idx as u64,
+                timestamp_sec: timestamp_of(kf.frame.idx),
+                pose_cw: SessionPose::from_pose(&kf.frame.pose_world_to_cam),
+                velocity_world: kf.velocity_world.to_array(),
+                bias_gyro: kf.imu_bias.gyro.to_array(),
+                bias_accel: kf.imu_bias.accel.to_array(),
+                segment,
+                imu_initialized,
+                observations: observations(kf, &camera, &live),
+            }
         })
         .collect();
     let landmarks = points

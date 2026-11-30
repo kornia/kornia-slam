@@ -324,6 +324,8 @@ pub(super) struct Problem<'a> {
     pub(super) dump_index: Vec<usize>,
     pub(super) timestamps: Vec<f64>,
     pub(super) segments: Vec<u32>,
+    /// Whether each keyframe's segment is IMU-initialised.
+    pub(super) imu_initialized: Vec<bool>,
     /// Calibration time slice of each keyframe.
     pub(super) slices: Vec<usize>,
     pub(super) observations: Vec<Observation>,
@@ -444,6 +446,7 @@ impl<'a> Problem<'a> {
             dump_index,
             timestamps,
             segments: keyframes.iter().map(|kf| kf.segment).collect(),
+            imu_initialized: keyframes.iter().map(|kf| kf.imu_initialized).collect(),
             slices,
             observations,
             by_landmark,
