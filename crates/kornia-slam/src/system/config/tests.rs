@@ -10,7 +10,7 @@ use crate::mapping::LocalMappingMode;
 use crate::system::ConfigError;
 #[cfg(feature = "serde")]
 use crate::system::LoadError;
-use crate::tracking::{KeyframePolicy, KeyframeRules, Stillness};
+use crate::tracking::{KeyframePolicy, KeyframeRules, LocalMapRules, Stillness};
 
 fn orb_mut(config: &mut SystemConfig) -> &mut OrbSlamPipeline {
     let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
@@ -668,6 +668,23 @@ fn invalid_setting(config: &SystemConfig) -> Option<String> {
         Err(ConfigError::InvalidSetting { setting, .. }) => Some(setting),
         _ => None,
     }
+}
+
+/// The local map keeps main's selection by default and is named only when
+/// set.
+#[test]
+fn local_map_defaults_to_kornia_and_prints_nothing() {
+    let mut config = SystemConfig::default();
+    assert_eq!(
+        orb_mut(&mut config).tracking.local_map,
+        LocalMapRules::Kornia
+    );
+    assert!(!config.to_string().contains("local map:"));
+    orb_mut(&mut config).tracking.local_map = LocalMapRules::OrbSlam3;
+    assert!(
+        config.to_string().contains("  local map: OrbSlam3"),
+        "{config}"
+    );
 }
 
 /// ORB-SLAM3's rules are its inertial branches; a visual-only run would get

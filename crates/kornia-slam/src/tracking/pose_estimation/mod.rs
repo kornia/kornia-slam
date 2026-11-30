@@ -18,4 +18,7 @@ pub struct Estimate {
     pub matches: Vec<(usize, usize)>,
     /// Number of inlier correspondences supporting the estimate.
     pub inliers: usize,
+    /// The local map's most-voted keyframe; `None` without votes, or under
+    /// [`LocalMapRules::Kornia`](crate::tracking::LocalMapRules).
+    pub most_voted_keyframe: Option<usize>,
 }

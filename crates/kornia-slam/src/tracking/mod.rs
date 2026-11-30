@@ -16,7 +16,9 @@ pub mod timings;
 pub(crate) mod tracker;
 
 pub use flow_pool::FlowPoolError;
-pub use local_map::{LocalMapSelectionConfig, select_local_map_points};
+pub use local_map::{
+    LocalMapRules, LocalMapSelection, LocalMapSelectionConfig, select_local_map_points,
+};
 pub use parallax::{median_compensated_parallax_px, median_parallax_px};
 pub use policy::{
     KeyframeAsks, KeyframeEvidence, KeyframePolicy, KeyframeRules, Stillness,

@@ -22,6 +22,7 @@ use crate::pose_conversion::{mat3_to_f32, mat3_to_f64, vec3_to_f32, vec3_to_f64}
 use crate::rig::RigGeometry;
 use crate::system::TrackRefill;
 use crate::tracking::flow_tracker::{FlowSeeds, FlowStepInput, RigFlow, rotated_ray_pixel};
+use crate::tracking::local_map::{LocalMapRules, LocalMapSelectionConfig};
 use crate::tracking::optical_flow::{
     FlowPrediction, FlowSurvivor, KltPyramidCache, KltTracker, LkKernel, MapKeypointMatch, Track,
     TrackId, TrackSet, carry_klt_survivors, snap_unique,
@@ -476,6 +477,16 @@ impl Tracker {
         self.estimator.config()
     }
 
+    pub(crate) fn with_local_map_rules(mut self, rules: LocalMapRules) -> Self {
+        self.estimator.set_local_map_rules(rules);
+        self
+    }
+
+    /// The local-map selection the estimator searches with.
+    pub(crate) fn local_map_config(&self) -> LocalMapSelectionConfig {
+        self.estimator.local_map_config()
+    }
+
     /// Replaces the projection search scale, `None` restoring
     /// `search_scale_for`; set per frame by the IMU covariance trust.
     pub(crate) fn set_search_scale_override(&mut self, search_scale: Option<f32>) {
@@ -806,6 +817,7 @@ impl Tracker {
             pose,
             matches,
             inliers,
+            most_voted_keyframe: None,
         };
         Some(
             self.accept(trusted_prediction, estimate)
@@ -1070,6 +1082,7 @@ mod tests {
             pose,
             matches: (0..20).map(|i| (i, i)).collect(),
             inliers: 20,
+            most_voted_keyframe: None,
         }
     }
 

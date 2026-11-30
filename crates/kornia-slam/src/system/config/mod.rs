@@ -18,7 +18,7 @@ use crate::tracking::optical_flow::LkKernel;
 use crate::tracking::pose_estimation::map_projection::MapProjectionConfig;
 use crate::tracking::pose_gate::PoseGate;
 use crate::tracking::relocalization::RelocalizationSolver;
-use crate::tracking::{KeyframePolicy, KeyframeRules, TrackingLossRecoveryPolicy};
+use crate::tracking::{KeyframePolicy, KeyframeRules, LocalMapRules, TrackingLossRecoveryPolicy};
 
 use super::recovery::RecoveryConfig;
 use super::stillness::{HEARTBEAT_SETTLED_SEC, HEARTBEAT_UNSETTLED_SEC};
@@ -398,6 +398,8 @@ pub struct TrackingConfig {
     pub imu_trust: ImuTrustMode,
     /// The inlier count a pose-inertial solve must keep for its frame to track.
     pub pose_inertial_min_inliers: PoseInertialMinInliers,
+    /// How tracking picks its local keyframes and reference.
+    pub local_map: LocalMapRules,
 }
 
 /// A pose-inertial solve per frame (the idea of PR #195, credit Astik):
@@ -674,6 +676,9 @@ impl fmt::Display for SystemConfig {
         }
         if k.rules != KeyframeRules::Kornia {
             writeln!(f, "  keyframe rules: {:?}", k.rules)?;
+        }
+        if orb.tracking.local_map != LocalMapRules::Kornia {
+            writeln!(f, "  local map: {:?}", orb.tracking.local_map)?;
         }
         if k.stillness.observes() {
             writeln!(

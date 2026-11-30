@@ -36,7 +36,7 @@ use crate::features::{Descriptor, ScalePyramid};
 use crate::frame::{Frame, is_finite_xy, undistort_keypoint};
 use crate::mapping::map::{Keyframe, Map, MapPoint};
 use crate::rig::project_in_view;
-use crate::tracking::local_map::{LocalMapSelectionConfig, select_local_map_points};
+use crate::tracking::local_map::{LocalMapRules, LocalMapSelectionConfig, select_local_map_points};
 use crate::tracking::timings::{TrackingTimings, timed};
 
 use super::Estimate;
@@ -193,15 +193,32 @@ pub enum MapProjectionRejectReason {
 /// matching their descriptors, and solving PnP.
 pub struct MapProjectionEstimator<D: Descriptor = RBrief> {
     config: MapProjectionConfig<D>,
+    local_map_rules: LocalMapRules,
 }
 
 impl<D: Descriptor> MapProjectionEstimator<D> {
     pub fn new(config: MapProjectionConfig<D>) -> Self {
-        Self { config }
+        Self {
+            config,
+            local_map_rules: LocalMapRules::default(),
+        }
     }
 
     pub fn config(&self) -> &MapProjectionConfig<D> {
         &self.config
+    }
+
+    pub(crate) fn set_local_map_rules(&mut self, rules: LocalMapRules) {
+        self.local_map_rules = rules;
+    }
+
+    /// The one local-map selection every caller uses, so the visibility count
+    /// sees what the search searched.
+    pub(crate) fn local_map_config(&self) -> LocalMapSelectionConfig {
+        LocalMapSelectionConfig {
+            rules: self.local_map_rules,
+            ..LocalMapSelectionConfig::default()
+        }
     }
 
     /// Estimate the pose of `frame` against the map.
@@ -228,7 +245,7 @@ impl<D: Descriptor> MapProjectionEstimator<D> {
         // reference KF yet the builder falls back to all non-culled points.
         let current_kf = current_keyframe_idx.and_then(|ki| map.get_keyframe(ki));
         let local_indices =
-            select_local_map_points(map, &[], current_kf, LocalMapSelectionConfig::default());
+            select_local_map_points(map, &[], current_kf, self.local_map_config()).points;
 
         let (projection_matches, curr_keypoints_undist, grids) = self.match_map_to_frame(
             map,
@@ -266,6 +283,7 @@ impl<D: Descriptor> MapProjectionEstimator<D> {
                 return Err(MapProjectionRejectReason::LowPnpInliers);
             }
             let mut matches = correspondences;
+            let mut most_voted_keyframe = None;
             if let Some(local) = self.refine_with_local_map(
                 map,
                 current_keyframe_idx,
@@ -278,6 +296,7 @@ impl<D: Descriptor> MapProjectionEstimator<D> {
                 search_scale,
             ) {
                 matches = local.matches;
+                most_voted_keyframe = local.most_voted_keyframe;
                 if local.inliers >= self.config.pnp.min_inliers {
                     pose = local.pose;
                     inliers = local.inliers;
@@ -287,6 +306,7 @@ impl<D: Descriptor> MapProjectionEstimator<D> {
                 pose,
                 inliers,
                 matches,
+                most_voted_keyframe,
             })
         };
 
@@ -383,6 +403,7 @@ impl<D: Descriptor> MapProjectionEstimator<D> {
             pose,
             inliers,
             matches,
+            most_voted_keyframe: None,
         })
     }
 
@@ -470,12 +491,9 @@ impl<D: Descriptor> MapProjectionEstimator<D> {
         search_scale: f32,
     ) -> Option<Estimate> {
         let current_kf = current_kf_idx.and_then(|ki| map.get_keyframe(ki));
-        let local_indices = select_local_map_points(
-            map,
-            tracked_matches,
-            current_kf,
-            LocalMapSelectionConfig::default(),
-        );
+        let selection =
+            select_local_map_points(map, tracked_matches, current_kf, self.local_map_config());
+        let local_indices = selection.points;
         let min_corr = self.config.pnp.min_correspondences;
         if local_indices.len() < min_corr {
             return None;
@@ -512,6 +530,7 @@ impl<D: Descriptor> MapProjectionEstimator<D> {
             pose: new_pose,
             inliers,
             matches: global_matches,
+            most_voted_keyframe: selection.most_voted_keyframe,
         })
     }
 

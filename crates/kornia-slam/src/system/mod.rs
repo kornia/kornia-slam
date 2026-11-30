@@ -46,7 +46,7 @@ use crate::tracking::{
 };
 
 use crate::tracking::flow_tracker::{FlowStepInput, RigFlow, RigFlowCamera, RigFlowSettings};
-use crate::tracking::local_map::{LocalMapSelectionConfig, select_local_map_points};
+use crate::tracking::local_map::{LocalMapRules, select_local_map_points};
 use crate::tracking::motion::{InertialPrediction, body_to_world, predict_pose};
 use crate::tracking::optical_flow::{FlowSurvivor, LkKernel};
 use crate::tracking::parallax::{NoiseDisplacement, median_parallax_px_with};
@@ -299,7 +299,8 @@ impl SlamSystem {
             .with_lk_kernel(settings.klt_kernel)
             .with_lk_window(flow.window)
             .with_track_refill(flow.refill)
-            .with_relocalization_solver(settings.relocalization.solver);
+            .with_relocalization_solver(settings.relocalization.solver)
+            .with_local_map_rules(settings.tracking.local_map);
         if flow.rig == KltRig::AllCameras
             && let Some(geometry) = frontend.rig_geometry()
         {
@@ -1551,10 +1552,14 @@ impl SlamSystem {
     }
 
     /// Whether the reference `kf_idx` leaves the inertial state to the coast
-    /// and the last keyframe ([`Self::refresh_reference_inertial_state`]).
+    /// and the last keyframe ([`Self::refresh_reference_inertial_state`]):
+    /// a relocalization candidate, or ORB-SLAM3's most-voted reference, older
+    /// than the last keyframe.
     fn reference_decoupled(&self, kf_idx: usize) -> bool {
         self.state.relocalization_jump.is_some()
-            || (self.relocalization.while_lost && Some(kf_idx) != self.state.last_keyframe_idx)
+            || ((self.relocalization.while_lost
+                || self.tracking_config.local_map == LocalMapRules::OrbSlam3)
+                && Some(kf_idx) != self.state.last_keyframe_idx)
     }
 
     fn tracking_step(
@@ -1695,6 +1700,11 @@ impl SlamSystem {
         let (mut status, matches, tracked_inliers, reject_reason) = match result {
             Ok(estimate) => {
                 self.state.pose_world_to_cam = estimate.pose;
+                // ORB-SLAM3 tracks against the most-voted keyframe
+                // (`Tracking.cc:3602-3606`); `None` under the default rules.
+                if let Some(kf_idx) = estimate.most_voted_keyframe {
+                    self.state.current_keyframe_idx = Some(kf_idx);
+                }
 
                 // When IMU-initialized, velocity_world was already updated by IMU
                 // preintegration (predict_pose_imu → pred_vel) before PnP ran; don't
@@ -2304,8 +2314,9 @@ impl SlamSystem {
             &map_guard,
             matches,
             current_kf,
-            LocalMapSelectionConfig::default(),
-        );
+            self.tracker.local_map_config(),
+        )
+        .points;
         let visible = crate::tracking::local_map::landmarks_in_frame_frustum(
             &map_guard,
             &local_indices,

@@ -1170,6 +1170,7 @@ mod pose_inertial_guards {
             pose: Pose3d::IDENTITY,
             matches: (0..points.len()).map(|i| (i, i)).collect(),
             inliers: points.len(),
+            most_voted_keyframe: None,
         };
         system.drain_debug_messages();
         let kept = match system.refine_pose_inertial(&frame, &mut estimate, t - 0.05, t) {
@@ -1258,6 +1259,7 @@ mod pose_inertial_guards {
             pose: Pose3d::IDENTITY,
             matches,
             inliers: points.len(),
+            most_voted_keyframe: None,
         };
         let commit = system
             .refine_pose_inertial(&frame, &mut estimate, 0.45, 0.5)
@@ -3544,6 +3546,33 @@ mod relocalization_while_lost {
         system.refresh_reference_inertial_state();
         assert_eq!(system.state.velocity_world, propagated());
         assert_eq!(system.inertial.bias.accel, Vec3F64::new(0.5, 0.0, 0.0));
+    }
+
+    /// ORB-SLAM3's most-voted reference is older than the last keyframe; its
+    /// velocity is `v(t_ref)`, so the propagated velocity stays, with the
+    /// last keyframe's bias.
+    #[test]
+    fn a_most_voted_reference_leaves_the_inertial_state_to_the_last_keyframe() {
+        let mut system = system(|system| {
+            system.tracking_config.local_map = crate::tracking::LocalMapRules::OrbSlam3
+        });
+        system.refresh_reference_inertial_state();
+        assert_eq!(system.state.velocity_world, propagated());
+        assert_eq!(system.inertial.bias.accel, Vec3F64::new(0.5, 0.0, 0.0));
+    }
+
+    /// A write-back correcting an older most-voted reference moves the pose
+    /// only, as the relocalized reference's does.
+    #[test]
+    fn a_correction_of_a_most_voted_reference_leaves_the_coasted_velocity() {
+        let bits = |v: Vec3F64| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
+        let mut system = system(|system| {
+            system.tracking_config.local_map = crate::tracking::LocalMapRules::OrbSlam3
+        });
+        let pose_before = system.state.pose_world_to_cam;
+        system.apply_local_mapping_result(0, &stale_correction());
+        assert_eq!(bits(system.state.velocity_world), bits(propagated()));
+        assert_eq!(system.state.pose_world_to_cam, pose_before);
     }
 
     /// Without the knob the reference's state is copied, as before.
