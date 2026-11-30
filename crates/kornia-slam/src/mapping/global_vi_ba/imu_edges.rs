@@ -14,6 +14,7 @@ use kornia_factors::inertial::preintegration::{
 use kornia_sensors::imu::{ImuBias, ImuMeasurement, PreintegratedImu};
 
 use super::problem::{Problem, State};
+use crate::mapping::ba::REPROPAGATE_BIAS_THRESHOLD;
 use crate::mapping::ba::calibration_states::{
     GYRO_STEP, GyroIntrinsics, Layout, corrected_samples,
 };
@@ -123,6 +124,28 @@ impl<'p, 'a> ImuModel<'p, 'a> {
             .iter()
             .map(|edge| self.integrate(edge, state.keyframes[edge.from].bias, &gyro))
             .collect()
+    }
+
+    /// Re-integrates every edge whose from-keyframe bias at `state` left the
+    /// first-order range of its integration bias; returns how many. Only
+    /// without a calibration state: the gyro correction is then the identity.
+    pub(super) fn refresh(
+        &self,
+        edges: &[ImuEdge],
+        pims: &mut [PreintegratedImu],
+        state: &State,
+    ) -> usize {
+        let mut refreshed = 0;
+        for (edge, pim) in edges.iter().zip(pims.iter_mut()) {
+            let bias = state.keyframes[edge.from].bias;
+            let moved = (bias.gyro - pim.bias.gyro).length() > REPROPAGATE_BIAS_THRESHOLD
+                || (bias.accel - pim.bias.accel).length() > REPROPAGATE_BIAS_THRESHOLD;
+            if moved {
+                *pim = self.integrate(edge, bias, &GyroIntrinsics::IDENTITY);
+                refreshed += 1;
+            }
+        }
+        refreshed
     }
 
     fn residual(

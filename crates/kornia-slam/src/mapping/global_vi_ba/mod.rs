@@ -136,6 +136,9 @@ pub struct OfflineBaReport {
     /// Mean whitened IMU rotation residual at the start and the end.
     pub imu_rot_whitened0: f64,
     pub imu_rot_whitened: f64,
+    /// IMU edges re-integrated after an accepted step moved their bias past
+    /// the first-order range.
+    pub imu_reintegrated: usize,
     /// Per camera, per slice: rotation offset (°) and focal scale (%).
     pub camera_rotation_deg: Vec<Vec<f64>>,
     pub camera_focal_pct: Vec<Vec<f64>>,
@@ -357,10 +360,17 @@ impl Solve<'_, '_> {
                     report.accepted_steps += 1;
                     let decrease = (cost - candidate_cost) / cost.max(f64::MIN_POSITIVE);
                     state = candidate;
-                    if let Some(candidate_pims) = candidate_pims {
-                        pims = candidate_pims;
-                    }
                     cost = candidate_cost;
+                    match candidate_pims {
+                        Some(candidate_pims) => pims = candidate_pims,
+                        None => {
+                            let refreshed = self.imu.refresh(self.edges, &mut pims, &state);
+                            if refreshed > 0 {
+                                report.imu_reintegrated += refreshed;
+                                cost = self.cost(&state, &pims);
+                            }
+                        }
+                    }
                     (
                         decrease < config.relative_cost_tolerance,
                         OfflineStop::Converged,

@@ -79,8 +79,8 @@ impl fmt::Display for OfflineBaReport {
         writeln!(f, "[offline_ba] iter_ms={}", joined(&self.iteration_ms))?;
         writeln!(
             f,
-            "[offline_ba] imu_rot_whitened0={:.4} imu_rot_whitened={:.4}",
-            self.imu_rot_whitened0, self.imu_rot_whitened
+            "[offline_ba] imu_rot_whitened0={:.4} imu_rot_whitened={:.4} imu_reintegrated={}",
+            self.imu_rot_whitened0, self.imu_rot_whitened, self.imu_reintegrated
         )?;
         for (camera, slices) in self.camera_rotation_deg.iter().enumerate() {
             for (slice, deg) in slices.iter().enumerate() {

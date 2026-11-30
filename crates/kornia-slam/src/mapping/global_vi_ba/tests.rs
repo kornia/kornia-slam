@@ -480,8 +480,12 @@ fn the_report_names_why_the_solve_stopped() {
     assert_eq!(capped.stop, OfflineStop::IterationCap);
     assert_eq!(capped.accepted_steps, 1);
 
-    // Exact data: the cost reaches its floor and no damping lowers it.
-    let floor = with(uncapped());
+    // Exact data: the cost reaches its floor and, with no tolerance to stop
+    // on, no damping lowers it.
+    let floor = with(OfflineBaConfig {
+        relative_cost_tolerance: f64::MIN_POSITIVE,
+        ..uncapped()
+    });
     assert_eq!(floor.stop, OfflineStop::NoDescent);
     assert!(floor.accepted_steps > 0);
 
@@ -874,4 +878,33 @@ fn the_last_iteration_runs_the_tight_stage() {
     let report = solve(&session, &config).report;
     assert_eq!(report.stop, OfflineStop::IterationCap);
     assert_eq!(report.dropped_tight_outlier, 1);
+}
+
+/// Readings with a gyro bias of 0.05 rad/s and an accel bias of 0.1 m/s²,
+/// solved from zero biases: the first-order correction leaves its range, so
+/// the edges are re-integrated and the solve still reaches the truth.
+#[test]
+fn a_large_bias_change_is_reintegrated() {
+    let mut session = sampled_session(0.03, Sampling::Rotating);
+    for sample in &mut session.imu {
+        for (g, b) in sample.gyro.iter_mut().zip([0.05, -0.03, 0.02]) {
+            *g += b;
+        }
+        for (a, b) in sample.accel.iter_mut().zip([0.1, -0.05, 0.08]) {
+            *a += b;
+        }
+    }
+    let result = solve(&session, &uncapped());
+    let report = &result.report;
+    assert!(report.imu_reintegrated > 0, "{report}");
+    assert!(report.final_cost < 1e-6 * report.initial_cost, "{report}");
+    for (pose, kf) in result.body_poses.iter().zip(&session.keyframes) {
+        let truth = body_position(kf.timestamp_sec);
+        let error = (pose.inverse().translation - truth).length();
+        assert!(
+            error < 1e-4,
+            "keyframe at {} s off by {error} m",
+            kf.timestamp_sec
+        );
+    }
 }
