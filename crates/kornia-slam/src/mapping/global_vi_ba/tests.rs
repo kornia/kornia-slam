@@ -1225,3 +1225,16 @@ fn the_factor_nonzeros_are_counted_before_the_symbolic_factorization() {
         );
     }
 }
+
+/// At a clamped depth the rotation-offset columns turn the actual point:
+/// its x and y move the pixel, its held depth does not.
+#[test]
+fn a_clamped_projection_turns_the_actual_point() {
+    let mut session = session_with_depths();
+    session.landmarks[0].position_world = [0.0002, 0.0001, 0.0005];
+    let layout = Layout::offline(&rotation_and_focal(1), 1);
+    let (problem, start) = Problem::new(&session, VisualInformation::Unit, &layout).unwrap();
+    let problem = problem.without_kernels();
+    let o = problem.by_landmark[0][0];
+    check_observation_rows(&problem, &start, &layout, o);
+}

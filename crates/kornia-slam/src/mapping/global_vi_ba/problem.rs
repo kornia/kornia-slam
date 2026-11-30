@@ -303,6 +303,8 @@ struct Projection {
     point_cam: Vec3F64,
     /// The clamp held `z`: the projection does not move with the depth.
     clamped: bool,
+    /// The point after the rotation offset, unclamped: what the offset turns.
+    turned: Vec3F64,
     /// Rotation of the full world-to-camera chain.
     rotation_cw: Mat3F64,
     /// Rotation-offset column and value `θ`.
@@ -428,7 +430,8 @@ impl<'a> Problem<'a> {
             .rotation_at(obs.camera, slice)
             .map(|column| (column, state.calibration.vec3(column)));
         let r_off = offset.map_or(Mat3F64::IDENTITY, |(_, theta)| SO3F64::exp(theta).matrix());
-        let mut point_cam = r_off * pose_cw.transform_point(&state.landmarks[obs.landmark]);
+        let turned = r_off * pose_cw.transform_point(&state.landmarks[obs.landmark]);
+        let mut point_cam = turned;
         let clamped = point_cam.z.abs() < MIN_DEPTH;
         if clamped {
             point_cam.z = MIN_DEPTH.copysign(point_cam.z);
@@ -442,6 +445,7 @@ impl<'a> Problem<'a> {
         Projection {
             point_cam,
             clamped,
+            turned,
             rotation_cw: r_off * pose_cw.rotation,
             offset,
             focal,
@@ -599,7 +603,7 @@ impl<'a> Problem<'a> {
 impl ObservationRows {
     /// Row `row` from `a = ∂r/∂p_c` (whitened, weighted): `∂r/∂p_w = R_cwᵀ a`
     /// is also the `ρ` part, `p_w × R_cwᵀ a` the `ω` part, and the rotation
-    /// offset reads `J_l(θ)ᵀ (p_c × a)` (`p_c = Exp(θ) q`).
+    /// offset reads `J_l(θ)ᵀ (p_c × a)` (`p_c = Exp(θ) q`, unclamped).
     fn set(
         &mut self,
         row: usize,
@@ -618,7 +622,7 @@ impl ObservationRows {
             self.j_pose[(row, d + 3)] = vo;
         }
         if let Some((_, theta)) = projection.offset {
-            let g = SO3F64::left_jacobian(theta).transpose() * projection.point_cam.cross(a);
+            let g = SO3F64::left_jacobian(theta).transpose() * projection.turned.cross(a);
             for (d, v) in g.to_array().into_iter().enumerate() {
                 if let Some((_, j)) = self.j_calibration[d].as_mut() {
                     j[row] = v;
