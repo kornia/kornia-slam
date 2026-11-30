@@ -10,6 +10,27 @@ written for users of the `kornia-slam` and `kornia-sensors` crates and the
 
 ## [Unreleased]
 
+**ORB-SLAM3 tracker rules, opt-in (not scored on datasets).** Five knobs, each off by default, so default
+runs are unchanged; the config header names one only when it is set.
+- `keyframes.rules: OrbSlam3(max_frames: N)`: ORB-SLAM3's inertial `NeedNewKeyFrame` (reference ratio
+  0.75/0.9, close stereo points, 0.5 s bound, 0.25 s before IMU initialization). After a relocalization a
+  map of more than `N` keyframes waits `N` frames, as in ORB-SLAM3. Needs an IMU and `N >= 1`.
+- `tracking.local_map: OrbSlam3`: ORB-SLAM3's inertial local keyframes (every voted keyframe, one new
+  covisible neighbour each, the 20 newest), and tracking against the most-voted keyframe. A write-back that
+  corrects an older most-voted reference moves the pose only, as for a relocalized reference. Up to 80
+  covisibility scans per frame; the per-frame cost is not measured.
+- `tracking.frame_velocity: PropagatedFromKeyframe`: the frame prediction starts from the keyframe's
+  velocity propagated on the IMU to the previous frame, with the keyframe's bias. Needs an IMU and
+  `tracking.pose_inertial: Off`.
+- `tracking.snapback_fix: AnchorNextFrame`: the first frame after a local-BA write-back is solved from the
+  corrected keyframe held fixed. A reset, give-up or relocalization drops the pending anchor. Needs an IMU and
+  `tracking.pose_inertial: Off`.
+- `mapping.keyframe_observations: PnpInliers | PnpInliersClaimed`: a new keyframe links only the tracked
+  matches within the final PnP gate (`final_reproj_threshold_px`); `PnpInliersClaimed` also keeps the dropped
+  features from stereo seeding. The frame's inlier count is capped at the matches handed on. Library users:
+  `Estimate` gains `withheld` and `most_voted_keyframe`, and `select_local_map_points` returns a
+  `LocalMapSelection`.
+
 **Default change: the local VI-BA always keeps one keyframe fixed (not scored on datasets).** A
 visual-inertial problem has a 4-DOF gauge, translation and yaw about gravity. When a local VI-BA window
 held every keyframe of its snapshot, all of them were free and only the Levenberg-Marquardt damping held
