@@ -1266,3 +1266,31 @@ fn a_component_seen_across_a_baseline_holds_no_scale() {
     assert!(!anchors[0].holds_scale());
     assert_eq!(gauge_row_count(&problem, &anchors[0], &start), 6);
 }
+
+/// No accepted step raises the objective the solve tracks: the descent test
+/// and the accepted state see the same (re-integrated) edges.
+#[test]
+fn no_accepted_step_raises_the_cost() {
+    let mut biased = sampled_session(0.03, Sampling::Rotating);
+    for sample in &mut biased.imu {
+        for (g, b) in sample.gyro.iter_mut().zip([0.05, -0.03, 0.02]) {
+            *g += b;
+        }
+        for (a, b) in sample.accel.iter_mut().zip([0.1, -0.05, 0.08]) {
+            *a += b;
+        }
+    }
+    for session in [biased, synthetic_session(0.03)] {
+        let report = solve(&session, &uncapped()).report;
+        assert!(report.imu_reintegrated > 0, "{report}");
+        let costs = &report.accepted_costs;
+        for (k, pair) in costs.windows(2).enumerate() {
+            assert!(
+                pair[1] <= pair[0],
+                "step {} raised the cost: {costs:?}",
+                k + 1
+            );
+        }
+        assert!(costs.first().is_none_or(|&c| c <= report.initial_cost));
+    }
+}

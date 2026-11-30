@@ -141,6 +141,8 @@ pub struct OfflineBaReport {
     /// IMU edges re-integrated after an accepted step moved their bias past
     /// the first-order range.
     pub imu_reintegrated: usize,
+    /// The cost after each accepted step.
+    pub accepted_costs: Vec<f64>,
     /// Per camera, per slice: rotation offset (°) and focal scale (%).
     pub camera_rotation_deg: Vec<Vec<f64>>,
     pub camera_focal_pct: Vec<Vec<f64>>,
@@ -279,9 +281,11 @@ struct Solve<'s, 'a> {
     config: &'s OfflineBaConfig,
 }
 
-/// An accepted step: the new state, its integrations when each state gets
-/// its own, and its cost.
-type Accepted = (State, Option<Vec<PreintegratedImu>>, f64);
+/// An accepted step: the new state, its integrations when they changed
+/// (every state's own with a calibration state, else the edges whose bias
+/// left the first-order range, re-integrated), its cost, and how many edges
+/// were re-integrated for the bias.
+type Accepted = (State, Option<Vec<PreintegratedImu>>, f64, usize);
 
 impl Solve<'_, '_> {
     fn priors(&self, state: &State) -> Vec<PriorRow> {
@@ -361,22 +365,17 @@ impl Solve<'_, '_> {
                 .iteration_ms
                 .push(started.elapsed().as_secs_f64() * 1e3);
             let (converged, reason) = match step {
-                Ok(Some((candidate, candidate_pims, candidate_cost))) => {
+                Ok(Some((candidate, candidate_pims, candidate_cost, refreshed))) => {
                     report.iterations = iteration;
                     report.accepted_steps += 1;
                     let decrease = (cost - candidate_cost) / cost.max(f64::MIN_POSITIVE);
                     state = candidate;
                     cost = candidate_cost;
-                    match candidate_pims {
-                        Some(candidate_pims) => pims = candidate_pims,
-                        None => {
-                            let refreshed = self.imu.refresh(self.edges, &mut pims, &state);
-                            if refreshed > 0 {
-                                report.imu_reintegrated += refreshed;
-                                cost = self.cost(&state, &pims);
-                            }
-                        }
+                    report.imu_reintegrated += refreshed;
+                    if let Some(candidate_pims) = candidate_pims {
+                        pims = candidate_pims;
                     }
+                    report.accepted_costs.push(cost);
                     (
                         decrease < config.relative_cost_tolerance,
                         OfflineStop::Converged,
@@ -457,16 +456,22 @@ impl Solve<'_, '_> {
                         *lambda *= LAMBDA_FACTOR;
                         continue;
                     }
-                    let candidate_pims = self
-                        .imu
-                        .reintegrates()
-                        .then(|| self.imu.integrate_all(self.edges, &candidate, self.layout));
+                    // The trial is judged on the edges it would be accepted
+                    // with, so the descent test and `decrease` read one objective.
+                    let (candidate_pims, refreshed) = if self.imu.reintegrates() {
+                        let all = self.imu.integrate_all(self.edges, &candidate, self.layout);
+                        (Some(all), 0)
+                    } else {
+                        self.imu
+                            .refreshed(self.edges, pims, &candidate)
+                            .map_or((None, 0), |(pims, n)| (Some(pims), n))
+                    };
                     let candidate_cost =
                         self.cost(&candidate, candidate_pims.as_deref().unwrap_or(pims));
                     // A NaN cost is refused too.
                     if candidate_cost < cost {
                         *lambda = (*lambda / LAMBDA_FACTOR).max(LAMBDA_MIN);
-                        return Ok(Some((candidate, candidate_pims, candidate_cost)));
+                        return Ok(Some((candidate, candidate_pims, candidate_cost, refreshed)));
                     }
                 }
                 Err(error) => last_error = Some(error),

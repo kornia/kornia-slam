@@ -132,26 +132,42 @@ impl<'p, 'a> ImuModel<'p, 'a> {
             .collect()
     }
 
-    /// Re-integrates every edge whose from-keyframe bias at `state` left the
-    /// first-order range of its integration bias; returns how many. Only
-    /// without a calibration state: the gyro correction is then the identity.
-    pub(super) fn refresh(
+    /// `pims` with every edge whose from-keyframe bias at `state` left the
+    /// first-order range of its integration bias re-integrated, and how many;
+    /// `None` when none did. Only without a calibration state: the gyro
+    /// correction is then the identity.
+    pub(super) fn refreshed(
         &self,
         edges: &[ImuEdge],
-        pims: &mut [PreintegratedImu],
+        pims: &[PreintegratedImu],
         state: &State,
-    ) -> usize {
-        let mut refreshed = 0;
-        for (edge, pim) in edges.iter().zip(pims.iter_mut()) {
+    ) -> Option<(Vec<PreintegratedImu>, usize)> {
+        let moved = |edge: &ImuEdge, pim: &PreintegratedImu| {
             let bias = state.keyframes[edge.from].bias;
-            let moved = (bias.gyro - pim.bias.gyro).length() > REPROPAGATE_BIAS_THRESHOLD
-                || (bias.accel - pim.bias.accel).length() > REPROPAGATE_BIAS_THRESHOLD;
-            if moved {
-                *pim = self.integrate(edge, bias, &GyroIntrinsics::IDENTITY);
-                refreshed += 1;
-            }
+            (bias.gyro - pim.bias.gyro).length() > REPROPAGATE_BIAS_THRESHOLD
+                || (bias.accel - pim.bias.accel).length() > REPROPAGATE_BIAS_THRESHOLD
+        };
+        if !edges.iter().zip(pims).any(|(e, p)| moved(e, p)) {
+            return None;
         }
-        refreshed
+        let mut count = 0;
+        let refreshed = edges
+            .iter()
+            .zip(pims)
+            .map(|(edge, pim)| {
+                if moved(edge, pim) {
+                    count += 1;
+                    self.integrate(
+                        edge,
+                        state.keyframes[edge.from].bias,
+                        &GyroIntrinsics::IDENTITY,
+                    )
+                } else {
+                    pim.clone()
+                }
+            })
+            .collect();
+        Some((refreshed, count))
     }
 
     fn residual(
