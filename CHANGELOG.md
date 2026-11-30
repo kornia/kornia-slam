@@ -10,6 +10,15 @@ written for users of the `kornia-slam` and `kornia-sensors` crates and the
 
 ## [Unreleased]
 
+**Pose-inertial weights follow the map's ORB scale factor.** The pose-inertial solve weighted a keypoint
+at octave `o` by `1.2^(-2o)` from a hard-coded constant; it now reads the map's `ScalePyramid`, as the
+stereo overlap matcher does. The default pyramid is 1.2, so default solves are unchanged bit for bit.
+
+**Rig calibration files carry wheel odometry.** `--write-rig-calibration` on a rig with wheels dropped the
+wheel kinematics, noise and base-to-camera extrinsic. `RigCalibration` now has an optional `wheels` field,
+written and read back bit for bit and validated on load; files without it still load. As for the IMU, the
+source decides whether the run has wheels and the file what they are.
+
 **faer 0.24, one dense factor and one Schur elimination from kornia-3d.** kornia-slam now uses faer 0.24,
 as the pinned kornia-3d does, so the build holds one faer. The local VI-BA's reduced-system factor, its
 newest-keyframe covariance, the calibrated damped step and the offline BA's calibration border now run on

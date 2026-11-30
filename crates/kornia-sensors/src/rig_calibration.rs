@@ -1,5 +1,5 @@
-//! A rig calibration file: exactly what [`SensorRig`] stores, so loading is a
-//! copy and not a recomputation (ORB-SLAM3's `Stereo.T_c1_c2` plus
+//! A rig calibration file: exactly what [`SensorRig`] stores (cameras, IMU
+//! and wheel odometry), so loading is a copy and not a recomputation (ORB-SLAM3's `Stereo.T_c1_c2` plus
 //! `IMU.T_b_c1`, `Settings.cc:342, 422`).
 
 use kornia_3d::camera::{Camera, Fisheye624Camera, FisheyeCamera, PinholeCamera};
@@ -8,9 +8,13 @@ use kornia_algebra::{Mat3F64, Vec3F64};
 use kornia_image::ImageSize;
 
 use crate::imu::ImuCalib;
-use crate::rig::{ImuCalibration, MAX_ROTATION_DEFECT, RigCamera, RigError, SensorRig};
+use crate::rig::{
+    ImuCalibration, MAX_ROTATION_DEFECT, RigCamera, RigError, SensorRig, WheelCalibration,
+};
+use crate::wheel::{DifferentialDrive, WheelKinematics, WheelNoise};
 
-/// Cameras of a rig, its primary camera-to-body extrinsic and IMU noise.
+/// Cameras of a rig, its primary camera-to-body extrinsic, IMU noise and
+/// wheel odometry.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RigCalibration {
@@ -19,6 +23,19 @@ pub struct RigCalibration {
     /// `T_BC` of the primary, row-major, last row `0 0 0 1`.
     pub camera_to_body: Option<[[f64; 4]; 4]>,
     pub imu_noise: Option<ImuCalib>,
+    /// Absent in files written before wheels were carried; they load without.
+    #[serde(default)]
+    pub wheels: Option<RigWheelCalibration>,
+}
+
+/// The [`WheelCalibration`] of a [`RigCalibration`].
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RigWheelCalibration {
+    pub kinematics: DifferentialDrive,
+    pub noise: WheelNoise,
+    /// `T_CB`, row-major, last row `0 0 0 1`.
+    pub base_to_camera: [[f64; 4]; 4],
 }
 
 /// One camera of a [`RigCalibration`]: the lens model of its raw images, their
@@ -93,6 +110,10 @@ pub enum RigCalibrationError {
     InvalidIntrinsics { camera: usize },
     #[error("imu_noise: every density must be finite and non-negative")]
     InvalidImuNoise,
+    #[error("wheels: a kinematic parameter or noise density is not usable")]
+    InvalidWheels,
+    #[error("wheels.base_to_camera: {0}")]
+    BaseToCamera(Box<RigCalibrationError>),
     #[error("camera_to_body: {0}")]
     CameraToBody(Box<RigCalibrationError>),
     #[error(transparent)]
@@ -110,11 +131,17 @@ impl RigCalibration {
                 .collect(),
             camera_to_body: rig.camera_to_body().as_ref().map(matrix_of),
             imu_noise: rig.imu.map(|imu| imu.noise),
+            wheels: rig.wheels.as_ref().map(|wheels| RigWheelCalibration {
+                kinematics: wheels.kinematics,
+                noise: wheels.noise,
+                base_to_camera: matrix_of(&wheels.base_to_camera),
+            }),
         }
     }
 
     /// The rig this file defines on its own: its cameras, plus an IMU when
-    /// `camera_to_body` is given (default noise without `imu_noise`).
+    /// `camera_to_body` is given (default noise without `imu_noise`), plus
+    /// wheel odometry when `wheels` is given.
     pub fn to_sensor_rig(&self) -> Result<SensorRig, RigCalibrationError> {
         self.validate()?;
         let cameras = self
@@ -130,6 +157,11 @@ impl RigCalibration {
             }
             rig.imu = Some(imu);
         }
+        rig.wheels = self.wheels.as_ref().map(|wheels| WheelCalibration {
+            kinematics: wheels.kinematics,
+            noise: wheels.noise,
+            base_to_camera: pose_of(&wheels.base_to_camera),
+        });
         Ok(rig)
     }
 
@@ -158,6 +190,13 @@ impl RigCalibration {
         if let Some(camera_to_body) = &self.camera_to_body {
             check_rigid(camera_to_body, 0)
                 .map_err(|e| RigCalibrationError::CameraToBody(Box::new(e)))?;
+        }
+        if let Some(wheels) = &self.wheels {
+            if !wheels.kinematics.is_valid() || !wheels.noise.is_valid() {
+                return Err(RigCalibrationError::InvalidWheels);
+            }
+            check_rigid(&wheels.base_to_camera, 0)
+                .map_err(|e| RigCalibrationError::BaseToCamera(Box::new(e)))?;
         }
         if pose_of(&primary.primary_from_camera) != Pose3d::IDENTITY {
             return Err(RigCalibrationError::PrimaryNotIdentity);
@@ -560,6 +599,7 @@ mod tests {
             cameras: vec![fisheye(identity), fisheye(matrix_of(&yaw_70()))],
             camera_to_body: None,
             imu_noise: None,
+            wheels: None,
         };
         let rig = file.to_sensor_rig().unwrap();
         assert_eq!(rig.cameras().len(), 2);
@@ -764,5 +804,47 @@ mod tests {
             "{direct:?} vs {through_primary:?}"
         );
         assert!(rig_cameras_from_body_extrinsics(&cameras, 2).is_empty());
+    }
+
+    /// `--write-rig-calibration` on a wheeled rig must not drop the wheels.
+    #[test]
+    fn wheel_calibration_reads_back_bit_equal() {
+        let kinematics = DifferentialDrive {
+            wheel_radius: 0.0731,
+            track_width: 0.3127,
+            ticks_per_revolution: 4096.0,
+        };
+        let base_to_camera = Pose3d::new(
+            SO3F64::exp(Vec3F64::new(-1.2, 0.1, 0.05)).matrix(),
+            Vec3F64::new(0.21, -0.013, 0.47),
+        );
+        let mut rig = yawed_rig().with_wheels(base_to_camera, kinematics);
+        if let Some(wheels) = rig.wheels.as_mut() {
+            wheels.noise = WheelNoise {
+                wheel_rate: 0.031,
+                lateral_velocity: 0.0047,
+            };
+        }
+        let read = round_trip(&RigCalibration::from_sensor_rig(&rig))
+            .to_sensor_rig()
+            .unwrap();
+        let wheels = read.wheels.expect("wheels written and read back");
+        assert_eq!(wheels.kinematics, kinematics);
+        assert_eq!(wheels.noise.wheel_rate.to_bits(), 0.031f64.to_bits());
+        assert_eq!(wheels.noise.lateral_velocity.to_bits(), 0.0047f64.to_bits());
+        assert_eq!(wheels.base_to_camera, base_to_camera);
+    }
+
+    /// Files written before wheels were carried still load, without wheels.
+    #[test]
+    fn a_file_without_wheels_still_loads() {
+        let text = "(cameras: [(model: Pinhole(fx: 400.0, fy: 400.0, cx: 320.0, cy: 240.0), \
+            width: 640, height: 480, primary_from_camera: ((1.0, 0.0, 0.0, 0.0), \
+            (0.0, 1.0, 0.0, 0.0), (0.0, 0.0, 1.0, 0.0), (0.0, 0.0, 0.0, 1.0)))], \
+            camera_to_body: None, imu_noise: None)";
+        let file: RigCalibration = ron::from_str(text).unwrap();
+        let rig = file.to_sensor_rig().unwrap();
+        assert_eq!(rig.cameras().len(), 1);
+        assert!(rig.wheels.is_none());
     }
 }

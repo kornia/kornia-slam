@@ -33,8 +33,6 @@ const VISUAL_AFTER_RELOCALIZATION_SEC: f64 = 1.0;
 /// Longest window a keyframe is held exact over: white-noise information
 /// alone overstates a longer gap.
 const MAX_FIXED_WINDOW_SEC: f64 = 1.0;
-/// ORB's pyramid scale; a keypoint at octave `o` has pixel sigma `1.2^o`.
-const ORB_SCALE_FACTOR: f64 = 1.2;
 
 /// Estimator state carried across frames.
 #[derive(Debug, Default)]
@@ -510,8 +508,8 @@ impl SlamSystem {
     }
 
     /// The tracked matches as reprojection rows: undistorted pixels weighted
-    /// by their octave, `1/σ²` with `σ = 1.2^octave` (ORB-SLAM3's
-    /// `invSigma2`).
+    /// by their octave, `1/σ²` with `σ = factor^octave` of the map's scale
+    /// pyramid (ORB-SLAM3's `invSigma2`).
     pub(super) fn pose_inertial_observations(
         &self,
         frame: &Frame,
@@ -555,7 +553,8 @@ impl SlamSystem {
         Some(PoseInertialObservation {
             point_w: mp.position,
             pixel: Vec2F64::new(f64::from(x), f64::from(y)),
-            information: ORB_SCALE_FACTOR.powi(-2 * i32::from(octave)),
+            // Pixel sigma at octave `o` is `factor^o` of the configured pyramid.
+            information: map.scale_pyramid().factor.powi(-2 * i32::from(octave)),
             view: u8::try_from(frame.camera_of(kp_idx)).ok()?,
         })
     }
