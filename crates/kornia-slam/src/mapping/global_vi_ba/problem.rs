@@ -395,11 +395,12 @@ impl<'a> Problem<'a> {
                     });
                 }
                 let pixel_sigma = f64::from(visual.sigma_px(obs.octave, pyramid));
-                // A rotation or focal state moves the camera's depth, which
-                // the factory-measured stereo depth would pull back.
+                // `f·B/d` reads the depth under the factory focal, so a focal
+                // state would be pulled back by it; a rotation offset turns
+                // the camera about its centre and the row still measures `z`.
                 let depth = obs
                     .depth
-                    .filter(|&z| camera == 0 && !layout.camera_states() && z > 0.0)
+                    .filter(|&z| camera == 0 && !layout.focal_states() && z > 0.0)
                     .map(|z| {
                         let sigma = (STEREO_DEPTH_REL_SIGMA * z).max(STEREO_DEPTH_MIN_SIGMA);
                         (f64::from(z), 1.0 / f64::from(sigma))

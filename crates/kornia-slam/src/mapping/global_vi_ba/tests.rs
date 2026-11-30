@@ -636,3 +636,50 @@ fn a_mirrored_focal_is_never_accepted() {
     let focal = &report.camera_focal_pct[0];
     assert!(focal.iter().all(|pct| *pct > -100.0), "{focal:?} %");
 }
+
+/// The synthetic session with each observation's exact stereo depth.
+fn session_with_depths() -> SessionDump {
+    let mut session = synthetic_session(0.0);
+    let landmarks = wall();
+    for (k, kf) in session.keyframes.iter_mut().enumerate() {
+        let t = 0.25 * k as f64;
+        let truth = Pose3d::new(kornia_algebra::Mat3F64::IDENTITY, -body_position(t));
+        for obs in &mut kf.observations {
+            let z = truth.transform_point(&landmarks[obs.landmark as usize]).z;
+            obs.depth = Some(z as f32);
+        }
+    }
+    session
+}
+
+/// A rotation state keeps the depth rows (the depth along the turned axis is
+/// what they measure); only a focal state, which biases `f·B/d`, drops them.
+#[test]
+fn only_a_focal_state_drops_the_depth_rows() {
+    let session = session_with_depths();
+    let depth_rows = |calibration: OfflineCalibrationConfig| {
+        let layout = Layout::offline(&calibration, 1);
+        let (problem, _) = Problem::new(&session, VisualInformation::Unit, &layout).unwrap();
+        let kept = problem.observations.iter().filter(|o| o.depth.is_some());
+        (kept.count(), problem.observations.len())
+    };
+    let rotation = RotationSlicePrior {
+        step_sigma_deg: 0.05,
+        value_sigma_deg: 1.0,
+    };
+    let focal = FocalSlicePrior {
+        step_sigma: 5e-4,
+        value_sigma: 0.01,
+    };
+    let (kept, all) = depth_rows(OfflineCalibrationConfig {
+        camera_rotation: Some(rotation),
+        ..OfflineCalibrationConfig::default()
+    });
+    assert_eq!(kept, all, "rotation alone kept {kept} of {all} depth rows");
+    let (kept, _) = depth_rows(OfflineCalibrationConfig {
+        camera_rotation: Some(rotation),
+        camera_focal: Some(focal),
+        ..OfflineCalibrationConfig::default()
+    });
+    assert_eq!(kept, 0);
+}

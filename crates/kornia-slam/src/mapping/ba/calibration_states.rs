@@ -160,12 +160,6 @@ impl Layout {
         self.gyro.is_some()
     }
 
-    /// Offline: a rotation or focal state is on. Each camera's offset turns
-    /// that camera about its centre, so it moves camera-0 depths as well.
-    pub(crate) fn camera_states(&self) -> bool {
-        self.rotation.is_some() || self.focal.is_some()
-    }
-
     /// Offline: with any state on, the IMU edges are re-integrated from the
     /// raw stream at every state (ORB-SLAM3 `Preintegrated::Reintegrate`,
     /// `ImuTypes.cc:168-175`) instead of corrected to first order.
