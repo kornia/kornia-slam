@@ -138,6 +138,12 @@ fn check_states(session: &SessionDump) -> Result<(), OfflineBaError> {
             finite(&kf.bias_gyro) && finite(&kf.bias_accel),
             "keyframe bias",
         )?;
+        require(
+            kf.observations
+                .iter()
+                .all(|o| o.u.is_finite() && o.v.is_finite() && o.depth.is_none_or(f32::is_finite)),
+            "keyframe observation (non-finite pixel or depth)",
+        )?;
     }
     require(
         session.landmarks.iter().all(|l| finite(&l.position_world)),

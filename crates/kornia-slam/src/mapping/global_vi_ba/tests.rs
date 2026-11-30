@@ -1130,3 +1130,21 @@ fn a_session_without_an_imu_extrinsic_is_refused() {
         "{error:?}"
     );
 }
+
+/// A non-finite stereo depth or pixel is refused, not weighted into a NaN
+/// cost.
+#[test]
+fn a_non_finite_observation_is_refused() {
+    for edit in [
+        |o: &mut SessionObservation| o.depth = Some(f32::INFINITY),
+        |o: &mut SessionObservation| o.u = f32::NAN,
+    ] {
+        let mut session = session_with_depths();
+        edit(&mut session.keyframes[2].observations[3]);
+        let error = try_solve(&session, &uncapped());
+        assert!(
+            matches!(&error, Err(OfflineBaError::InvalidSession(what)) if what.contains("observation")),
+            "{error:?}"
+        );
+    }
+}
