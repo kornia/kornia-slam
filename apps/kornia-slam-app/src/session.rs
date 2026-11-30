@@ -1,0 +1,274 @@
+//! `--session-out`: records an online run for the `offline-ba` subcommand and
+//! writes it as CBOR at shutdown; `offline-ba` reads it back. A file is
+//! untrusted input: its version is read first, and a malformed file is an
+//! error, never a panic.
+
+use std::io::Write;
+use std::path::Path;
+
+use kornia_3d::pose::Pose3d;
+use kornia_algebra::SO3F64;
+use kornia_sensors::imu::ImuMeasurement;
+use kornia_slam::SlamSystem;
+use kornia_slam::mapping::session::{ImuSample, SESSION_DUMP_VERSION, SessionDump};
+
+type Error = Box<dyn std::error::Error>;
+
+/// The IMU stream as it was fed: the one input the system does not keep.
+#[derive(Default)]
+pub struct SessionRecorder {
+    imu: Vec<ImuSample>,
+}
+
+impl SessionRecorder {
+    /// Records the samples fed with one frame; a sample at or before the last
+    /// recorded one is skipped, so the stream stays ordered.
+    pub fn record(&mut self, samples: &[ImuMeasurement]) {
+        for sample in samples {
+            if self
+                .imu
+                .last()
+                .is_some_and(|last| sample.timestamp <= last.t)
+            {
+                continue;
+            }
+            self.imu.push(ImuSample {
+                t: sample.timestamp,
+                gyro: sample.gyro.to_array(),
+                accel: sample.accel.to_array(),
+            });
+        }
+    }
+
+    /// Writes the session `system` recorded; returns its keyframe count.
+    pub fn write(self, path: &Path, system: &SlamSystem) -> Result<usize, Error> {
+        let dump = system
+            .session_dump(self.imu)
+            .ok_or("the system did not record a session")?;
+        write_dump(path, &dump)?;
+        Ok(dump.keyframes.len())
+    }
+}
+
+/// Writes `dump` as CBOR, creating the parent directory.
+pub fn write_dump(path: &Path, dump: &SessionDump) -> Result<(), Error> {
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
+    ciborium::into_writer(dump, &mut out)?;
+    out.flush()?;
+    Ok(())
+}
+
+/// Reads a session written by [`SessionRecorder::write`].
+pub fn read(path: &Path) -> Result<SessionDump, Error> {
+    parse(&std::fs::read(path)?)
+}
+
+/// Parses a dump, refusing another version before the full parse. A
+/// declared length is never trusted for an allocation: serde preallocates at
+/// most 1 MiB per sequence and ciborium reads strings in segments.
+fn parse(bytes: &[u8]) -> Result<SessionDump, Error> {
+    #[derive(serde::Deserialize)]
+    struct VersionProbe {
+        version: u32,
+    }
+    let probe: VersionProbe = ciborium::from_reader(bytes)?;
+    if probe.version != SESSION_DUMP_VERSION {
+        return Err(format!(
+            "session dump version {} is not the version this build reads ({SESSION_DUMP_VERSION})",
+            probe.version
+        )
+        .into());
+    }
+    Ok(ciborium::from_reader(bytes)?)
+}
+
+/// Writes `timestamp_ns tx ty tz qx qy qz qw` per stamped keyframe of
+/// `session`, by time: the body pose in the world, `T_wb`, from the solved
+/// `T_bw` in `body_poses` (dump order). Returns the rows written.
+pub fn write_keyframe_trajectory(
+    path: &Path,
+    session: &SessionDump,
+    body_poses: &[Pose3d],
+) -> Result<usize, Error> {
+    let mut rows: Vec<(f64, Pose3d)> = session
+        .keyframes
+        .iter()
+        .zip(body_poses)
+        .filter(|(kf, _)| kf.timestamp_sec.is_finite())
+        .map(|(kf, pose_bw)| (kf.timestamp_sec, pose_bw.inverse()))
+        .collect();
+    rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
+    for (timestamp_sec, pose_wb) in &rows {
+        let t = pose_wb.translation;
+        let [qx, qy, qz, qw] = SO3F64::from_matrix(&pose_wb.rotation).to_array();
+        writeln!(
+            out,
+            "{} {:.9} {:.9} {:.9} {qx:.9} {qy:.9} {qz:.9} {qw:.9}",
+            (timestamp_sec * 1e9).round() as i64,
+            t.x,
+            t.y,
+            t.z
+        )?;
+    }
+    out.flush()?;
+    Ok(rows.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kornia_slam::mapping::session::{
+        SessionCamera, SessionKeyframe, SessionLandmark, SessionObservation, SessionPose,
+        SessionRig,
+    };
+
+    /// Keyframe `k` at `k` s observes landmarks `k` and `k + 1`.
+    fn dump() -> SessionDump {
+        let identity = SessionPose {
+            rotation_xyzw: [0.0, 0.0, 0.0, 1.0],
+            translation: [0.0; 3],
+        };
+        let observation = |landmark| SessionObservation {
+            landmark,
+            camera: 0,
+            octave: 0,
+            u: 1.0,
+            v: 2.0,
+            depth: Some(3.5),
+        };
+        SessionDump {
+            version: SESSION_DUMP_VERSION,
+            rig: SessionRig {
+                cameras: vec![SessionCamera {
+                    fx: 242.0,
+                    fy: 242.0,
+                    cx: 390.0,
+                    cy: 292.0,
+                    width: 780,
+                    height: 584,
+                    primary_from_camera: identity,
+                }],
+                camera_to_body: identity,
+                imu_noise: [1.7e-4, 7.8e-4, 2.4e-4, 6.4e-3],
+            },
+            scale_factor: 1.2,
+            keyframes: (0..5u32)
+                .map(|k| SessionKeyframe {
+                    kf_idx: 10 * u64::from(k),
+                    timestamp_sec: f64::from(k),
+                    pose_cw: identity,
+                    velocity_world: [0.0; 3],
+                    bias_gyro: [0.0; 3],
+                    bias_accel: [0.0; 3],
+                    segment: 0,
+                    observations: vec![observation(k), observation(k + 1)],
+                })
+                .collect(),
+            landmarks: (0..6u32)
+                .map(|idx| SessionLandmark {
+                    idx,
+                    position_world: [f64::from(idx), 0.0, 4.0],
+                })
+                .collect(),
+            imu: (0..=32u32)
+                .map(|i| ImuSample {
+                    t: 0.125 * f64::from(i),
+                    gyro: [0.0; 3],
+                    accel: [0.0, 9.81, 0.0],
+                })
+                .collect(),
+            gravity_world: [0.0, 9.81, 0.0],
+        }
+    }
+
+    fn encoded(dump: &SessionDump) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        ciborium::into_writer(dump, &mut bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn a_dump_survives_a_round_trip() {
+        let dump = dump();
+        assert_eq!(parse(&encoded(&dump)).unwrap(), dump);
+        let path = std::env::temp_dir().join(format!("session-{}.cbor", std::process::id()));
+        write_dump(&path, &dump).unwrap();
+        let back = read(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(back.unwrap(), dump);
+    }
+
+    #[test]
+    fn a_truncated_dump_is_an_error() {
+        let bytes = encoded(&dump());
+        for len in [0, 1, bytes.len() / 3, bytes.len() / 2, bytes.len() - 1] {
+            assert!(
+                parse(&bytes[..len]).is_err(),
+                "{len} of {} bytes",
+                bytes.len()
+            );
+        }
+    }
+
+    /// A map `{version: 1, keyframes: [2^64 - 1 items...]}` ending after the
+    /// count: refused without reserving the declared length.
+    #[test]
+    fn a_dump_declaring_a_huge_count_is_an_error() {
+        let mut bytes = vec![0xa2, 0x67];
+        bytes.extend_from_slice(b"version");
+        bytes.push(0x01);
+        bytes.push(0x69);
+        bytes.extend_from_slice(b"keyframes");
+        bytes.push(0x9b);
+        bytes.extend_from_slice(&[0xff; 8]);
+        assert!(parse(&bytes).is_err());
+    }
+
+    #[test]
+    fn another_version_is_refused_before_the_full_parse() {
+        let mut dump = dump();
+        dump.version = SESSION_DUMP_VERSION + 1;
+        let error = parse(&encoded(&dump)).unwrap_err().to_string();
+        assert!(error.contains("version"), "{error}");
+        // Only the version is read: the rest need not be a dump at all.
+        let mut bytes = vec![0xa1, 0x67];
+        bytes.extend_from_slice(b"version");
+        bytes.push(0x02);
+        let error = parse(&bytes).unwrap_err().to_string();
+        assert!(error.contains("version 2"), "{error}");
+    }
+
+    #[test]
+    fn the_keyframe_trajectory_is_the_inverse_body_pose_by_time() {
+        let mut dump = dump();
+        dump.keyframes.swap(0, 3);
+        dump.keyframes[1].timestamp_sec = f64::NAN;
+        let poses: Vec<Pose3d> = dump
+            .keyframes
+            .iter()
+            .map(|kf| {
+                Pose3d::new(
+                    kornia_algebra::Mat3F64::IDENTITY,
+                    kornia_algebra::Vec3F64::new(-kf.timestamp_sec, 0.0, 0.0),
+                )
+            })
+            .collect();
+        let path = std::env::temp_dir().join(format!("trajectory-{}.txt", std::process::id()));
+        let rows = write_keyframe_trajectory(&path, &dump, &poses).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(rows, 4);
+        let stamps: Vec<&str> = text.lines().filter_map(|l| l.split(' ').next()).collect();
+        assert_eq!(stamps, ["0", "2000000000", "3000000000", "4000000000"]);
+        assert!(
+            text.lines()
+                .nth(1)
+                .unwrap()
+                .starts_with("2000000000 2.000000000 ")
+        );
+    }
+}

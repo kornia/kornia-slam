@@ -11,6 +11,7 @@
 mod config;
 mod datasets;
 mod evaluation;
+mod session;
 mod source;
 mod tui;
 mod utils;
@@ -64,6 +65,39 @@ struct Args {
     /// path, then exit
     #[argh(option)]
     write_rig_calibration: Option<String>,
+
+    /// record the session (keyframes, landmarks, IMU samples) and write it at
+    /// shutdown to this file (CBOR), for `offline-ba`
+    #[argh(option)]
+    session_out: Option<String>,
+
+    #[argh(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(argh::FromArgs)]
+#[argh(subcommand)]
+enum Command {
+    OfflineBa(OfflineBaArgs),
+}
+
+/// Offline global visual-inertial BA over a recorded session, with the run
+/// file's `offline_ba` settings; no online run happens.
+#[derive(argh::FromArgs)]
+#[argh(subcommand, name = "offline-ba")]
+struct OfflineBaArgs {
+    /// session file written by --session-out
+    #[argh(option)]
+    session: String,
+
+    /// write each solved keyframe's body pose here, as
+    /// `timestamp_ns tx ty tz qx qy qz qw` (world from body)
+    #[argh(option)]
+    trajectory_out: String,
+
+    /// write the solve's counters to this JSON file
+    #[argh(option)]
+    report: Option<String>,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -75,6 +109,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tui_active = !args.no_tui;
 
     let run = RunConfig::from_ron_file(&args.config)?;
+    if let Some(Command::OfflineBa(offline)) = &args.command {
+        return run_offline_ba(&run, offline);
+    }
     if !tui_active {
         eprint!("{}", run.system);
     }
@@ -110,6 +147,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let klt_first = frontend.klt_first.min_tracks().is_some();
     let mut system = SlamSystem::build(run.system, rig).map_err(|e| e.to_string())?;
     system.set_debug(args.debug);
+    let mut session_recorder = args.session_out.as_ref().map(|_| {
+        system.set_session_recording(true);
+        session::SessionRecorder::default()
+    });
     let camera = system.rig().primary().pinhole();
     if let Some(path) = vocabulary {
         eprintln!(
@@ -179,6 +220,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         system.process_imu(&imu_samples);
+        if let Some(recorder) = session_recorder.as_mut() {
+            recorder.record(&imu_samples);
+        }
         let tracked = match right_image.as_ref() {
             Some(right) => system.process_stereo(timestamp_sec, &image, right),
             None if !rig_images.is_empty() => {
@@ -273,6 +317,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     system.finish();
     print_loop_closure_events(system.drain_loop_closure_events());
+    if let (Some(recorder), Some(path)) = (session_recorder, args.session_out.as_deref()) {
+        let keyframes = recorder.write(std::path::Path::new(path), &system)?;
+        eprintln!("[session] keyframes={keyframes} -> {path}");
+    }
 
     let (total_pts, active_pts, obs_total, obs_max) = system.with_map_points(|map_points| {
         let mut active_pts: usize = 0;
@@ -321,6 +369,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &gt_positions,
             std::path::Path::new(&args.eval_out),
         )?;
+    }
+    Ok(())
+}
+
+/// `offline-ba`: one global VI-BA over a recorded session, with the run
+/// file's `offline_ba` settings and its local-BA visual error model.
+fn run_offline_ba(run: &RunConfig, args: &OfflineBaArgs) -> Result<(), Box<dyn std::error::Error>> {
+    use kornia_slam::mapping::global_vi_ba::offline_visual_inertial_ba;
+
+    let dump = session::read(std::path::Path::new(&args.session))?;
+    let PipelineDefinition::OrbSlam(orb) = &run.system.pipeline;
+    let visual = orb.mapping.local_ba.visual_information;
+    let result = offline_visual_inertial_ba(&dump, visual, &run.offline_ba)?;
+    eprint!("{}", result.report);
+    let rows = session::write_keyframe_trajectory(
+        std::path::Path::new(&args.trajectory_out),
+        &dump,
+        &result.body_poses,
+    )?;
+    eprintln!(
+        "[offline_ba] rows={rows} session_keyframes={}",
+        dump.keyframes.len()
+    );
+    if let Some(path) = args.report.as_deref() {
+        let out = std::io::BufWriter::new(std::fs::File::create(path)?);
+        serde_json::to_writer_pretty(out, &result.report)?;
     }
     Ok(())
 }
@@ -462,6 +536,34 @@ mod cli_tests {
         let args = parse(&["--config", "r.ron", "--evaluate", "--eval-out", "out"]).unwrap();
         assert!(args.evaluate);
         assert_eq!(args.eval_out, "out");
+    }
+
+    #[test]
+    fn session_out_and_offline_ba_are_optional() {
+        let args = parse(&["--config", "r.ron"]).unwrap();
+        assert!(args.session_out.is_none());
+        assert!(args.command.is_none());
+
+        let args = parse(&["--config", "r.ron", "--session-out", "s.cbor"]).unwrap();
+        assert_eq!(args.session_out.as_deref(), Some("s.cbor"));
+
+        let args = parse(&[
+            "--config",
+            "r.ron",
+            "offline-ba",
+            "--session",
+            "s.cbor",
+            "--trajectory-out",
+            "t.txt",
+        ])
+        .unwrap();
+        let Some(Command::OfflineBa(offline)) = args.command else {
+            panic!("offline-ba did not parse");
+        };
+        assert_eq!(offline.session, "s.cbor");
+        assert_eq!(offline.trajectory_out, "t.txt");
+        assert!(offline.report.is_none());
+        assert!(parse(&["--config", "r.ron", "offline-ba", "--session", "s.cbor"]).is_err());
     }
 
     #[test]
