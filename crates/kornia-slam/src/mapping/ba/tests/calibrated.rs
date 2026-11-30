@@ -1237,3 +1237,40 @@ fn the_bordered_step_is_the_joint_step_with_free_landmarks() {
         );
     }
 }
+
+/// Gated at a zero carried gyro correction, the solve keeps each edge's
+/// stored preintegration (first-order bias correction) as the plain solve
+/// does, so with keyframe gyro biases off the edges' it is the plain solve
+/// bit for bit; re-integrated edges would differ by the linearization.
+#[test]
+fn a_gated_zero_gyro_solve_is_the_plain_solve() {
+    let mut window = window(&Truth::default());
+    for kf in &mut window.keyframes {
+        kf.bias.gyro = Vec3F64::new(1e-3, -1e-3, 5e-4);
+    }
+    let plain = visual_inertial_bundle_adjust(
+        &window.keyframes,
+        &window.points,
+        &window.observations,
+        &window.imu_edges,
+        &[],
+        &[],
+        &window.camera,
+        &window.params,
+    )
+    .unwrap();
+    let (gated, outcome) = calibrated(
+        &window,
+        config(false, false, true),
+        &OnlineCalibrationState::default(),
+        ACTIVE + 1,
+    );
+    assert!(outcome.gated);
+    assert_eq!(gated.iterations, plain.iterations);
+    for (a, b) in gated.keyframes.iter().zip(&plain.keyframes) {
+        assert_eq!(a.pose.rotation, b.pose.rotation);
+        assert_eq!(a.pose.translation, b.pose.translation);
+        assert_eq!(a.bias.gyro, b.bias.gyro);
+    }
+    assert_eq!(gated.final_cost, plain.final_cost);
+}

@@ -2170,7 +2170,8 @@ mod calibrated;
 #[cfg(test)]
 pub(crate) use calibrated::CALIBRATED_SOLVES;
 pub(crate) use calibrated::{
-    CalibratedBoundary, boundary_under_calibration, visual_inertial_bundle_adjust_calibrated,
+    CalibratedBoundary, boundary_under_calibration, calibration_gate_open,
+    visual_inertial_bundle_adjust_calibrated,
 };
 
 #[cfg(test)]

@@ -1603,6 +1603,12 @@ fn cruise_edge(k: usize, gravity: Vec3F64, theta: Vec3F64) -> ImuFactor {
 /// `count` level keyframes cruising along x at 2 m/s, 0.1 s apart, twelve
 /// landmarks imaged exactly, and IMU edges of a body turned by `theta`.
 pub(crate) fn cruise_map(gravity: Vec3F64, theta: Vec3F64, count: usize) -> Map {
+    cruise_map_biased(gravity, theta, count, ImuBias::default())
+}
+
+/// [`cruise_map`] with every keyframe at `bias`; the edges stay integrated
+/// at the zero bias.
+fn cruise_map_biased(gravity: Vec3F64, theta: Vec3F64, count: usize, bias: ImuBias) -> Map {
     let points: Vec<Vec3F64> = (0..12)
         .map(|i| {
             Vec3F64::new(
@@ -1614,7 +1620,9 @@ pub(crate) fn cruise_map(gravity: Vec3F64, theta: Vec3F64, count: usize) -> Map 
         .collect();
     let mut map = Map::new();
     for id in 0..count {
-        map.insert_keyframe(cruise_keyframe(id, &points)).unwrap();
+        let mut keyframe = cruise_keyframe(id, &points);
+        keyframe.imu_bias = bias;
+        map.insert_keyframe(keyframe).unwrap();
     }
     for (feature, point) in points.into_iter().enumerate() {
         let id = map
@@ -1837,4 +1845,47 @@ fn an_adjacent_prior_under_another_calibration_falls_back() {
     let adjacent = calibrated_marginal_solve(&map, gravity, config, &carried);
     let adjacent = next_prior(&adjacent).expect("a prior").info;
     assert_eq!(adjacent, fallback);
+}
+
+/// A gated solve at a zero carried gyro correction needs no gyro derivative,
+/// so it keeps each edge's stored preintegration with its first-order bias
+/// correction, as the plain solve: its result and its boundary prior are
+/// the plain solve's, bit for bit. Here the keyframes' gyro bias is 1e-3 off
+/// the edges', and two free keyframes of three hold the gate closed.
+#[test]
+fn a_gated_zero_gyro_solve_keeps_the_stored_preintegrations() {
+    let gravity = Vec3F64::new(0.0, 9.81, 0.0);
+    let bias = ImuBias {
+        gyro: Vec3F64::new(1e-3, -1e-3, 5e-4),
+        accel: Vec3F64::ZERO,
+    };
+    let map = cruise_map_biased(gravity, Vec3F64::ZERO, 3, bias);
+    let gyro = OnlineCalibrationConfig {
+        gyro_intrinsics: Some(
+            crate::mapping::ba::online_calibration::GyroIntrinsicsPrior { sigma: 0.005 },
+        ),
+        ..OnlineCalibrationConfig::default()
+    };
+    let calibrated =
+        calibrated_marginal_solve(&map, gravity, gyro, &OnlineCalibrationState::default());
+    assert!(calibrated.solve_stats().unwrap().calibration_gated);
+    let plain = run_local_inertial_ba_with(
+        map.ba_snapshot(&local_window(&map)),
+        &camera(),
+        None,
+        gravity,
+        &[],
+        &[],
+        &marginal_params(LocalBaParams::default().active_keyframes),
+    );
+    for (a, b) in calibrated.keyframes.iter().zip(&plain.keyframes) {
+        assert_eq!(a.pose_world_to_cam.rotation, b.pose_world_to_cam.rotation);
+        assert_eq!(
+            a.pose_world_to_cam.translation,
+            b.pose_world_to_cam.translation
+        );
+        assert_eq!(a.velocity_world, b.velocity_world);
+    }
+    let prior = |update: &BaUpdate| next_prior(update).map(|p| (p.info, p.rhs));
+    assert_eq!(prior(&calibrated), prior(&plain));
 }

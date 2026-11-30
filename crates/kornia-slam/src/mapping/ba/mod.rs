@@ -597,7 +597,7 @@ fn run_local_inertial_ba_inner(
     let mut update = snapshot.into_update();
     let snapshot = &update.snapshot;
     use crate::mapping::ba::schur::{
-        boundary_under_calibration, visual_inertial_bundle_adjust,
+        boundary_under_calibration, calibration_gate_open, visual_inertial_bundle_adjust,
         visual_inertial_bundle_adjust_calibrated,
     };
 
@@ -800,17 +800,32 @@ fn run_local_inertial_ba_inner(
     // A calibrated solve reads the boundary edge under its calibration, so
     // the prior is formed there: the carried values before the solve, the
     // solved ones for the fallback after it.
-    let calibrated_boundary =
-        |input: Option<&OnlineCalibrationInput<'_>>, e: usize, bias, params: &ViBaParams| {
-            input.map(|input| boundary_under_calibration(params, input, e, &imu_edges[e], bias))
-        };
+    let calibrated_boundary = |input: Option<&OnlineCalibrationInput<'_>>,
+                               e: usize,
+                               bias,
+                               params: &ViBaParams,
+                               gate_open: bool| {
+        input.map(|input| {
+            boundary_under_calibration(params, input, (e, &imu_edges[e]), bias, gate_open)
+        })
+    };
     let factory = CalibrationStamp::default();
     // A stored prior on the boundary keyframe absorbed the boundary edge's
     // old preintegration; a repropagated edge leaves it behind.
     let mut stored_prior_outdated = false;
     if let (BoundaryPrior::Marginal(sigma), Some(e)) = (params.boundary, boundary) {
         let bias = vi_keyframes[imu_edges[e].from_idx].bias;
-        let calibrated = calibrated_boundary(calibration_input.as_ref(), e, bias, &vi_params);
+        let gate_open = calibration_input.as_ref().is_some_and(|input| {
+            calibration_gate_open(
+                &vi_keyframes,
+                &observations,
+                (&imu_edges, &wheel_edges, &stationary_edges),
+                &vi_params,
+                input,
+            )
+        });
+        let calibrated =
+            calibrated_boundary(calibration_input.as_ref(), e, bias, &vi_params, gate_open);
         let reading = BoundaryReading::new(
             calibrated.as_ref(),
             BoundaryReading::plain(&vi_params, &imu_edges[e], &factory),
@@ -932,7 +947,9 @@ fn run_local_inertial_ba_inner(
                             ..*input
                         });
                 let bias = vi_result.keyframes[from].bias;
-                let calibrated = calibrated_boundary(solved_input.as_ref(), e, bias, &vi_params);
+                let gate_open = outcome.as_ref().is_some_and(|outcome| !outcome.gated);
+                let calibrated =
+                    calibrated_boundary(solved_input.as_ref(), e, bias, &vi_params, gate_open);
                 let BoundaryReading {
                     params: prior_params,
                     edge,

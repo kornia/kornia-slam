@@ -12,7 +12,7 @@ use kornia_algebra::SO3F64;
 
 use super::*;
 use crate::mapping::ba::calibration_states::{
-    Calibration, GYRO_STEP, Layout, PriorRow, ROTATION_STEP_RAD, corrected_samples,
+    Calibration, GYRO_STEP, GyroIntrinsics, Layout, PriorRow, ROTATION_STEP_RAD, corrected_samples,
     imu_t_bc_with_offset, online_prior_rows,
 };
 use crate::mapping::ba::online_calibration::{
@@ -593,22 +593,24 @@ pub(crate) struct CalibratedBoundary {
 
 /// `params` and the boundary `edge` (entry `e` of the solve's IMU edges)
 /// under the calibration `input.start` carries: the extrinsic with its
-/// primary rotation offset, the edge re-integrated at its gyro state. A
-/// calibrated solve reads the edge there, so the marginal prior that stands
+/// primary rotation offset, the edge re-integrated at its gyro state when the
+/// solve re-integrates (`gate_open`, see [`CalibratedSolve::reintegrates`]).
+/// A calibrated solve reads the edge there, so the marginal prior that stands
 /// in for it is formed there too.
 pub(crate) fn boundary_under_calibration(
     params: &ViBaParams,
     input: &OnlineCalibrationInput<'_>,
-    e: usize,
-    edge: &ImuFactor,
+    (e, edge): (usize, &ImuFactor),
     bias: ImuBias,
+    gate_open: bool,
 ) -> CalibratedBoundary {
-    let solve = CalibratedSolve::new(&[], &[], params, input);
+    let mut solve = CalibratedSolve::new(&[], &[], params, input);
+    solve.free = gate_open;
     let values = &solve.previous;
     let preintegrated = input
         .map_edges
         .get(e)
-        .filter(|_| solve.layout.imu_reintegrates())
+        .filter(|_| solve.reintegrates())
         .and_then(|map_edge| solve.reintegrate(map_edge, bias, values))
         .unwrap_or_else(|| edge.preintegrated.clone());
     CalibratedBoundary {
@@ -618,8 +620,31 @@ pub(crate) fn boundary_under_calibration(
         },
         edge: ImuFactor::new(edge.from_idx, edge.to_idx, preintegrated),
         stamp: CalibrationStamp::of(&solve.layout, values),
-        reintegrates: solve.layout.imu_reintegrates(),
+        reintegrates: solve.reintegrates(),
     }
+}
+
+/// Whether the calibrated solve of this window will estimate its states, as
+/// [`visual_inertial_bundle_adjust_calibrated`] decides it.
+pub(crate) fn calibration_gate_open(
+    keyframes: &[ViBaKeyframe],
+    observations: &[BaObservation],
+    (imu_edges, wheel_edges, stationary_edges): (
+        &[ImuFactor],
+        &[WheelOdomFactor],
+        &[StationaryFactor],
+    ),
+    params: &ViBaParams,
+    input: &OnlineCalibrationInput<'_>,
+) -> bool {
+    let kf_local = free_keyframe_slots(
+        keyframes,
+        observations,
+        imu_edges,
+        wheel_edges,
+        stationary_edges,
+    );
+    CalibratedSolve::new(keyframes, &kf_local, params, input).free
 }
 
 /// [`enforce_cheirality`] with each state under its own calibration: the
@@ -901,8 +926,17 @@ impl<'a> CalibratedSolve<'a> {
         Some(preintegrated)
     }
 
+    /// The IMU edges are re-integrated: the gyro state is laid out, and it is
+    /// estimated or carries a correction. Gated at zero there is no gyro
+    /// derivative to take, so the edges keep their preintegration and its
+    /// first-order bias correction, as the plain solve's.
+    fn reintegrates(&self) -> bool {
+        self.layout.imu_reintegrates()
+            && (self.free || self.previous.gyro(&self.layout) != GyroIntrinsics::IDENTITY)
+    }
+
     /// Every edge re-integrated at its from-keyframe's bias in `kfs` and at
-    /// `values`, when the layout re-integrates (ORB-SLAM3
+    /// `values`, when the solve re-integrates (ORB-SLAM3
     /// `Preintegrated::Reintegrate`); an edge without samples keeps its
     /// preintegration.
     fn reintegrated_edges(
@@ -911,7 +945,7 @@ impl<'a> CalibratedSolve<'a> {
         kfs: &[ViBaKeyframe],
         values: &Calibration,
     ) -> Option<Vec<ImuFactor>> {
-        self.layout.imu_reintegrates().then(|| {
+        self.reintegrates().then(|| {
             edges
                 .iter()
                 .enumerate()
