@@ -1238,3 +1238,31 @@ fn a_clamped_projection_turns_the_actual_point() {
     let o = problem.by_landmark[0][0];
     check_observation_rows(&problem, &start, &layout, o);
 }
+
+/// A second camera 0.1 m from the primary fixes metric scale through its
+/// pixel rows, as a depth row does: no scale row for that component.
+#[test]
+fn a_component_seen_across_a_baseline_holds_no_scale() {
+    let mut session = synthetic_session(0.0);
+    let mut second = session.rig.cameras[0].clone();
+    second.primary_from_camera.translation = [0.1, 0.0, 0.0];
+    session.rig.cameras.push(second);
+    for kf in &mut session.keyframes {
+        let seen: Vec<SessionObservation> = kf
+            .observations
+            .iter()
+            .map(|o| SessionObservation {
+                camera: 1,
+                u: o.u - (FX * 0.1 / 4.0) as f32,
+                ..*o
+            })
+            .collect();
+        kf.observations.extend(seen);
+    }
+    let layout = Layout::offline(&OfflineCalibrationConfig::default(), 2);
+    let (problem, start) = Problem::new(&session, VisualInformation::Unit, &layout).unwrap();
+    let anchors = problem.gauge_anchors(&[], &problem.observers(), &start);
+    assert_eq!(anchors.len(), 1);
+    assert!(!anchors[0].holds_scale());
+    assert_eq!(gauge_row_count(&problem, &anchors[0], &start), 6);
+}

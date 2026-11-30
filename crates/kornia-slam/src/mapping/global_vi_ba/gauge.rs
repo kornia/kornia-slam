@@ -1,7 +1,8 @@
 //! The gauge prior of the offline solve: per connected component, its
 //! earliest keyframe's position and yaw held at the start. A component with
-//! no IMU edge has roll and pitch unobserved too, and without a depth row its
-//! scale as well; those get prior rows of their own.
+//! no IMU edge has roll and pitch unobserved too, and without a depth row or
+//! a camera across a known baseline its scale as well; those get prior rows
+//! of their own.
 
 use kornia_algebra::{Mat3F64, SO3F64, Vec3F64};
 
@@ -26,8 +27,9 @@ pub(super) struct GaugeAnchor {
     rotation_bw: Mat3F64,
     /// No IMU edge: roll and pitch are held too.
     full_rotation: bool,
-    /// No IMU edge and no depth row: the keyframe farthest from the anchor and
-    /// its starting distance (m), which a scale row holds.
+    /// No IMU edge and no metric row (depth, or a camera across a baseline):
+    /// the keyframe farthest from the anchor and its starting distance (m),
+    /// which a scale row holds.
     scale: Option<(usize, f64)>,
 }
 
@@ -54,7 +56,9 @@ fn root(parent: &mut [usize], mut k: usize) -> usize {
 #[derive(Clone, Copy, Default)]
 struct Component {
     inertial: bool,
-    depth: bool,
+    /// A depth row, or a pixel row of a camera off the primary by a known
+    /// baseline: either fixes metric scale.
+    metric: bool,
 }
 
 impl Problem<'_> {
@@ -83,8 +87,9 @@ impl Problem<'_> {
             components[root(&mut parent, a)].inertial = true;
         }
         for (o, obs) in self.observations.iter().enumerate() {
-            if obs.depth.is_some() && self.is_active(o) {
-                components[root(&mut parent, obs.keyframe)].depth = true;
+            let baseline = self.cameras.get(obs.camera).is_some_and(|c| c.off_primary);
+            if (obs.depth.is_some() || baseline) && self.is_active(o) {
+                components[root(&mut parent, obs.keyframe)].metric = true;
             }
         }
         let position = |k: usize| state.keyframes[k].pose_bw.inverse().translation;
@@ -102,7 +107,7 @@ impl Problem<'_> {
                 let pose = &state.keyframes[k].pose_bw;
                 let component = components[k];
                 let scale = farthest[k].filter(|&(_, d)| {
-                    !component.inertial && !component.depth && d >= MIN_SCALE_DISTANCE
+                    !component.inertial && !component.metric && d >= MIN_SCALE_DISTANCE
                 });
                 GaugeAnchor {
                     keyframe: k,
