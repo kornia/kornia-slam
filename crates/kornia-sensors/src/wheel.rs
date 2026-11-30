@@ -175,7 +175,7 @@ impl Default for WheelNoise {
 }
 
 impl WheelNoise {
-    fn is_valid(&self) -> bool {
+    pub(crate) fn is_valid(&self) -> bool {
         [self.wheel_rate, self.lateral_velocity]
             .iter()
             .all(|s| s.is_finite() && *s >= 0.0)

@@ -3775,3 +3775,60 @@ mod session_recording {
         assert!(stamped.iter().all(|kf| kf.imu_initialized), "{stamped:?}");
     }
 }
+
+/// The pose-inertial solve weights a keypoint at octave `o` by `factor^(-2o)`
+/// of the map's configured pyramid, not a fixed 1.2.
+mod pose_inertial_information {
+    use super::*;
+    use crate::features::ScalePyramid;
+    use crate::mapping::map::{Keyframe, LandmarkSeed, Map, ObservationKey};
+    use crate::tracking::parallax::tests::frame_seeing_points;
+
+    /// Information of one observation at octave 2 against a map built on `pyramid`.
+    fn information_at_octave_2(pyramid: ScalePyramid) -> f64 {
+        let system = SlamSystem::build(mono(), mono_rig()).unwrap();
+        let point = [Vec3F64::new(0.1, -0.2, 4.0)];
+        let mut map = Map::with_scale_pyramid(pyramid);
+        map.insert_keyframe(Keyframe::from_frame(frame_seeing_points(
+            0,
+            Pose3d::IDENTITY,
+            &point,
+        )))
+        .unwrap();
+        map.insert_landmark(LandmarkSeed {
+            position: point[0],
+            color: [0; 3],
+            reference: ObservationKey {
+                keyframe_idx: 0,
+                feature_idx: 0,
+            },
+        })
+        .unwrap();
+        *system.map.lock().unwrap() = map;
+        let mut frame = frame_seeing_points(5, Pose3d::IDENTITY, &point);
+        frame.features.octaves = vec![2];
+        let rows = system.pose_inertial_observations(&frame, &[(0, 0)]);
+        assert_eq!(rows.len(), 1);
+        rows[0].information
+    }
+
+    #[test]
+    fn the_default_pyramid_keeps_the_orb_weight() {
+        assert_eq!(
+            information_at_octave_2(ScalePyramid::ORB).to_bits(),
+            // `black_box`: a folded `powi` can differ from the runtime one by an ulp.
+            std::hint::black_box(1.2f64)
+                .powi(std::hint::black_box(-4))
+                .to_bits()
+        );
+    }
+
+    #[test]
+    fn a_configured_scale_factor_sets_the_weight() {
+        let pyramid = ScalePyramid {
+            factor: 2.0,
+            n_levels: 8,
+        };
+        assert_eq!(information_at_octave_2(pyramid), 0.0625);
+    }
+}

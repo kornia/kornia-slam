@@ -225,7 +225,8 @@ impl RunConfig {
             camera_to_body: calibrated.camera_to_body().unwrap_or(imu.camera_to_body),
             noise: calibration.imu_noise.unwrap_or(imu.noise),
         });
-        calibrated.wheels = rig.wheels;
+        // As for the IMU: the source says whether there are wheels, the file what they are.
+        calibrated.wheels = rig.wheels.map(|source| calibrated.wheels.unwrap_or(source));
         Ok(calibrated)
     }
 }
