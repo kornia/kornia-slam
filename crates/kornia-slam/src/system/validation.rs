@@ -24,7 +24,7 @@ use crate::mapping::global_vi_ba::{OfflineBaConfig, OfflineCalibrationConfig};
 use crate::tracking::optical_flow::LkKernel;
 use crate::tracking::pose_estimation::map_projection::ProjectionMatchConfig;
 use crate::tracking::relocalization::RelocalizationSolver;
-use crate::tracking::{KeyframePolicy, KeyframeRules};
+use crate::tracking::{KeyframePolicy, KeyframeRules, LocalMapRules};
 
 /// A system configuration that cannot be built or does not fit its source.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -366,7 +366,13 @@ fn validate_keyframes(policy: &KeyframePolicy, imu: bool) -> Result<(), ConfigEr
     }
     // IMU samples are kept until the next keyframe: a parked rig with no
     // bound would buffer them, and grow the next IMU edge, without limit.
-    if imu && max == usize::MAX && policy.max_interval_sec.is_none() {
+    // ORB-SLAM3's rules bound it themselves (0.5 s, 0.25 s before
+    // initialization).
+    if imu
+        && policy.rules == KeyframeRules::Kornia
+        && max == usize::MAX
+        && policy.max_interval_sec.is_none()
+    {
         return Err(ConfigError::UnboundedInertialKeyframes);
     }
     Ok(())
@@ -540,6 +546,11 @@ fn validate_estimator(tracking: &TrackingConfig, imu: bool) -> Result<(), Config
             return Err(ConfigError::InertialKnobWithoutImu(
                 "tracking.frame_velocity",
             ));
+        }
+        // The 20 temporal keyframes are ORB-SLAM3's for IMU sensors
+        // (`Tracking.cc:3585`).
+        if tracking.local_map != LocalMapRules::Kornia {
+            return Err(ConfigError::InertialKnobWithoutImu("tracking.local_map"));
         }
         if tracking.snapback_fix != SnapbackFix::Off {
             return Err(ConfigError::InertialKnobWithoutImu("tracking.snapback_fix"));

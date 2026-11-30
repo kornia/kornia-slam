@@ -685,6 +685,13 @@ fn local_map_defaults_to_kornia_and_prints_nothing() {
         config.to_string().contains("  local map: OrbSlam3"),
         "{config}"
     );
+    // The temporal keyframes are ORB-SLAM3's for IMU sensors.
+    assert_eq!(
+        config.validate(),
+        Err(ConfigError::InertialKnobWithoutImu("tracking.local_map"))
+    );
+    config.sensors.imu = true;
+    assert_eq!(config.validate(), Ok(()));
 }
 
 /// The propagated frame velocity is named in the header, needs an IMU and
@@ -787,6 +794,10 @@ fn orb_slam3_keyframe_rules_need_an_imu_and_a_frame_count() {
         invalid_setting(&with(0, true)).as_deref(),
         Some("keyframes.rules.max_frames")
     );
+    // c3 bounds the IMU edge, so no Kornia bound is needed.
+    let mut unbounded = with(20, true);
+    orb_mut(&mut unbounded).keyframes.max_frames_between = usize::MAX;
+    assert_eq!(unbounded.validate(), Ok(()));
 }
 
 #[test]
