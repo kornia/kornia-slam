@@ -571,6 +571,34 @@ mod keyframe_evidence {
         assert_eq!(evidence.map_keyframes, 3);
     }
 
+    /// `mono_inertial` comes from the capture: a stereo-inertial system shown
+    /// a depth-free frame (a flow stand-in) is still not monocular.
+    #[test]
+    fn a_stereo_inertial_capture_is_not_mono_inertial_on_a_depth_free_frame() {
+        let config = config(CameraSelection::Stereo, true, LoopClosingMode::Disabled);
+        let mut system = SlamSystem::build(config, stereo_imu_rig()).unwrap();
+        system.keyframe_policy.rules = crate::tracking::KeyframeRules::OrbSlam3 { max_frames: 20 };
+        let frame = frame_seeing_points(3, Pose3d::IDENTITY, &[]);
+        let evidence = system.with_orb_slam3_evidence(KeyframeEvidence::default(), &frame, None);
+        assert!(!evidence.mono_inertial);
+    }
+
+    /// The relocalization cooldown counts from the evidence's capture index:
+    /// a windowed flow stand-in keeps a stale `idx`.
+    #[test]
+    fn the_relocalization_cooldown_counts_from_the_capture_index() {
+        let mut system = SlamSystem::build(mono(), SensorRig::mono(camera(), IMAGE_SIZE)).unwrap();
+        system.keyframe_policy.rules = crate::tracking::KeyframeRules::OrbSlam3 { max_frames: 20 };
+        system.estimator.last_relocalization_frame = Some(10);
+        let stand_in = frame_seeing_points(0, Pose3d::IDENTITY, &[]);
+        let evidence = KeyframeEvidence {
+            curr_idx: 30,
+            ..KeyframeEvidence::default()
+        };
+        let evidence = system.with_orb_slam3_evidence(evidence, &stand_in, None);
+        assert_eq!(evidence.frames_since_reloc, Some(20));
+    }
+
     /// Close stereo points (`Tracking.cc:3106-3127`): six of nine keypoints
     /// lie closer than the close depth; matches on two of them, one far one
     /// and one outside the frame count two tracked and four not.
@@ -1241,14 +1269,43 @@ mod pose_inertial_guards {
         assert!(line.is_some_and(|l| l.contains("anchor=kf")));
     }
 
+    /// [`snapback`] over 40 well-spread points, so the solve keeps the frame.
+    fn snapback_tracking(fix: SnapbackFix) -> SlamSystem {
+        let points: Vec<Vec3F64> = (0..40)
+            .map(|i| {
+                Vec3F64::new(
+                    (i % 8) as f64 * 0.3 - 1.05,
+                    (i / 8) as f64 * 0.25 - 0.5,
+                    4.0,
+                )
+            })
+            .collect();
+        let mut system = snapback(fix);
+        system.camera = parallax_camera();
+        *system.map.lock().unwrap() = map_with_keyframe_seeing(Pose3d::IDENTITY, points);
+        system.inertial.gravity_world = Vec3F64::ZERO;
+        system
+    }
+
     #[test]
     fn the_flag_clears_after_one_solve() {
-        let mut system = snapback(SnapbackFix::AnchorNextFrame);
+        let mut system = snapback_tracking(SnapbackFix::AnchorNextFrame);
         write_back(&mut system);
-        assert!(solved(&mut system, 10, 0.5));
+        assert_eq!(refine(&mut system, 10, 0.5), (true, true));
         assert!(!system.estimator.anchor_next_frame);
         assert_eq!(system.pose_inertial_mode(), PoseInertial::Off);
         assert!(!solved(&mut system, 11, 0.55));
+    }
+
+    /// A rejected candidate is not a tracked frame: it leaves the anchor to
+    /// the next frame.
+    #[test]
+    fn a_rejected_solve_keeps_the_pending_anchor() {
+        let mut system = snapback(SnapbackFix::AnchorNextFrame);
+        write_back(&mut system);
+        assert_eq!(refine(&mut system, 10, 0.5), (true, false));
+        assert!(system.estimator.anchor_next_frame);
+        assert_eq!(system.pose_inertial_mode(), PoseInertial::LastKeyframe);
     }
 
     /// A write-back of the old map is not the new map's: a reset drops the

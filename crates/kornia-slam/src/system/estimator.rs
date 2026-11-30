@@ -373,7 +373,6 @@ impl SlamSystem {
         timestamp_sec: f64,
     ) -> Result<Option<PoseInertialCommit>, MapProjectionRejectReason> {
         let mode = self.pose_inertial_mode();
-        self.estimator.anchor_next_frame = false;
         if mode == PoseInertial::Off
             || !self.state.imu_initialized
             || self.recently_relocalized(timestamp_sec)
@@ -478,6 +477,8 @@ impl SlamSystem {
     /// Writes an accepted frame's pose-inertial solve into the state; without
     /// one, the next frame has no prior to chain from.
     pub(super) fn apply_pose_inertial(&mut self, commit: Option<PoseInertialCommit>) {
+        // The anchor is the first accepted frame's; a rejected one keeps it.
+        self.estimator.anchor_next_frame = false;
         let Some(commit) = commit else {
             self.estimator.frame_prior = None;
             return;
@@ -687,7 +688,9 @@ impl SlamSystem {
                         .flatten()
                         .filter(|&&mp_idx| {
                             map.map_points().get(mp_idx).is_some_and(|mp| {
-                                !mp.culled && orb_slam3_observations(&map, mp) >= min_observers
+                                !mp.culled
+                                    && orb_slam3_observations(&map, mp, min_observers)
+                                        >= min_observers
                             })
                         })
                         .count()
@@ -702,11 +705,15 @@ impl SlamSystem {
             untracked_close,
             recently_lost: self.state.lost_since_sec.is_some(),
             imu_initialized: self.state.imu_initialized,
-            mono_inertial: self.rig.imu.is_some() && !frame.is_metric(),
+            // From the capture: a flow stand-in frame carries no depth.
+            mono_inertial: self.rig.imu.is_some()
+                && self.stereo_baseline_m.is_none()
+                && !self.multi_camera,
+            // `curr_idx`: a windowed flow stand-in keeps a stale `idx`.
             frames_since_reloc: self
                 .estimator
                 .last_relocalization_frame
-                .map(|reloc| frame.idx.saturating_sub(reloc)),
+                .map(|reloc| evidence.curr_idx.saturating_sub(reloc)),
             map_keyframes,
             ..evidence
         }
@@ -743,26 +750,30 @@ impl SlamSystem {
 
 /// ORB-SLAM3's observation count of `mp` (`MapPoint.cc:162-165`): 2 for a
 /// keyframe whose feature has stereo depth, 1 otherwise; a rig keyframe
-/// counts once.
-fn orb_slam3_observations(map: &Map, mp: &MapPoint) -> usize {
+/// counts once. Counting stops once it reaches `enough`.
+fn orb_slam3_observations(map: &Map, mp: &MapPoint, enough: usize) -> usize {
     let observations = mp.observations();
-    observations
-        .iter()
-        .enumerate()
-        .filter(|(i, o)| {
-            !observations[..*i]
-                .iter()
-                .any(|p| p.key.keyframe_idx == o.key.keyframe_idx)
-        })
-        .map(|(_, o)| match map.get_keyframe(o.key.keyframe_idx) {
+    let mut count = 0;
+    for (i, o) in observations.iter().enumerate() {
+        if count >= enough {
+            break;
+        }
+        let seen = observations[..i]
+            .iter()
+            .any(|p| p.key.keyframe_idx == o.key.keyframe_idx);
+        if seen {
+            continue;
+        }
+        count += match map.get_keyframe(o.key.keyframe_idx) {
             Some(kf)
                 if !kf.frame.is_rig() && kf.frame.stereo_depth(o.key.feature_idx).is_some() =>
             {
                 2
             }
             _ => 1,
-        })
-        .sum()
+        };
+    }
+    count
 }
 
 #[cfg(test)]
