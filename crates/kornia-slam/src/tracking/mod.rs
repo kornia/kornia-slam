@@ -19,7 +19,8 @@ pub use flow_pool::FlowPoolError;
 pub use local_map::{LocalMapSelectionConfig, select_local_map_points};
 pub use parallax::{median_compensated_parallax_px, median_parallax_px};
 pub use policy::{
-    KeyframeAsks, KeyframeEvidence, KeyframePolicy, Stillness, TrackingLossRecoveryPolicy,
+    KeyframeAsks, KeyframeEvidence, KeyframePolicy, KeyframeRules, Stillness,
+    TrackingLossRecoveryPolicy,
 };
 pub use pose_estimation::MapProjectionEstimator;
 pub use timings::TrackingTimings;

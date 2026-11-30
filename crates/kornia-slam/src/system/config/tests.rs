@@ -10,7 +10,7 @@ use crate::mapping::LocalMappingMode;
 use crate::system::ConfigError;
 #[cfg(feature = "serde")]
 use crate::system::LoadError;
-use crate::tracking::{KeyframePolicy, Stillness};
+use crate::tracking::{KeyframePolicy, KeyframeRules, Stillness};
 
 fn orb_mut(config: &mut SystemConfig) -> &mut OrbSlamPipeline {
     let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
@@ -668,6 +668,27 @@ fn invalid_setting(config: &SystemConfig) -> Option<String> {
         Err(ConfigError::InvalidSetting { setting, .. }) => Some(setting),
         _ => None,
     }
+}
+
+/// ORB-SLAM3's rules are its inertial branches; a visual-only run would get
+/// the 0.5 s bound `c3`, which ORB-SLAM3 applies only with an IMU.
+#[test]
+fn orb_slam3_keyframe_rules_need_an_imu_and_a_frame_count() {
+    let with = |max_frames, imu| {
+        let mut config = SystemConfig::default();
+        config.sensors.imu = imu;
+        orb_mut(&mut config).keyframes.rules = KeyframeRules::OrbSlam3 { max_frames };
+        config
+    };
+    assert_eq!(with(20, true).validate(), Ok(()));
+    assert_eq!(
+        with(20, false).validate(),
+        Err(ConfigError::InertialKnobWithoutImu("keyframes.rules"))
+    );
+    assert_eq!(
+        invalid_setting(&with(0, true)).as_deref(),
+        Some("keyframes.rules.max_frames")
+    );
 }
 
 #[test]
@@ -1647,6 +1668,7 @@ mod runtime_settings {
             min_parallax_px: Some(12.0),
             max_interval_sec: Some(0.5),
             stillness: Stillness::Observe,
+            rules: KeyframeRules::Kornia,
         };
         orb.mapping.execution = LocalMappingMode::Synchronous;
         orb.tuning.initialization.acceptance_config.min_inliers = 40;
@@ -1931,6 +1953,35 @@ mod ron_files {
             Err(LoadError::Parse(error)) => error.code,
             other => panic!("{text}: expected a parse error, got {other:?}"),
         }
+    }
+
+    /// A file without `keyframes.rules` keeps the default rules, and the
+    /// default header has no rules line.
+    #[test]
+    fn keyframe_rules_default_to_kornia_and_print_nothing() {
+        let config = parse(EXPLICIT_DEFAULTS).unwrap();
+        assert_eq!(orb(&config).keyframes, KeyframePolicy::default());
+        assert_eq!(orb(&config).keyframes.rules, KeyframeRules::Kornia);
+        assert!(!config.to_string().contains("keyframe rules"));
+        assert!(
+            !SystemConfig::default()
+                .to_string()
+                .contains("keyframe rules")
+        );
+        let orb_slam3 = parse(
+            "(version: 1, sensors: (imu: true), pipeline: OrbSlam((keyframes: (rules: OrbSlam3(max_frames: 20)))))",
+        )
+        .unwrap();
+        assert_eq!(
+            orb(&orb_slam3).keyframes.rules,
+            KeyframeRules::OrbSlam3 { max_frames: 20 }
+        );
+        assert!(
+            orb_slam3
+                .to_string()
+                .contains("  keyframe rules: OrbSlam3 { max_frames: 20 }"),
+            "{orb_slam3}"
+        );
     }
 
     fn rejects_field(text: &str, field: &str) -> bool {

@@ -15,7 +15,7 @@ use crate::Frame;
 use crate::inertial::trust::{ImuTrust, ImuTrustMode};
 use crate::mapping::ba::schur::RigObservationCamera;
 use crate::mapping::map::ImuFactor;
-use crate::mapping::{Keyframe, Map};
+use crate::mapping::{Keyframe, Map, MapPoint};
 use crate::tracking::motion::{InertialPrediction, predict_pose};
 use crate::tracking::pose_estimation::Estimate;
 use crate::tracking::pose_estimation::map_projection::MapProjectionRejectReason;
@@ -23,6 +23,7 @@ use crate::tracking::pose_estimation::pose_inertial::{
     Anchor, FrameNavState, NavPrior, PoseInertialObservation, solve_pose_inertial,
 };
 use crate::tracking::pose_gate::ConsistencyScale;
+use crate::tracking::{KeyframeEvidence, KeyframeRules};
 
 use super::stillness::StillnessState;
 use super::{PoseInertial, PoseInertialMinInliers, RunCounters, SlamSystem};
@@ -49,6 +50,8 @@ pub(super) struct EstimatorState {
     pub(super) trusted_before: bool,
     /// Timestamp of the last relocalization.
     pub(super) last_relocalization_sec: Option<f64>,
+    /// `Frame::idx` of the last relocalization.
+    pub(super) last_relocalization_frame: Option<usize>,
     /// The last frame the pose-inertial solve tracked: its index, the map's
     /// world epoch then, and its prior for the next frame.
     pub(super) frame_prior: Option<(usize, u64, NavPrior)>,
@@ -607,6 +610,116 @@ pub(super) fn rig_observation_cameras(frame: &Frame) -> Vec<RigObservationCamera
                 .collect()
         })
         .unwrap_or_default()
+}
+
+impl SlamSystem {
+    /// `evidence` with what ORB-SLAM3's keyframe rules read; unchanged under
+    /// the default rules, which ignore it. `tracked` is the frame and its
+    /// `(map point, keypoint)` matches, for the close-point counts; `None`
+    /// when the matches do not index the frame's keypoints.
+    pub(super) fn with_orb_slam3_evidence(
+        &self,
+        evidence: KeyframeEvidence,
+        frame: &Frame,
+        tracked: Option<&[(usize, usize)]>,
+    ) -> KeyframeEvidence {
+        if self.keyframe_policy.rules == KeyframeRules::Kornia {
+            return evidence;
+        }
+        let (ref_points_min_obs, map_keyframes) = {
+            let map = self
+                .map
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let map_keyframes = map.keyframes().len();
+            // `Tracking.cc:3097-3100`.
+            let min_observers = if map_keyframes <= 2 { 2 } else { 3 };
+            let ref_points = self
+                .state
+                .current_keyframe_idx
+                .and_then(|ki| map.get_keyframe(ki))
+                .map_or(0, |kf| {
+                    kf.map_point_by_desc_idx
+                        .iter()
+                        .flatten()
+                        .filter(|&&mp_idx| {
+                            map.map_points().get(mp_idx).is_some_and(|mp| {
+                                !mp.culled && orb_slam3_observations(&map, mp) >= min_observers
+                            })
+                        })
+                        .count()
+                });
+            (ref_points, map_keyframes)
+        };
+        let (tracked_close, untracked_close) =
+            tracked.map_or((0, 0), |matches| self.close_point_counts(frame, matches));
+        KeyframeEvidence {
+            ref_points_min_obs,
+            tracked_close,
+            untracked_close,
+            recently_lost: self.state.lost_since_sec.is_some(),
+            imu_initialized: self.state.imu_initialized,
+            mono_inertial: self.rig.imu.is_some() && !frame.is_metric(),
+            frames_since_reloc: self
+                .estimator
+                .last_relocalization_frame
+                .map(|reloc| frame.idx.saturating_sub(reloc)),
+            map_keyframes,
+            ..evidence
+        }
+    }
+
+    /// Primary-camera keypoints with a stereo depth closer than the close
+    /// depth (ORB-SLAM3's `mThDepth`), tracked and not (`Tracking.cc:3106-3127`).
+    /// Counted without a per-frame set: a keypoint matches at most one map
+    /// point (`match_by_projection` claims each keypoint once).
+    pub(super) fn close_point_counts(
+        &self,
+        frame: &Frame,
+        matches: &[(usize, usize)],
+    ) -> (usize, usize) {
+        let Some(close_depth) = self.stereo_close_depth else {
+            return (0, 0);
+        };
+        let primary = frame.camera_range(0);
+        let is_close = |i: usize| {
+            primary.contains(&i)
+                && frame
+                    .stereo_depth(i)
+                    .is_some_and(|z| f64::from(z) < close_depth)
+        };
+        let close = primary.clone().filter(|&i| is_close(i)).count();
+        let tracked_close = matches
+            .iter()
+            .filter(|&&(_, kp_idx)| is_close(kp_idx))
+            .count()
+            .min(close);
+        (tracked_close, close - tracked_close)
+    }
+}
+
+/// ORB-SLAM3's observation count of `mp` (`MapPoint.cc:162-165`): 2 for a
+/// keyframe whose feature has stereo depth, 1 otherwise; a rig keyframe
+/// counts once.
+fn orb_slam3_observations(map: &Map, mp: &MapPoint) -> usize {
+    let observations = mp.observations();
+    observations
+        .iter()
+        .enumerate()
+        .filter(|(i, o)| {
+            !observations[..*i]
+                .iter()
+                .any(|p| p.key.keyframe_idx == o.key.keyframe_idx)
+        })
+        .map(|(_, o)| match map.get_keyframe(o.key.keyframe_idx) {
+            Some(kf)
+                if !kf.frame.is_rig() && kf.frame.stereo_depth(o.key.feature_idx).is_some() =>
+            {
+                2
+            }
+            _ => 1,
+        })
+        .sum()
 }
 
 #[cfg(test)]

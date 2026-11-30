@@ -21,10 +21,10 @@ use crate::mapping::ba::marginalization::BoundaryPrior;
 use crate::mapping::ba::online_calibration::OnlineCalibrationConfig;
 use crate::mapping::ba::outlier_erase::OutlierErase;
 use crate::mapping::global_vi_ba::{OfflineBaConfig, OfflineCalibrationConfig};
-use crate::tracking::KeyframePolicy;
 use crate::tracking::optical_flow::LkKernel;
 use crate::tracking::pose_estimation::map_projection::ProjectionMatchConfig;
 use crate::tracking::relocalization::RelocalizationSolver;
+use crate::tracking::{KeyframePolicy, KeyframeRules};
 
 /// A system configuration that cannot be built or does not fit its source.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -342,6 +342,18 @@ fn validate_keyframes(policy: &KeyframePolicy, imu: bool) -> Result<(), ConfigEr
     }
     if let Some(secs) = policy.max_interval_sec {
         check("keyframes.max_interval_sec", secs, POSITIVE)?;
+    }
+    if let KeyframeRules::OrbSlam3 { max_frames } = policy.rules {
+        check(
+            "keyframes.rules.max_frames",
+            max_frames as f64,
+            AT_LEAST_ONE,
+        )?;
+        // The rules are ORB-SLAM3's inertial branches: without an IMU the
+        // 0.5 s bound `c3` would apply to a visual-only run.
+        if !imu {
+            return Err(ConfigError::InertialKnobWithoutImu("keyframes.rules"));
+        }
     }
     // IMU samples are kept until the next keyframe: a parked rig with no
     // bound would buffer them, and grow the next IMU edge, without limit.

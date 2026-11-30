@@ -36,6 +36,22 @@ pub struct KeyframePolicy {
     pub max_interval_sec: Option<f64>,
     /// What a still device does to the bound asks; `Off` by default.
     pub stillness: Stillness,
+    /// Which insertion rules apply; `Kornia` (the fields above) by default.
+    pub rules: KeyframeRules,
+}
+
+/// Which keyframe insertion rules apply.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum KeyframeRules {
+    /// The fields of [`KeyframePolicy`].
+    #[default]
+    Kornia,
+    /// ORB-SLAM3's `Tracking::NeedNewKeyFrame`, inertial branches
+    /// (`Tracking.cc:3064-3214`); the other [`KeyframePolicy`] fields except
+    /// `stillness` are ignored. `max_frames` is ORB-SLAM3's `mMaxFrames`, the
+    /// camera rate. Needs an IMU.
+    OrbSlam3 { max_frames: usize },
 }
 
 /// How keyframes are handled while the device is still: no voter says
@@ -83,6 +99,7 @@ impl Default for KeyframePolicy {
             min_parallax_px: None,
             max_interval_sec: None,
             stillness: Stillness::Off,
+            rules: KeyframeRules::Kornia,
         }
     }
 }
@@ -105,6 +122,24 @@ pub struct KeyframeEvidence {
     /// the last keyframe, pixels (see [`super::median_parallax_px`]); `None`
     /// when it was not measured.
     pub median_parallax_px: Option<f64>,
+    /// The fields below are read only by [`KeyframeRules::OrbSlam3`] and
+    /// left at their defaults otherwise.
+    ///
+    /// Reference-keyframe map points seen at least 3 times (2 while the map
+    /// holds at most 2 keyframes): ORB-SLAM3's `nRefMatches`.
+    pub ref_points_min_obs: usize,
+    /// Close stereo points tracked (ORB-SLAM3's `nTrackedClose`).
+    pub tracked_close: usize,
+    /// Close stereo points not tracked (`nNonTrackedClose`).
+    pub untracked_close: usize,
+    /// The first tracked frame after a loss (ORB-SLAM3's `RECENTLY_LOST`).
+    pub recently_lost: bool,
+    pub imu_initialized: bool,
+    pub mono_inertial: bool,
+    pub secs_since_last_kf: Option<f64>,
+    pub frames_since_reloc: Option<usize>,
+    /// Keyframes in the map (ORB-SLAM3's `nKFs`).
+    pub map_keyframes: usize,
 }
 
 impl KeyframeEvidence {
@@ -121,7 +156,7 @@ impl KeyframeEvidence {
             last_keyframe_idx,
             tracked_inliers,
             n_ref_map_points,
-            median_parallax_px: None,
+            ..Self::default()
         }
     }
 
@@ -188,6 +223,9 @@ impl KeyframePolicy {
     /// [`Self::should_insert_with`] split into its bound and quality asks.
     /// The first keyframe is a quality ask.
     pub fn asks(&self, evidence: &KeyframeEvidence) -> KeyframeAsks {
+        if let KeyframeRules::OrbSlam3 { max_frames } = self.rules {
+            return orb_slam3_asks(max_frames, evidence);
+        }
         let Some(last_kf_idx) = evidence.last_keyframe_idx else {
             return KeyframeAsks {
                 bound: false,
@@ -233,10 +271,58 @@ impl KeyframePolicy {
         frames_since_last_kf: usize,
         secs_since_last_kf: f64,
     ) -> bool {
-        frames_since_last_kf >= self.min_frames_between
+        self.rules == KeyframeRules::Kornia
+            && frames_since_last_kf >= self.min_frames_between
             && self
                 .max_interval_sec
                 .is_some_and(|max| secs_since_last_kf >= max)
+    }
+}
+
+/// ORB-SLAM3's `Tracking::NeedNewKeyFrame`, inertial branches
+/// (`Tracking.cc:3064-3214`), with mapping taken as idle: `mMinFrames` is 0,
+/// so `c1b` always holds and `c1a` adds nothing. The rules that read the
+/// map's keyframe count (`nKFs <= 2`, `< 2`) are left out: they act only on
+/// the first two keyframes.
+///
+/// Bound asks: the 0.25 s rule before IMU initialization and `c3` (0.5 s);
+/// quality asks: `c2` and `c4`.
+fn orb_slam3_asks(max_frames: usize, evidence: &KeyframeEvidence) -> KeyframeAsks {
+    if evidence.last_keyframe_idx.is_none() {
+        return KeyframeAsks {
+            bound: false,
+            quality: true,
+        };
+    }
+    let secs_since_last_kf = evidence.secs_since_last_kf;
+    if !evidence.imu_initialized {
+        return KeyframeAsks {
+            bound: secs_since_last_kf.is_some_and(|secs| secs >= 0.25),
+            quality: false,
+        };
+    }
+    // `Tracking.cc:3087`: only a map larger than `mMaxFrames` waits after a
+    // relocalization.
+    if evidence.frames_since_reloc.is_some_and(|n| n < max_frames)
+        && evidence.map_keyframes > max_frames
+    {
+        return KeyframeAsks::default();
+    }
+    let inliers = evidence.tracked_inliers;
+    let need_close = evidence.tracked_close < 100 && evidence.untracked_close > 70;
+    let ref_ratio = if evidence.mono_inertial && inliers <= 350 {
+        0.90
+    } else {
+        0.75
+    };
+    let c2 = ((inliers as f64) < evidence.ref_points_min_obs as f64 * ref_ratio || need_close)
+        && inliers > MIN_INLIERS_FOR_RATIO_INSERT;
+    let c3 = secs_since_last_kf.is_some_and(|secs| secs >= 0.5);
+    let c4 = evidence.mono_inertial
+        && ((inliers < 75 && inliers > MIN_INLIERS_FOR_RATIO_INSERT) || evidence.recently_lost);
+    KeyframeAsks {
+        bound: c3,
+        quality: c2 || c4,
     }
 }
 
@@ -310,7 +396,7 @@ mod tests {
             last_keyframe_idx: Some(100),
             tracked_inliers: inliers,
             n_ref_map_points: n_ref,
-            median_parallax_px: None,
+            ..KeyframeEvidence::default()
         }
     }
 
@@ -327,6 +413,99 @@ mod tests {
             max_frames_between: usize::MAX,
             min_parallax_px: Some(10.0),
             ..KeyframePolicy::default()
+        }
+    }
+
+    /// `Tracking.cc:3064-3214`: 0.25 s before IMU initialization; then the
+    /// reference ratio (0.9 monocular below 350 inliers), 0.5 s, and the
+    /// monocular weak-tracking and recently-lost rules; none right after a
+    /// relocalization into a map larger than `max_frames`.
+    #[test]
+    fn orb_slam3_rules_follow_need_new_keyframe() {
+        let policy = orb_slam3_policy();
+        let base = orb_slam3_base(0.1);
+        let insert = |e: KeyframeEvidence| policy.should_insert_with(&e);
+
+        assert!(!insert(base), "180 of 200 is above the 0.75 ratio");
+        assert!(insert(KeyframeEvidence {
+            tracked_inliers: 140,
+            ..base
+        }));
+        assert!(insert(KeyframeEvidence {
+            mono_inertial: true,
+            tracked_inliers: 170,
+            ..base
+        }));
+        assert!(!insert(KeyframeEvidence {
+            mono_inertial: true,
+            tracked_inliers: 190,
+            ..base
+        }));
+        assert!(insert(KeyframeEvidence {
+            secs_since_last_kf: Some(0.5),
+            ..base
+        }));
+        assert!(insert(KeyframeEvidence {
+            mono_inertial: true,
+            recently_lost: true,
+            tracked_inliers: 190,
+            ..base
+        }));
+        assert!(insert(KeyframeEvidence {
+            tracked_close: 50,
+            untracked_close: 80,
+            ..base
+        }));
+        assert!(!insert(KeyframeEvidence {
+            tracked_inliers: 140,
+            frames_since_reloc: Some(5),
+            ..base
+        }));
+        assert!(!insert(KeyframeEvidence {
+            imu_initialized: false,
+            tracked_inliers: 10,
+            ..base
+        }));
+        assert!(insert(KeyframeEvidence {
+            imu_initialized: false,
+            secs_since_last_kf: Some(0.25),
+            ..base
+        }));
+        assert!(!policy.interval_elapsed(1000, 1000.0));
+    }
+
+    /// `Tracking.cc:3087` skips keyframes after a relocalization only while
+    /// `nKFs > mMaxFrames`: a map of a few keyframes inserts at once.
+    #[test]
+    fn a_small_map_inserts_right_after_a_relocalization() {
+        let policy = orb_slam3_policy();
+        let reloc = KeyframeEvidence {
+            tracked_inliers: 140,
+            frames_since_reloc: Some(5),
+            map_keyframes: 20,
+            ..orb_slam3_base(0.1)
+        };
+        assert!(policy.should_insert_with(&reloc));
+        assert!(!policy.should_insert_with(&KeyframeEvidence {
+            map_keyframes: 21,
+            ..reloc
+        }));
+    }
+
+    fn orb_slam3_policy() -> KeyframePolicy {
+        KeyframePolicy {
+            rules: KeyframeRules::OrbSlam3 { max_frames: 20 },
+            ..KeyframePolicy::default()
+        }
+    }
+
+    fn orb_slam3_base(secs_since_last_kf: f64) -> KeyframeEvidence {
+        KeyframeEvidence {
+            imu_initialized: true,
+            secs_since_last_kf: Some(secs_since_last_kf),
+            ref_points_min_obs: 200,
+            map_keyframes: 100,
+            ..evidence(1, 180, 200)
         }
     }
 
@@ -455,6 +634,26 @@ mod tests {
             ..evidence(0, 0, 0)
         };
         assert_eq!(policy.asks(&first), ask(false, true));
+
+        let orb = orb_slam3_policy();
+        let base = orb_slam3_base(0.6);
+        assert_eq!(orb.asks(&base), ask(true, false));
+        assert_eq!(
+            orb.asks(&KeyframeEvidence {
+                tracked_inliers: 140,
+                ..base
+            }),
+            ask(true, true)
+        );
+        assert_eq!(
+            orb.asks(&KeyframeEvidence {
+                imu_initialized: false,
+                secs_since_last_kf: Some(0.3),
+                ..base
+            }),
+            ask(true, false)
+        );
+        assert_eq!(orb.asks(&first), ask(false, true));
     }
 
     #[test]

@@ -2709,13 +2709,16 @@ impl SlamSystem {
             .and_then(|(_, last)| {
                 median_parallax_px(&map, last, frame, pose, matches, &self.camera)
             });
-        KeyframeEvidence {
+        drop(map);
+        let evidence = KeyframeEvidence {
             curr_idx: frame.idx,
             last_keyframe_idx: self.state.last_keyframe_idx,
             tracked_inliers,
             n_ref_map_points,
             median_parallax_px,
-        }
+            ..KeyframeEvidence::default()
+        };
+        self.with_orb_slam3_evidence(evidence, frame, Some(matches))
     }
 
     /// [`Self::keyframe_evidence`] for a flow frame: its inliers can only be
@@ -2762,13 +2765,16 @@ impl SlamSystem {
                     primary_xy,
                 )
             });
-        KeyframeEvidence {
+        drop(map);
+        let evidence = KeyframeEvidence {
             curr_idx: idx,
             last_keyframe_idx: self.state.last_keyframe_idx,
             tracked_inliers: estimate.inliers,
             n_ref_map_points: self.tracker.followed_baseline(),
             median_parallax_px,
-        }
+            ..KeyframeEvidence::default()
+        };
+        self.with_orb_slam3_evidence(evidence, self.tracker.flow_stand_in(), None)
     }
 
     /// The policy's decision, or `max_interval_sec` elapsed since the last
@@ -2789,6 +2795,13 @@ impl SlamSystem {
                     timestamp_sec - last_ts,
                 )
             });
+        let evidence = &KeyframeEvidence {
+            secs_since_last_kf: self
+                .inertial
+                .last_keyframe_timestamp_sec
+                .map(|t| timestamp_sec - t),
+            ..*evidence
+        };
         let mut asks = self.keyframe_policy.asks(evidence);
         asks.bound |= interval_elapsed;
         if self.keyframe_policy.stillness.observes() {
@@ -2911,6 +2924,7 @@ impl SlamSystem {
             frame.idx, found.keyframe_idx, found.estimate.inliers
         ));
         self.adopt_relocalized_pose(found.estimate.pose, found.keyframe_idx, timestamp_sec, lost);
+        self.estimator.last_relocalization_frame = Some(frame.idx);
         true
     }
 

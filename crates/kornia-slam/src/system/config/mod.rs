@@ -18,7 +18,7 @@ use crate::tracking::optical_flow::LkKernel;
 use crate::tracking::pose_estimation::map_projection::MapProjectionConfig;
 use crate::tracking::pose_gate::PoseGate;
 use crate::tracking::relocalization::RelocalizationSolver;
-use crate::tracking::{KeyframePolicy, TrackingLossRecoveryPolicy};
+use crate::tracking::{KeyframePolicy, KeyframeRules, TrackingLossRecoveryPolicy};
 
 use super::recovery::RecoveryConfig;
 use super::stillness::{HEARTBEAT_SETTLED_SEC, HEARTBEAT_UNSETTLED_SEC};
@@ -671,6 +671,9 @@ impl fmt::Display for SystemConfig {
             Some(secs) if k.stillness.gates() => writeln!(f, ", a time ask after {secs} s")?,
             Some(secs) => writeln!(f, ", at most {secs} s apart")?,
             None => writeln!(f)?,
+        }
+        if k.rules != KeyframeRules::Kornia {
+            writeln!(f, "  keyframe rules: {:?}", k.rules)?;
         }
         if k.stillness.observes() {
             writeln!(

@@ -514,6 +514,79 @@ mod keyframe_evidence {
         assert!(system.keyframe_due(&orb, None, 0.2));
     }
 
+    /// ORB-SLAM3 counts a stereo observation twice (`MapPoint.cc:162-165`),
+    /// so a landmark seen by two stereo keyframes passes the 3-observation
+    /// floor of a map with more than two keyframes.
+    #[test]
+    fn a_stereo_observation_counts_twice_toward_the_reference_points() {
+        use crate::mapping::map::{LandmarkSeed, ObservationKey};
+        use crate::tracking::KeyframeRules;
+        let points: Vec<Vec3F64> = (0..9)
+            .map(|i| Vec3F64::new((i % 3) as f64 * 0.5 - 0.5, (i / 3) as f64 * 0.4 - 0.4, 4.0))
+            .collect();
+        let stereo = |idx: usize| {
+            let mut frame = frame_seeing_points(idx, Pose3d::IDENTITY, &points);
+            frame.depth = vec![4.0; points.len()];
+            frame
+        };
+        let mut map = Map::new();
+        map.insert_keyframe(Keyframe::from_frame(stereo(0)))
+            .unwrap();
+        for (i, &position) in points.iter().enumerate() {
+            map.insert_landmark(LandmarkSeed {
+                position,
+                color: [0; 3],
+                reference: ObservationKey {
+                    keyframe_idx: 0,
+                    feature_idx: i,
+                },
+            })
+            .unwrap();
+        }
+        map.insert_keyframe(Keyframe::from_frame(stereo(1)))
+            .unwrap();
+        for i in 0..points.len() {
+            map.link_observation(1, i, i).unwrap();
+        }
+        map.insert_keyframe(Keyframe::from_frame(frame_seeing_points(
+            2,
+            Pose3d::IDENTITY,
+            &[],
+        )))
+        .unwrap();
+
+        let mut system = SlamSystem::build(mono(), SensorRig::mono(camera(), IMAGE_SIZE)).unwrap();
+        let frame = frame_seeing_points(3, Pose3d::IDENTITY, &[]);
+        let unchanged = KeyframeEvidence::default();
+        *system.map.lock().unwrap() = map;
+        system.state.current_keyframe_idx = Some(0);
+        assert_eq!(
+            system.with_orb_slam3_evidence(unchanged, &frame, Some(&[])),
+            unchanged,
+            "the default rules read nothing"
+        );
+        system.keyframe_policy.rules = KeyframeRules::OrbSlam3 { max_frames: 20 };
+        let evidence = system.with_orb_slam3_evidence(unchanged, &frame, Some(&[]));
+        assert_eq!(evidence.ref_points_min_obs, 9);
+        assert_eq!(evidence.map_keyframes, 3);
+    }
+
+    /// Close stereo points (`Tracking.cc:3106-3127`): six of nine keypoints
+    /// lie closer than the close depth; matches on two of them, one far one
+    /// and one outside the frame count two tracked and four not.
+    #[test]
+    fn the_close_point_counts_split_tracked_from_untracked() {
+        let points: Vec<Vec3F64> = (0..9)
+            .map(|i| Vec3F64::new((i % 3) as f64 * 0.5 - 0.5, (i / 3) as f64 * 0.4 - 0.4, 4.0))
+            .collect();
+        let mut frame = frame_seeing_points(3, Pose3d::IDENTITY, &points);
+        frame.depth = vec![4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 10.0, 10.0, 10.0];
+        let mut system = SlamSystem::build(mono(), SensorRig::mono(camera(), IMAGE_SIZE)).unwrap();
+        system.stereo_close_depth = Some(5.0);
+        let matches = [(0, 0), (1, 1), (2, 7), (3, 99)];
+        assert_eq!(system.close_point_counts(&frame, &matches), (2, 4));
+    }
+
     /// A parked camera earns no keyframe from the motion policy; the time
     /// bound still forces one, measured from the last keyframe's timestamp.
     #[test]
@@ -532,6 +605,7 @@ mod keyframe_evidence {
             tracked_inliers: 80,
             n_ref_map_points: 100,
             median_parallax_px: Some(0.3),
+            ..KeyframeEvidence::default()
         };
         assert!(!system.keyframe_policy.should_insert_with(&parked));
         assert!(!system.keyframe_due(&parked, None, 10.49));
