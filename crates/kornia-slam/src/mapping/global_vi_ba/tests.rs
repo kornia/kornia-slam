@@ -787,16 +787,15 @@ fn the_visual_gauge_rows_are_their_residual_derivatives() {
     let h = 1e-6;
     for (group, (k, rows)) in problem.gauge_rows(anchor, &moved).into_iter().enumerate() {
         for (r, (_, analytic)) in rows.iter().enumerate() {
-            for d in 0..6 {
+            for (d, &column) in analytic.iter().enumerate() {
                 let at = |h: f64| {
                     let state = moved.retracted(&step(k, d, h), &landmarks, &[]);
                     problem.gauge_rows(anchor, &state)[group].1[r].0
                 };
                 let numeric = (at(h) - at(-h)) / (2.0 * h);
                 assert!(
-                    (numeric - analytic[d]).abs() <= 1e-4 * numeric.abs().max(1.0),
-                    "group {group} row {r} column {d}: numeric {numeric:.6e}, row {:.6e}",
-                    analytic[d]
+                    (numeric - column).abs() <= 1e-4 * numeric.abs().max(1.0),
+                    "group {group} row {r} column {d}: numeric {numeric:.6e}, row {column:.6e}"
                 );
             }
         }

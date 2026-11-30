@@ -31,6 +31,7 @@ pub(super) struct GaugeAnchor {
     scale: Option<(usize, f64)>,
 }
 
+#[cfg(test)]
 impl GaugeAnchor {
     pub(super) fn holds_full_rotation(&self) -> bool {
         self.full_rotation
