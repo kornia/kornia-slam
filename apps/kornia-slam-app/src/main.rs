@@ -341,7 +341,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Without a recording the error returns as it always did.
         if let Some(recorder) = session_recorder {
             if let Some((mut term, _, _guard)) = tui_state.take() {
-                tui::restore_terminal(&mut term)?;
+                restore_or_report(&mut term);
             }
             return Err(end_run_early(error, recorder, &mut system, session_path));
         }
@@ -350,7 +350,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Restore terminal before printing the final summary.
     if let Some((mut term, _, _guard)) = tui_state.take() {
-        tui::restore_terminal(&mut term)?;
+        restore_or_report(&mut term);
     }
     system.finish();
     print_loop_closure_events(system.drain_loop_closure_events());
@@ -411,6 +411,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err(error.into());
     }
     Ok(())
+}
+
+/// Restores the terminal; a failure is printed rather than returned, so the
+/// summary, the session write and the run's own error still follow.
+fn restore_or_report(term: &mut tui::Tui) {
+    if let Err(error) = tui::restore_terminal(term) {
+        eprintln!("[tui] terminal restore failed: {error}");
+    }
 }
 
 /// Writes the recorded session, printing where it went; the error message
