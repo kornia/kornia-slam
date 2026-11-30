@@ -4,18 +4,24 @@
 //! [`keyframe_insertion`] builds the core request — the keyframe, its tracked
 //! links, its close stereo seeds and its IMU edge — without touching the map.
 //! Admission, publishing that request and the tracker/IMU lifecycle stay with
-//! the system. The rest is the sequence mapping owns: which neighbours to grow
-//! against, growing each pair, then extending observations into those
-//! neighbours. None of it is allowed to undo the accepted keyframe.
+//! the system. The rest is growth: [`prepare_keyframe_growth`] picks the
+//! neighbours under [`GrowthNeighbours`] before publication, and
+//! [`grow_keyframe`] grows each pair, then fuses the keyframe's landmarks into
+//! the neighbours. None of it is allowed to undo the accepted keyframe.
+//!
+//! [`KeyframeGrowth`] sets where growth runs. `Tracking` runs it inline, on
+//! the tracking thread, while that thread holds the publication gate.
+//! `Mapping` queues it to the local-mapping worker, ahead of the keyframe's
+//! BA, and the worker takes the map lock only, never the gate; the keyframe's
+//! new landmarks then appear at a later frame.
 //!
 //! ## Why a `Mutex` and not `&mut Map`
 //!
-//! The lock is taken and released once per pair, and once more for fusion.
-//! That is deliberate, not incidental: one long exclusive borrow spanning the
-//! whole sequence would hold the map against tracking and the local-mapping
-//! worker for the entire growth pass. The coordinator therefore takes the
-//! shared mutex and keeps the existing boundaries. It never touches the
-//! publication gate — the caller already holds it.
+//! The lock is taken and released once per pair, and once more for fusion, so
+//! tracking and the local-mapping worker can take the map between pairs. A plan
+//! names keyframes by id and may wait in the queue: a neighbour removed in the
+//! meantime is skipped, not an error. A poisoned lock is recovered, since each
+//! mutation under it is one complete batch.
 
 use crate::features::RBrief;
 use std::sync::Mutex;
