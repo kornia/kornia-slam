@@ -52,7 +52,10 @@ pub(super) fn body_rotation(t: f64, sampling: Sampling) -> Mat3F64 {
 }
 
 /// The IMU reading stamped `t` (gyro, accel), held over `(t - dt, t]`: the
-/// one the preintegration reproduces exactly.
+/// preintegration reproduces the velocity and rotation at every sample end
+/// exactly. Its position increment is the trapezoid of those velocities, not
+/// the integral of the wobbling one, so the truth keeps a small position
+/// residual (the tests' 1e-4 m tolerances cover it).
 pub(super) fn exact_reading(
     t: f64,
     dt: f64,

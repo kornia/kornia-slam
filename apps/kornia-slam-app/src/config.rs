@@ -35,7 +35,8 @@ pub struct RunConfig {
     /// source's own calibration is used.
     #[serde(default)]
     pub rig_calibration: Option<PathBuf>,
-    /// Settings of the `offline-ba` subcommand; the online run never reads them.
+    /// Settings of the `offline-ba` subcommand; the online run never reads
+    /// them, but an invalid section refuses the run file.
     #[serde(default)]
     pub offline_ba: OfflineBaConfig,
     /// How a raw stereo pair is rectified.

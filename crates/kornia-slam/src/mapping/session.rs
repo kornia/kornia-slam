@@ -11,7 +11,8 @@ use super::map::{Keyframe, Map};
 /// Version of [`SessionDump`] this crate writes and reads.
 pub const SESSION_DUMP_VERSION: u32 = 2;
 
-/// Rotation as a unit quaternion `[x, y, z, w]` and translation, metres.
+/// A rigid transform as a unit quaternion `[x, y, z, w]` and a translation
+/// (m); which frames it maps between is stated where it is used.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SessionPose {
@@ -20,6 +21,7 @@ pub struct SessionPose {
 }
 
 impl SessionPose {
+    /// `pose` as a quaternion and a translation.
     pub fn from_pose(pose: &Pose3d) -> Self {
         Self {
             rotation_xyzw: SO3F64::from_matrix(&pose.rotation).to_array(),
@@ -42,16 +44,19 @@ impl SessionPose {
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SessionCamera {
+    /// Focal lengths and principal point, px.
     pub fx: f64,
     pub fy: f64,
     pub cx: f64,
     pub cy: f64,
+    /// Image size, px.
     pub width: u32,
     pub height: u32,
     /// `T_PC`, as `RigCamera::primary_from_camera`.
     pub primary_from_camera: SessionPose,
 }
 
+/// The rig a session was recorded with: camera 0 is the primary.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SessionRig {
@@ -59,27 +64,33 @@ pub struct SessionRig {
     /// Primary camera to body (IMU), `X_b = T_bc · X_c`; `None` when the rig
     /// has no IMU extrinsic.
     pub camera_to_body: Option<SessionPose>,
-    /// `[gyro_noise, accel_noise, gyro_bias_noise, accel_bias_noise]`, as `ImuCalib`.
+    /// `[gyro_noise, accel_noise, gyro_bias_noise, accel_bias_noise]`, as
+    /// `ImuCalib` (continuous-time densities).
     pub imu_noise: [f64; 4],
 }
 
+/// One keypoint of a keyframe matched to a landmark.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SessionObservation {
     /// [`SessionLandmark::idx`] of the landmark seen.
     pub landmark: u32,
+    /// Index into [`SessionRig::cameras`].
     pub camera: u8,
+    /// Pyramid level the keypoint was detected at ([`SessionDump::scale_factor`]).
     pub octave: u8,
-    /// Undistorted pixel in `camera`.
+    /// Undistorted pixel in `camera`, px.
     pub u: f32,
     pub v: f32,
     /// Stereo depth (m) when the frame had one.
     pub depth: Option<f32>,
 }
 
+/// A live keyframe at the dump, with its inertial state and observations.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SessionKeyframe {
+    /// The system's frame index of the keyframe.
     pub kf_idx: u64,
     /// The time (s, on the IMU samples' clock) the system processed the
     /// keyframe's frame at, which the offline IMU edges compare against the
@@ -91,7 +102,9 @@ pub struct SessionKeyframe {
     pub timestamp_ns: Option<i64>,
     /// World to primary camera, `T_cw`.
     pub pose_cw: SessionPose,
+    /// Body velocity in the world frame, m/s.
     pub velocity_world: [f64; 3],
+    /// Gyro bias, rad/s, and accelerometer bias, m/s², in the body frame.
     pub bias_gyro: [f64; 3],
     pub bias_accel: [f64; 3],
     /// The map seed the keyframe was built after: a re-seed starts a new one.
@@ -106,28 +119,35 @@ pub struct SessionKeyframe {
     pub observations: Vec<SessionObservation>,
 }
 
+/// A live landmark at the dump.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SessionLandmark {
+    /// The map's id of the landmark, which observations name.
     pub idx: u32,
+    /// Position in the world frame, m.
     pub position_world: [f64; 3],
 }
 
+/// One IMU reading as fed to the system.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ImuSample {
+    /// Stamp, s, on the camera frames' clock.
     pub t: f64,
+    /// Angular rate, rad/s, and specific force, m/s², in the body frame.
     pub gyro: [f64; 3],
     pub accel: [f64; 3],
 }
 
+/// A recorded session: what an offline global VI-BA needs of an online run.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SessionDump {
     /// Read first: [`SESSION_DUMP_VERSION`] when written by this crate.
     pub version: u32,
     pub rig: SessionRig,
-    /// Scale factor of the detection pyramid the octaves index into.
+    /// Scale factor between consecutive levels of the detection pyramid.
     pub scale_factor: f64,
     pub keyframes: Vec<SessionKeyframe>,
     pub landmarks: Vec<SessionLandmark>,
@@ -227,9 +247,12 @@ pub fn snapshot_map<D>(
         .iter()
         .enumerate()
         .filter(|(_, p)| !p.culled)
-        .map(|(idx, p)| SessionLandmark {
-            idx: idx as u32,
-            position_world: p.position.to_array(),
+        // An id past `u32` is left out, as its observations are.
+        .filter_map(|(idx, p)| {
+            Some(SessionLandmark {
+                idx: u32::try_from(idx).ok()?,
+                position_world: p.position.to_array(),
+            })
         })
         .collect();
     (keyframes, landmarks)

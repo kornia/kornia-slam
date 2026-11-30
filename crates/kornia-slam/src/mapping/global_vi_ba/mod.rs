@@ -46,7 +46,9 @@ pub const MAX_KEYFRAMES: usize = 10_000;
 pub const MAX_SYSTEM_ENTRIES: usize = 1 << 25;
 
 /// The offline pass's settings: the run file's `offline_ba` section. Only the
-/// `offline-ba` subcommand reads them; every calibration state is off by default.
+/// `offline-ba` subcommand uses them, but they are validated with the run
+/// file, so an invalid section refuses an online run of that file too. Every
+/// calibration state is off by default.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
@@ -165,6 +167,8 @@ pub enum OfflineStop {
     FactorisationFailed,
 }
 
+/// What one offline solve returns: a pose per dump keyframe and the
+/// solve's counters.
 #[derive(Debug)]
 pub struct OfflineBaResult {
     /// Per dump keyframe, in dump order: the solved `T_bw` (world to body),
