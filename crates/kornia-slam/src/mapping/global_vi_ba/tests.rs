@@ -830,3 +830,33 @@ fn a_visual_only_component_keeps_its_attitude_and_scale() {
 fn rotation_angle(rotation: &kornia_algebra::Mat3F64) -> f64 {
     kornia_algebra::SO3F64::from_matrix(rotation).log().length()
 }
+
+/// Two seeds joined only by a 5 px observation: the tight stage drops it at
+/// the first iteration, before a step could absorb it, and splits the
+/// problem; each half then gets its own gauge.
+#[test]
+fn a_component_split_by_the_tight_stage_gets_its_own_gauge() {
+    let mut session = synthetic_session(0.0);
+    for (k, kf) in session.keyframes.iter_mut().enumerate() {
+        let second = k >= 5;
+        kf.segment = u32::from(second);
+        let bridge = k == 5;
+        kf.observations
+            .retain(|o| (o.landmark >= 15) == second || (bridge && o.landmark == 0));
+        if bridge {
+            let joint = kf
+                .observations
+                .iter_mut()
+                .find(|o| o.landmark == 0)
+                .unwrap();
+            joint.u += 5.0;
+        }
+    }
+    let config = OfflineBaConfig {
+        tighten_from_iteration: 1,
+        ..OfflineBaConfig::default()
+    };
+    let report = solve(&session, &config).report;
+    assert_eq!(report.dropped_tight_outlier, 1);
+    assert_eq!(report.components, 2);
+}

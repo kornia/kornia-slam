@@ -17,6 +17,7 @@ mod synthetic_walk;
 #[cfg(test)]
 mod tests;
 
+use std::cell::RefCell;
 use std::time::Instant;
 
 use kornia_3d::pose::Pose3d;
@@ -230,7 +231,8 @@ pub fn offline_visual_inertial_ba(
         imu: &imu,
         layout: &layout,
         edges: &edges,
-        gauge: &gauge,
+        imu_pairs: &imu_pairs,
+        gauge: RefCell::new(gauge),
         config,
     };
     let pims = imu.integrate_all(&edges, &start, &layout);
@@ -254,13 +256,15 @@ pub fn offline_visual_inertial_ba(
     })
 }
 
-/// What one solve reads and never changes.
+/// What one solve reads; only the gauge changes, when an outlier stage
+/// splits a component.
 struct Solve<'s, 'a> {
     problem: &'s Problem<'a>,
     imu: &'s ImuModel<'s, 'a>,
     layout: &'s Layout,
     edges: &'s [ImuEdge],
-    gauge: &'s [GaugeAnchor],
+    imu_pairs: &'s [(usize, usize)],
+    gauge: RefCell<Vec<GaugeAnchor>>,
     config: &'s OfflineBaConfig,
 }
 
@@ -289,11 +293,12 @@ impl Solve<'_, '_> {
             .iter()
             .map(|row| 0.5 * row.residual * row.residual)
             .sum();
-        visual + inertial + priors + self.problem.gauge_cost(self.gauge, state)
+        visual + inertial + priors + self.problem.gauge_cost(&self.gauge.borrow(), state)
     }
 
-    /// Drops the observations past `tight_outlier_px` at `state`, and
-    /// recomputes `cost` when any went.
+    /// Drops the observations past `tight_outlier_px` at `state`; when any
+    /// went, rebuilds the gauge (a dropped link can split a component, which
+    /// would then have no anchor) and recomputes `cost`.
     fn tighten(
         &self,
         state: &State,
@@ -306,6 +311,12 @@ impl Solve<'_, '_> {
             .drop_outliers(state, self.layout, self.config.tight_outlier_px);
         if dropped > 0 {
             report.dropped_tight_outlier += dropped;
+            let observers = self.problem.observers();
+            let gauge = self
+                .problem
+                .gauge_anchors(self.imu_pairs, &observers, state);
+            report.components = gauge.len();
+            *self.gauge.borrow_mut() = gauge;
             *cost = self.cost(state, pims);
         }
     }
@@ -389,13 +400,14 @@ impl Solve<'_, '_> {
             .map(|(edge, pim)| self.imu.linearize(edge, pim, state, self.layout))
             .collect();
         let priors = self.priors(state);
+        let gauge = self.gauge.borrow();
         let linearization = Linearization {
             problem: self.problem,
             state,
             layout: self.layout,
             edges: self.edges,
             imu: &imu,
-            gauge: self.gauge,
+            gauge: &gauge,
             priors: &priors,
             landmark_damping_floor: self.config.landmark_damping_floor,
         };
