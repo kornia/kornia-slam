@@ -3689,4 +3689,61 @@ mod session_recording {
             assert_eq!(system.segments.of(kf), 1, "online segment of keyframe {kf}");
         }
     }
+
+    /// End to end: a recorded stereo-inertial run, dumped and solved offline,
+    /// gives one finite pose per dump keyframe, a solve over every stamped
+    /// one, and a cost no higher than the start's.
+    #[test]
+    fn a_recorded_run_solves_offline() {
+        use crate::mapping::ba::visual_information::VisualInformation;
+        use crate::mapping::global_vi_ba::{OfflineBaConfig, offline_visual_inertial_ba};
+        use crate::mapping::session::ImuSample;
+
+        let config = config(CameraSelection::Stereo, true, LoopClosingMode::Disabled);
+        let mut system = SlamSystem::build(config, stereo_imu_rig()).unwrap();
+        system.set_session_recording(true);
+        let mut imu = Vec::new();
+        for k in 0..12 {
+            let samples: Vec<ImuMeasurement> = (0..10)
+                .map(|i| ImuMeasurement {
+                    timestamp: stamp(k) - 0.045 + i as f64 * 0.005,
+                    gyro: Vec3F64::ZERO,
+                    accel: Vec3F64::new(0.0, 0.0, 9.81),
+                })
+                .collect();
+            system.process_imu(&samples);
+            imu.extend(samples.iter().map(|s| ImuSample {
+                t: s.timestamp,
+                gyro: s.gyro.to_array(),
+                accel: s.accel.to_array(),
+            }));
+            system
+                .process_stereo(stamp(k), &textured(k), &textured(k + 8))
+                .unwrap();
+        }
+        let dump = system.session_dump(imu, |_| None).unwrap();
+        let stamped = dump
+            .keyframes
+            .iter()
+            .filter(|kf| kf.timestamp_sec.is_finite())
+            .count();
+        assert!(stamped >= 2, "{stamped} stamped keyframes");
+
+        let result =
+            offline_visual_inertial_ba(&dump, VisualInformation::Unit, &OfflineBaConfig::default())
+                .unwrap();
+        assert_eq!(result.report.keyframes, stamped);
+        assert_eq!(result.body_poses.len(), dump.keyframes.len());
+        assert!(
+            result
+                .body_poses
+                .iter()
+                .all(|p| { p.translation.to_array().iter().all(|v| v.is_finite()) })
+        );
+        assert!(
+            result.report.final_cost <= result.report.initial_cost,
+            "{}",
+            result.report
+        );
+    }
 }
