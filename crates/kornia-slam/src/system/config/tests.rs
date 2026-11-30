@@ -699,11 +699,10 @@ fn the_propagated_frame_velocity_is_named_and_validated() {
         orb.tracking.pose_inertial = pose_inertial;
         config
     };
-    assert_eq!(
-        SystemConfig::default()
+    assert!(
+        !SystemConfig::default()
             .to_string()
-            .contains("frame velocity"),
-        false
+            .contains("frame velocity")
     );
     let on = with(true, PoseInertial::Off);
     assert_eq!(on.validate(), Ok(()));

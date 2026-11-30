@@ -123,6 +123,9 @@ pub struct MapProjectionConfig<D: Descriptor = RBrief> {
     pub keyframe_observations: KeyframeObservations,
 }
 
+/// `(map point, keypoint)` pairs.
+type MatchPairs = Vec<(usize, usize)>;
+
 /// Which matches of an accepted pose become keyframe observations (and
 /// landmark found counts and optical-flow tracks).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -448,7 +451,7 @@ impl<D: Descriptor> MapProjectionEstimator<D> {
         keypoints_undist: &[[f32; 2]],
         grids: &[ViewGrid],
         pose: &Pose3d,
-    ) -> (Vec<(usize, usize)>, Vec<(usize, usize)>) {
+    ) -> (MatchPairs, MatchPairs) {
         if self.config.keyframe_observations == KeyframeObservations::AllMatches {
             return (matches, Vec::new());
         }
@@ -1197,9 +1200,7 @@ mod matching_tests {
 
     /// Map point 0 seen at its projection, map point 1 seen 30 px off (the
     /// final PnP gate is 3 px), at the identity pose.
-    fn kept_and_withheld(
-        observations: KeyframeObservations,
-    ) -> (Vec<(usize, usize)>, Vec<(usize, usize)>, usize) {
+    fn kept_and_withheld(observations: KeyframeObservations) -> (MatchPairs, MatchPairs, usize) {
         let mut estimator = make_test_estimator();
         estimator.config.keyframe_observations = observations;
         let camera = test_camera();
