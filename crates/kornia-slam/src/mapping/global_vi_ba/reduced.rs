@@ -12,7 +12,6 @@
 use std::collections::BTreeMap;
 
 use faer::dyn_stack::{MemBuffer, MemStack, StackReq};
-use faer::linalg::cholesky::llt;
 use faer::linalg::matmul::matmul;
 use faer::sparse::linalg::amd;
 use faer::sparse::linalg::cholesky::{
@@ -21,6 +20,7 @@ use faer::sparse::linalg::cholesky::{
 };
 use faer::sparse::{SparseColMatRef, SymbolicSparseColMat, SymbolicSparseColMatRef};
 use faer::{Accum, Conj, Mat, Par, Side};
+use kornia_3d::linalg::dense_llt::DenseLlt;
 use kornia_algebra::{Mat15F64, SMatF64, SVecF64, Vec3F64};
 
 use super::gauge::{GaugeAnchor, GaugeRow};
@@ -714,22 +714,13 @@ impl System {
 }
 
 /// `s⁻¹ rhs` by a dense Cholesky of the calibration block.
-pub(super) fn dense_solve(mut s: Mat<f64>, mut rhs: Mat<f64>) -> Result<Vec<f64>, OfflineBaError> {
-    let nc = s.nrows();
-    let mut mem = buffer(StackReq::any_of(&[
-        llt::factor::cholesky_in_place_scratch::<f64>(nc, PAR, Default::default()),
-        llt::solve::solve_in_place_scratch::<f64>(nc, 1, PAR),
-    ]))?;
-    llt::factor::cholesky_in_place(
-        s.as_mut(),
-        Default::default(),
-        PAR,
-        MemStack::new(&mut mem),
-        Default::default(),
-    )
-    .map_err(|e| failed(&format!("calibration border: {e:?}")))?;
-    llt::solve::solve_in_place(s.as_ref(), rhs.as_mut(), PAR, MemStack::new(&mut mem));
-    Ok((0..nc).map(|i| rhs[(i, 0)]).collect())
+pub(super) fn dense_solve(s: Mat<f64>, rhs: Mat<f64>) -> Result<Vec<f64>, OfflineBaError> {
+    let mut dense = DenseLlt::new(s.nrows(), PAR);
+    dense
+        .factor(&s)
+        .and_then(|()| dense.solve_column(rhs.col_as_slice(0)))
+        .map(<[f64]>::to_vec)
+        .map_err(|e| failed(&format!("calibration border: {e:?}")))
 }
 
 fn buffer(req: StackReq) -> Result<MemBuffer, OfflineBaError> {
