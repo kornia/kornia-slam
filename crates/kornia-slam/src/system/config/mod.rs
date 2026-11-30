@@ -10,6 +10,7 @@ use crate::initialization::two_view::TwoViewInitConfig;
 use crate::loop_closure::{LoopClosingConfig, LoopGraphInformation, LoopGraphSettings};
 use crate::mapping::LocalMappingMode;
 use crate::mapping::ba::marginalization::BoundaryPrior;
+use crate::mapping::ba::online_calibration::OnlineCalibrationConfig;
 use crate::mapping::ba::outlier_erase::OutlierErase;
 use crate::mapping::ba::visual_information::VisualInformation;
 use crate::mapping::ba::{LargeWindow, LocalBaParams};
@@ -472,6 +473,12 @@ pub struct LocalBaConfig {
     /// `min_tracked_inliers` PnP inliers; needs an IMU. Its `active_keyframes` is at most
     /// [`MAX_ACTIVE_KEYFRAMES`] and not below the window's own.
     pub large_window: LargeWindow,
+    /// Calibration states VI-BA estimates online, each off when `None`: the
+    /// cameras' rotation offsets and focal scales, the gyro intrinsics.
+    /// Needs an IMU. The estimate stays inside the local VI-BA: tracking, IMU
+    /// initialization, full inertial BA and loop-closure BA keep the factory
+    /// calibration, while the map is written back under the estimate.
+    pub online_calibration: OnlineCalibrationConfig,
 }
 
 /// Cap of `mapping.local_ba.active_keyframes`: the reduced system is
@@ -489,6 +496,7 @@ impl Default for LocalBaConfig {
             outlier_erase: params.outlier_erase,
             boundary: params.boundary,
             large_window: params.large_window,
+            online_calibration: params.online_calibration,
         }
     }
 }
@@ -747,6 +755,13 @@ impl fmt::Display for SystemConfig {
         }
         if ba.large_window != LargeWindow::default() {
             writeln!(f, "  local BA large window: {:?}", ba.large_window)?;
+        }
+        if ba.online_calibration.is_enabled() {
+            writeln!(
+                f,
+                "  local BA online calibration: {:?}",
+                ba.online_calibration
+            )?;
         }
         if let LoopClosingMode::Enabled {
             vocabulary,

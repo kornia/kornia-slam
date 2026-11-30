@@ -7,6 +7,7 @@ use crate::features::Descriptor;
 use crate::features::RBrief;
 use crate::features::ScalePyramid;
 use crate::mapping::ba::marginalization::MarginalPrior;
+use crate::mapping::ba::online_calibration::OnlineCalibrationState;
 use crate::mapping::ba::outlier_erase::{ErasedTested, OutlierLink};
 use crate::mapping::map::{ImuFactor, Keyframe, Map, MapPoint};
 use kornia_3d::pose::Pose3d;
@@ -38,6 +39,7 @@ pub struct BaSnapshot<D = RBrief> {
     pub(super) scale_pyramid: ScalePyramid,
     pub(super) marginal_prior: Option<MarginalPrior>,
     pub(super) keyframe_removals: u64,
+    pub(super) map_resets: u64,
 }
 
 /// Estimated quantities for a captured keyframe; identity stays in the snapshot.
@@ -69,6 +71,10 @@ pub struct BaUpdate<D = RBrief> {
     pub(crate) erase_tested: ErasedTested,
     /// What the merge does with the map's marginal prior.
     pub(crate) prior_update: PriorUpdate,
+    /// The online calibration estimate the next solve starts from, kept by
+    /// the local-mapping worker once this update merges; `None` from a solve
+    /// without calibration states.
+    pub(crate) online_calibration: Option<OnlineCalibrationState>,
 }
 
 /// What merging a local solve does with the map's marginal prior.
@@ -110,6 +116,14 @@ pub struct LocalBaStats {
     /// Landmarks whose optimized position was not written back: behind an
     /// observing keyframe, or flung far from every observer.
     pub points_rejected: usize,
+    /// The online calibration gate held the states: no column, the carried
+    /// estimate as constants.
+    pub calibration_gated: bool,
+    /// Columns the online calibration states added to the reduced system.
+    pub calibration_columns: usize,
+    /// With the gyro state on, window IMU edges without raw samples; any
+    /// holds the gyro state out of the solve.
+    pub calibration_edges_without_samples: usize,
 }
 
 impl<D> BaUpdate<D> {
@@ -165,6 +179,11 @@ impl<D> BaSnapshot<D> {
         self.marginal_prior.as_ref()
     }
 
+    /// The map's count of tracking resets at capture.
+    pub(crate) fn map_resets(&self) -> u64 {
+        self.map_resets
+    }
+
     /// The snapshot's world epoch.
     pub(crate) fn world_epoch(&self) -> u64 {
         self.world_epoch
@@ -195,6 +214,7 @@ impl<D> BaSnapshot<D> {
             outlier_links: Vec::new(),
             erase_tested: ErasedTested::default(),
             prior_update: PriorUpdate::Keep,
+            online_calibration: None,
         }
     }
 }
@@ -240,6 +260,7 @@ impl<D: Descriptor> Map<D> {
                 .clone()
                 .filter(|prior| prior.world_epoch == self.world_epoch),
             keyframe_removals: self.keyframe_removals,
+            map_resets: self.resets,
         }
     }
 

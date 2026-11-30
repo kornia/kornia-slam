@@ -89,12 +89,47 @@ keyframes than the window's can take the stored prior's keyframe into its active
 chain at its own boundary rather than keep that prior. At the window's own size the boundary keyframe is
 unchanged and the prior is carried.
 
+**Online calibration states in the local VI-BA (opt-in, not scored).**
+`mapping.local_ba.online_calibration` holds three states, each off when `None` (the default; the plain
+solver runs, unchanged bit for bit): `camera_rotation` (camera 0's IMU-camera rotation offset, which
+enters the IMU residual as `T_bc · Exp(−θ)`, so keyframe poses stay in the camera frame; each other
+camera's offset to camera 0), `camera_focal` (each camera's focal scale) and `gyro_intrinsics` (the
+symmetric correction `ω ← (I + S) ω`, applied by re-integrating each IMU edge from its raw samples; a
+window with an edge without samples leaves the gyro state out, counted in
+`LocalBaStats::calibration_edges_without_samples`). Their columns border the reduced keyframe system, the
+landmarks eliminated as before. Each state has a value prior to the factory value (`value_sigma_deg`,
+`value_sigma`, `sigma`) and the camera states a step prior to the estimate the solve starts from
+(`step_sigma_deg`, `step_sigma`), so the estimate is a filter across windows; every sigma and its information
+`sigma^-2` must be finite and positive. A step that would make a focal scale `1 + s` non-positive or a value non-finite is refused
+like a rising cost. The states are estimated only when the oldest free keyframe moves at 0.2 m/s or
+faster and the window holds `active_keyframes` free keyframes (VINS-Fusion's gate); otherwise the carried
+estimate enters as constants. While the focal state is estimated, stereo depth rows stay out of the solve
+(counted in `depth_rows_gated`), since a depth measured under the factory focal would pull the focal
+back; the rotation and gyro states and a gated solve keep them, a gated solve reading each depth and its sigma
+at the carried focal scale. The estimate lives on the local-mapping
+worker, is kept only when the solve's merge is accepted, and starts again from the factory value after a
+map reset or a give-up re-seed. It stays inside the local VI-BA: tracking, IMU initialization, full
+inertial BA and loop-closure BA keep the factory calibration, while the local VI-BA writes the map back
+under the estimate, so with a state away from the factory value the two disagree (a 0.5 % focal is about
+1.6 px at 320 px from the centre); sharing the estimate with them is not in this release. With `boundary:
+Marginal` the boundary prior is formed under the calibration the solve reads the edge at, and stamped
+with it: a solve under another calibration does not reuse it, as it does not reuse one whose edge was
+repropagated. Nor does it move such a prior on by eliminating more edges, which would
+join the two models under the new stamp, nor walk a prior over the snapshot's edges while it
+re-integrates its own (the gyro state); the solve falls back. Needs an IMU; the public `run_local_inertial_ba_with` does not solve a window with
+a state on, as it carries no estimate. No clock-offset state: it needs midpoint re-integration, which is
+not in this release.
+
 Breaking: `KeyframeJob` replaces `newest_marginal` with `local_ba: LocalBaParams` (whose `newest_marginal`
 it was). `MappingConfig` gains `local_ba` and is no longer `Eq`. `ViBaParams` gains
 `observation_sigma_px` and `report_residuals`, `ViBaResult` gains `residuals`, `LocalBaParams` and
 `LocalBaConfig` gain `outlier_erase`, `boundary` and `large_window`, `ViBaParams` also gains `boundary`
 and `prior`, `KeyframeJob` gains `tracked_inliers`, `LocalBaMergeResult` gains `erase`, and `ViBaError` gains
-`InvalidObservationSigma`; a struct literal must set the new fields or use `..Default::default()`.
+`InvalidObservationSigma`. `LocalBaParams` and `LocalBaConfig` also gain `online_calibration`,
+`LocalBaStats` gains `calibration_gated`, `calibration_columns` and `calibration_edges_without_samples`,
+and `MarginalPrior` gains `calibration`; a struct literal must set the new fields or use
+`..Default::default()`. A `Rig` selection refuses a rig of more than 256 cameras (an observation's camera
+index is a `u8`).
 
 **After a give-up, a re-seeding frame can relocalize into an older part of the map (opt-in, not scored).**
 `tracking_loss.reseed.relocalize_when_lost` (`false` by default, unchanged bit for bit) makes each frame of

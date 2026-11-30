@@ -18,6 +18,7 @@ use crate::loop_closure::{
 };
 use crate::mapping::ba::LargeWindow;
 use crate::mapping::ba::marginalization::BoundaryPrior;
+use crate::mapping::ba::online_calibration::OnlineCalibrationConfig;
 use crate::mapping::ba::outlier_erase::OutlierErase;
 use crate::tracking::KeyframePolicy;
 use crate::tracking::optical_flow::LkKernel;
@@ -139,6 +140,11 @@ impl OrbSlamPipeline {
         if self.mapping.local_ba.large_window != LargeWindow::Off && !sensors.imu {
             return Err(ConfigError::InertialKnobWithoutImu(
                 "mapping.local_ba.large_window",
+            ));
+        }
+        if self.mapping.local_ba.online_calibration.is_enabled() && !sensors.imu {
+            return Err(ConfigError::InertialKnobWithoutImu(
+                "mapping.local_ba.online_calibration",
             ));
         }
         validate_loop_closing(&self.loop_closing, sensors)?;
@@ -394,6 +400,38 @@ fn validate_local_ba(config: &LocalBaConfig) -> Result<(), ConfigError> {
         check(at("outlier_erase"), rule.stereo_chi2, POSITIVE)?;
         check(at("outlier_erase"), rule.close_factor, AT_LEAST_ONE)?;
         check(at("outlier_erase"), rule.close_range_m, NON_NEGATIVE)?;
+    }
+    validate_online_calibration(&config.online_calibration)
+}
+
+/// Every online calibration sigma: each is the divisor of a prior row, and
+/// its information `sigma^-2` (rotation in radians) enters the solve, so that
+/// must be finite and positive too (1e-200 overflows it, 1e200 makes it 0).
+fn validate_online_calibration(config: &OnlineCalibrationConfig) -> Result<(), ConfigError> {
+    let at = |field| format!("mapping.local_ba.online_calibration.{field}");
+    let sigma = |field, value: f64, in_solve: f64| {
+        check(at(field), value, POSITIVE)?;
+        check(at(field), in_solve.powi(-2), POSITIVE)
+    };
+    if let Some(prior) = config.camera_rotation {
+        let (step, value) = (prior.step_sigma_deg, prior.value_sigma_deg);
+        sigma("camera_rotation.step_sigma_deg", step, step.to_radians())?;
+        sigma("camera_rotation.value_sigma_deg", value, value.to_radians())?;
+    }
+    if let Some(prior) = config.camera_focal {
+        sigma(
+            "camera_focal.step_sigma",
+            prior.step_sigma,
+            prior.step_sigma,
+        )?;
+        sigma(
+            "camera_focal.value_sigma",
+            prior.value_sigma,
+            prior.value_sigma,
+        )?;
+    }
+    if let Some(prior) = config.gyro_intrinsics {
+        sigma("gyro_intrinsics.sigma", prior.sigma, prior.sigma)?;
     }
     Ok(())
 }
@@ -850,6 +888,9 @@ fn check(
     }
 }
 
+/// Cameras a rig can have: an observation's camera index is a `u8`.
+const MAX_RIG_CAMERAS: usize = u8::MAX as usize + 1;
+
 impl SensorSelection {
     /// Checks that the source's rig provides every selected sensor.
     pub fn validate_rig(&self, rig: &SensorRig) -> Result<(), ConfigError> {
@@ -858,6 +899,14 @@ impl SensorSelection {
         }
         if self.cameras == CameraSelection::Rig && rig.cameras().len() < 2 {
             return Err(ConfigError::MissingSensor("a multi-camera rig"));
+        }
+        // An observation names its rig camera by a `u8`.
+        if self.cameras == CameraSelection::Rig && rig.cameras().len() > MAX_RIG_CAMERAS {
+            return Err(ConfigError::InvalidSetting {
+                setting: "sensors.cameras".into(),
+                value: rig.cameras().len() as f64,
+                requirement: "a rig of at most 256 cameras",
+            });
         }
         if self.imu && rig.imu.is_none() {
             return Err(ConfigError::MissingSensor("an IMU"));

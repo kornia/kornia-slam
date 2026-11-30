@@ -1152,7 +1152,7 @@ impl SlamSystem {
             self.dbg(format!(
                 "[bootstrap] frame={curr_idx} publication rejected: {error}"
             ));
-            self.state.reset();
+            self.reset_tracking();
             return self.frame_result(TrackingStatus::Skipped);
         }
 
@@ -1165,7 +1165,7 @@ impl SlamSystem {
                 health.valid_in_both, health.median_depth_older_kf, MIN_VALID_POINTS,
             ));
             self.map.lock().unwrap().clear_active();
-            self.state.reset();
+            self.reset_tracking();
             return self.frame_result(TrackingStatus::Skipped);
         }
 
@@ -1998,7 +1998,7 @@ impl SlamSystem {
         let refused = keep && self.inertial.schedule.recently_initialized();
         if !keep || refused {
             self.runaway.clear();
-            self.state.reset();
+            self.reset_tracking();
             return false;
         }
         self.forget_recovery_history_of_a_moved_world();
@@ -2070,9 +2070,17 @@ impl SlamSystem {
         self.reseed_coast_from_sec = anchor.map_or(give_up_sec, |anchor| anchor.timestamp_sec);
         // No refinement re-aligns the world after a re-seed.
         self.inertial.schedule.close();
+        self.map.lock().unwrap().note_reset();
         self.state
             .reset_after_loss_keeping_inertial(seed, velocity_world, anchor);
         true
+    }
+
+    /// [`SystemState::reset`], counted on the map: local mapping starts the
+    /// online calibration of the next map from the factory value.
+    fn reset_tracking(&mut self) {
+        self.map.lock().unwrap().note_reset();
+        self.state.reset();
     }
 
     /// Zeroes a bias a re-seed should not carry into the next map; returns

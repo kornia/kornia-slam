@@ -559,13 +559,28 @@ fn depth_gate(
 
 /// Indices of the observations whose landmark is in front of the observing
 /// camera in `before` and not in `after` (camera depth `<= 0`).
+#[cfg(test)]
 fn cheirality_flips(
     observations: &[BaObservation],
     views: ObservationViews<'_>,
     before: (&[ViBaKeyframe], &[Vec3F64]),
     after: (&[ViBaKeyframe], &[Vec3F64]),
 ) -> Vec<usize> {
-    let depth = |(kfs, xyz): (&[ViBaKeyframe], &[Vec3F64]), o: usize, obs: &BaObservation| {
+    cheirality_flips_across(observations, (views, views), before, after)
+}
+
+/// [`cheirality_flips`] with the rig views of each state: a calibrated
+/// trial turns its secondary cameras.
+fn cheirality_flips_across(
+    observations: &[BaObservation],
+    (views_before, views_after): (ObservationViews<'_>, ObservationViews<'_>),
+    before: (&[ViBaKeyframe], &[Vec3F64]),
+    after: (&[ViBaKeyframe], &[Vec3F64]),
+) -> Vec<usize> {
+    let depth = |views: ObservationViews<'_>,
+                 (kfs, xyz): (&[ViBaKeyframe], &[Vec3F64]),
+                 o: usize,
+                 obs: &BaObservation| {
         views
             .pose(o, &kfs[obs.pose_idx].pose)
             .transform_point(&xyz[obs.point_idx])
@@ -575,7 +590,9 @@ fn cheirality_flips(
         .iter()
         .enumerate()
         .filter(|(_, obs)| obs.pose_idx < before.0.len() && obs.point_idx < before.1.len())
-        .filter(|&(o, obs)| depth(before, o, obs) > 0.0 && depth(after, o, obs) <= 0.0)
+        .filter(|&(o, obs)| {
+            depth(views_before, before, o, obs) > 0.0 && depth(views_after, after, o, obs) <= 0.0
+        })
         .map(|(o, _)| o)
         .collect()
 }
@@ -607,15 +624,34 @@ fn enforce_cheirality(
     after_kfs: &[ViBaKeyframe],
     after_xyz: &mut [Vec3F64],
 ) -> CheiralityOutcome {
+    enforce_cheirality_across(
+        observations,
+        (views, views),
+        (inlier, point_local),
+        before,
+        after_kfs,
+        after_xyz,
+    )
+}
+
+/// [`enforce_cheirality`] with the rig views of each state.
+fn enforce_cheirality_across(
+    observations: &[BaObservation],
+    views: (ObservationViews<'_>, ObservationViews<'_>),
+    (inlier, point_local): (&[bool], &[i64]),
+    before: (&[ViBaKeyframe], &[Vec3F64]),
+    after_kfs: &[ViBaKeyframe],
+    after_xyz: &mut [Vec3F64],
+) -> CheiralityOutcome {
     let mut points_held = 0;
-    for o in cheirality_flips(observations, views, before, (after_kfs, after_xyz)) {
+    for o in cheirality_flips_across(observations, views, before, (after_kfs, after_xyz)) {
         let j = observations[o].point_idx;
         if point_local[j] >= 0 && after_xyz[j] != before.1[j] {
             after_xyz[j] = before.1[j];
             points_held += 1;
         }
     }
-    let refuse = cheirality_flips(observations, views, before, (after_kfs, after_xyz))
+    let refuse = cheirality_flips_across(observations, views, before, (after_kfs, after_xyz))
         .into_iter()
         .any(|o| inlier[o]);
     CheiralityOutcome {
@@ -2128,6 +2164,15 @@ fn newest_marginal_covariance(information: &Mat<f64>, base: usize) -> Option<Mat
         .all(|v| v.is_finite())
         .then_some(covariance)
 }
+
+#[path = "calibrated.rs"]
+mod calibrated;
+#[cfg(test)]
+pub(crate) use calibrated::CALIBRATED_SOLVES;
+pub(crate) use calibrated::{
+    CalibratedBoundary, boundary_under_calibration, calibration_gate_open,
+    visual_inertial_bundle_adjust_calibrated,
+};
 
 #[cfg(test)]
 mod tests {

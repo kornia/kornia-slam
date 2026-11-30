@@ -23,6 +23,7 @@ use kornia_algebra::{Mat15F64, SE3F64, SO3F64, Vec3F64, Vec15F64};
 use kornia_factors::inertial::preintegration::{self, ImuFactor};
 use thiserror::Error;
 
+use super::online_calibration::CalibrationStamp;
 use super::schur::{ViBaKeyframe, ViBaParams, accum_jt_omega_j, imu_information_matrix};
 
 const DOF: usize = 15;
@@ -119,6 +120,8 @@ pub struct MarginalPrior {
     /// so the prior's least value is not negative and the solve's relative
     /// cost decrease is of the true total.
     pub constant: f64,
+    /// The online calibration the eliminated factors were read under.
+    pub calibration: CalibrationStamp,
 }
 
 impl MarginalPrior {
@@ -375,6 +378,7 @@ fn eliminate_frozen(
         info,
         rhs,
         constant,
+        calibration: CalibrationStamp::default(),
     })
 }
 

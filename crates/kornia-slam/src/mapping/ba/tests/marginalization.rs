@@ -242,6 +242,7 @@ fn prior_cost_is_the_quadratic_in_the_retracted_tangent() {
         info,
         rhs: std::array::from_fn(|_| rng.next()),
         constant: 0.0,
+        calibration: Default::default(),
     };
     for scale in [1e-3, 0.1, 0.4] {
         let d: [f64; 15] = std::array::from_fn(|_| rng.next() * scale);
@@ -325,6 +326,7 @@ fn the_prior_gradient_is_its_cost_derivative() {
         info,
         rhs: std::array::from_fn(|_| rng.next()),
         constant: 0.0,
+        calibration: Default::default(),
     };
     let mut d = [0.0; DOF];
     d[..6].copy_from_slice(&[0.3, -0.2, 0.1, 0.1, -0.12, 0.06]);
@@ -474,6 +476,7 @@ fn unit_prior(lin_point: ViBaKeyframe) -> MarginalPrior {
         info,
         rhs: [0.0; 15],
         constant: 0.0,
+        calibration: Default::default(),
     }
 }
 

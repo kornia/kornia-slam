@@ -1323,6 +1323,7 @@ fn the_chain_capture_stops_at_its_cap() {
             info: [0.0; 225],
             rhs: [0.0; 15],
             constant: 0.0,
+            calibration: Default::default(),
         };
         let mut update = map.full_ba_snapshot().into_update();
         update.prior_update = PriorUpdate::Set(Box::new(prior));
@@ -1472,4 +1473,419 @@ fn a_merge_does_not_restore_a_prior_a_removal_cleared() {
     assert!(map.full_ba_snapshot().marginal_prior().is_none());
     map.apply_ba_update(update).unwrap();
     assert!(map.full_ba_snapshot().marginal_prior().is_none());
+}
+
+pub(crate) fn rotation_state() -> OnlineCalibrationConfig {
+    OnlineCalibrationConfig {
+        camera_rotation: Some(crate::mapping::ba::online_calibration::RotationSlicePrior {
+            step_sigma_deg: 0.05,
+            value_sigma_deg: 1.0,
+        }),
+        ..OnlineCalibrationConfig::default()
+    }
+}
+
+/// An estimate carried from one solve, as the worker holds it.
+fn carried_rotation(config: &OnlineCalibrationConfig, theta: Vec3F64) -> OnlineCalibrationState {
+    use crate::mapping::ba::calibration_states::{Calibration, Layout};
+    OnlineCalibrationState::default().advanced(
+        config,
+        &Layout::online(config, 1),
+        &Calibration {
+            values: theta.to_array().to_vec(),
+        },
+        false,
+    )
+}
+
+/// With every state off the calibrated entry is the plain one: it never
+/// reaches the bordered solver, carries no estimate, and merges to A0's
+/// fingerprint whatever estimate it is handed.
+#[test]
+fn no_calibration_state_takes_the_plain_solver() {
+    use crate::mapping::ba::schur::CALIBRATED_SOLVES;
+    let inertial = noisy_inertial_fixture();
+    let carried = carried_rotation(&rotation_state(), Vec3F64::new(0.01, 0.0, 0.0));
+    let before = CALIBRATED_SOLVES.with(|count| count.get());
+    let update = run_local_inertial_ba_calibrated(
+        inertial.ba_snapshot(&local_window(&inertial)),
+        &camera(),
+        None,
+        Vec3F64::ZERO,
+        &[],
+        &[],
+        &LocalBaParams::default(),
+        &carried,
+    );
+    assert_eq!(CALIBRATED_SOLVES.with(|count| count.get()), before);
+    assert!(update.online_calibration.is_none());
+    let stats = update.solve_stats().unwrap();
+    assert_eq!(
+        (stats.calibration_gated, stats.calibration_columns),
+        (false, 0)
+    );
+    assert_eq!(merged_fingerprint(&inertial, update), 0x246d_ce69_82ce_a9c1);
+
+    // And a state on does reach it.
+    let params = LocalBaParams {
+        online_calibration: rotation_state(),
+        ..LocalBaParams::default()
+    };
+    let update = run_local_inertial_ba_calibrated(
+        inertial.ba_snapshot(&local_window(&inertial)),
+        &camera(),
+        None,
+        Vec3F64::ZERO,
+        &[],
+        &[],
+        &params,
+        &carried,
+    );
+    assert_eq!(CALIBRATED_SOLVES.with(|count| count.get()), before + 1);
+    assert!(update.online_calibration.is_some());
+}
+
+const CRUISE_EDGE_SEC: f64 = 0.1;
+const CRUISE_SPEED: f64 = 2.0;
+
+/// Cruise keyframe `id` imaging `points` exactly on its first features.
+fn cruise_keyframe(id: usize, points: &[Vec3F64]) -> Keyframe {
+    let mut frame = test_frame(id, vec![[0; 32]; points.len()]);
+    let x = CRUISE_SPEED * CRUISE_EDGE_SEC * id as f64;
+    for (feature, point) in points.iter().enumerate() {
+        frame.features.keypoints_xy[feature] = [
+            (200.0 * (point.x - x) / point.z + 320.0) as f32,
+            (200.0 * point.y / point.z + 240.0) as f32,
+        ];
+    }
+    frame.pose_world_to_cam.translation.x = -x;
+    let mut keyframe = Keyframe::from_frame(frame);
+    keyframe.velocity_world = Vec3F64::new(CRUISE_SPEED, 0.0, 0.0);
+    keyframe
+}
+
+/// The IMU edge from cruise keyframe `k` to `k + 1`, measured by a body
+/// whose true extrinsic is the factory one (identity) turned by the primary
+/// rotation offset `theta`: `T_bc = Exp(−θ)`.
+fn cruise_edge(k: usize, gravity: Vec3F64, theta: Vec3F64) -> ImuFactor {
+    let calib = ImuCalib {
+        gyro_noise: 1.7e-4,
+        accel_noise: 2e-3,
+        gyro_bias_noise: 2e-5,
+        accel_bias_noise: 3e-3,
+    };
+    let accel = SO3F64::exp(theta * -1.0) * (gravity * -1.0);
+    let t0 = CRUISE_EDGE_SEC * k as f64;
+    let samples: Vec<ImuMeasurement> = (0..=20)
+        .map(|s| ImuMeasurement {
+            timestamp: t0 + CRUISE_EDGE_SEC * s as f64 / 20.0,
+            gyro: Vec3F64::ZERO,
+            accel,
+        })
+        .collect();
+    ImuFactor {
+        prev_kf_idx: k,
+        curr_kf_idx: k + 1,
+        preintegrated: PreintegratedImu::from_measurements(
+            ImuBias::default(),
+            calib,
+            &samples,
+            t0,
+            t0 + CRUISE_EDGE_SEC,
+        ),
+        raw_samples: samples,
+        t0,
+        t1: t0 + CRUISE_EDGE_SEC,
+        bias_walk_extra_s: 0.0,
+    }
+}
+
+/// `count` level keyframes cruising along x at 2 m/s, 0.1 s apart, twelve
+/// landmarks imaged exactly, and IMU edges of a body turned by `theta`.
+pub(crate) fn cruise_map(gravity: Vec3F64, theta: Vec3F64, count: usize) -> Map {
+    cruise_map_biased(gravity, theta, count, ImuBias::default())
+}
+
+/// [`cruise_map`] with every keyframe at `bias`; the edges stay integrated
+/// at the zero bias.
+fn cruise_map_biased(gravity: Vec3F64, theta: Vec3F64, count: usize, bias: ImuBias) -> Map {
+    let points: Vec<Vec3F64> = (0..12)
+        .map(|i| {
+            Vec3F64::new(
+                (i % 4) as f64 * 0.4 - 0.6,
+                (i / 4) as f64 * 0.3 - 0.3,
+                4.0 + (i % 3) as f64 * 0.5,
+            )
+        })
+        .collect();
+    let mut map = Map::new();
+    for id in 0..count {
+        let mut keyframe = cruise_keyframe(id, &points);
+        keyframe.imu_bias = bias;
+        map.insert_keyframe(keyframe).unwrap();
+    }
+    for (feature, point) in points.into_iter().enumerate() {
+        let id = map
+            .insert_landmark(LandmarkSeed {
+                position: point,
+                color: [0; 3],
+                reference: ObservationKey {
+                    keyframe_idx: 0,
+                    feature_idx: feature,
+                },
+            })
+            .unwrap();
+        for kf in 1..count {
+            map.link_observation(kf, feature, id).unwrap();
+        }
+    }
+    map.apply_insertion(MapInsertion {
+        imu_factors: (0..count - 1)
+            .map(|k| cruise_edge(k, gravity, theta))
+            .collect(),
+        ..Default::default()
+    })
+    .unwrap();
+    map
+}
+
+/// With the primary rotation state on, the solve reads the extrinsic
+/// `T_bc · Exp(−θ)`, so the boundary prior must be formed there too. The
+/// data are exact at θ = 0.2°, so that prior's gradient at the solved state
+/// is small; formed at the factory extrinsic (the same data solved without
+/// the state), the velocity residual `g·θ·dt` makes it far larger.
+#[test]
+fn the_boundary_prior_is_formed_at_the_calibrated_extrinsic() {
+    let gravity = Vec3F64::new(0.0, 9.81, 0.0);
+    let theta = Vec3F64::new(0.2f64.to_radians(), 0.0, 0.0);
+    let map = cruise_map(gravity, theta, 5);
+    let config = rotation_state();
+    let params = LocalBaParams {
+        boundary: BoundaryPrior::Marginal(FrozenPoseSigma::default()),
+        online_calibration: config,
+        ..LocalBaParams::default()
+    };
+    let update = run_local_inertial_ba_calibrated(
+        map.ba_snapshot(&local_window(&map)),
+        &camera(),
+        None,
+        gravity,
+        &[],
+        &[],
+        &params,
+        &carried_rotation(&config, theta),
+    );
+    let gradient = |update: &BaUpdate| {
+        let prior = next_prior(update).expect("the fallback prior");
+        prior.rhs.iter().fold(0.0f64, |m, x| m.max(x.abs()))
+    };
+    let worst = gradient(&update);
+    assert!(worst < 1.0, "prior gradient {worst:.3e}");
+
+    // The same data without the state: the prior is formed at the factory
+    // extrinsic (1.1 against 9.5e-3 when written).
+    let factory = run_local_inertial_ba_with(
+        map.ba_snapshot(&local_window(&map)),
+        &camera(),
+        None,
+        gravity,
+        &[],
+        &[],
+        &LocalBaParams {
+            online_calibration: OnlineCalibrationConfig::default(),
+            ..params
+        },
+    );
+    let at_factory = gradient(&factory);
+    assert!(
+        at_factory > 50.0 * worst,
+        "prior gradient {at_factory:.3e} at the factory extrinsic, {worst:.3e} calibrated"
+    );
+}
+
+/// One calibrated solve of `map`'s local window from `carried`, with the
+/// marginal boundary.
+fn calibrated_marginal_solve(
+    map: &Map,
+    gravity: Vec3F64,
+    config: OnlineCalibrationConfig,
+    carried: &OnlineCalibrationState,
+) -> BaUpdate {
+    let params = LocalBaParams {
+        boundary: BoundaryPrior::Marginal(FrozenPoseSigma::default()),
+        online_calibration: config,
+        ..LocalBaParams::default()
+    };
+    run_local_inertial_ba_calibrated(
+        map.ba_snapshot(&local_window(map)),
+        &camera(),
+        None,
+        gravity,
+        &[],
+        &[],
+        &params,
+        carried,
+    )
+}
+
+/// A stored prior on the boundary keyframe absorbed the boundary edge under
+/// the calibration of the solve that formed it. Under another calibration
+/// that edge reads differently, so the prior is not reused; under the same
+/// one it is.
+#[test]
+fn a_prior_formed_under_another_calibration_is_not_reused() {
+    let gravity = Vec3F64::new(0.0, 9.81, 0.0);
+    let theta = Vec3F64::new(0.2f64.to_radians(), 0.0, 0.0);
+    let mut map = cruise_map(gravity, theta, 5);
+    let config = rotation_state();
+    let first = calibrated_marginal_solve(&map, gravity, config, &carried_rotation(&config, theta));
+    let solved = first.online_calibration.clone().unwrap();
+    let stored = next_prior(&first).expect("the fallback prior").clone();
+    map.apply_ba_update(first).unwrap();
+
+    let same = calibrated_marginal_solve(&map, gravity, config, &solved);
+    assert_eq!(next_prior(&same).map(|p| p.rhs), Some(stored.rhs));
+
+    let moved = carried_rotation(&config, theta * 1.25);
+    let other = calibrated_marginal_solve(&map, gravity, config, &moved);
+    let formed = next_prior(&other).expect("the fallback prior");
+    assert_ne!(formed.rhs, stored.rhs);
+}
+
+/// `map` with a stored prior of unit information on keyframe `slot`, at its
+/// state.
+fn with_unit_prior(mut map: Map, slot: usize) -> Map {
+    let kf = &map.keyframes()[slot];
+    let mut info = [0.0; 225];
+    for d in 0..15 {
+        info[d * 16] = 1.0;
+    }
+    let prior = MarginalPrior {
+        frame_idx: kf.frame.idx,
+        world_epoch: map.world_epoch(),
+        lin_point: ViBaKeyframe {
+            pose: kf.frame.pose_world_to_cam,
+            velocity: kf.velocity_world,
+            bias: kf.imu_bias,
+            fixed: false,
+        },
+        info,
+        rhs: [0.0; 15],
+        constant: 0.0,
+        calibration: Default::default(),
+    };
+    let mut update = map.full_ba_snapshot().into_update();
+    update.prior_update = PriorUpdate::Set(Box::new(prior));
+    map.apply_ba_update(update).unwrap();
+    map
+}
+
+/// A prior two keyframes behind the boundary is walked forward over the
+/// snapshot's interior edges, which are not gyro-corrected: with the gyro
+/// state on that walk would mix the two models, so it is refused and the
+/// solve falls back as it does with no prior. The rotation state alone
+/// still walks.
+#[test]
+fn the_prior_chain_is_not_walked_with_the_gyro_state_on() {
+    let gravity = Vec3F64::new(0.0, 9.81, 0.0);
+    let start = OnlineCalibrationState::default();
+    let gyro = OnlineCalibrationConfig {
+        gyro_intrinsics: Some(
+            crate::mapping::ba::online_calibration::GyroIntrinsicsPrior { sigma: 0.005 },
+        ),
+        ..OnlineCalibrationConfig::default()
+    };
+    for (config, walks) in [(gyro, false), (rotation_state(), true)] {
+        let map = cruise_map(gravity, Vec3F64::ZERO, 5);
+        let fallback = calibrated_marginal_solve(&map, gravity, config, &start);
+        // Exact data: every prior's gradient is zero, its information is not.
+        let fallback = next_prior(&fallback).expect("the fallback prior").info;
+        let map = with_unit_prior(map, 0);
+        let carried = calibrated_marginal_solve(&map, gravity, config, &start);
+        let carried = next_prior(&carried).expect("a prior").info;
+        assert_eq!(carried != fallback, walks, "{config:?}");
+    }
+}
+
+/// The public entry does not carry an estimate, so it does not solve a
+/// window with a calibration state on rather than solve it without one.
+#[test]
+fn the_public_entry_refuses_online_calibration() {
+    let inertial = noisy_inertial_fixture();
+    let params = LocalBaParams {
+        online_calibration: rotation_state(),
+        ..LocalBaParams::default()
+    };
+    let update = run_local_inertial_ba_with(
+        inertial.ba_snapshot(&local_window(&inertial)),
+        &camera(),
+        None,
+        Vec3F64::ZERO,
+        &[],
+        &[],
+        &params,
+    );
+    assert!(update.solve_stats().is_none());
+    assert!(update.online_calibration.is_none());
+}
+
+/// A stored prior on the boundary edge's frozen keyframe, formed under the
+/// factory calibration: one elimination step would join it with the edge
+/// read under the carried one and stamp the mix as carried. It falls back,
+/// as with no prior.
+#[test]
+fn an_adjacent_prior_under_another_calibration_falls_back() {
+    let gravity = Vec3F64::new(0.0, 9.81, 0.0);
+    let config = rotation_state();
+    let carried = carried_rotation(&config, Vec3F64::new(0.2f64.to_radians(), 0.0, 0.0));
+    let map = cruise_map(gravity, Vec3F64::ZERO, 5);
+    let fallback = calibrated_marginal_solve(&map, gravity, config, &carried);
+    let fallback = next_prior(&fallback).expect("the fallback prior").info;
+    let map = with_unit_prior(map, 1);
+    let adjacent = calibrated_marginal_solve(&map, gravity, config, &carried);
+    let adjacent = next_prior(&adjacent).expect("a prior").info;
+    assert_eq!(adjacent, fallback);
+}
+
+/// A gated solve at a zero carried gyro correction needs no gyro derivative,
+/// so it keeps each edge's stored preintegration with its first-order bias
+/// correction, as the plain solve: its result and its boundary prior are
+/// the plain solve's, bit for bit. Here the keyframes' gyro bias is 1e-3 off
+/// the edges', and two free keyframes of three hold the gate closed.
+#[test]
+fn a_gated_zero_gyro_solve_keeps_the_stored_preintegrations() {
+    let gravity = Vec3F64::new(0.0, 9.81, 0.0);
+    let bias = ImuBias {
+        gyro: Vec3F64::new(1e-3, -1e-3, 5e-4),
+        accel: Vec3F64::ZERO,
+    };
+    let map = cruise_map_biased(gravity, Vec3F64::ZERO, 3, bias);
+    let gyro = OnlineCalibrationConfig {
+        gyro_intrinsics: Some(
+            crate::mapping::ba::online_calibration::GyroIntrinsicsPrior { sigma: 0.005 },
+        ),
+        ..OnlineCalibrationConfig::default()
+    };
+    let calibrated =
+        calibrated_marginal_solve(&map, gravity, gyro, &OnlineCalibrationState::default());
+    assert!(calibrated.solve_stats().unwrap().calibration_gated);
+    let plain = run_local_inertial_ba_with(
+        map.ba_snapshot(&local_window(&map)),
+        &camera(),
+        None,
+        gravity,
+        &[],
+        &[],
+        &marginal_params(LocalBaParams::default().active_keyframes),
+    );
+    for (a, b) in calibrated.keyframes.iter().zip(&plain.keyframes) {
+        assert_eq!(a.pose_world_to_cam.rotation, b.pose_world_to_cam.rotation);
+        assert_eq!(
+            a.pose_world_to_cam.translation,
+            b.pose_world_to_cam.translation
+        );
+        assert_eq!(a.velocity_world, b.velocity_world);
+    }
+    let prior = |update: &BaUpdate| next_prior(update).map(|p| (p.info, p.rhs));
+    assert_eq!(prior(&calibrated), prior(&plain));
 }
