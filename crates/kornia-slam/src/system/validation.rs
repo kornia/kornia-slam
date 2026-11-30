@@ -93,6 +93,12 @@ pub enum ConfigError {
          pose_inertial Off"
     )]
     PoseInertialWithLockFreeFlow,
+    #[error(
+        "tracking.snapback_fix AnchorNextFrame runs a pose-inertial solve, which needs descriptors \
+         on every frame it can reject, but with frontend.klt_first, klt_kernel WindowedU8 and \
+         flow_pose AnalyticGn a flow frame has none: set flow_pose RansacPnp or snapback_fix Off"
+    )]
+    SnapbackFixWithLockFreeFlow,
     #[error("frontend.{knob} needs {needs}")]
     FrontendKnobNeeds {
         knob: &'static str,
@@ -584,6 +590,9 @@ fn validate_lock_free_flow(
         && matches!(frontend.flow_pose, FlowPose::AnalyticGn { .. });
     if lock_free && tracking.pose_inertial != PoseInertial::Off {
         return Err(ConfigError::PoseInertialWithLockFreeFlow);
+    }
+    if lock_free && tracking.snapback_fix != SnapbackFix::Off {
+        return Err(ConfigError::SnapbackFixWithLockFreeFlow);
     }
     Ok(())
 }

@@ -1504,6 +1504,17 @@ fn the_pose_inertial_solve_needs_the_imu_and_its_bar_needs_the_solve() {
         config.validate(),
         Err(ConfigError::PoseInertialWithLockFreeFlow)
     );
+    // The snapback solve is a pose-inertial solve too.
+    let orb = orb_mut(&mut config);
+    orb.tracking.pose_inertial = PoseInertial::Off;
+    orb.tracking.snapback_fix = SnapbackFix::AnchorNextFrame;
+    assert_eq!(
+        config.validate(),
+        Err(ConfigError::SnapbackFixWithLockFreeFlow)
+    );
+    let FrontendConfig::Orb(frontend) = &mut orb_mut(&mut config).frontend;
+    frontend.flow_pose = FlowPose::RansacPnp;
+    assert_eq!(config.validate(), Ok(()));
 }
 
 #[test]
