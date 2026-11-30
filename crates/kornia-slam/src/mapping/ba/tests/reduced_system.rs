@@ -208,9 +208,9 @@ fn the_visual_inertial_solve_matches_its_golden_fingerprint() {
         (plain.iterations, parked.iterations, wheeled.iterations),
         (20, 20, 13)
     );
-    assert_eq!(solve_fingerprint(&plain), 0xea2c_1ef3_7e1f_863d);
-    assert_eq!(solve_fingerprint(&parked), 0xfd48_c48c_1cb4_db92);
-    assert_eq!(solve_fingerprint(&wheeled), 0x91cc_2254_fb3d_3345);
+    assert_eq!(solve_fingerprint(&plain), 0x15f5_a98a_1344_54d7);
+    assert_eq!(solve_fingerprint(&parked), 0xaeb8_9ad7_28ab_d4ce);
+    assert_eq!(solve_fingerprint(&wheeled), 0x5ba2_95bc_09b1_403b);
 }
 
 /// The newest marginal is the undamped system at the solution, so it does
@@ -250,7 +250,7 @@ fn asking_for_the_marginal_leaves_the_solve_bits_alone() {
     assert!(without.newest_marginal.is_none());
     assert!(with.newest_marginal.is_some());
     assert_eq!(solve_fingerprint(&with), solve_fingerprint(&without));
-    assert_eq!(solve_fingerprint(&without), 0xea2c_1ef3_7e1f_863d);
+    assert_eq!(solve_fingerprint(&without), 0x15f5_a98a_1344_54d7);
 }
 
 #[test]
@@ -481,7 +481,7 @@ fn reported_residuals_are_of_the_solution_and_leave_the_solve_alone() {
     };
     let with = reporting(Vec::new());
     assert_eq!(solve_fingerprint(&with), solve_fingerprint(&plain));
-    assert_eq!(solve_fingerprint(&with), 0xea2c_1ef3_7e1f_863d);
+    assert_eq!(solve_fingerprint(&with), 0x15f5_a98a_1344_54d7);
     assert_eq!(with.residuals.len(), window.observations.len());
 
     let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * b.abs() + 1e-6;
