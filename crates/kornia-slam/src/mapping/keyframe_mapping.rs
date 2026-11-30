@@ -103,8 +103,39 @@ pub(crate) fn keyframe_insertion<D>(
 /// Not a queued, independently valid snapshot: it names keyframes by id and is
 /// consumed during the same publication interval that produced it.
 pub(crate) struct KeyframeGrowthPlan {
-    keyframe_idx: usize,
-    neighbor_keyframe_indices: Vec<usize>,
+    pub(crate) keyframe_idx: usize,
+    /// Neighbours the keyframe triangulates new landmarks against.
+    triangulation_neighbours: Vec<usize>,
+    /// Neighbours its landmarks are fused into; equal to the above under
+    /// [`GrowthNeighbours::RecentTen`].
+    fusion_neighbours: Vec<usize>,
+}
+
+/// Which keyframes a new keyframe grows and fuses against.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum GrowthNeighbours {
+    /// The 10 most recent keyframes, for triangulation and fusion alike.
+    #[default]
+    RecentTen,
+    /// ORB-SLAM3's lists: `CreateNewMapPoints` (best covisible, then the
+    /// previous-keyframe chain) and `SearchInNeighbors` (best covisible, their
+    /// best 20, then temporal keyframes); `LocalMapping.cc:388-407, 714-763`.
+    /// `covisible` is 10 (30 monocular).
+    OrbSlam3 { covisible: usize },
+}
+
+/// The thread a new keyframe's growth and forward fusion run on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum KeyframeGrowth {
+    /// Inside the keyframe's insertion, on the tracking thread.
+    #[default]
+    Tracking,
+    /// Queued to the local-mapping thread, ahead of the keyframe's BA, without
+    /// the publication gate: ORB-SLAM3 runs `CreateNewMapPoints` and
+    /// `SearchInNeighbors` outside `mMutexMapUpdate` (`LocalMapping.cc:101-108`).
+    Mapping,
 }
 
 /// A pair whose growth batch was refused, with the neighbour it was against.
@@ -134,24 +165,112 @@ pub(crate) struct KeyframeGrowthResult {
 /// in monocular); this takes the 10 most recent instead.
 const MAX_COVIS_KFS: usize = 10;
 
-/// Picks the neighbours for `keyframe_idx` by recency.
+/// Picks the neighbours for `keyframe_idx` under `rule`.
 ///
 /// Must be called before the core keyframe is published: growing against a
 /// list that already contained it would triangulate it against itself and drop
 /// the oldest real neighbour. The id is filtered anyway, so the policy states
 /// that intent rather than relying on call order alone.
-pub(crate) fn prepare_keyframe_growth<D>(map: &Map<D>, keyframe_idx: usize) -> KeyframeGrowthPlan {
-    let neighbor_keyframe_indices = map
+pub(crate) fn prepare_keyframe_growth<D: Descriptor>(
+    map: &Map<D>,
+    keyframe_idx: usize,
+    rule: GrowthNeighbours,
+) -> KeyframeGrowthPlan {
+    match rule {
+        GrowthNeighbours::RecentTen => {
+            let neighbours: Vec<usize> = map
+                .keyframes()
+                .iter()
+                .rev()
+                .map(|kf| kf.frame.idx)
+                .filter(|&idx| idx != keyframe_idx)
+                .take(MAX_COVIS_KFS)
+                .collect();
+            KeyframeGrowthPlan {
+                keyframe_idx,
+                fusion_neighbours: neighbours.clone(),
+                triangulation_neighbours: neighbours,
+            }
+        }
+        GrowthNeighbours::OrbSlam3 { covisible } => orb_slam3_growth(map, keyframe_idx, covisible),
+    }
+}
+
+/// ORB-SLAM3 links keyframes sharing at least 15 landmarks
+/// (`KeyFrame::UpdateConnections`).
+const MIN_COVISIBILITY_WEIGHT: usize = 15;
+/// Second-order fusion neighbours per target, and the size the temporal
+/// keyframes fill the fusion list to (`LocalMapping.cc:741-763`).
+const FUSION_TARGETS: usize = 20;
+
+/// ORB-SLAM3's lists, triangulation from `CreateNewMapPoints`
+/// (`LocalMapping.cc:388-407`) and fusion from `SearchInNeighbors`
+/// (`:714-763`). The new keyframe is not in the map yet, so its covisibility
+/// stands in as the previous keyframe's: that keyframe, then its best
+/// covisible neighbours.
+fn orb_slam3_growth<D: Descriptor>(
+    map: &Map<D>,
+    keyframe_idx: usize,
+    covisible: usize,
+) -> KeyframeGrowthPlan {
+    // Newest first: ORB-SLAM3's `mPrevKF` chain.
+    let recent: Vec<usize> = map
         .keyframes()
         .iter()
         .rev()
         .map(|kf| kf.frame.idx)
         .filter(|&idx| idx != keyframe_idx)
-        .take(MAX_COVIS_KFS)
         .collect();
+    let best_covisible = |kf_idx: usize, n: usize| -> Vec<usize> {
+        map.covisible_keyframes_min_weight(kf_idx, MIN_COVISIBILITY_WEIGHT)
+            .into_iter()
+            .map(|(idx, _)| idx)
+            .filter(|&idx| idx != keyframe_idx)
+            .take(n)
+            .collect()
+    };
+    let mut nearest = Vec::new();
+    if let Some(&previous) = recent.first() {
+        nearest.push(previous);
+        extend_unique(&mut nearest, best_covisible(previous, covisible));
+        nearest.truncate(covisible);
+    }
+
+    let mut triangulation_neighbours = nearest.clone();
+    for &idx in recent.iter().take(covisible) {
+        if triangulation_neighbours.len() > covisible {
+            break;
+        }
+        extend_unique(&mut triangulation_neighbours, [idx]);
+    }
+
+    let mut fusion_neighbours = nearest.clone();
+    for &target in &nearest {
+        extend_unique(
+            &mut fusion_neighbours,
+            best_covisible(target, FUSION_TARGETS),
+        );
+    }
+    for &idx in &recent {
+        if fusion_neighbours.len() >= FUSION_TARGETS {
+            break;
+        }
+        extend_unique(&mut fusion_neighbours, [idx]);
+    }
+
     KeyframeGrowthPlan {
         keyframe_idx,
-        neighbor_keyframe_indices,
+        triangulation_neighbours,
+        fusion_neighbours,
+    }
+}
+
+/// Appends each of `ids` not in `list` yet, in order.
+fn extend_unique(list: &mut Vec<usize>, ids: impl IntoIterator<Item = usize>) {
+    for id in ids {
+        if !list.contains(&id) {
+            list.push(id);
+        }
     }
 }
 
@@ -170,11 +289,11 @@ pub(crate) fn grow_keyframe<D: Descriptor>(
     triangulation_config: &TriangulationConfig,
 ) -> KeyframeGrowthResult {
     let mut result = KeyframeGrowthResult {
-        neighbor_count: plan.neighbor_keyframe_indices.len(),
+        neighbor_count: plan.triangulation_neighbours.len(),
         ..Default::default()
     };
 
-    for &neighbor_keyframe_idx in &plan.neighbor_keyframe_indices {
+    for &neighbor_keyframe_idx in &plan.triangulation_neighbours {
         let mut guard = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(request) = growth::pair_growth_request(
             &guard,
@@ -204,7 +323,7 @@ pub(crate) fn grow_keyframe<D: Descriptor>(
     // descriptor, and the next neighbour's search must match against that,
     // not against the descriptor it had before fusion began.
     let mut guard = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    for &neighbor_keyframe_idx in &plan.neighbor_keyframe_indices {
+    for &neighbor_keyframe_idx in &plan.fusion_neighbours {
         let links = growth::neighbor_fusion_links(
             &guard,
             plan.keyframe_idx,
@@ -395,10 +514,10 @@ mod tests {
                 .unwrap();
         }
 
-        let plan = prepare_keyframe_growth(&map, 999);
+        let plan = prepare_keyframe_growth(&map, 999, GrowthNeighbours::RecentTen);
 
         assert_eq!(
-            plan.neighbor_keyframe_indices,
+            plan.triangulation_neighbours,
             vec![31, 88, 2, 55, 7, 64, 12, 900, 5, 41],
             "the ten most recently inserted, newest first"
         );
@@ -415,9 +534,26 @@ mod tests {
                 .unwrap();
         }
 
-        let plan = prepare_keyframe_growth(&map, 9);
+        let plan = prepare_keyframe_growth(&map, 9, GrowthNeighbours::RecentTen);
 
-        assert_eq!(plan.neighbor_keyframe_indices, vec![4]);
+        assert_eq!(plan.triangulation_neighbours, vec![4]);
+    }
+
+    /// Without covisibility the ORB-SLAM3 lists are the previous keyframe,
+    /// then the temporal chain: `covisible + 1` at most for triangulation,
+    /// up to 20 for fusion; never the grown keyframe.
+    #[test]
+    fn orb_slam3_neighbours_fall_back_to_the_temporal_chain() {
+        let mut map = Map::new();
+        for idx in 1..=6 {
+            map.insert_keyframe(Keyframe::from_frame(empty_frame(idx)))
+                .unwrap();
+        }
+
+        let plan = prepare_keyframe_growth(&map, 6, GrowthNeighbours::OrbSlam3 { covisible: 2 });
+
+        assert_eq!(plan.triangulation_neighbours, vec![5, 4]);
+        assert_eq!(plan.fusion_neighbours, vec![5, 4, 3, 2, 1]);
     }
 
     /// Each pair is published before the next is prepared, so the second
@@ -431,10 +567,10 @@ mod tests {
             map.insert_keyframe(Keyframe::from_frame(observing_frame(idx, offset, &points)))
                 .unwrap();
         }
-        let plan = prepare_keyframe_growth(&map, 30);
+        let plan = prepare_keyframe_growth(&map, 30, GrowthNeighbours::RecentTen);
         map.insert_keyframe(Keyframe::from_frame(observing_frame(30, 2.0, &points)))
             .unwrap();
-        assert_eq!(plan.neighbor_keyframe_indices, vec![20, 10]);
+        assert_eq!(plan.triangulation_neighbours, vec![20, 10]);
         let map = Mutex::new(map);
 
         let result = grow(&map, plan);
@@ -465,7 +601,7 @@ mod tests {
         let mut map = Map::new();
         map.insert_keyframe(Keyframe::from_frame(observing_frame(10, 0.0, &points)))
             .unwrap();
-        let plan = prepare_keyframe_growth(&map, 30);
+        let plan = prepare_keyframe_growth(&map, 30, GrowthNeighbours::RecentTen);
         map.insert_keyframe(Keyframe::from_frame(observing_frame(30, 1.0, &points)))
             .unwrap();
         let map = std::sync::Arc::new(Mutex::new(map));
@@ -496,11 +632,11 @@ mod tests {
         // Shares no features: the pair has nothing to propose.
         map.insert_keyframe(Keyframe::from_frame(empty_frame(10)))
             .unwrap();
-        let plan = prepare_keyframe_growth(&map, 30);
+        let plan = prepare_keyframe_growth(&map, 30, GrowthNeighbours::RecentTen);
         map.insert_keyframe(Keyframe::from_frame(observing_frame(30, 2.0, &points)))
             .unwrap();
         assert_eq!(
-            plan.neighbor_keyframe_indices,
+            plan.triangulation_neighbours,
             vec![10, 20],
             "the skipped neighbour must be visited before the useful one"
         );
@@ -534,7 +670,7 @@ mod tests {
             .unwrap();
         map.insert_keyframe(Keyframe::from_frame(observing_frame(20, 1.0, &points)))
             .unwrap();
-        let plan = prepare_keyframe_growth(&map, 30);
+        let plan = prepare_keyframe_growth(&map, 30, GrowthNeighbours::RecentTen);
         map.insert_keyframe(Keyframe::from_frame(observing_frame(30, 2.0, &points)))
             .unwrap();
         let map = Mutex::new(map);
@@ -576,14 +712,15 @@ mod tests {
             map.insert_keyframe(Keyframe::from_frame(observing_frame(idx, offset, &points)))
                 .unwrap();
         }
-        let first_plan = prepare_keyframe_growth(&map, 30);
+        let first_plan = prepare_keyframe_growth(&map, 30, GrowthNeighbours::RecentTen);
         map.insert_keyframe(Keyframe::from_frame(observing_frame(30, 2.0, &points)))
             .unwrap();
         let map = Mutex::new(map);
         let first = grow(&map, first_plan);
         assert!(first.landmarks_added > 0);
 
-        let second_plan = prepare_keyframe_growth(&map.lock().unwrap(), 30);
+        let second_plan =
+            prepare_keyframe_growth(&map.lock().unwrap(), 30, GrowthNeighbours::RecentTen);
         let before = map.lock().unwrap().state_fingerprint_for_test();
 
         let result = grow(&map, second_plan);
@@ -597,5 +734,219 @@ mod tests {
             before,
             "a pass with nothing to do changed the map"
         );
+    }
+
+    mod queued {
+        //! `keyframe_growth: Mapping`: growth queued to the local-mapping thread.
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        use super::*;
+        use crate::mapping::local_mapping::{GrowthJob, GrowthOutcome};
+        use crate::mapping::{LocalMapping, LocalMappingMode};
+        use crate::tracking::local_map::{LocalMapSelectionConfig, select_local_map_points};
+
+        fn job(plan: KeyframeGrowthPlan) -> GrowthJob {
+            GrowthJob {
+                plan,
+                match_config: kornia_imgproc::features::OrbMatchConfig::default(),
+                triangulation_config: TriangulationConfig::default(),
+            }
+        }
+
+        fn seeded_map() -> Map {
+            let mut map = Map::new();
+            for (idx, offset) in [(10, 0.0), (20, 1.0)] {
+                map.insert_keyframe(Keyframe::from_frame(observing_frame(idx, offset, &grid())))
+                    .unwrap();
+            }
+            map
+        }
+
+        /// Inserts keyframes `ids` one after another (plan, then publication,
+        /// as `insert_keyframe` does) and hands each plan to `grow`.
+        fn insert_and_grow(
+            map: &Mutex<Map>,
+            ids: &[usize],
+            mut grow: impl FnMut(KeyframeGrowthPlan),
+        ) {
+            for (i, &idx) in ids.iter().enumerate() {
+                let plan = {
+                    let mut map = map.lock().unwrap();
+                    let plan = prepare_keyframe_growth(&map, idx, GrowthNeighbours::RecentTen);
+                    let frame = observing_frame(idx, 2.0 + i as f64, &grid());
+                    map.insert_keyframe(Keyframe::from_frame(frame)).unwrap();
+                    plan
+                };
+                grow(plan);
+            }
+        }
+
+        fn drain_until(mapping: &LocalMapping, n: usize) -> Vec<GrowthOutcome> {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut outcomes = Vec::new();
+            while outcomes.len() < n {
+                assert!(
+                    Instant::now() < deadline,
+                    "{} of {n} growth results",
+                    outcomes.len()
+                );
+                outcomes.extend(mapping.drain_growth());
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            outcomes
+        }
+
+        /// The worker blocks on the map lock the test holds while three jobs
+        /// queue; they come back in submission order and leave the same map as
+        /// growth inline on the inserting thread. The worker may already have
+        /// taken the first job off the queue, so "nothing ran yet" is read
+        /// from the count of finished jobs, which cannot move while the lock
+        /// is held, not from the queue's length.
+        #[test]
+        fn queued_growth_runs_in_order_and_equals_inline_growth() {
+            let ids = [30, 40, 50];
+            let inline = Mutex::new(seeded_map());
+            insert_and_grow(&inline, &ids, |plan| {
+                grow(&inline, plan);
+            });
+
+            let map = Arc::new(Mutex::new(seeded_map()));
+            let mapping =
+                LocalMapping::new(LocalMappingMode::Asynchronous, Arc::clone(&map), camera());
+            let mut queued = Vec::new();
+            insert_and_grow(&map, &ids, |plan| queued.push(plan));
+            {
+                let _held = map.lock().unwrap();
+                for plan in queued {
+                    mapping.submit_growth(job(plan));
+                }
+                let load = mapping.load();
+                assert!(load.busy);
+                assert_eq!(load.growth_finished, 0, "nothing ran yet");
+            }
+            let order: Vec<usize> = drain_until(&mapping, 3)
+                .iter()
+                .map(|outcome| outcome.keyframe_idx)
+                .collect();
+            assert_eq!(order, ids);
+            assert_eq!(mapping.load().growth_finished, 3);
+            assert_eq!(
+                map.lock().unwrap().state_fingerprint_for_test(),
+                inline.lock().unwrap().state_fingerprint_for_test()
+            );
+
+            let synchronous = Arc::new(Mutex::new(seeded_map()));
+            let sync_mapping = LocalMapping::new(
+                LocalMappingMode::Synchronous,
+                Arc::clone(&synchronous),
+                camera(),
+            );
+            insert_and_grow(&synchronous, &ids, |plan| {
+                sync_mapping.submit_growth(job(plan))
+            });
+            assert_eq!(sync_mapping.drain_growth().len(), 3);
+            assert_eq!(
+                synchronous.lock().unwrap().state_fingerprint_for_test(),
+                inline.lock().unwrap().state_fingerprint_for_test()
+            );
+        }
+
+        /// A neighbour removed while the plan waited is a skip, not a failure.
+        #[test]
+        fn a_plan_naming_an_evicted_neighbour_skips_it() {
+            let mut map = seeded_map();
+            let plan = prepare_keyframe_growth(&map, 30, GrowthNeighbours::RecentTen);
+            map.insert_keyframe(Keyframe::from_frame(observing_frame(30, 2.0, &grid())))
+                .unwrap();
+            map.remove_keyframe(20).unwrap();
+            let map = Mutex::new(map);
+            let result = grow(&map, plan);
+            assert_eq!(result.neighbor_count, 2);
+            assert!(result.pair_failures.is_empty());
+            assert!(result.fusion_failures.is_empty());
+            assert_eq!(
+                result.landmarks_added,
+                grid().len(),
+                "the pair with 10 still grows"
+            );
+        }
+
+        /// Local-map selection on another thread while the worker grows 50
+        /// keyframes: every read sees a consistent map.
+        #[test]
+        fn local_map_selection_runs_while_the_worker_grows() {
+            let map = Arc::new(Mutex::new(seeded_map()));
+            let mapping =
+                LocalMapping::new(LocalMappingMode::Asynchronous, Arc::clone(&map), camera());
+            let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let reader = {
+                let (map, done) = (Arc::clone(&map), Arc::clone(&done));
+                std::thread::spawn(move || {
+                    let mut reads = 0;
+                    while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                        let map = map.lock().unwrap();
+                        let newest = map.keyframes().last();
+                        let points = select_local_map_points(
+                            &map,
+                            &[],
+                            newest,
+                            LocalMapSelectionConfig::default(),
+                        );
+                        assert!(points.iter().all(|&p| p < map.map_points().len()));
+                        reads += 1;
+                    }
+                    reads
+                })
+            };
+            let ids: Vec<usize> = (0..50).map(|i| 30 + 10 * i).collect();
+            insert_and_grow(&map, &ids, |plan| mapping.submit_growth(job(plan)));
+            let outcomes = drain_until(&mapping, ids.len());
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(reader.join().unwrap() > 0);
+            assert!(outcomes.iter().all(|o| o.result.fusion_failures.is_empty()));
+        }
+
+        /// Dropping local mapping with growth queued behind a held lock
+        /// returns once the lock is released; the queue is not drained.
+        #[test]
+        fn shutdown_with_queued_growth_returns() {
+            let map = Arc::new(Mutex::new(seeded_map()));
+            let mapping =
+                LocalMapping::new(LocalMappingMode::Asynchronous, Arc::clone(&map), camera());
+            let mut plans = Vec::new();
+            insert_and_grow(&map, &[30, 40, 50, 60], |plan| plans.push(plan));
+            let held = map.lock().unwrap();
+            for plan in plans {
+                mapping.submit_growth(job(plan));
+            }
+            let dropper = std::thread::spawn(move || drop(mapping));
+            std::thread::sleep(Duration::from_millis(20));
+            drop(held);
+            dropper.join().unwrap();
+        }
+
+        /// A reset drops the queue, and the result of the growth in progress.
+        #[test]
+        fn clearing_the_queue_discards_its_results() {
+            let map = Arc::new(Mutex::new(seeded_map()));
+            let mapping =
+                LocalMapping::new(LocalMappingMode::Asynchronous, Arc::clone(&map), camera());
+            let mut plans = Vec::new();
+            insert_and_grow(&map, &[30, 40], |plan| plans.push(plan));
+            {
+                let _held = map.lock().unwrap();
+                for plan in plans {
+                    mapping.submit_growth(job(plan));
+                }
+                mapping.clear_growth();
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while mapping.load().busy {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(mapping.drain_growth().is_empty());
+        }
     }
 }

@@ -16,6 +16,7 @@ use crate::loop_closure::{
     LoopClosingConfig, LoopGraphInformation, LoopOdometryGate, LoopTemporalConsistency,
     OdometryRandomWalk,
 };
+use crate::mapping::GrowthNeighbours;
 use crate::mapping::ba::LargeWindow;
 use crate::mapping::ba::marginalization::BoundaryPrior;
 use crate::mapping::ba::online_calibration::OnlineCalibrationConfig;
@@ -128,6 +129,13 @@ impl OrbSlamPipeline {
         }
         validate_keyframes(&self.keyframes, sensors.imu)?;
         validate_local_ba(&self.mapping.local_ba)?;
+        if let GrowthNeighbours::OrbSlam3 { covisible } = self.mapping.growth_neighbours {
+            check(
+                "mapping.growth_neighbours.covisible",
+                covisible as f64,
+                AT_LEAST_ONE,
+            )?;
+        }
         if self.mapping.local_ba.outlier_erase.is_enabled() && !sensors.imu {
             return Err(ConfigError::InertialKnobWithoutImu(
                 "mapping.local_ba.outlier_erase",

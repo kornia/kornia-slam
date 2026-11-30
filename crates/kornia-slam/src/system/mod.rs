@@ -74,6 +74,7 @@ use crate::loop_closure::{
 };
 use crate::mapping::ba::LocalBaParams;
 use crate::mapping::keyframe_mapping::{self, KeyframeGrowthResult, KeyframeInsertion};
+use crate::mapping::local_mapping::GrowthJob;
 use crate::mapping::map::{
     InertialAlignmentError, Keyframe, LocalBaMergeResult, Map, MapInsertion, MapMutationError,
     MapPoint,
@@ -81,7 +82,7 @@ use crate::mapping::map::{
 use crate::mapping::session::{
     ImuSample, SESSION_DUMP_VERSION, SessionDump, nearest_ns, session_rig, snapshot_map,
 };
-use crate::mapping::{KeyframeJob, LocalMapping};
+use crate::mapping::{GrowthNeighbours, KeyframeGrowth, KeyframeJob, LocalMapping};
 use build::{FlowSettings, SystemSettings};
 use kornia_3d::camera::PinholeCamera;
 use kornia_3d::pose::Pose3d;
@@ -216,6 +217,10 @@ pub struct SlamSystem {
     inertial: InertialState,
     local_mapping: LocalMapping,
     local_ba: LocalBaParams,
+    growth_neighbours: GrowthNeighbours,
+    keyframe_growth: KeyframeGrowth,
+    // The newest keyframe whose queued growth has come back (`KeyframeGrowth::Mapping`).
+    growth_done_through: Option<usize>,
     // Place recognition for every keyframe, and loop closing when configured.
     loop_closer: Option<LoopCloser>,
     loop_closure_events: Vec<LoopClosureEvent>,
@@ -335,6 +340,9 @@ impl SlamSystem {
             segments: Segments::default(),
             session: None,
             tracking_config: settings.tracking,
+            growth_neighbours: settings.growth_neighbours,
+            keyframe_growth: settings.keyframe_growth,
+            growth_done_through: None,
             pose_gate: settings.pose_gate,
             estimator: estimator::EstimatorState::default(),
             stereo_close_depth: settings.stereo_close_depth_m,
@@ -751,6 +759,7 @@ impl SlamSystem {
             .as_ref()
             .map(|gate| gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
         self.apply_local_mapping_results();
+        self.apply_growth_results();
         self.apply_loop_closing_results();
         self.adopt_landmarks();
         // Fill the per-frame undistortion cache once; tracking, BA gathering,
@@ -945,6 +954,12 @@ impl SlamSystem {
             return;
         };
         if self.adopted_keyframe == Some(kf_idx) {
+            return;
+        }
+        // Its new landmarks exist only once its queued growth is back.
+        if self.keyframe_growth == KeyframeGrowth::Mapping
+            && self.growth_done_through < Some(kf_idx)
+        {
             return;
         }
         self.adopted_keyframe = Some(kf_idx);
@@ -1230,6 +1245,7 @@ impl SlamSystem {
                 health.valid_in_both, health.median_depth_older_kf, MIN_VALID_POINTS,
             ));
             self.map.lock().unwrap().clear_active();
+            self.local_mapping.clear_growth();
             self.reset_tracking();
             return self.frame_result(TrackingStatus::Skipped);
         }
@@ -3047,8 +3063,11 @@ impl SlamSystem {
         // that already contains the current keyframe would triangulate it
         // against itself and drop the oldest real neighbour. Selection policy
         // belongs to mapping.
-        let growth_plan =
-            keyframe_mapping::prepare_keyframe_growth(&self.map.lock().unwrap(), frame.idx);
+        let growth_plan = keyframe_mapping::prepare_keyframe_growth(
+            &self.map.lock().unwrap(),
+            frame.idx,
+            self.growth_neighbours,
+        );
 
         // An edge across a relocalization jump would hold the jump rigid: this
         // keyframe starts the next edge instead.
@@ -3130,14 +3149,27 @@ impl SlamSystem {
         // captured neighbours, then forward SearchInNeighbors / Fuse, before
         // local BA so BA sees the extra constraints. Mapping owns the sequence
         // and its lock boundaries; the messages stay here.
-        let growth = keyframe_mapping::grow_keyframe(
-            &self.map,
-            growth_plan,
-            &self.camera,
-            &self.two_view_init_config.match_config,
-            &self.two_view_init_config.triangulation_config,
-        );
-        self.report_growth(frame.idx, &growth);
+        match self.keyframe_growth {
+            KeyframeGrowth::Tracking => {
+                let growth = keyframe_mapping::grow_keyframe(
+                    &self.map,
+                    growth_plan,
+                    &self.camera,
+                    &self.two_view_init_config.match_config,
+                    &self.two_view_init_config.triangulation_config,
+                );
+                self.report_growth(frame.idx, &growth);
+            }
+            KeyframeGrowth::Mapping => {
+                self.local_mapping.submit_growth(GrowthJob {
+                    plan: growth_plan,
+                    match_config: self.two_view_init_config.match_config.clone(),
+                    triangulation_config: self.two_view_init_config.triangulation_config.clone(),
+                });
+                // Synchronous mapping has grown it already, in the inline order.
+                self.apply_growth_results();
+            }
+        }
 
         // Refinement can rotate/scale the world and update gravity. Do it before
         // constructing the BA request so the job and its future snapshot agree.
@@ -3161,6 +3193,18 @@ impl SlamSystem {
         self.refresh_track_positions();
 
         true
+    }
+
+    /// Reports the queued growth that has finished. Growth moves no landmark,
+    /// so the tracks' positions stay valid.
+    fn apply_growth_results(&mut self) {
+        if self.keyframe_growth == KeyframeGrowth::Tracking {
+            return;
+        }
+        for outcome in self.local_mapping.drain_growth() {
+            self.growth_done_through = self.growth_done_through.max(Some(outcome.keyframe_idx));
+            self.report_growth(outcome.keyframe_idx, &outcome.result);
+        }
     }
 
     fn report_growth(&mut self, frame_idx: usize, growth: &KeyframeGrowthResult) {
