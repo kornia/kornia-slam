@@ -13,10 +13,12 @@ use std::collections::BTreeMap;
 
 use faer::dyn_stack::{MemBuffer, MemStack, StackReq};
 use faer::linalg::cholesky::llt;
+use faer::sparse::linalg::amd;
 use faer::sparse::linalg::cholesky::{
     CholeskySymbolicParams, SymbolicCholesky, SymmetricOrdering, factorize_symbolic_cholesky,
+    simplicial,
 };
-use faer::sparse::{SparseColMatRef, SymbolicSparseColMat};
+use faer::sparse::{SparseColMatRef, SymbolicSparseColMat, SymbolicSparseColMatRef};
 use faer::{Conj, Mat, Par, Side};
 use kornia_algebra::{Mat15F64, SMatF64, SVecF64, Vec3F64};
 
@@ -53,6 +55,8 @@ pub(super) struct Pattern {
     columns: Vec<Vec<OffBlock>>,
     symbolic: SymbolicSparseColMat<usize>,
     cholesky: SymbolicCholesky<usize>,
+    #[cfg(test)]
+    counted_factor_nonzeros: usize,
 }
 
 /// Nonzeros of the lower triangle of a diagonal block.
@@ -132,6 +136,14 @@ impl Pattern {
         let columns = column_blocks(&blocks.columns);
         let (col_ptr, row_idx) = sparsity(&columns);
         let n = keyframes * STATE_DOF;
+        // faer sizes the factor's symbolic structure by its nonzeros before
+        // returning, so they are counted and capped first.
+        let counted_factor_nonzeros = factor_nonzeros(&col_ptr, &row_idx, n)?;
+        too_large(
+            "factor nonzeros",
+            counted_factor_nonzeros,
+            MAX_SYSTEM_ENTRIES,
+        )?;
         let symbolic = SymbolicSparseColMat::new_checked(n, n, col_ptr.clone(), None, row_idx);
         let cholesky = factorize_symbolic_cholesky(
             symbolic.as_ref(),
@@ -146,6 +158,8 @@ impl Pattern {
             columns,
             symbolic,
             cholesky,
+            #[cfg(test)]
+            counted_factor_nonzeros,
         })
     }
 
@@ -155,6 +169,11 @@ impl Pattern {
 
     pub(super) fn nnz_factor(&self) -> usize {
         self.cholesky.len_val()
+    }
+
+    #[cfg(test)]
+    pub(super) fn counted_factor_nonzeros(&self) -> usize {
+        self.counted_factor_nonzeros
     }
 
     /// Median count of later keyframes each keyframe shares a block with.
@@ -224,6 +243,76 @@ impl Pattern {
             }
         }
     }
+}
+
+/// Nonzeros of the Cholesky factor of the lower-triangle pattern
+/// `(col_ptr, row_idx)` under faer's AMD ordering, which
+/// `factorize_symbolic_cholesky` also takes: the elimination tree's column
+/// counts, in memory linear in the pattern.
+fn factor_nonzeros(
+    col_ptr: &[usize],
+    row_idx: &[usize],
+    n: usize,
+) -> Result<usize, OfflineBaError> {
+    let lower = SymbolicSparseColMatRef::new_checked(n, n, col_ptr, None, row_idx);
+    let (mut perm, mut perm_inv) = (vec![0usize; n], vec![0usize; n]);
+    let mut mem = buffer(amd::order_scratch::<usize>(n, row_idx.len()))?;
+    amd::order(
+        &mut perm,
+        &mut perm_inv,
+        lower,
+        CholeskySymbolicParams::default().amd_params,
+        MemStack::new(&mut mem),
+    )
+    .map_err(|e| failed(&format!("ordering: {e:?}")))?;
+    let (upper_ptr, upper_idx) = permuted_upper(col_ptr, row_idx, &perm_inv);
+    let upper = SymbolicSparseColMatRef::new_unsorted_checked(n, n, &upper_ptr, None, &upper_idx);
+    let (mut etree, mut counts) = (vec![0isize; n], vec![0usize; n]);
+    let mut mem = buffer(simplicial::prefactorize_symbolic_cholesky_scratch::<usize>(
+        n,
+        upper_idx.len(),
+    ))?;
+    simplicial::prefactorize_symbolic_cholesky(
+        &mut etree,
+        &mut counts,
+        upper,
+        MemStack::new(&mut mem),
+    );
+    Ok(counts.iter().fold(0, |sum, &c| sum.saturating_add(c)))
+}
+
+/// The upper triangle of the symmetric pattern whose lower triangle is
+/// `(col_ptr, row_idx)`, with entry `i` moved to `new_of[i]`.
+fn permuted_upper(
+    col_ptr: &[usize],
+    row_idx: &[usize],
+    new_of: &[usize],
+) -> (Vec<usize>, Vec<usize>) {
+    let entries = || {
+        col_ptr
+            .windows(2)
+            .enumerate()
+            .flat_map(move |(col, range)| {
+                row_idx[range[0]..range[1]].iter().map(move |&row| {
+                    let (a, b) = (new_of[row], new_of[col]);
+                    (a.min(b), a.max(b))
+                })
+            })
+    };
+    let mut ptr = vec![0usize; new_of.len() + 1];
+    for (_, col) in entries() {
+        ptr[col + 1] += 1;
+    }
+    for c in 0..new_of.len() {
+        ptr[c + 1] += ptr[c];
+    }
+    let mut next = ptr.clone();
+    let mut idx = vec![0usize; row_idx.len()];
+    for (row, col) in entries() {
+        idx[next[col]] = row;
+        next[col] += 1;
+    }
+    (ptr, idx)
 }
 
 /// Each block column's off-diagonal blocks with their row prefixes.

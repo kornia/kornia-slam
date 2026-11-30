@@ -1193,3 +1193,29 @@ fn a_session_with_too_many_observer_pairs_is_refused() {
         "{error:?}"
     );
 }
+
+/// The factor's nonzeros are counted before faer's symbolic factorization,
+/// which sizes its structure by them: the count is the simplicial factor's
+/// length, at most the supernodal one's.
+#[test]
+fn the_factor_nonzeros_are_counted_before_the_symbolic_factorization() {
+    let layout = Layout::offline(&OfflineCalibrationConfig::default(), 1);
+    for session in [
+        synthetic_session(0.03),
+        sampled_session(0.03, Sampling::Rotating),
+    ] {
+        let (problem, _) = Problem::new(&session, VisualInformation::Unit, &layout).unwrap();
+        let pairs: Vec<(usize, usize)> = super::imu_edges::build_edges(&problem)
+            .iter()
+            .map(|e| (e.from, e.to))
+            .collect();
+        let pattern = Pattern::new(session.keyframes.len(), &pairs, &problem.observers()).unwrap();
+        let counted = pattern.counted_factor_nonzeros();
+        assert!(counted > 0);
+        assert!(
+            counted <= pattern.nnz_factor(),
+            "{counted} > {}",
+            pattern.nnz_factor()
+        );
+    }
+}
