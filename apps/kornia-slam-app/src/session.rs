@@ -3,7 +3,8 @@
 //! untrusted input: its version is read first, and a malformed file is an
 //! error, never a panic.
 
-use std::io::Write;
+use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::path::Path;
 
 use kornia_3d::pose::Pose3d;
@@ -14,13 +15,23 @@ use kornia_slam::mapping::session::{ImuSample, SESSION_DUMP_VERSION, SessionDump
 
 type Error = Box<dyn std::error::Error>;
 
-/// The IMU stream as it was fed: the one input the system does not keep.
-#[derive(Default)]
+/// The IMU stream as it was fed (the one input the system does not keep),
+/// and the file the session goes to.
 pub struct SessionRecorder {
+    out: BufWriter<File>,
     imu: Vec<ImuSample>,
 }
 
 impl SessionRecorder {
+    /// Creates `path` and its parent directory now, so a path that cannot be
+    /// written fails before the run rather than after it.
+    pub fn create(path: &Path) -> Result<Self, Error> {
+        Ok(Self {
+            out: create_file(path)?,
+            imu: Vec::new(),
+        })
+    }
+
     /// Records the samples fed with one frame; a sample at or before the last
     /// recorded one is skipped, so the stream stays ordered.
     pub fn record(&mut self, samples: &[ImuMeasurement]) {
@@ -41,24 +52,32 @@ impl SessionRecorder {
     }
 
     /// Writes the session `system` recorded; returns its keyframe count.
-    pub fn write(self, path: &Path, system: &SlamSystem) -> Result<usize, Error> {
+    pub fn write(self, system: &SlamSystem) -> Result<usize, Error> {
         let dump = system
             .session_dump(self.imu)
             .ok_or("the system did not record a session")?;
-        write_dump(path, &dump)?;
+        write_to(self.out, &dump)?;
         Ok(dump.keyframes.len())
     }
 }
 
-/// Writes `dump` as CBOR, creating the parent directory.
-pub fn write_dump(path: &Path, dump: &SessionDump) -> Result<(), Error> {
+/// `path` created for writing, with its parent directory.
+fn create_file(path: &Path) -> Result<BufWriter<File>, Error> {
     if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
-    let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
+    Ok(BufWriter::new(File::create(path)?))
+}
+
+fn write_to(mut out: BufWriter<File>, dump: &SessionDump) -> Result<(), Error> {
     ciborium::into_writer(dump, &mut out)?;
     out.flush()?;
     Ok(())
+}
+
+/// Writes `dump` as CBOR, creating the parent directory.
+pub fn write_dump(path: &Path, dump: &SessionDump) -> Result<(), Error> {
+    write_to(create_file(path)?, dump)
 }
 
 /// Reads a session written by [`SessionRecorder::write`].
@@ -202,6 +221,21 @@ mod tests {
         let back = read(&path);
         std::fs::remove_file(&path).unwrap();
         assert_eq!(back.unwrap(), dump);
+    }
+
+    /// The file is created when recording starts; a full disk at shutdown
+    /// is an error the caller reports, not a lost run.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_session_file_is_created_up_front_and_a_failed_write_is_an_error() {
+        let blocked = std::env::temp_dir().join(format!("session-block-{}", std::process::id()));
+        std::fs::write(&blocked, b"a file, not a directory").unwrap();
+        let refused = SessionRecorder::create(&blocked.join("run.cbor"));
+        std::fs::remove_file(&blocked).unwrap();
+        assert!(refused.is_err());
+
+        let full = SessionRecorder::create(Path::new("/dev/full")).unwrap();
+        assert!(write_to(full.out, &dump()).is_err());
     }
 
     #[test]

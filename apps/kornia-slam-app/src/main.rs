@@ -112,6 +112,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(Command::OfflineBa(offline)) = &args.command {
         return run_offline_ba(&run, offline);
     }
+    // Created now: a path that cannot be written fails before the run.
+    let session_recorder = args
+        .session_out
+        .as_deref()
+        .map(|path| {
+            session::SessionRecorder::create(std::path::Path::new(path))
+                .map_err(|error| format!("--session-out {path}: {error}"))
+        })
+        .transpose()?;
     if !tui_active {
         eprint!("{}", run.system);
     }
@@ -147,10 +156,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let klt_first = frontend.klt_first.min_tracks().is_some();
     let mut system = SlamSystem::build(run.system, rig).map_err(|e| e.to_string())?;
     system.set_debug(args.debug);
-    let mut session_recorder = args.session_out.as_ref().map(|_| {
-        system.set_session_recording(true);
-        session::SessionRecorder::default()
-    });
+    let mut session_recorder = session_recorder.inspect(|_| system.set_session_recording(true));
     let camera = system.rig().primary().pinhole();
     if let Some(path) = vocabulary {
         eprintln!(
@@ -317,10 +323,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     system.finish();
     print_loop_closure_events(system.drain_loop_closure_events());
-    if let (Some(recorder), Some(path)) = (session_recorder, args.session_out.as_deref()) {
-        let keyframes = recorder.write(std::path::Path::new(path), &system)?;
-        eprintln!("[session] keyframes={keyframes} -> {path}");
-    }
+    // A failed write must not cost the run its summary and evaluation: it is
+    // reported here and fails the run after them.
+    let session_failed = session_recorder.and_then(|recorder| {
+        let path = args.session_out.as_deref().unwrap_or_default();
+        match recorder.write(&system) {
+            Ok(keyframes) => {
+                eprintln!("[session] keyframes={keyframes} -> {path}");
+                None
+            }
+            Err(error) => {
+                eprintln!("[session] write failed: {error}");
+                Some(format!("--session-out {path}: {error}"))
+            }
+        }
+    });
 
     let (total_pts, active_pts, obs_total, obs_max) = system.with_map_points(|map_points| {
         let mut active_pts: usize = 0;
@@ -369,6 +386,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &gt_positions,
             std::path::Path::new(&args.eval_out),
         )?;
+    }
+    if let Some(error) = session_failed {
+        return Err(error.into());
     }
     Ok(())
 }
