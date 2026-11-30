@@ -963,6 +963,46 @@ fn check_observation_rows(problem: &Problem, state: &State, layout: &Layout, o: 
     }
 }
 
+fn rotation_and_focal(time_slices: usize) -> OfflineCalibrationConfig {
+    OfflineCalibrationConfig {
+        time_slices,
+        camera_rotation: Some(RotationSlicePrior {
+            step_sigma_deg: 1.0,
+            value_sigma_deg: 5.0,
+        }),
+        camera_focal: Some(FocalSlicePrior {
+            step_sigma: 0.1,
+            value_sigma: 0.1,
+        }),
+        ..OfflineCalibrationConfig::default()
+    }
+}
+
+/// The visual rows match central differences at a turned, rescaled camera
+/// off the truth: pose, point, rotation offset and focal.
+#[test]
+fn the_visual_rows_are_their_residual_derivatives() {
+    let session = session_with_depths();
+    let layout = Layout::offline(&rotation_and_focal(1), 1);
+    let (problem, start) = Problem::new(&session, VisualInformation::Unit, &layout).unwrap();
+    let problem = problem.without_kernels();
+    let mut calibration = vec![0.0; layout.len];
+    let theta = layout.rotation_at(0, 0).unwrap();
+    calibration[theta..theta + 3].copy_from_slice(&[0.01, -0.02, 0.015]);
+    calibration[layout.focal_at(0, 0).unwrap()] = 0.01;
+    let mut dx = vec![0.0; 15 * start.keyframes.len()];
+    for (i, v) in dx.iter_mut().enumerate() {
+        if i % 15 < 6 {
+            *v = 0.02 * ((i * 7919) % 11) as f64 / 11.0 - 0.01;
+        }
+    }
+    let landmarks = vec![Vec3F64::new(0.01, -0.02, 0.03); start.landmarks.len()];
+    let state = start.retracted(&dx, &landmarks, &calibration);
+    for o in (0..problem.observations.len()).step_by(17) {
+        check_observation_rows(&problem, &state, &layout, o);
+    }
+}
+
 /// A point whose depth is clamped (`|z| < 1e-3`): the projection does not
 /// move with its depth, and the rows say so.
 #[test]
@@ -975,4 +1015,91 @@ fn a_clamped_projection_has_no_depth_derivative() {
     let o = problem.by_landmark[0][0];
     assert_eq!(problem.observations[o].keyframe, 0);
     check_observation_rows(&problem, &start, &layout, o);
+}
+
+/// The rotating walk seen by a camera turned by `Exp(theta)` and with focal
+/// scale `1 + s`: what a drifted calibration measures.
+fn session_seen_through(theta: Vec3F64, s: f64) -> SessionDump {
+    let mut session = sampled_session(0.0, Sampling::Rotating);
+    let landmarks = wall();
+    let r_off = kornia_algebra::SO3F64::exp(theta).matrix();
+    for kf in &mut session.keyframes {
+        let t = kf.timestamp_sec;
+        let r_bw = body_rotation(t, Sampling::Rotating).transpose();
+        let truth = Pose3d::new(r_bw, r_bw * -body_position(t));
+        for obs in &mut kf.observations {
+            let c = r_off * truth.transform_point(&landmarks[obs.landmark as usize]);
+            obs.u = ((1.0 + s) * FX * c.x / c.z + CX) as f32;
+            obs.v = ((1.0 + s) * FX * c.y / c.z + CY) as f32;
+        }
+    }
+    session
+}
+
+/// A 0.5° rotation offset and a +1 % focal are recovered from a zero start.
+#[test]
+fn a_known_rotation_offset_and_focal_are_recovered() {
+    let theta = Vec3F64::new(1.0, 1.0, 0.0) * (0.5f64.to_radians() / 2f64.sqrt());
+    let session = session_seen_through(theta, 0.01);
+    // Priors loose enough that the data, not the pull to zero, decide.
+    let config = OfflineBaConfig {
+        calibration: OfflineCalibrationConfig {
+            camera_rotation: Some(RotationSlicePrior {
+                step_sigma_deg: 90.0,
+                value_sigma_deg: 90.0,
+            }),
+            camera_focal: Some(FocalSlicePrior {
+                step_sigma: 1.0,
+                value_sigma: 1.0,
+            }),
+            ..rotation_and_focal(1)
+        },
+        ..uncapped()
+    };
+    let report = solve(&session, &config).report;
+    let (rotation, focal) = (
+        report.camera_rotation_deg[0][0],
+        report.camera_focal_pct[0][0],
+    );
+    assert!((rotation - 0.5).abs() < 0.02, "rotation offset {rotation}°");
+    assert!((focal - 1.0).abs() < 0.05, "focal {focal} %");
+}
+
+/// Gyro readings 2 % short on x, under a prior loose enough that the data
+/// decide: the gyro-intrinsics columns recover the scale and lower the
+/// whitened rotation residual below a solve without them.
+#[test]
+fn a_gyro_scale_error_is_recovered() {
+    let mut session = sampled_session(0.0, Sampling::Rotating);
+    for sample in &mut session.imu {
+        sample.gyro[0] /= 1.02;
+    }
+    let with_gyro = OfflineBaConfig {
+        calibration: OfflineCalibrationConfig {
+            gyro_intrinsics: Some(GyroIntrinsicsPrior { sigma: 10.0 }),
+            ..OfflineCalibrationConfig::default()
+        },
+        ..uncapped()
+    };
+    let calibrated = solve(&session, &with_gyro).report;
+    let plain = solve(&session, &uncapped()).report;
+    let (scale, shear) = (
+        calibrated.gyro_scale_pct.unwrap(),
+        calibrated.gyro_shear_mrad.unwrap(),
+    );
+    assert!((scale[0] - 2.0).abs() < 0.05, "gyro scale {scale:?} %");
+    assert!(
+        scale[1..].iter().all(|s| s.abs() < 0.05),
+        "gyro scale {scale:?} %"
+    );
+    assert!(
+        shear.iter().all(|s| s.abs() < 0.5),
+        "gyro shear {shear:?} mrad"
+    );
+    assert!(
+        calibrated.imu_rot_whitened < 0.1 * plain.imu_rot_whitened,
+        "rotation residual {} with the gyro state, {} without",
+        calibrated.imu_rot_whitened,
+        plain.imu_rot_whitened
+    );
 }
