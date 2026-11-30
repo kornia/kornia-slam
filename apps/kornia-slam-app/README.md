@@ -57,6 +57,13 @@ Sensors each source can provide:
 
 Command-line options are only about evaluation and display: `--evaluate` and `--eval-out DIR` (sources with ground truth: EuRoC, Hilti, TUM-VI), and the visualizer flags below.
 
+`--session-out FILE` records the run for an offline pass and writes it at shutdown (CBOR). `offline-ba --session FILE --trajectory-out FILE [--report FILE]` then runs one global visual-inertial BA over that recording with the run file's `offline_ba` settings, instead of an online run, and writes each keyframe's solved body pose as `timestamp_ns tx ty tz qx qy qz qw`:
+
+```bash
+kornia-slam --config configs/euroc-stereo-imu-loop.ron --session-out run.cbor
+kornia-slam --config configs/euroc-stereo-imu-loop.ron offline-ba --session run.cbor --trajectory-out offline.txt
+```
+
 ## EuRoC dataset
 
 Download the EuRoC MAV dataset from the OpenVINS dataset guide:
