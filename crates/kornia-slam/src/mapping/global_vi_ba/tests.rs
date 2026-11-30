@@ -1339,3 +1339,20 @@ fn no_accepted_step_raises_the_cost() {
         assert!(costs.first().is_none_or(|&c| c <= report.initial_cost));
     }
 }
+
+/// Two camera centres seeing one component only at different keyframes fix
+/// no scale: each keyframe can move so its one observing centre scales. The
+/// primary sees at even keyframes, the secondary at odd ones.
+#[test]
+fn centres_apart_only_across_keyframes_keep_the_scale_row() {
+    let mut session = two_camera_session();
+    for (k, kf) in session.keyframes.iter_mut().enumerate() {
+        let camera = (k % 2) as u8;
+        kf.observations.retain(|o| o.camera == camera);
+    }
+    let layout = Layout::offline(&OfflineCalibrationConfig::default(), 2);
+    let (problem, start) = Problem::new(&session, VisualInformation::Unit, &layout).unwrap();
+    let anchor = only_anchor(&problem, &start);
+    assert!(anchor.holds_scale());
+    assert_eq!(gauge_row_count(&problem, &anchor, &start), 7);
+}

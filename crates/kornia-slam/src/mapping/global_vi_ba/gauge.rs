@@ -1,7 +1,7 @@
 //! The gauge prior of the offline solve: per connected component, its
 //! earliest keyframe's position and yaw held at the start. A component with
 //! no IMU edge has roll and pitch unobserved too, and without a depth row or
-//! two cameras across a known baseline its scale as well; those get prior
+//! a landmark seen at one keyframe across a known baseline its scale as well; those get prior
 //! rows of their own. The anchors are rebuilt when an outlier stage drops
 //! observations, so what a component holds follows its active rows.
 
@@ -28,7 +28,8 @@ pub(super) struct GaugeAnchor {
     rotation_bw: Mat3F64,
     /// No IMU edge: roll and pitch are held too.
     full_rotation: bool,
-    /// No IMU edge and no metric rows (depth, or two cameras across a baseline):
+    /// No IMU edge and no metric rows (depth, or a landmark seen at one keyframe
+    /// by two cameras across a baseline):
     /// the keyframe farthest from the anchor and its starting distance (m),
     /// which a scale row holds.
     scale: Option<(usize, f64)>,
@@ -57,20 +58,12 @@ fn root(parent: &mut [usize], mut k: usize) -> usize {
 #[derive(Clone, Copy, Default)]
 struct Component {
     inertial: bool,
-    /// A depth row, or active rows of two cameras with distinct centres:
-    /// either fixes metric scale. One camera alone does not, wherever it sits:
-    /// `X' = b + s (X − b)` about its centre `b` moves none of its pixels.
+    /// A depth row, or one landmark seen at one keyframe by two cameras with
+    /// distinct centres (active rows): either fixes metric scale. A keyframe
+    /// seen through one centre `c` does not: scaling the landmarks by `s` and
+    /// moving the keyframe so `c' = s c` keeps its pixels, so centres apart
+    /// only across keyframes leave scale free.
     metric: bool,
-    /// Centre of the first camera seen, until a second centre makes it metric.
-    centre: Option<Vec3F64>,
-}
-
-impl Component {
-    fn observe(&mut self, centre: Vec3F64, depth: bool) {
-        let across = self.centre.is_some_and(|first| first != centre);
-        self.metric |= depth || across;
-        self.centre.get_or_insert(centre);
-    }
 }
 
 impl Problem<'_> {
@@ -98,11 +91,8 @@ impl Problem<'_> {
         for &(a, _) in imu_pairs {
             components[root(&mut parent, a)].inertial = true;
         }
-        for (o, obs) in self.observations.iter().enumerate() {
-            if let (Some(camera), true) = (self.cameras.get(obs.camera), self.is_active(o)) {
-                components[root(&mut parent, obs.keyframe)]
-                    .observe(camera.centre, obs.depth.is_some());
-            }
+        for k in self.metric_keyframes() {
+            components[root(&mut parent, k)].metric = true;
         }
         let position = |k: usize| state.keyframes[k].pose_bw.inverse().translation;
         let mut farthest: Vec<Option<(usize, f64)>> = vec![None; n];
@@ -130,6 +120,36 @@ impl Problem<'_> {
                 }
             })
             .collect()
+    }
+
+    /// Keyframes with an active depth row, or with one landmark seen through
+    /// two distinct camera centres: what fixes a component's metric scale.
+    fn metric_keyframes(&self) -> Vec<usize> {
+        let mut metric = Vec::new();
+        let mut seen: Vec<(usize, Vec3F64)> = Vec::new();
+        for observations in &self.by_landmark {
+            seen.clear();
+            for &o in observations {
+                let Some(obs) = self.observations.get(o).filter(|_| self.is_active(o)) else {
+                    continue;
+                };
+                if obs.depth.is_some() {
+                    metric.push(obs.keyframe);
+                }
+                if let Some(camera) = self.cameras.get(obs.camera) {
+                    seen.push((obs.keyframe, camera.centre));
+                }
+            }
+            // By keyframe, so two centres at one keyframe sit side by side;
+            // linear after the sort, as this runs before the pattern's caps.
+            seen.sort_by_key(|&(k, _)| k);
+            metric.extend(
+                seen.windows(2)
+                    .filter(|w| w[0].0 == w[1].0 && w[0].1 != w[1].1)
+                    .map(|w| w[0].0),
+            );
+        }
+        metric
     }
 
     /// The gauge prior rows of `anchor` at `state`, grouped by the keyframe
