@@ -366,11 +366,13 @@ impl<'a> Problem<'a> {
             .collect();
         let timestamps: Vec<f64> = keyframes.iter().map(|kf| kf.timestamp_sec).collect();
         let slices = time_slices(&timestamps, layout.slices());
-        let mut states: Vec<KeyframeState> = keyframes
+        // A segment without IMU initialisation has no IMU edge, so its
+        // velocity and bias enter no residual; inside an initialised one a
+        // zero velocity is the estimate (a re-seed held at rest).
+        let states: Vec<KeyframeState> = keyframes
             .iter()
             .map(|kf| start_state(kf, &body_from_primary))
             .collect();
-        seed_uninitialized_velocities(&mut states, &timestamps);
 
         let pyramid = ScalePyramid {
             factor: session.scale_factor,
@@ -812,25 +814,4 @@ fn time_slices(timestamps: &[f64], slices: usize) -> Vec<usize> {
             }
         })
         .collect()
-}
-
-/// A keyframe whose segment never initialised the IMU has zero velocity: it
-/// starts at the central difference of its neighbours' positions, zero bias.
-fn seed_uninitialized_velocities(states: &mut [KeyframeState], timestamps: &[f64]) {
-    let positions: Vec<Vec3F64> = states
-        .iter()
-        .map(|s| s.pose_bw.inverse().translation)
-        .collect();
-    let last = states.len().saturating_sub(1);
-    for (k, state) in states.iter_mut().enumerate() {
-        if state.velocity != Vec3F64::ZERO {
-            continue;
-        }
-        let (prev, next) = (k.saturating_sub(1), (k + 1).min(last));
-        let dt = timestamps[next] - timestamps[prev];
-        if next != prev && dt > 0.0 {
-            state.velocity = (positions[next] - positions[prev]) * (1.0 / dt);
-            state.bias = ImuBias::default();
-        }
-    }
 }

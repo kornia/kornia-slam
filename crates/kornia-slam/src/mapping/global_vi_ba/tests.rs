@@ -700,3 +700,22 @@ fn a_segment_without_imu_initialisation_gets_no_imu_edge() {
     assert_eq!(edges.len(), 4);
     assert!(edges.iter().all(|e| e.to < 5));
 }
+
+/// An initialised keyframe held at rest by a re-seed starts from its own
+/// zero velocity and estimated bias, not a difference across the re-seed.
+#[test]
+fn a_keyframe_at_rest_keeps_its_velocity_and_bias() {
+    let mut session = synthetic_session(0.0);
+    for (k, kf) in session.keyframes.iter_mut().enumerate() {
+        kf.segment = u32::from(k >= 5);
+    }
+    session.keyframes[5].velocity_world = [0.0; 3];
+    session.keyframes[5].bias_gyro = [0.01, -0.02, 0.005];
+    session.keyframes[5].bias_accel = [0.1, 0.0, -0.05];
+    let layout = Layout::offline(&OfflineCalibrationConfig::default(), 1);
+    let (_, start) = Problem::new(&session, VisualInformation::Unit, &layout).unwrap();
+    let kf = &start.keyframes[5];
+    assert_eq!(kf.velocity, Vec3F64::ZERO);
+    assert_eq!(kf.bias.gyro.to_array(), [0.01, -0.02, 0.005]);
+    assert_eq!(kf.bias.accel.to_array(), [0.1, 0.0, -0.05]);
+}
