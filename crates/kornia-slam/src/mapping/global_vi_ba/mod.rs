@@ -180,6 +180,8 @@ pub enum OfflineBaError {
     VersionMismatch(u32),
     #[error("the session holds fewer than two IMU samples")]
     NoImu,
+    #[error("the session's rig has no camera-to-IMU extrinsic, which every IMU edge reads")]
+    NoImuExtrinsic,
     #[error("the session's {0} is invalid")]
     InvalidSession(&'static str),
     #[error(

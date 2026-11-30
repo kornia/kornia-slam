@@ -95,7 +95,12 @@ fn check_rig(session: &SessionDump) -> Result<(), OfflineBaError> {
             .all(|&n| n.is_finite() && n > 0.0),
         "rig imu_noise",
     )?;
-    check_pose(&session.rig.camera_to_body, "rig camera_to_body")?;
+    let extrinsic = session
+        .rig
+        .camera_to_body
+        .as_ref()
+        .ok_or(OfflineBaError::NoImuExtrinsic)?;
+    check_pose(extrinsic, "rig camera_to_body")?;
     for camera in &session.rig.cameras {
         require(
             [camera.fx, camera.fy]
@@ -336,7 +341,11 @@ impl<'a> Problem<'a> {
         layout: &Layout,
     ) -> Result<(Self, State), OfflineBaError> {
         let landmark_slot = landmark_slots(session)?;
-        let body_from_primary = session.rig.camera_to_body.to_pose();
+        let body_from_primary = session
+            .rig
+            .camera_to_body
+            .ok_or(OfflineBaError::NoImuExtrinsic)?
+            .to_pose();
         let cameras = cameras(session, &body_from_primary);
         let [gyro_noise, accel_noise, gyro_bias_noise, accel_bias_noise] = session.rig.imu_noise;
 

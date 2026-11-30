@@ -152,7 +152,7 @@ mod tests {
                     height: 584,
                     primary_from_camera: identity,
                 }],
-                camera_to_body: identity,
+                camera_to_body: Some(identity),
                 imu_noise: [1.7e-4, 7.8e-4, 2.4e-4, 6.4e-3],
             },
             scale_factor: 1.2,

@@ -76,7 +76,7 @@ fn rig() -> SessionRig {
             height: 480,
             primary_from_camera: identity,
         }],
-        camera_to_body: identity,
+        camera_to_body: Some(identity),
         imu_noise: [1.7e-4, 2.0e-3, 1.9e-5, 3.0e-3],
     }
 }
@@ -1116,4 +1116,17 @@ fn no_imu_edge_joins_a_chain_restart() {
     let edges = super::imu_edges::build_edges(&problem);
     assert_eq!(edges.len(), 7);
     assert!(edges.iter().all(|e| e.to != 6));
+}
+
+/// Every IMU edge reads the camera-to-IMU extrinsic: a dump without one is
+/// refused by name, not solved through an identity.
+#[test]
+fn a_session_without_an_imu_extrinsic_is_refused() {
+    let mut session = synthetic_session(0.03);
+    session.rig.camera_to_body = None;
+    let error = try_solve(&session, &uncapped());
+    assert!(
+        matches!(error, Err(OfflineBaError::NoImuExtrinsic)),
+        "{error:?}"
+    );
 }

@@ -56,8 +56,9 @@ pub struct SessionCamera {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SessionRig {
     pub cameras: Vec<SessionCamera>,
-    /// Primary camera to body (IMU), `X_b = T_bc · X_c`.
-    pub camera_to_body: SessionPose,
+    /// Primary camera to body (IMU), `X_b = T_bc · X_c`; `None` when the rig
+    /// has no IMU extrinsic.
+    pub camera_to_body: Option<SessionPose>,
     /// `[gyro_noise, accel_noise, gyro_bias_noise, accel_bias_noise]`, as `ImuCalib`.
     pub imu_noise: [f64; 4],
 }
@@ -150,7 +151,9 @@ pub fn session_rig(rig: &SensorRig) -> SessionRig {
                 }
             })
             .collect(),
-        camera_to_body: SessionPose::from_pose(&rig.camera_to_body().unwrap_or(Pose3d::IDENTITY)),
+        camera_to_body: rig
+            .camera_to_body()
+            .map(|pose| SessionPose::from_pose(&pose)),
         imu_noise: [
             noise.gyro_noise,
             noise.accel_noise,

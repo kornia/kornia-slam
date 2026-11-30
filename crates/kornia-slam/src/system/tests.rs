@@ -3638,6 +3638,7 @@ mod session_recording {
         assert!(dump.keyframes.iter().any(|kf| !kf.observations.is_empty()));
         assert_eq!(dump.version, crate::mapping::session::SESSION_DUMP_VERSION);
         assert_eq!(dump.rig.cameras.len(), 2);
+        assert_eq!(dump.rig.camera_to_body, None, "a stereo rig without an IMU");
         let fingerprint =
             |system: &SlamSystem| system.map.lock().unwrap().state_fingerprint_for_test();
         assert_eq!(fingerprint(&recorded), fingerprint(&plain));
