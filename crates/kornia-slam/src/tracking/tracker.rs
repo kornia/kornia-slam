@@ -1039,7 +1039,7 @@ mod tests {
     use crate::frontend::tests::synthetic_pair;
     use crate::mapping::map::tests::test_frame;
     use crate::mapping::map::{Keyframe, LandmarkSeed, ObservationKey};
-    use kornia_3d::camera::FisheyeCamera;
+    use kornia_3d::camera::{CameraModel, FisheyeCamera};
     use kornia_imgproc::features::OrbDetector;
 
     /// A tracker whose tracks follow `n` map points, plus one track without
