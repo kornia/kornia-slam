@@ -290,6 +290,8 @@ impl ObservationRows {
 struct Projection {
     /// After the rotation offset; `z` clamped away from 0, keeping its sign.
     point_cam: Vec3F64,
+    /// The clamp held `z`: the projection does not move with the depth.
+    clamped: bool,
     /// Rotation of the full world-to-camera chain.
     rotation_cw: Mat3F64,
     /// Rotation-offset column and value `θ`.
@@ -445,6 +447,15 @@ impl<'a> Problem<'a> {
         Ok((problem, state))
     }
 
+    /// The problem with plain least squares, so a row is the exact derivative
+    /// of its residual.
+    #[cfg(test)]
+    pub(super) fn without_kernels(mut self) -> Self {
+        self.huber_reproj = 0.0;
+        self.huber_depth = 0.0;
+        self
+    }
+
     pub(super) fn is_active(&self, o: usize) -> bool {
         self.observations.get(o).is_some_and(|obs| obs.active.get())
     }
@@ -460,7 +471,8 @@ impl<'a> Problem<'a> {
             .map(|column| (column, state.calibration.vec3(column)));
         let r_off = offset.map_or(Mat3F64::IDENTITY, |(_, theta)| SO3F64::exp(theta).matrix());
         let mut point_cam = r_off * pose_cw.transform_point(&state.landmarks[obs.landmark]);
-        if point_cam.z.abs() < MIN_DEPTH {
+        let clamped = point_cam.z.abs() < MIN_DEPTH;
+        if clamped {
             point_cam.z = MIN_DEPTH.copysign(point_cam.z);
         }
         let focal = layout.focal_at(obs.camera, slice);
@@ -471,6 +483,7 @@ impl<'a> Problem<'a> {
         ];
         Projection {
             point_cam,
+            clamped,
             rotation_cw: r_off * pose_cw.rotation,
             offset,
             focal,
@@ -578,11 +591,20 @@ impl<'a> Problem<'a> {
             rows.j_calibration[3] = Some((column, SVecF64::zeros()));
         }
         let p = projection.point_cam;
-        let [du, dv] = pinhole_point_jacobian(
+        let [mut du, mut dv] = pinhole_point_jacobian(
             projection.focal_scale * camera.fx,
             projection.focal_scale * camera.fy,
             p,
         );
+        // A clamped depth is a constant: neither the pixel nor the depth row
+        // moves with it.
+        let depth_row = if projection.clamped {
+            du.z = 0.0;
+            dv.z = 0.0;
+            Vec3F64::ZERO
+        } else {
+            Vec3F64::new(0.0, 0.0, 1.0)
+        };
         let s = sw_pixel * obs.inv_sigma;
         // ∂u/∂s = fx·x/z for the focal scale `fx (1 + s)`.
         let d_focal = [camera.fx * p.x / p.z, camera.fy * p.y / p.z];
@@ -591,7 +613,7 @@ impl<'a> Problem<'a> {
         rows.set(1, dv * s, pixel[1] * s, d_focal[1] * s, &projection, point);
         if let (Some(r), Some((_, inv_sigma))) = (depth, obs.depth) {
             let s = sw_depth * inv_sigma;
-            rows.set(2, Vec3F64::new(0.0, 0.0, s), r * s, 0.0, &projection, point);
+            rows.set(2, depth_row * s, r * s, 0.0, &projection, point);
         }
         rows
     }

@@ -908,3 +908,71 @@ fn a_large_bias_change_is_reintegrated() {
         );
     }
 }
+
+/// Checks observation `o`'s rows against central differences of its
+/// whitened residual (no kernel): pose `[ρ ω]`, point and calibration.
+fn check_observation_rows(problem: &Problem, state: &State, layout: &Layout, o: usize) {
+    let rows = problem.linearize_observation(o, state, layout);
+    let obs = &problem.observations[o];
+    let n_kf = 15 * state.keyframes.len();
+    let residual = |state: &State| problem.linearize_observation(o, state, layout).residual;
+    let h = 1e-7;
+    let numeric = |at: &dyn Fn(f64) -> State| (residual(&at(h)) - residual(&at(-h))) / (2.0 * h);
+    let close = |numeric: f64, analytic: f64, what: &str| {
+        assert!(
+            (numeric - analytic).abs() <= 1e-5 * numeric.abs().max(analytic.abs()).max(1.0),
+            "observation {o} {what}: numeric {numeric:.6e}, row {analytic:.6e}"
+        );
+    };
+    let zero_landmarks = vec![Vec3F64::ZERO; state.landmarks.len()];
+    let zero_calibration = vec![0.0; layout.len];
+    for d in 0..6 {
+        let at = |h: f64| {
+            let mut dx = vec![0.0; n_kf];
+            dx[15 * obs.keyframe + d] = h;
+            state.retracted(&dx, &zero_landmarks, &zero_calibration)
+        };
+        let n = numeric(&at);
+        for r in 0..3 {
+            close(n[r], rows.j_pose[(r, d)], &format!("pose {d} row {r}"));
+        }
+    }
+    for d in 0..3 {
+        let at = |h: f64| {
+            let mut dl = zero_landmarks.clone();
+            let mut e = [0.0; 3];
+            e[d] = h;
+            dl[obs.landmark] = Vec3F64::from_array(e);
+            state.retracted(&vec![0.0; n_kf], &dl, &zero_calibration)
+        };
+        let n = numeric(&at);
+        for r in 0..3 {
+            close(n[r], rows.j_point[(r, d)], &format!("point {d} row {r}"));
+        }
+    }
+    for (column, j) in rows.calibration() {
+        let at = |h: f64| {
+            let mut dc = zero_calibration.clone();
+            dc[column] = h;
+            state.retracted(&vec![0.0; n_kf], &zero_landmarks, &dc)
+        };
+        let n = numeric(&at);
+        for r in 0..3 {
+            close(n[r], j[r], &format!("calibration column {column} row {r}"));
+        }
+    }
+}
+
+/// A point whose depth is clamped (`|z| < 1e-3`): the projection does not
+/// move with its depth, and the rows say so.
+#[test]
+fn a_clamped_projection_has_no_depth_derivative() {
+    let mut session = session_with_depths();
+    session.landmarks[0].position_world = [0.0002, 0.0001, 0.0005];
+    let layout = Layout::offline(&OfflineCalibrationConfig::default(), 1);
+    let (problem, start) = Problem::new(&session, VisualInformation::Unit, &layout).unwrap();
+    let problem = problem.without_kernels();
+    let o = problem.by_landmark[0][0];
+    assert_eq!(problem.observations[o].keyframe, 0);
+    check_observation_rows(&problem, &start, &layout, o);
+}
