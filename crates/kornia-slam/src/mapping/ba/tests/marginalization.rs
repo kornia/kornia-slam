@@ -1,4 +1,5 @@
 use super::*;
+use faer::prelude::Solve;
 use kornia_3d::pose::Pose3d;
 use kornia_sensors::imu::{ImuBias, ImuCalib, ImuMeasurement, PreintegratedImu};
 
@@ -688,4 +689,20 @@ fn an_indefinite_frozen_block_is_refused() {
         prior,
         Err(MarginalizationError::NotPositiveDefinite)
     ));
+}
+
+/// A non-finite frozen block leaves no prior; it reports `NonFinite`.
+#[test]
+fn a_non_finite_frozen_block_is_non_finite() {
+    let (keyframes, edges, params) = chain();
+    let mut edge = full_information(&keyframes[0], &keyframes[1], &edges[0], &params);
+    edge.omega[(6, 6)] = f64::NAN;
+    let prior = eliminate_frozen(
+        None,
+        &keyframes[0],
+        &keyframes[1],
+        &edge,
+        FrozenPoseSigma::default(),
+    );
+    assert!(matches!(prior, Err(MarginalizationError::NonFinite)));
 }

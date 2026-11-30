@@ -12,13 +12,9 @@
 //! ([`ViBaParams::boundary_imu_info_scale`]), which let the window's velocity
 //! follow the finite difference of its visual positions and dropped all
 //! inertial history older than the window.
-//!
-//! The elimination is a local 15×15 Cholesky, not
-//! `kornia_3d::linalg::schur::schur_complement`: that one takes faer 0.24
-//! matrices, and this crate builds on faer 0.22.
 
 use faer::Mat;
-use faer::prelude::Solve;
+use kornia_3d::linalg::schur::{SchurError, schur_complement};
 use kornia_algebra::{Mat15F64, SE3F64, SO3F64, Vec3F64, Vec15F64};
 use kornia_factors::inertial::preintegration::{self, ImuFactor};
 use thiserror::Error;
@@ -333,39 +329,28 @@ fn eliminate_frozen(
         h[(3 + d, 3 + d)] += pseudo.frozen_pose_sigma_rad.powi(-2);
     }
 
-    // H' = H₂₂ − H₂₁ H₁₁⁻¹ H₁₂,  m' = m₂ − H₂₁ H₁₁⁻¹ m₁.
-    let h11 = Mat::<f64>::from_fn(DOF, DOF, |r, c| h[(r, c)]);
-    let chol = h11
-        .llt(faer::Side::Lower)
-        .map_err(|_| MarginalizationError::NotPositiveDefinite)?;
-    let rhs = Mat::<f64>::from_fn(DOF, DOF + 1, |r, c| match c {
-        DOF => m[r],
-        _ => h[(r, DOF + c)],
-    });
-    let x = chol.solve(&rhs);
-    let schur = |r: usize, c: usize| (0..DOF).map(|k| h[(DOF + r, k)] * x[(k, c)]).sum::<f64>();
+    // `½ xᵀHx − mᵀx` has gradient `b = −m`; eliminating x₁ leaves the prior on x₂.
+    let b: Vec<f64> = m.iter().map(|v| -v).collect();
+    let marg: [usize; DOF] = std::array::from_fn(|i| i);
+    let keep: [usize; DOF] = std::array::from_fn(|i| DOF + i);
+    let out = schur_complement(&h, &b, &keep, &marg).map_err(|e| match e {
+        SchurError::NonFinite => MarginalizationError::NonFinite,
+        _ => MarginalizationError::NotPositiveDefinite,
+    })?;
+    // A frozen block that is not positive definite is refused, not
+    // eliminated through the pseudo-inverse.
+    if out.pseudo_inverse {
+        return Err(MarginalizationError::NotPositiveDefinite);
+    }
     let mut info = [0.0; 225];
     for r in 0..DOF {
         for c in 0..DOF {
-            info[idx15(r, c)] = h[(DOF + r, DOF + c)] - schur(r, c);
+            info[idx15(r, c)] = out.h[(r, c)];
         }
     }
-    for r in 0..DOF {
-        for c in (r + 1)..DOF {
-            let avg = 0.5 * (info[idx15(r, c)] + info[idx15(c, r)]);
-            info[idx15(r, c)] = avg;
-            info[idx15(c, r)] = avg;
-        }
-    }
-    let rhs: [f64; 15] = std::array::from_fn(|r| -(m[DOF + r] - schur(r, DOF)));
-    // Eliminating x₁ from `½ xᵀHx − mᵀx + c` leaves `c − ½ m₁ᵀ H₁₁⁻¹ m₁` at x₂ = 0.
-    let constant = joint_cost - 0.5 * (0..DOF).map(|k| m[k] * x[(k, DOF)]).sum::<f64>();
-    if !info
-        .iter()
-        .chain(&rhs)
-        .chain([&constant])
-        .all(|x| x.is_finite())
-    {
+    let rhs: [f64; 15] = std::array::from_fn(|r| out.b[r]);
+    let constant = joint_cost + out.constant;
+    if !constant.is_finite() {
         return Err(MarginalizationError::NonFinite);
     }
     Ok(MarginalPrior {
