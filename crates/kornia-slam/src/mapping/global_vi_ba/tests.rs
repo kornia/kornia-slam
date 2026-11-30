@@ -357,8 +357,13 @@ fn the_yaw_gauge_row_is_its_residual_derivative() {
     let layout = Layout::offline(&OfflineCalibrationConfig::default(), 1);
     let (problem, start) = Problem::new(&session, VisualInformation::Unit, &layout).unwrap();
     let observers = problem.observers();
-    let anchors = problem.gauge_anchors(&[], &observers, &start);
+    let pairs: Vec<(usize, usize)> = super::imu_edges::build_edges(&problem)
+        .iter()
+        .map(|e| (e.from, e.to))
+        .collect();
+    let anchors = problem.gauge_anchors(&pairs, &observers, &start);
     let anchor = &anchors[0];
+    assert!(!anchor.holds_full_rotation());
     let step = |d: usize, h: f64| {
         let mut dx = vec![0.0; 15 * start.keyframes.len()];
         dx[d] = h;
@@ -368,12 +373,12 @@ fn the_yaw_gauge_row_is_its_residual_derivative() {
     let mut tilt = step(3, 0.4);
     tilt[4..6].copy_from_slice(&[0.1, -0.3]);
     let tilted = start.retracted(&tilt, &landmarks, &[]);
-    let (_, rows) = problem.gauge_rows(anchor, &tilted);
+    let rows = problem.gauge_rows(anchor, &tilted).swap_remove(0).1;
     let h = 1e-6;
     for (d, &analytic) in rows[3].1.iter().enumerate().skip(3) {
         let at = |h: f64| {
             let state = tilted.retracted(&step(d, h), &landmarks, &[]);
-            problem.gauge_rows(anchor, &state).1[3].0
+            problem.gauge_rows(anchor, &state)[0].1[3].0
         };
         let numeric = (at(h) - at(-h)) / (2.0 * h);
         assert!(
@@ -718,4 +723,110 @@ fn a_keyframe_at_rest_keeps_its_velocity_and_bias() {
     assert_eq!(kf.velocity, Vec3F64::ZERO);
     assert_eq!(kf.bias.gyro.to_array(), [0.01, -0.02, 0.005]);
     assert_eq!(kf.bias.accel.to_array(), [0.1, 0.0, -0.05]);
+}
+
+/// Rows of one gauge, over every keyframe they read.
+fn gauge_row_count(problem: &Problem, anchor: &super::gauge::GaugeAnchor, state: &State) -> usize {
+    problem
+        .gauge_rows(anchor, state)
+        .iter()
+        .map(|(_, rows)| rows.len())
+        .sum()
+}
+
+/// A component with no IMU edge holds roll and pitch, and without a depth
+/// row its scale; an inertial one keeps position and yaw.
+#[test]
+fn a_component_without_imu_holds_rotation_and_scale() {
+    let layout = Layout::offline(&OfflineCalibrationConfig::default(), 1);
+    let rows = |session: &SessionDump, inertial: bool| {
+        let (problem, start) = Problem::new(session, VisualInformation::Unit, &layout).unwrap();
+        let pairs: Vec<(usize, usize)> = super::imu_edges::build_edges(&problem)
+            .iter()
+            .map(|e| (e.from, e.to))
+            .filter(|_| inertial)
+            .collect();
+        let anchors = problem.gauge_anchors(&pairs, &problem.observers(), &start);
+        assert_eq!(anchors.len(), 1);
+        gauge_row_count(&problem, &anchors[0], &start)
+    };
+    assert_eq!(rows(&synthetic_session(0.03), true), 4);
+    assert_eq!(rows(&session_with_depths(), false), 6);
+    assert_eq!(rows(&synthetic_session(0.03), false), 7);
+}
+
+/// The rotation and scale rows of a visual-only component are the
+/// derivatives of their residuals under the solver's right perturbation.
+#[test]
+fn the_visual_gauge_rows_are_their_residual_derivatives() {
+    let session = synthetic_session(0.03);
+    let layout = Layout::offline(&OfflineCalibrationConfig::default(), 1);
+    let (problem, start) = Problem::new(&session, VisualInformation::Unit, &layout).unwrap();
+    let anchors = problem.gauge_anchors(&[], &problem.observers(), &start);
+    let anchor = &anchors[0];
+    assert!(anchor.holds_full_rotation() && anchor.holds_scale());
+    let landmarks = vec![Vec3F64::ZERO; start.landmarks.len()];
+    let step = |k: usize, d: usize, h: f64| {
+        let mut dx = vec![0.0; 15 * start.keyframes.len()];
+        dx[15 * k + d] = h;
+        dx
+    };
+    // Move every keyframe off its start so no residual sits at zero.
+    let mut moved = vec![0.0; 15 * start.keyframes.len()];
+    for (i, v) in moved.iter_mut().enumerate() {
+        if i % 15 < 6 {
+            *v = 0.05 * ((i * 7919) % 13) as f64 / 13.0 - 0.025;
+        }
+    }
+    let moved = start.retracted(&moved, &landmarks, &[]);
+    let h = 1e-6;
+    for (group, (k, rows)) in problem.gauge_rows(anchor, &moved).into_iter().enumerate() {
+        for (r, (_, analytic)) in rows.iter().enumerate() {
+            for d in 0..6 {
+                let at = |h: f64| {
+                    let state = moved.retracted(&step(k, d, h), &landmarks, &[]);
+                    problem.gauge_rows(anchor, &state)[group].1[r].0
+                };
+                let numeric = (at(h) - at(-h)) / (2.0 * h);
+                assert!(
+                    (numeric - analytic[d]).abs() <= 1e-4 * numeric.abs().max(1.0),
+                    "group {group} row {r} column {d}: numeric {numeric:.6e}, row {:.6e}",
+                    analytic[d]
+                );
+            }
+        }
+    }
+}
+
+/// A mono visual-only session (no IMU edge, no depth) solves from a 3 cm
+/// perturbed start with its anchor's attitude and its scale held.
+#[test]
+fn a_visual_only_component_keeps_its_attitude_and_scale() {
+    let mut session = synthetic_session(0.03);
+    for kf in &mut session.keyframes {
+        kf.imu_initialized = false;
+    }
+    let result = solve(&session, &uncapped());
+    let report = &result.report;
+    assert!(report.final_cost < 1e-6 * report.initial_cost, "{report}");
+    let start: Vec<Pose3d> = session
+        .keyframes
+        .iter()
+        .map(|kf| kf.pose_cw.to_pose())
+        .collect();
+    let turn = rotation_angle(&(start[0].rotation.transpose() * result.body_poses[0].rotation));
+    assert!(turn < 1e-9, "anchor turned {turn:e} rad");
+    let distance = |poses: &[Pose3d]| {
+        let origin = poses[0].inverse().translation;
+        poses
+            .iter()
+            .map(|p| (p.inverse().translation - origin).length())
+            .fold(0.0, f64::max)
+    };
+    let (before, after) = (distance(&start), distance(&result.body_poses));
+    assert!((after - before).abs() < 1e-6, "scale {before} -> {after}");
+}
+
+fn rotation_angle(rotation: &kornia_algebra::Mat3F64) -> f64 {
+    kornia_algebra::SO3F64::from_matrix(rotation).log().length()
 }

@@ -28,11 +28,6 @@ use crate::mapping::session::{
 /// Depth clamp of a projection, as the online VI-BA's `MIN_Z`, so a point
 /// crossing the image plane mid-solve keeps a finite residual.
 const MIN_DEPTH: f64 = 1e-3;
-/// The gauge prior on each connected component's first keyframe: position
-/// (m) and yaw about gravity (rad). Roll and pitch stay free; gravity
-/// observes them.
-const GAUGE_POSITION_SIGMA: f64 = 1e-3;
-const GAUGE_YAW_SIGMA: f64 = 1e-4;
 /// DoF of a keyframe state.
 const STATE_DOF: usize = 15;
 /// An observation names its camera by a `u8`.
@@ -302,14 +297,6 @@ struct Projection {
     focal: Option<usize>,
     focal_scale: f64,
     pixel: [f64; 2],
-}
-
-/// The first keyframe of a connected component and its starting pose, which
-/// the gauge prior holds in position and yaw.
-pub(super) struct GaugeAnchor {
-    keyframe: usize,
-    position: Vec3F64,
-    rotation_bw: Mat3F64,
 }
 
 pub(super) struct Problem<'a> {
@@ -626,86 +613,6 @@ impl<'a> Problem<'a> {
                 keyframes
             })
             .collect()
-    }
-
-    /// The gauge anchor of every connected component: keyframes joined by an
-    /// IMU edge or a shared landmark.
-    pub(super) fn gauge_anchors(
-        &self,
-        imu_pairs: &[(usize, usize)],
-        observers: &[Vec<usize>],
-        state: &State,
-    ) -> Vec<GaugeAnchor> {
-        fn root(parent: &mut [usize], mut k: usize) -> usize {
-            while parent[k] != k {
-                parent[k] = parent[parent[k]];
-                k = parent[k];
-            }
-            k
-        }
-        let mut parent: Vec<usize> = (0..state.keyframes.len()).collect();
-        let pairs = imu_pairs.iter().copied().chain(
-            observers
-                .iter()
-                .flat_map(|kfs| kfs.windows(2).map(|w| (w[0], w[1]))),
-        );
-        for (a, b) in pairs {
-            let (ra, rb) = (root(&mut parent, a), root(&mut parent, b));
-            // The earlier keyframe stays the root, so it anchors the component.
-            parent[ra.max(rb)] = ra.min(rb);
-        }
-        (0..state.keyframes.len())
-            .filter(|&k| root(&mut parent, k) == k)
-            .map(|k| {
-                let pose = &state.keyframes[k].pose_bw;
-                GaugeAnchor {
-                    keyframe: k,
-                    position: pose.inverse().translation,
-                    rotation_bw: pose.rotation,
-                }
-            })
-            .collect()
-    }
-
-    /// The gauge prior rows of `anchor` at `state`: whitened residual and its
-    /// derivative over the keyframe's `[ρ ω]`. Under `T_bw · Exp([ρ; ω])`
-    /// the body position moves by `-ρ + [t_wb]× ω` and the attitude by a
-    /// world-frame `ω`, whose yaw is its component along gravity.
-    pub(super) fn gauge_rows(
-        &self,
-        anchor: &GaugeAnchor,
-        state: &State,
-    ) -> (usize, [(f64, [f64; 6]); 4]) {
-        let pose = &state.keyframes[anchor.keyframe].pose_bw;
-        let t = pose.inverse().translation;
-        let dp = (t - anchor.position) * (1.0 / GAUGE_POSITION_SIGMA);
-        let w = 1.0 / GAUGE_POSITION_SIGMA;
-        let up = self.gravity.normalize();
-        let phi = SO3F64::from_matrix(&(anchor.rotation_bw.transpose() * pose.rotation)).log();
-        let wy = 1.0 / GAUGE_YAW_SIGMA;
-        // `Log(R₀ᵀ R Exp(ω)) ≈ φ + J_r⁻¹(φ) ω`, so the row is `J_r⁻ᵀ(φ) up`:
-        // off a tilted start, `up` alone is wrong by about `½|φ|`.
-        let row = SO3F64::right_jacobian(phi).inverse().transpose() * up;
-        (
-            anchor.keyframe,
-            [
-                (dp.x, [-w, 0.0, 0.0, 0.0, -t.z * w, t.y * w]),
-                (dp.y, [0.0, -w, 0.0, t.z * w, 0.0, -t.x * w]),
-                (dp.z, [0.0, 0.0, -w, -t.y * w, t.x * w, 0.0]),
-                (
-                    up.dot(phi) * wy,
-                    [0.0, 0.0, 0.0, row.x * wy, row.y * wy, row.z * wy],
-                ),
-            ],
-        )
-    }
-
-    pub(super) fn gauge_cost(&self, anchors: &[GaugeAnchor], state: &State) -> f64 {
-        anchors
-            .iter()
-            .flat_map(|anchor| self.gauge_rows(anchor, state).1)
-            .map(|(r, _)| 0.5 * r * r)
-            .sum()
     }
 }
 

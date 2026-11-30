@@ -20,8 +20,9 @@ use faer::sparse::{SparseColMatRef, SymbolicSparseColMat};
 use faer::{Conj, Mat, Par, Side};
 use kornia_algebra::{Mat15F64, SMatF64, SVecF64, Vec3F64};
 
+use super::gauge::{GaugeAnchor, GaugeRow};
 use super::imu_edges::{ImuEdge, ImuLinearization};
-use super::problem::{GaugeAnchor, ObservationRows, Problem, State, too_large};
+use super::problem::{ObservationRows, Problem, State, too_large};
 use super::{MAX_SYSTEM_ENTRIES, OfflineBaError};
 use crate::mapping::ba::calibration_states::{Layout, PriorRow};
 
@@ -367,11 +368,9 @@ impl Linearization<'_> {
             sys.add_imu_edge(pattern, edge, lin, &mut direct, &mut direct_border);
         }
         for anchor in self.gauge {
-            sys.add_gauge(
-                pattern,
-                self.problem.gauge_rows(anchor, self.state),
-                &mut direct,
-            );
+            for (k, rows) in self.problem.gauge_rows(anchor, self.state) {
+                sys.add_gauge(pattern, k, &rows, &mut direct);
+            }
         }
         for row in self.priors {
             sys.add_prior(row, &mut direct_border);
@@ -472,15 +471,10 @@ impl System {
         }
     }
 
-    /// The gauge prior rows `(k, rows)` on keyframe `k`'s pose.
-    fn add_gauge(
-        &mut self,
-        pattern: &Pattern,
-        (k, rows): (usize, [(f64, [f64; 6]); 4]),
-        direct: &mut [f64],
-    ) {
+    /// The gauge prior `rows` on keyframe `k`'s pose.
+    fn add_gauge(&mut self, pattern: &Pattern, k: usize, rows: &[GaugeRow], direct: &mut [f64]) {
         let mut h = SMatF64::<6, 6>::zeros();
-        for (r, j) in rows {
+        for &(r, j) in rows {
             let j = SVecF64::<6>::from_column_slice(&j);
             h += j * j.transpose();
             for d in 0..POSE_DOF {

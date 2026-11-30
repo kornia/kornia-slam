@@ -7,6 +7,7 @@
 //! explicitly, so the result depends on the dump alone and faer's global
 //! parallelism is never touched.
 
+mod gauge;
 mod imu_edges;
 mod problem;
 mod reduced;
@@ -26,8 +27,9 @@ use super::ba::online_calibration::{FocalSlicePrior, GyroIntrinsicsPrior, Rotati
 use super::ba::visual_information::VisualInformation;
 use super::session::SessionDump;
 use crate::system::ConfigError;
+use gauge::GaugeAnchor;
 use imu_edges::{ImuEdge, ImuModel, build_edges};
-use problem::{GaugeAnchor, Problem, State, check_dimensions, check_session};
+use problem::{Problem, State, check_dimensions, check_session};
 use reduced::{Linearization, Pattern};
 
 /// Levenberg-Marquardt damping: start, bounds and factor.
