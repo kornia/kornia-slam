@@ -79,7 +79,7 @@ use crate::mapping::map::{
     MapPoint,
 };
 use crate::mapping::session::{
-    ImuSample, SESSION_DUMP_VERSION, SessionDump, session_rig, snapshot_map,
+    ImuSample, SESSION_DUMP_VERSION, SessionDump, nearest_ns, session_rig, snapshot_map,
 };
 use crate::mapping::{KeyframeJob, LocalMapping};
 use build::{FlowSettings, SystemSettings};
@@ -822,8 +822,15 @@ impl SlamSystem {
     }
 
     /// The recorded session with `imu`, the samples fed to it; `None` unless
-    /// recording. A keyframe tracked before recording began is stamped NaN.
-    pub fn session_dump(&self, imu: Vec<ImuSample>) -> Option<SessionDump> {
+    /// recording. `source_ns` gives the source's own stamp (ns) of a frame
+    /// processed at `t` seconds when the caller has one; otherwise the nearest
+    /// ns of `t` is kept. A keyframe tracked before recording began is
+    /// stamped NaN and `None`.
+    pub fn session_dump(
+        &self,
+        imu: Vec<ImuSample>,
+        source_ns: impl Fn(f64) -> Option<i64>,
+    ) -> Option<SessionDump> {
         let log = self.session.as_ref()?;
         let map = self
             .map
@@ -833,7 +840,10 @@ impl SlamSystem {
             &map,
             &self.rig,
             |kf| log.tag_of(kf),
-            |frame| log.timestamp_of(frame),
+            |frame| {
+                let t = log.timestamp_of(frame);
+                (t, source_ns(t).or_else(|| nearest_ns(t)))
+            },
         );
         Some(SessionDump {
             version: SESSION_DUMP_VERSION,

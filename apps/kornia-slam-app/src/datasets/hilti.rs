@@ -285,6 +285,7 @@ fn parse_image_csv(csv: &Path, data_dir: &Path) -> Result<Vec<DatasetSample>, Da
 
         samples.push(DatasetSample {
             timestamp_sec: timestamp_ns as f64 * 1e-9,
+            timestamp_ns,
             image_path: data_dir.join(filename.trim()),
         });
     }

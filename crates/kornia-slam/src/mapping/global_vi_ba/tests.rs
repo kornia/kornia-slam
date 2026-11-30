@@ -53,6 +53,7 @@ fn keyframe(k: usize, pose_cw: Pose3d, observations: Vec<SessionObservation>) ->
     SessionKeyframe {
         kf_idx: 10 * k as u64,
         timestamp_sec: t,
+        timestamp_ns: crate::mapping::session::nearest_ns(t),
         pose_cw: SessionPose::from_pose(&pose_cw),
         velocity_world: body_velocity(t),
         bias_gyro: [0.0; 3],

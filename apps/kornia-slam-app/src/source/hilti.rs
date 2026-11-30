@@ -262,6 +262,7 @@ impl FrameSource for HiltiSource {
         let idx = self.cursor;
         let sample = &self.dataset.cam0_samples[idx];
         let timestamp_sec = sample.timestamp_sec;
+        let timestamp_ns = i64::try_from(sample.timestamp_ns).ok();
         let raw = read_gray8(&sample.image_path)?;
         let image = if self.rotate_180 {
             rotate_180_mono(&raw)
@@ -274,6 +275,7 @@ impl FrameSource for HiltiSource {
         Ok(Some(FrameItem {
             idx,
             timestamp_sec,
+            timestamp_ns,
             image,
             right_image: None,
             rig_images: Vec::new(),

@@ -81,8 +81,14 @@ pub struct SessionObservation {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SessionKeyframe {
     pub kf_idx: u64,
-    /// NaN for a keyframe tracked before recording began.
+    /// The time (s, on the IMU samples' clock) the system processed the
+    /// keyframe's frame at, which the offline IMU edges compare against the
+    /// samples' `t`; NaN for a keyframe tracked before recording began.
     pub timestamp_sec: f64,
+    /// The frame's stamp (ns) for output: the source's own when the recorder
+    /// had it, else the nearest ns of `timestamp_sec`; `None` when that is
+    /// NaN or outside `i64`.
+    pub timestamp_ns: Option<i64>,
     /// World to primary camera, `T_cw`.
     pub pose_cw: SessionPose,
     pub velocity_world: [f64; 3],
@@ -163,6 +169,14 @@ pub fn session_rig(rig: &SensorRig) -> SessionRig {
     }
 }
 
+/// The nearest whole ns of `timestamp_sec`; `None` when it is not finite or
+/// does not fit an `i64`.
+pub fn nearest_ns(timestamp_sec: f64) -> Option<i64> {
+    let ns = (timestamp_sec * 1e9).round();
+    // `i64::MAX as f64` rounds up to 2^63, which does not fit.
+    (ns.is_finite() && ns >= i64::MIN as f64 && ns < i64::MAX as f64).then_some(ns as i64)
+}
+
 /// What a recording knows of a keyframe beyond the map.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyframeTag {
@@ -175,14 +189,15 @@ pub struct KeyframeTag {
 }
 
 /// Live keyframes and landmarks of `map`, tagged by `tag_of` and stamped by
-/// `timestamp_of` (a keyframe holds no stamp of its own). Observations of
+/// `stamp_of` (seconds and ns; a keyframe holds no stamp of its own).
+/// Observations of
 /// a landmark the map no longer holds, or of a keypoint the camera cannot
 /// undistort, are left out.
 pub fn snapshot_map<D>(
     map: &Map<D>,
     rig: &SensorRig,
     tag_of: impl Fn(usize) -> KeyframeTag,
-    timestamp_of: impl Fn(usize) -> f64,
+    stamp_of: impl Fn(usize) -> (f64, Option<i64>),
 ) -> (Vec<SessionKeyframe>, Vec<SessionLandmark>) {
     let points = map.map_points();
     let live = |mp: usize| points.get(mp).is_some_and(|p| !p.culled);
@@ -192,9 +207,11 @@ pub fn snapshot_map<D>(
         .iter()
         .map(|kf| {
             let tag = tag_of(kf.frame.idx);
+            let (timestamp_sec, timestamp_ns) = stamp_of(kf.frame.idx);
             SessionKeyframe {
                 kf_idx: kf.frame.idx as u64,
-                timestamp_sec: timestamp_of(kf.frame.idx),
+                timestamp_sec,
+                timestamp_ns,
                 pose_cw: SessionPose::from_pose(&kf.frame.pose_world_to_cam),
                 velocity_world: kf.velocity_world.to_array(),
                 bias_gyro: kf.imu_bias.gyro.to_array(),
@@ -244,6 +261,17 @@ fn observations<D>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A EuRoC-scale stamp keeps its nearest ns; NaN and an out-of-range
+    /// time have none.
+    #[test]
+    fn nearest_ns_is_none_outside_i64() {
+        assert_eq!(nearest_ns(1.5), Some(1_500_000_000));
+        assert_eq!(nearest_ns(f64::NAN), None);
+        assert_eq!(nearest_ns(1e10), None);
+        assert_eq!(nearest_ns(-1e10), None);
+        assert!(nearest_ns(1_403_636_579.763_555_6).is_some());
+    }
 
     #[test]
     fn a_pose_survives_the_quaternion_round_trip() {

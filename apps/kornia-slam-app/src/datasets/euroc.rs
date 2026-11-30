@@ -29,6 +29,8 @@ pub struct DatasetSample {
     /// Timestamp in seconds.
     #[allow(dead_code)]
     pub timestamp_sec: f64,
+    /// The file's integer stamp (ns), kept exact for output.
+    pub timestamp_ns: u64,
     /// Path to the image file.
     pub image_path: PathBuf,
 }
@@ -320,6 +322,7 @@ pub fn read_camera_csv(csv: &Path, data_dir: &Path) -> Result<Vec<DatasetSample>
 
         samples.push(DatasetSample {
             timestamp_sec,
+            timestamp_ns,
             image_path: data_dir.join(file_str.trim()),
         });
     }
@@ -767,6 +770,7 @@ mod tests {
             .iter()
             .map(|&ms| DatasetSample {
                 timestamp_sec: 1_403_638_127.0 + ms * 1e-3,
+                timestamp_ns: 1_403_638_127_000_000_000 + (ms * 1e6) as u64,
                 image_path: PathBuf::new(),
             })
             .collect()

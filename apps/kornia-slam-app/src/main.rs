@@ -215,6 +215,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let FrameItem {
             idx,
             timestamp_sec,
+            timestamp_ns,
             image,
             right_image,
             rig_images,
@@ -229,6 +230,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         system.process_imu(&imu_samples);
         if let Some(recorder) = session_recorder.as_mut() {
             recorder.record(&imu_samples);
+            recorder.note_frame(timestamp_sec, timestamp_ns);
         }
         let tracked = match right_image.as_ref() {
             Some(right) => system.process_stereo(timestamp_sec, &image, right),

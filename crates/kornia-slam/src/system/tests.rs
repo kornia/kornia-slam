@@ -3615,7 +3615,7 @@ mod session_recording {
     fn a_default_run_records_nothing() {
         let system = stereo_run(12, false);
         assert!(system.session.is_none());
-        assert!(system.session_dump(Vec::new()).is_none());
+        assert!(system.session_dump(Vec::new(), |_| None).is_none());
     }
 
     /// Recording stamps every keyframe and leaves the map as a default run's.
@@ -3623,7 +3623,7 @@ mod session_recording {
     fn a_recorded_run_stamps_every_keyframe_and_moves_nothing() {
         let plain = stereo_run(12, false);
         let recorded = stereo_run(12, true);
-        let dump = recorded.session_dump(Vec::new()).unwrap();
+        let dump = recorded.session_dump(Vec::new(), |_| None).unwrap();
         assert!(!dump.keyframes.is_empty());
         for kf in &dump.keyframes {
             assert_eq!(
@@ -3632,9 +3632,16 @@ mod session_recording {
                 "kf {}",
                 kf.kf_idx
             );
+            assert_eq!(
+                kf.timestamp_ns,
+                crate::mapping::session::nearest_ns(kf.timestamp_sec)
+            );
             assert_eq!(kf.segment, 0);
             assert!(!kf.imu_initialized, "no IMU, so no alignment");
         }
+        // The source's own stamp wins where the caller has one.
+        let exact = recorded.session_dump(Vec::new(), |_| Some(42)).unwrap();
+        assert!(exact.keyframes.iter().all(|kf| kf.timestamp_ns == Some(42)));
         assert!(dump.keyframes.iter().any(|kf| !kf.observations.is_empty()));
         assert_eq!(dump.version, crate::mapping::session::SESSION_DUMP_VERSION);
         assert_eq!(dump.rig.cameras.len(), 2);

@@ -17,10 +17,12 @@ use kornia_slam::mapping::session::{ImuSample, SESSION_DUMP_VERSION, SessionDump
 type Error = Box<dyn std::error::Error>;
 
 /// The IMU stream as it was fed (the one input the system does not keep),
-/// and the file the session goes to.
+/// each frame's source stamp, and the file the session goes to.
 pub struct SessionRecorder {
     out: BufWriter<File>,
     imu: Vec<ImuSample>,
+    /// `(seconds as fed, source ns)`, ascending: the system keeps seconds only.
+    frames: Vec<(f64, i64)>,
 }
 
 impl SessionRecorder {
@@ -30,7 +32,18 @@ impl SessionRecorder {
         Ok(Self {
             out: create_file(path)?,
             imu: Vec::new(),
+            frames: Vec::new(),
         })
+    }
+
+    /// Notes the source's stamp of a frame fed at `timestamp_sec`, when it
+    /// has one. Frames come in time order.
+    pub fn note_frame(&mut self, timestamp_sec: f64, timestamp_ns: Option<i64>) {
+        if let Some(ns) = timestamp_ns
+            && self.frames.last().is_none_or(|&(t, _)| t < timestamp_sec)
+        {
+            self.frames.push((timestamp_sec, ns));
+        }
     }
 
     /// Records the samples fed with one frame as the live buffer keeps them:
@@ -62,12 +75,22 @@ impl SessionRecorder {
 
     /// Writes the session `system` recorded; returns its keyframe count.
     pub fn write(self, system: &SlamSystem) -> Result<usize, Error> {
+        let Self { out, imu, frames } = self;
         let dump = system
-            .session_dump(self.imu)
+            .session_dump(imu, |t| source_ns(&frames, t))
             .ok_or("the system did not record a session")?;
-        write_to(self.out, &dump)?;
+        write_to(out, &dump)?;
         Ok(dump.keyframes.len())
     }
+}
+
+/// The source stamp in `frames` of the frame fed at exactly `timestamp_sec`.
+fn source_ns(frames: &[(f64, i64)], timestamp_sec: f64) -> Option<i64> {
+    frames
+        .binary_search_by(|(t, _)| t.total_cmp(&timestamp_sec))
+        .ok()
+        .and_then(|at| frames.get(at))
+        .map(|&(_, ns)| ns)
 }
 
 /// `path` created for writing, with its parent directory.
@@ -122,33 +145,30 @@ fn parse(bytes: &[u8]) -> Result<SessionDump, Error> {
     Ok(ciborium::from_reader(bytes)?)
 }
 
-/// Writes `timestamp_ns tx ty tz qx qy qz qw` per stamped keyframe of
-/// `session`, by time: the body pose in the world, `T_wb`, from the solved
-/// `T_bw` in `body_poses` (dump order). Returns the rows written.
+/// Writes `timestamp_ns tx ty tz qx qy qz qw` per keyframe of `session`
+/// with a stamp, by time, the stamp exactly as the dump holds it: the body
+/// pose in the world, `T_wb`, from the solved `T_bw` in `body_poses` (dump
+/// order). Returns the rows written.
 pub fn write_keyframe_trajectory(
     path: &Path,
     session: &SessionDump,
     body_poses: &[Pose3d],
 ) -> Result<usize, Error> {
-    let mut rows: Vec<(f64, Pose3d)> = session
+    let mut rows: Vec<(i64, Pose3d)> = session
         .keyframes
         .iter()
         .zip(body_poses)
-        .filter(|(kf, _)| kf.timestamp_sec.is_finite())
-        .map(|(kf, pose_bw)| (kf.timestamp_sec, pose_bw.inverse()))
+        .filter_map(|(kf, pose_bw)| Some((kf.timestamp_ns?, pose_bw.inverse())))
         .collect();
-    rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+    rows.sort_by_key(|&(ns, _)| ns);
     let mut out = create_file(path)?;
-    for (timestamp_sec, pose_wb) in &rows {
+    for (timestamp_ns, pose_wb) in &rows {
         let t = pose_wb.translation;
         let [qx, qy, qz, qw] = SO3F64::from_matrix(&pose_wb.rotation).to_array();
         writeln!(
             out,
             "{} {:.9} {:.9} {:.9} {qx:.9} {qy:.9} {qz:.9} {qw:.9}",
-            (timestamp_sec * 1e9).round() as i64,
-            t.x,
-            t.y,
-            t.z
+            timestamp_ns, t.x, t.y, t.z
         )?;
     }
     out.flush()?;
@@ -197,6 +217,7 @@ mod tests {
                 .map(|k| SessionKeyframe {
                     kf_idx: 10 * u64::from(k),
                     timestamp_sec: f64::from(k),
+                    timestamp_ns: Some(1_000_000_000 * i64::from(k)),
                     pose_cw: identity,
                     velocity_world: [0.0; 3],
                     bias_gyro: [0.0; 3],
@@ -327,6 +348,27 @@ mod tests {
         assert!(write_report(Path::new("/dev/full"), &report).is_err());
     }
 
+    /// A EuRoC stamp reaches the trajectory exactly: through f64 seconds it
+    /// came back 256 ns off.
+    #[test]
+    fn a_source_stamp_reaches_the_trajectory_exactly() {
+        let ns: i64 = 1_403_636_579_763_555_584;
+        let t = ns as f64 * 1e-9;
+        let frames = [(t - 0.05, ns - 50_000_000), (t, ns)];
+        assert_eq!(source_ns(&frames, t), Some(ns));
+        assert_eq!(source_ns(&frames, t + 1e-6), None);
+
+        let mut dump = dump();
+        dump.keyframes.truncate(1);
+        dump.keyframes[0].timestamp_sec = t;
+        dump.keyframes[0].timestamp_ns = Some(ns);
+        let path = std::env::temp_dir().join(format!("trajectory-ns-{}.txt", std::process::id()));
+        write_keyframe_trajectory(&path, &dump, &[Pose3d::IDENTITY]).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(text.starts_with("1403636579763555584 "), "{text}");
+    }
+
     /// The trajectory's directory is created, as the session's is.
     #[test]
     fn the_keyframe_trajectory_creates_its_directory() {
@@ -344,6 +386,7 @@ mod tests {
         let mut dump = dump();
         dump.keyframes.swap(0, 3);
         dump.keyframes[1].timestamp_sec = f64::NAN;
+        dump.keyframes[1].timestamp_ns = None;
         let poses: Vec<Pose3d> = dump
             .keyframes
             .iter()

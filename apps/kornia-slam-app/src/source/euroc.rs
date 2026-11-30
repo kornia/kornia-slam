@@ -192,6 +192,7 @@ impl FrameSource for EurocSource {
         };
         let sample = &self.dataset.left_samples[idx];
         let timestamp_sec = sample.timestamp_sec;
+        let timestamp_ns = i64::try_from(sample.timestamp_ns).ok();
         let left_raw = read_image_png_mono8(&sample.image_path)
             .map_err(SourceError::other)?
             .into_inner();
@@ -219,6 +220,7 @@ impl FrameSource for EurocSource {
         Ok(Some(FrameItem {
             idx,
             timestamp_sec,
+            timestamp_ns,
             image,
             right_image,
             rig_images,

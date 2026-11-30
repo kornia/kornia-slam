@@ -282,6 +282,7 @@ impl FrameSource for McapSource {
         Ok(Some(FrameItem {
             idx,
             timestamp_sec: prepared.timestamp_sec,
+            timestamp_ns: None,
             image: prepared.image,
             right_image: prepared.right_image,
             rig_images: Vec::new(),

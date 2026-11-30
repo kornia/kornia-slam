@@ -215,6 +215,7 @@ impl FrameSource for LamariaSource {
         Ok(Some(FrameItem {
             idx,
             timestamp_sec,
+            timestamp_ns: None,
             image,
             right_image: None,
             rig_images,
