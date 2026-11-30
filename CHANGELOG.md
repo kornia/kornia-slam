@@ -113,9 +113,9 @@ under the estimate, so with a state away from the factory value the two disagree
 1.6 px at 320 px from the centre); sharing the estimate with them is not in this release. With `boundary:
 Marginal` the boundary prior is formed under the calibration the solve reads the edge at, and stamped
 with it: a solve under another calibration does not reuse it, as it does not reuse one whose edge was
-repropagated. Nor does it walk a stored prior forward over the snapshot's edges while it re-integrates
-its own (the gyro state) or reads them under another calibration: the walk would mix the two models, so
-the solve falls back. Needs an IMU; the public `run_local_inertial_ba_with` does not solve a window with
+repropagated. Nor does it move such a prior on by eliminating more edges, which would
+join the two models under the new stamp, nor walk a prior over the snapshot's edges while it
+re-integrates its own (the gyro state); the solve falls back. Needs an IMU; the public `run_local_inertial_ba_with` does not solve a window with
 a state on, as it carries no estimate. No clock-offset state: it needs midpoint re-integration, which is
 not in this release.
 

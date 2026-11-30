@@ -1040,10 +1040,11 @@ struct NoPrior(String);
 ///
 /// A prior already on the edge's active keyframe was eliminated over the
 /// edge's old preintegration; when this solve repropagated the edge
-/// (`repropagated`), or reads it under another online calibration than the
-/// prior's, that prior is not reused. The walk reads the snapshot's interior
-/// edges as they are, so it is refused when this solve re-integrates its
-/// edges or its calibration is not the prior's: it would mix two models.
+/// (`repropagated`), that prior is not reused. A prior formed under another
+/// online calibration than this solve's is neither reused nor moved on: one
+/// more elimination would join the two models under this solve's stamp. The
+/// walk reads the snapshot's interior edges as they are, so it is refused
+/// when this solve re-integrates its edges.
 fn carried_prior<D>(
     snapshot: &BaSnapshot<D>,
     keyframes: &[ViBaKeyframe],
@@ -1074,6 +1075,12 @@ fn carried_prior<D>(
             stored.frame_idx
         )));
     }
+    if stored.calibration != *calibration {
+        return Err(NoPrior(format!(
+            "prior on kf {} formed under another calibration",
+            stored.frame_idx
+        )));
+    }
     let stale = |prior: &MarginalPrior, slot: usize| {
         prior
             .is_stale(&keyframes[slot])
@@ -1085,12 +1092,6 @@ fn carried_prior<D>(
                 "boundary {} -> {} repropagated",
                 frame(from),
                 frame(to)
-            )));
-        }
-        if stored.calibration != *calibration {
-            return Err(NoPrior(format!(
-                "prior on kf {} formed under another calibration",
-                stored.frame_idx
             )));
         }
         return match stale(stored, to) {
@@ -1126,9 +1127,9 @@ fn carried_prior<D>(
             .map(|prior| stamped(prior, snapshot, next, calibration))
             .map_err(|e| NoPrior(e.to_string()))
         };
-    if slot < from && (reintegrates || stored.calibration != *calibration) {
+    if slot < from && reintegrates {
         return Err(NoPrior(format!(
-            "no walk from kf {} under another IMU model",
+            "no walk from kf {} over edges as stored",
             stored.frame_idx
         )));
     }

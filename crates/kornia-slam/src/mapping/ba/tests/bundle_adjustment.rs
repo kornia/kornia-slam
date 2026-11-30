@@ -1820,3 +1820,21 @@ fn the_public_entry_refuses_online_calibration() {
     assert!(update.solve_stats().is_none());
     assert!(update.online_calibration.is_none());
 }
+
+/// A stored prior on the boundary edge's frozen keyframe, formed under the
+/// factory calibration: one elimination step would join it with the edge
+/// read under the carried one and stamp the mix as carried. It falls back,
+/// as with no prior.
+#[test]
+fn an_adjacent_prior_under_another_calibration_falls_back() {
+    let gravity = Vec3F64::new(0.0, 9.81, 0.0);
+    let config = rotation_state();
+    let carried = carried_rotation(&config, Vec3F64::new(0.2f64.to_radians(), 0.0, 0.0));
+    let map = cruise_map(gravity, Vec3F64::ZERO, 5);
+    let fallback = calibrated_marginal_solve(&map, gravity, config, &carried);
+    let fallback = next_prior(&fallback).expect("the fallback prior").info;
+    let map = with_unit_prior(map, 1);
+    let adjacent = calibrated_marginal_solve(&map, gravity, config, &carried);
+    let adjacent = next_prior(&adjacent).expect("a prior").info;
+    assert_eq!(adjacent, fallback);
+}
