@@ -8,7 +8,6 @@
 #[cfg(test)]
 use std::cell::Cell;
 
-use faer::prelude::Solve;
 use kornia_algebra::SO3F64;
 
 use super::*;
@@ -318,6 +317,11 @@ fn levenberg_marquardt(
     let mut lambda = params.initial_lambda;
     let mut vis_inlier = vec![false; window.observations.len()];
     let mut spare = iterate.applied.clone();
+    // As the plain solve: faer's global parallelism, buffers reused.
+    let mut dense = DenseLlt::new(
+        window.n_free_kf * KF_DOF + solve.columns(),
+        faer::get_global_parallelism(),
+    );
     for _iter in 0..params.max_iterations {
         report.iterations += 1;
         let is_first_iter = report.iterations == 1;
@@ -333,7 +337,7 @@ fn levenberg_marquardt(
             report.initial_cost = system.cost;
         }
         let cost = system.cost as f32;
-        let d_full = match damped_step(system.m_mat, &system.m_vec, lambda) {
+        let d_full = match damped_step(&mut dense, system.m_mat, &system.m_vec, lambda) {
             Ok(d_full) => d_full,
             Err(e) => {
                 lambda *= 10.0;
@@ -413,7 +417,12 @@ fn levenberg_marquardt(
 
 /// The step of the reduced system with Marquardt damping and symmetrization
 /// as the plain solve, over the calibration columns too.
-fn damped_step(mut m_mat: Mat<f64>, m_vec: &[f64], lambda: f64) -> Result<Vec<f64>, String> {
+fn damped_step(
+    dense: &mut DenseLlt,
+    mut m_mat: Mat<f64>,
+    m_vec: &[f64],
+    lambda: f64,
+) -> Result<Vec<f64>, String> {
     let dim = m_vec.len();
     for d in 0..dim {
         let diag = m_mat[(d, d)].max(MIN_DAMPING_FLOOR);
@@ -426,10 +435,11 @@ fn damped_step(mut m_mat: Mat<f64>, m_vec: &[f64], lambda: f64) -> Result<Vec<f6
             m_mat[(j, i)] = avg;
         }
     }
-    let chol = m_mat.llt(faer::Side::Lower).map_err(|e| format!("{e:?}"))?;
-    let m_col = Mat::<f64>::from_fn(dim, 1, |i, _| m_vec[i]);
-    let d_full_col = chol.solve(&m_col);
-    Ok((0..dim).map(|i| d_full_col[(i, 0)]).collect())
+    dense
+        .factor(&m_mat)
+        .and_then(|()| dense.solve_column(m_vec))
+        .map(<[f64]>::to_vec)
+        .map_err(|e| format!("{e:?}"))
 }
 
 /// `iterate` moved by the keyframe and state steps `d_full` and the point

@@ -1085,7 +1085,8 @@ fn damped_step_is_faers_llt_bit_for_bit() {
     }
     let m_vec: Vec<f64> = (0..dim).map(|i| (i as f64 * 0.7).sin()).collect();
     let lambda = 1e-3;
-    let got = damped_step(m_mat.clone(), &m_vec, lambda).unwrap();
+    let mut dense = DenseLlt::new(dim, faer::get_global_parallelism());
+    let got = damped_step(&mut dense, m_mat.clone(), &m_vec, lambda).unwrap();
     let mut damped = m_mat;
     for d in 0..dim {
         damped[(d, d)] += lambda * damped[(d, d)].max(MIN_DAMPING_FLOOR);
