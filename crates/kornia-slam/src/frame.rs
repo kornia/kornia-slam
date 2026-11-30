@@ -40,6 +40,9 @@ pub struct Frame<D = RBrief> {
     /// stage that consumes keypoints (tracking, BA gathering, fuse), so it
     /// must not be recomputed per consumer.
     pub keypoints_undist: Vec<[f32; 2]>,
+    /// Raw input-image pixels of a fisheye primary's features, parallel to
+    /// `features.keypoints_xy`; empty when no mapping was applied.
+    pub(crate) keypoints_raw: Vec<[f32; 2]>,
     /// Per-camera layout of a multi-camera rig frame; empty otherwise.
     pub rig: RigFeatures,
 }
@@ -122,6 +125,16 @@ impl<D> Frame<D> {
             Some(range) => range.clone(),
             None if camera == 0 && !self.is_rig() => 0..self.features.keypoints_xy.len(),
             None => 0..0,
+        }
+    }
+
+    /// Pixels optical flow runs on: raw for a mapped fisheye frame, otherwise
+    /// the frame's keypoints. Parallel to `features.keypoints_xy`.
+    pub(crate) fn flow_keypoints(&self) -> &[[f32; 2]] {
+        if self.keypoints_raw.is_empty() {
+            &self.features.keypoints_xy
+        } else {
+            &self.keypoints_raw
         }
     }
 
@@ -255,6 +268,7 @@ mod tests {
             u_right,
             depth,
             keypoints_undist: Vec::new(),
+            keypoints_raw: Vec::new(),
             rig: RigFeatures::default(),
         }
     }

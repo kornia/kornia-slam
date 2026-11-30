@@ -135,6 +135,7 @@ impl Tracker {
                 u_right: Vec::new(),
                 depth: Vec::new(),
                 keypoints_undist: Vec::new(),
+                keypoints_raw: Vec::new(),
                 rig: RigFeatures::default(),
             },
             flow_seeds: FlowSeeds::default(),
@@ -534,7 +535,7 @@ impl Tracker {
         frame: &Frame,
     ) -> Option<Vec<(usize, usize)>> {
         if self.rig.is_none() {
-            let primary_keypoints = &frame.features.keypoints_xy[frame.camera_range(0)];
+            let primary_keypoints = &frame.flow_keypoints()[frame.camera_range(0)];
             let snapped = snap_unique(&self.track_set, survivors, primary_keypoints, 3.0);
             self.snap_errors += u64::from(snapped.is_err());
             return Some(
@@ -562,7 +563,7 @@ impl Tracker {
             let snapped = snap_unique(
                 &self.track_set,
                 &in_camera,
-                &frame.features.keypoints_xy[range.clone()],
+                &frame.flow_keypoints()[range.clone()],
                 3.0,
             );
             self.snap_errors += u64::from(snapped.is_err());
@@ -664,6 +665,7 @@ impl Tracker {
             .collect();
         let cameras = self.rig.as_ref().map_or(1, |rig| rig.len());
         let frame = &mut self.flow_stand_in;
+        frame.keypoints_raw.clear();
         let features = &mut frame.features;
         features.keypoints_xy.clear();
         features.descriptors.clear();
@@ -918,9 +920,9 @@ fn reconcile(
     frame: &Frame,
 ) -> bool {
     let keypoints = if rig_flow {
-        &frame.features.keypoints_xy[..]
+        frame.flow_keypoints()
     } else {
-        &frame.features.keypoints_xy[frame.camera_range(0)]
+        &frame.flow_keypoints()[frame.camera_range(0)]
     };
     let track_matches: Vec<MapKeypointMatch> = matches
         .iter()
@@ -1033,8 +1035,12 @@ pub(crate) fn project_raw(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::frontend::OrbFrontend;
+    use crate::frontend::tests::synthetic_pair;
     use crate::mapping::map::tests::test_frame;
     use crate::mapping::map::{Keyframe, LandmarkSeed, ObservationKey};
+    use kornia_3d::camera::FisheyeCamera;
+    use kornia_imgproc::features::OrbDetector;
 
     /// A tracker whose tracks follow `n` map points, plus one track without
     /// a map point.
@@ -1326,6 +1332,187 @@ mod tests {
             tracker
                 .estimate_flow_analytic(&Pose3d::IDENTITY, false, &camera, 3)
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn fisheye_tracks_seed_from_raw_pixels_not_virtual_pixels() {
+        let (image, _) = synthetic_pair(1472, 1440, 0);
+        let fisheye = FisheyeCamera {
+            fx: 461.64,
+            fy: 459.72,
+            cx: 732.95,
+            cy: 720.54,
+            k1: 0.0344,
+            k2: -0.0216,
+            k3: 0.0031,
+            k4: -0.0005,
+        };
+        let rig = kornia_sensors::SensorRig::mono(fisheye, image.size());
+        let mut frontend = OrbFrontend::new(OrbDetector::default(), &rig, None, false);
+        let frame = frontend.prepare_image(0, &image).unwrap();
+        let raw_keypoints = frontend.observation().keypoints_xy.clone();
+
+        let nearest_raw = |pixel: [f32; 2]| {
+            raw_keypoints
+                .iter()
+                .map(|raw| ((pixel[0] - raw[0]).powi(2) + (pixel[1] - raw[1]).powi(2)).sqrt())
+                .fold(f32::INFINITY, f32::min)
+        };
+        let (index, virtual_pixel) = frame
+            .features
+            .keypoints_xy
+            .iter()
+            .enumerate()
+            .find(|(_, pixel)| nearest_raw(**pixel) > 10.0)
+            .map(|(index, &pixel)| (index, pixel))
+            .expect("a fisheye keypoint far from the raw pixels");
+
+        let mut tracker = Tracker::new(MapProjectionConfig::default());
+        reconcile(&mut tracker.track_set, false, &[(0, index)], &frame);
+        let seeded = tracker.tracks()[0].pixel();
+        assert!(
+            nearest_raw(seeded) < 0.5,
+            "track seeded at {seeded:?} must be a raw image pixel, not the virtual-pinhole pixel {virtual_pixel:?}"
+        );
+    }
+
+    #[test]
+    fn fisheye_survivors_snap_to_the_raw_aligned_keypoint() {
+        let (image, _) = synthetic_pair(1472, 1440, 0);
+        let fisheye = FisheyeCamera {
+            fx: 461.64,
+            fy: 459.72,
+            cx: 732.95,
+            cy: 720.54,
+            k1: 0.0344,
+            k2: -0.0216,
+            k3: 0.0031,
+            k4: -0.0005,
+        };
+        let model: kornia_3d::camera::Camera = fisheye.clone().into();
+        let (fx, fy, cx, cy) = (fisheye.fx, fisheye.fy, fisheye.cx, fisheye.cy);
+        let rig = kornia_sensors::SensorRig::mono(fisheye, image.size());
+        let mut frontend = OrbFrontend::new(OrbDetector::default(), &rig, None, false);
+        let frame = frontend.prepare_image(0, &image).unwrap();
+        let raw_keypoints = frontend.observation().keypoints_xy.clone();
+
+        let nearest_raw = |pixel: [f32; 2]| {
+            raw_keypoints
+                .iter()
+                .map(|raw| ((pixel[0] - raw[0]).powi(2) + (pixel[1] - raw[1]).powi(2)).sqrt())
+                .fold(f32::INFINITY, f32::min)
+        };
+        let (index, virtual_pixel) = frame
+            .features
+            .keypoints_xy
+            .iter()
+            .enumerate()
+            .find(|(_, pixel)| nearest_raw(**pixel) > 10.0)
+            .map(|(index, &pixel)| (index, pixel))
+            .expect("a fisheye keypoint far from the raw pixels");
+        let raw_pixel = raw_keypoints
+            .iter()
+            .copied()
+            .find(|&raw| {
+                model
+                    .unproject(&kornia_algebra::Vec2F64::new(raw[0] as f64, raw[1] as f64))
+                    .is_some_and(|bearing| {
+                        let mapped = [
+                            (fx * (bearing.x / bearing.z) + cx) as f32,
+                            (fy * (bearing.y / bearing.z) + cy) as f32,
+                        ];
+                        (mapped[0] - virtual_pixel[0]).abs() < 1e-2
+                            && (mapped[1] - virtual_pixel[1]).abs() < 1e-2
+                    })
+            })
+            .expect("the raw pixel that maps to the chosen keypoint");
+
+        let mut tracker = Tracker::new(MapProjectionConfig::default());
+        reconcile(&mut tracker.track_set, false, &[(0, index)], &frame);
+        let survivor = FlowSurvivor {
+            track_id: tracker.tracks()[0].id(),
+            pixel: raw_pixel,
+            error: 0.0,
+        };
+        let snapped = tracker.snap_survivors(&[survivor], &frame).unwrap();
+        assert_eq!(
+            snapped,
+            vec![(0, index)],
+            "a raw flow result at {raw_pixel:?} must snap to its own keypoint, not the virtual pixel {virtual_pixel:?}"
+        );
+    }
+
+    #[test]
+    fn fisheye_flow_survivors_follow_a_known_raw_image_shift() {
+        const SHIFT_PX: f32 = 8.0;
+        let (previous_image, current_image) = synthetic_pair(1472, 1440, SHIFT_PX as usize);
+        let fisheye = FisheyeCamera {
+            fx: 461.64,
+            fy: 459.72,
+            cx: 732.95,
+            cy: 720.54,
+            k1: 0.0344,
+            k2: -0.0216,
+            k3: 0.0031,
+            k4: -0.0005,
+        };
+        let rig = kornia_sensors::SensorRig::mono(fisheye, previous_image.size());
+        let mut frontend = OrbFrontend::new(OrbDetector::default(), &rig, None, false);
+        let previous_frame = frontend.prepare_image(0, &previous_image).unwrap();
+
+        let distance = |left: [f32; 2], right: [f32; 2]| {
+            ((left[0] - right[0]).powi(2) + (left[1] - right[1]).powi(2)).sqrt()
+        };
+        let (index, virtual_pixel) = previous_frame
+            .features
+            .keypoints_xy
+            .iter()
+            .enumerate()
+            .find(|&(index, virtual_pixel)| {
+                let raw = previous_frame.keypoints_raw[index];
+                distance(raw, *virtual_pixel) > 20.0
+                    && raw[0] > 30.0
+                    && raw[0] < 1442.0
+                    && raw[1] > 30.0
+                    && raw[1] < 1410.0
+            })
+            .map(|(index, &virtual_pixel)| (index, virtual_pixel))
+            .expect("an off-centre fisheye keypoint inside the flow border");
+        let raw_start = previous_frame.keypoints_raw[index];
+        let expected = [raw_start[0] - SHIFT_PX, raw_start[1]];
+
+        let map_point = 0usize;
+        let mut tracker = Tracker::new(MapProjectionConfig::default());
+        reconcile(
+            &mut tracker.track_set,
+            false,
+            &[(map_point, index)],
+            &previous_frame,
+        );
+        let mut timings = TrackingTimings::default();
+        let survivors = tracker
+            .flow(Some(&previous_image), &current_image, None, &mut timings)
+            .expect("KLT must solve a pure translation");
+        assert_eq!(
+            survivors.len(),
+            1,
+            "one seeded track must survive flow from {raw_start:?} (virtual seed {virtual_pixel:?})"
+        );
+        assert!(
+            distance(survivors[0].pixel, expected) < 0.5,
+            "flow survivor {:?} must land within 0.5 px of the true raw pixel {expected:?}",
+            survivors[0].pixel
+        );
+
+        let current_frame = frontend.prepare_image(1, &current_image).unwrap();
+        let snapped = tracker.snap_survivors(&survivors, &current_frame).unwrap();
+        assert_eq!(snapped.len(), 1, "the survivor must snap to one keypoint");
+        assert_eq!(snapped[0].0, map_point);
+        let matched_raw = current_frame.keypoints_raw[snapped[0].1];
+        assert!(
+            distance(matched_raw, expected) < 0.5,
+            "snapped keypoint {matched_raw:?} must be the shifted raw position {expected:?}"
         );
     }
 }
