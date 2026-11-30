@@ -110,6 +110,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let run = RunConfig::from_ron_file(&args.config)?;
     if let Some(Command::OfflineBa(offline)) = &args.command {
+        refuse_online_flags(&args)?;
         return run_offline_ba(&run, offline);
     }
     // Created now: a path that cannot be written fails before the run.
@@ -403,6 +404,9 @@ fn run_offline_ba(run: &RunConfig, args: &OfflineBaArgs) -> Result<(), Box<dyn s
     let visual = orb.mapping.local_ba.visual_information;
     let result = offline_visual_inertial_ba(&dump, visual, &run.offline_ba)?;
     eprint!("{}", result.report);
+    if result.report.keyframes == 0 {
+        return Err("offline-ba: the session has no stamped keyframe to solve".into());
+    }
     let rows = session::write_keyframe_trajectory(
         std::path::Path::new(&args.trajectory_out),
         &dump,
@@ -413,10 +417,28 @@ fn run_offline_ba(run: &RunConfig, args: &OfflineBaArgs) -> Result<(), Box<dyn s
         dump.keyframes.len()
     );
     if let Some(path) = args.report.as_deref() {
-        let out = std::io::BufWriter::new(std::fs::File::create(path)?);
-        serde_json::to_writer_pretty(out, &result.report)?;
+        session::write_report(std::path::Path::new(path), &result.report)?;
     }
     Ok(())
+}
+
+/// `offline-ba` runs no online pass, so the flags that only shape one are
+/// refused rather than ignored.
+fn refuse_online_flags(args: &Args) -> Result<(), String> {
+    let given = [
+        ("--session-out", args.session_out.is_some()),
+        ("--evaluate", args.evaluate),
+        ("--eval-out", args.eval_out != "."),
+        ("--debug", args.debug),
+        (
+            "--write-rig-calibration",
+            args.write_rig_calibration.is_some(),
+        ),
+    ];
+    match given.iter().find(|(_, set)| *set) {
+        Some((flag, _)) => Err(format!("offline-ba does not take {flag}")),
+        None => Ok(()),
+    }
 }
 
 /// A frame whose stamp does not advance past the previous one is skipped and
@@ -584,6 +606,33 @@ mod cli_tests {
         assert_eq!(offline.trajectory_out, "t.txt");
         assert!(offline.report.is_none());
         assert!(parse(&["--config", "r.ron", "offline-ba", "--session", "s.cbor"]).is_err());
+    }
+
+    #[test]
+    fn offline_ba_refuses_the_online_flags() {
+        let offline = [
+            "offline-ba",
+            "--session",
+            "s.cbor",
+            "--trajectory-out",
+            "t.txt",
+        ];
+        let with = |flags: &[&str]| {
+            let mut all = vec!["--config", "r.ron"];
+            all.extend_from_slice(flags);
+            all.extend_from_slice(&offline);
+            refuse_online_flags(&parse(&all).unwrap())
+        };
+        assert!(with(&[]).is_ok());
+        for flags in [
+            &["--session-out", "x.cbor"][..],
+            &["--evaluate"],
+            &["--eval-out", "out"],
+            &["--debug"],
+        ] {
+            let error = with(flags).unwrap_err();
+            assert!(error.contains(flags[0]), "{error}");
+        }
     }
 
     #[test]

@@ -11,6 +11,7 @@ use kornia_3d::pose::Pose3d;
 use kornia_algebra::SO3F64;
 use kornia_sensors::imu::ImuMeasurement;
 use kornia_slam::SlamSystem;
+use kornia_slam::mapping::global_vi_ba::OfflineBaReport;
 use kornia_slam::mapping::session::{ImuSample, SESSION_DUMP_VERSION, SessionDump};
 
 type Error = Box<dyn std::error::Error>;
@@ -80,6 +81,15 @@ pub fn write_dump(path: &Path, dump: &SessionDump) -> Result<(), Error> {
     write_to(create_file(path)?, dump)
 }
 
+/// Writes the offline solve's counters as JSON, creating the parent
+/// directory; a failed final write is an error, not a truncated file.
+pub fn write_report(path: &Path, report: &OfflineBaReport) -> Result<(), Error> {
+    let mut out = create_file(path)?;
+    serde_json::to_writer_pretty(&mut out, report)?;
+    out.flush()?;
+    Ok(())
+}
+
 /// Reads a session written by [`SessionRecorder::write`].
 pub fn read(path: &Path) -> Result<SessionDump, Error> {
     parse(&std::fs::read(path)?)
@@ -120,7 +130,7 @@ pub fn write_keyframe_trajectory(
         .map(|(kf, pose_bw)| (kf.timestamp_sec, pose_bw.inverse()))
         .collect();
     rows.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
+    let mut out = create_file(path)?;
     for (timestamp_sec, pose_wb) in &rows {
         let t = pose_wb.translation;
         let [qx, qy, qz, qw] = SO3F64::from_matrix(&pose_wb.rotation).to_array();
@@ -276,6 +286,26 @@ mod tests {
         bytes.push(0x01);
         let error = parse(&bytes).unwrap_err().to_string();
         assert!(error.contains("version 1"), "{error}");
+    }
+
+    /// A report that cannot be written in full is an error.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_report_write_is_an_error() {
+        let report = OfflineBaReport::default();
+        assert!(write_report(Path::new("/dev/full"), &report).is_err());
+    }
+
+    /// The trajectory's directory is created, as the session's is.
+    #[test]
+    fn the_keyframe_trajectory_creates_its_directory() {
+        let dump = dump();
+        let poses = vec![Pose3d::IDENTITY; dump.keyframes.len()];
+        let dir = std::env::temp_dir().join(format!("trajectory-dir-{}", std::process::id()));
+        let path = dir.join("nested").join("offline.txt");
+        let rows = write_keyframe_trajectory(&path, &dump, &poses);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(rows.unwrap(), dump.keyframes.len());
     }
 
     #[test]
