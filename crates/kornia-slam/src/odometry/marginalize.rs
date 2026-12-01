@@ -83,13 +83,15 @@ impl MargPrior {
 
     /// Adds `H` and the gradient `b + Hδ` to `system`, each prior variable
     /// at its offset in `order`; returns the prior's cost at `delta`.
+    /// `offsets` is scratch.
     pub(crate) fn accumulate(
         &self,
         delta: &[f64],
         order: &Order,
         system: &mut DenseSystem,
+        offsets: &mut Vec<usize>,
     ) -> Result<f64, MissingVariable> {
-        let offsets = self.system_offsets(order)?;
+        self.system_offsets(order, offsets)?;
         let n = self.dim();
         for r in 0..n {
             let hd: f64 = (0..n).map(|c| self.h[(r, c)] * delta[c]).sum();
@@ -101,9 +103,13 @@ impl MargPrior {
         Ok(self.cost(delta))
     }
 
-    /// The system index of each prior dimension.
-    fn system_offsets(&self, order: &Order) -> Result<Vec<usize>, MissingVariable> {
-        let mut offsets = Vec::with_capacity(self.dim());
+    /// The system index of each prior dimension, into `offsets`.
+    fn system_offsets(
+        &self,
+        order: &Order,
+        offsets: &mut Vec<usize>,
+    ) -> Result<(), MissingVariable> {
+        offsets.clear();
         for entry in &self.order {
             let found = order.find(entry.id).ok_or(MissingVariable(entry.id))?;
             if found.kind.dim() < entry.kind.dim() {
@@ -111,7 +117,7 @@ impl MargPrior {
             }
             offsets.extend((0..entry.kind.dim()).map(|d| found.offset + d));
         }
-        Ok(offsets)
+        Ok(())
     }
 
     /// `b −= Hδ`: moves the gradient at the current values to the

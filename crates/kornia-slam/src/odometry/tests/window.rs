@@ -637,3 +637,46 @@ fn the_window_bookkeeping_holds_on_every_frame() {
     assert!(marginalized > 100, "{marginalized}");
     assert!(dropped_keyframes > 0, "no keyframe was dropped");
 }
+
+/// From rest with 0.5 px pixel noise and datasheet IMU noise, the window
+/// finds the biases and gravity within 10 s and holds the 24 m path to
+/// 0.25 m (bounds written before the first run).
+#[test]
+fn a_noisy_walk_recovers_bias_gravity_and_path() {
+    let walk = StereoWalk::new(20.0, biased(), Some((datasheet(), 7)));
+    let (mut est, mut truth) = (Vec::new(), Vec::new());
+    let mut at_10s = None;
+    let mut failed = 0;
+    drive(
+        &walk,
+        &VioTuning::default(),
+        0,
+        walk.frames(),
+        Some(0.5),
+        false,
+        |k, window, report| {
+            let state = window.newest().unwrap().1.value();
+            est.push(body_position(&state));
+            truth.push(body_position(&walk.truth(k)));
+            failed += report.solve.map_or(0, |s| usize::from(s.failed));
+            if k == 200 {
+                at_10s = Some((
+                    (state.bias.accel - walk.bias.accel).length(),
+                    (state.bias.gyro - walk.bias.gyro).length(),
+                    tilt_deg(&state, &walk.truth(k)),
+                ));
+            }
+        },
+    );
+    let (accel, gyro, tilt) = at_10s.unwrap();
+    let position = aligned_last_error(&est, &truth);
+    eprintln!(
+        "noisy walk: accel {accel:.4} m/s², gyro {gyro:.2e} rad/s, tilt {tilt:.3} deg at 10 s; \
+         position {position:.4} m at 20 s; failed solves {failed}"
+    );
+    assert!(accel <= 0.03, "accel {accel}");
+    assert!(gyro <= 3e-4, "gyro {gyro}");
+    assert!(tilt <= 0.3, "tilt {tilt}");
+    assert!(position <= 0.25, "position {position}");
+    assert_eq!(failed, 0);
+}

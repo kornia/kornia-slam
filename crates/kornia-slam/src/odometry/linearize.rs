@@ -310,6 +310,9 @@ pub(crate) struct Linearization {
     pub landmark_model: f64,
     pub fixed_landmarks: usize,
     pub cost: Cost,
+    /// Scratch: the prior's deltas and its system offsets.
+    delta: Vec<f64>,
+    offsets: Vec<usize>,
 }
 
 /// Linearizes the whole window at its current values ; the cost is `lin.cost`.
@@ -320,11 +323,11 @@ pub(crate) fn linearize(window: &Window, lin: &mut Linearization) -> Result<(), 
     lin.landmark_model = 0.0;
     lin.fixed_landmarks = 0;
     lin.used_blocks = 0;
-    lin.cost.prior = window.prior.accumulate(
-        &window.prior_delta(&window.prior),
-        &lin.order,
-        &mut lin.system,
-    )?;
+    window.prior_delta_into(&window.prior, &mut lin.delta);
+    lin.cost.prior =
+        window
+            .prior
+            .accumulate(&lin.delta, &lin.order, &mut lin.system, &mut lin.offsets)?;
     for (&from, edge) in &window.imu {
         let (Some((cost, residual, j_i, j_j)), Some(oi), Some(oj)) = (
             imu_edge(window, from, edge),
@@ -356,9 +359,16 @@ pub(crate) fn linearize(window: &Window, lin: &mut Linearization) -> Result<(), 
 }
 
 /// The window's cost at its current values.
+#[cfg(test)]
 pub(crate) fn cost(window: &Window) -> Cost {
+    cost_with(window, &mut Vec::new())
+}
+
+/// [`cost`] with `delta` as scratch for the prior's deltas.
+pub(crate) fn cost_with(window: &Window, delta: &mut Vec<f64>) -> Cost {
+    window.prior_delta_into(&window.prior, delta);
     let mut cost = Cost {
-        prior: window.prior.cost(&window.prior_delta(&window.prior)),
+        prior: window.prior.cost(delta),
         ..Cost::default()
     };
     for (&from, edge) in &window.imu {

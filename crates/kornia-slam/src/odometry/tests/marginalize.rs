@@ -197,7 +197,12 @@ fn sequential_marginalization_is_the_batch_solve() {
         match &prior {
             Some(prior) => {
                 prior
-                    .accumulate(&delta_of(prior, &x, &lin), &order, &mut system)
+                    .accumulate(
+                        &delta_of(prior, &x, &lin),
+                        &order,
+                        &mut system,
+                        &mut Vec::new(),
+                    )
                     .unwrap();
             }
             None => add_initial_prior(&mut system, &p.prior_z, &x[0], 0),
@@ -236,7 +241,12 @@ fn sequential_marginalization_is_the_batch_solve() {
             match &prior {
                 Some(prior) => {
                     prior
-                        .accumulate(&delta_of(prior, &x, &lin), &order, &mut system)
+                        .accumulate(
+                            &delta_of(prior, &x, &lin),
+                            &order,
+                            &mut system,
+                            &mut Vec::new(),
+                        )
                         .unwrap();
                 }
                 None => add_initial_prior(&mut system, &p.prior_z, &x[0], 0),

@@ -50,9 +50,12 @@ pub(crate) fn stereo_views() -> [StereoView; 2] {
     ]
 }
 
-/// `T_bc`: the camera a few centimetres off the body origin, axes aligned.
+/// `T_bc`: the camera a few centimetres off the body origin, turned 20°
+/// about a skew axis so a mixed-up `R_bc` cannot pass.
 pub(crate) fn camera_to_body() -> Pose3d {
-    Pose3d::new(Mat3F64::IDENTITY, Vec3F64::new(0.03, -0.01, 0.02))
+    let axis = Vec3F64::new(1.0, -2.0, 1.5);
+    let rotation = SO3F64::exp(axis * (20f64.to_radians() / axis.length())).matrix();
+    Pose3d::new(rotation, Vec3F64::new(0.03, -0.01, 0.02))
 }
 
 pub(crate) fn gravity() -> Vec3F64 {

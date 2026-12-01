@@ -6,7 +6,7 @@ use kornia_algebra::SVecF64;
 use kornia_factors::reprojection::AnchoredLandmark;
 
 use super::landmarks::{LandmarkId, LandmarkStore};
-use super::linearize::{Linearization, VarKind, cost, linearize};
+use super::linearize::{Linearization, VarKind, cost_with, linearize};
 use super::state::{FrameId, POSE_DOF, PoseWithLin, STATE_DOF, StateWithLin};
 use super::window::Window;
 use crate::solver::lm::{DampedScratch, damped_step, lambda_after_accept, lambda_after_reject};
@@ -34,6 +34,8 @@ pub(crate) struct SolveScratch {
     lin: Linearization,
     damped: DampedScratch,
     increment: Vec<f64>,
+    /// The prior's deltas of each trial cost.
+    delta: Vec<f64>,
     backup: Snapshot,
     start: Snapshot,
 }
@@ -169,7 +171,7 @@ fn levenberg_marquardt(window: &mut Window, scratch: &mut SolveScratch) -> Solve
         let increment = std::mem::take(&mut scratch.increment);
         apply_step(window, &scratch.lin, &increment);
         scratch.increment = increment;
-        let evaluated = cost(window);
+        let evaluated = cost_with(window, &mut scratch.delta);
         let next = evaluated.total();
         let actual = current - next;
         let quality = actual / decrease;

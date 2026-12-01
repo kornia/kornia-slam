@@ -433,10 +433,16 @@ impl Window {
     /// The deltas of `prior`'s variables, in its order.
     pub(super) fn prior_delta(&self, prior: &MargPrior) -> Vec<f64> {
         let mut delta = Vec::with_capacity(prior.dim());
-        for entry in &prior.order {
-            self.push_delta(entry, &mut delta);
-        }
+        self.prior_delta_into(prior, &mut delta);
         delta
+    }
+
+    /// [`Self::prior_delta`] into a reused buffer.
+    pub(super) fn prior_delta_into(&self, prior: &MargPrior, delta: &mut Vec<f64>) {
+        delta.clear();
+        for entry in &prior.order {
+            self.push_delta(entry, delta);
+        }
     }
 
     fn push_delta(&self, entry: &PriorEntry, delta: &mut Vec<f64>) {
@@ -593,7 +599,12 @@ impl Window {
         let mut twin_factors = factors.clone();
         let mut joint = factors;
         self.prior
-            .accumulate(&self.prior_delta(&self.prior), &order, &mut joint)
+            .accumulate(
+                &self.prior_delta(&self.prior),
+                &order,
+                &mut joint,
+                &mut Vec::new(),
+            )
             .map_err(|_| OdometryError::PriorOutsideWindow)?;
         let (mut prior, pseudo_inverse) =
             marginalize_system(&joint, &order, fate).map_err(|error| {
@@ -605,7 +616,12 @@ impl Window {
         #[cfg(test)]
         let mut twin = {
             self.twin
-                .accumulate(&self.prior_delta(&self.twin), &order, &mut twin_factors)
+                .accumulate(
+                    &self.prior_delta(&self.twin),
+                    &order,
+                    &mut twin_factors,
+                    &mut Vec::new(),
+                )
                 .map_err(|_| OdometryError::PriorOutsideWindow)?;
             marginalize_system(&twin_factors, &order, fate)
                 .map_err(|_| OdometryError::Marginalization)?

@@ -63,7 +63,7 @@ fn project(view: &StereoView, pose_cw: &Pose3d, point: &Vec3F64) -> [f64; 2] {
 /// truth, the second free; landmarks hosted in the first, seen by both
 /// cameras of both frames with a little pixel error.
 fn two_state_window() -> Window {
-    let t_bc = Pose3d::new(Mat3F64::IDENTITY, Vec3F64::new(0.03, -0.01, 0.02));
+    let t_bc = crate::odometry::synthetic::camera_to_body();
     let gravity = Vec3F64::new(0.0, 0.0, -kornia_sensors::imu::GRAVITY_MAGNITUDE);
     let mut window = Window::new(&VioTuning::default(), views(), t_bc, gravity);
     // The camera looks along world +x, z up.
@@ -155,7 +155,10 @@ fn the_system_gradient_is_the_cost_derivative() {
         .iter()
         .find(|e| e.id == 100_000_000 && e.kind == VarKind::State)
         .unwrap();
-    let h = 1e-6;
+    // The IMU cost here is about 5e6, so a central difference carries
+    // round-off near `ε · cost / h`: 1e-6 leaves 2e-3 on a 766 component,
+    // 1e-5 leaves 4e-6 with truncation still far below the bound.
+    let h = 1e-5;
     for d in 0..STATE_DOF {
         let at = |step: f64| {
             let mut moved = two_state_window();
@@ -475,4 +478,37 @@ fn current_jacobians_follow_the_first_estimate_tangent() {
         error <= 1e-6,
         "relative {error:.3e}: system {analytic:?}, cost derivative {numeric:?}"
     );
+}
+
+/// A landmark 6 cm ahead of the host, seen from the second frame 12 cm
+/// further along the view: that row's point is behind its camera, so it
+/// is skipped and only the host row enters the block.
+#[test]
+fn a_point_behind_the_target_camera_has_no_row() {
+    let mut window = two_state_window();
+    let id1 = 100_000_000;
+    let pose0 = window.frame_pose(0).unwrap();
+    let pose1 = window.frame_pose(id1).unwrap();
+    let point_h = Vec3F64::new(0.0, 0.0, 0.06);
+    let point_w = pose0.inverse().transform_point(&point_h);
+    assert!(pose1.transform_point(&point_w).z < 0.0);
+    let mut observations = BTreeMap::new();
+    observations.insert((0, 0u8), project(&views()[0], &pose0, &point_w));
+    observations.insert((id1, 0u8), [376.0, 240.0]);
+    window.landmarks.insert(
+        50,
+        Landmark {
+            host: 0,
+            value: AnchoredLandmark::from_host_point(&point_h).unwrap(),
+            observations,
+        },
+    );
+    let mut order = Order::default();
+    window.order(&mut order);
+    let lm = window.landmarks.get(50).unwrap();
+    let (mut block, mut c) = (LandmarkBlock::default(), Cost::default());
+    landmark_rows(&window, lm, &order, Rows::All, &mut block, &mut c).unwrap();
+    assert_eq!(c.skipped, 1);
+    assert_eq!(block.rows(), 1);
+    assert_eq!(c.rows, [1, 0]);
 }
