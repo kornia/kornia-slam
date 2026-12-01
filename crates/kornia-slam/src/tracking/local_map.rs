@@ -92,6 +92,8 @@ pub fn select_local_map_points<D: Descriptor>(
     };
     if let Some(start) = config.window_start_kf {
         filter_to_window(map, &mut selection.points, start);
+        // An open own window keeps the tracking reference in the window too.
+        selection.most_voted_keyframe = selection.most_voted_keyframe.filter(|&kf| kf >= start);
     }
     selection
 }
@@ -393,6 +395,30 @@ mod tests {
         assert_eq!(LocalMapSelectionConfig::default().window_start_kf, None);
         assert!(select(None).iter().any(|&point| point < 560));
         assert_eq!(select(None), select(Some(0)));
+    }
+
+    /// A most-voted keyframe from before an open own window is no
+    /// reference: the selection hands on none, and tracking keeps its own.
+    #[test]
+    fn an_own_window_keeps_the_most_voted_reference_inside_it() {
+        let map = chain_map(30);
+        let tracked: Vec<(usize, usize)> = (0..20).map(|i| (i, i)).collect();
+        let select = |window_start_kf| {
+            select_local_map_points(
+                &map,
+                &tracked,
+                map.get_keyframe(29),
+                LocalMapSelectionConfig {
+                    rules: LocalMapRules::OrbSlam3,
+                    window_start_kf,
+                    ..LocalMapSelectionConfig::default()
+                },
+            )
+            .most_voted_keyframe
+        };
+        assert_eq!(select(None), Some(1));
+        assert_eq!(select(Some(0)), Some(1));
+        assert_eq!(select(Some(29)), None);
     }
 
     /// A segment re-seeded at keyframe 29 keeps only the points its own
