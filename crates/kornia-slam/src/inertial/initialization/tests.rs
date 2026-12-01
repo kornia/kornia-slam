@@ -4,7 +4,7 @@ use crate::frame::Frame;
 use crate::mapping::map::{ImuFactor, MapInsertion};
 use kornia_algebra::Mat3F64;
 use kornia_image::ImageSize;
-use kornia_sensors::imu::{ImuCalib, ImuMeasurement};
+use kornia_sensors::imu::{ImuMeasurement, ImuNoise};
 
 const RADIUS: f64 = 2.0;
 const OMEGA: f64 = 0.5;
@@ -87,7 +87,7 @@ fn integrate_true_imu(
     gravity_true: Vec3F64,
     bias_gyro_true: Vec3F64,
     bias_accel_true: Vec3F64,
-    calib: ImuCalib,
+    calib: ImuNoise,
 ) -> kornia_sensors::imu::PreintegratedImu {
     let mut pim = kornia_sensors::imu::PreintegratedImu::new(ImuBias::default(), calib);
     let dt = 1.0 / imu_rate_hz;
@@ -113,7 +113,7 @@ fn synth_map(s_true: f64, r_arb: Mat3F64) -> Map {
     synth_map_with_calib(
         s_true,
         r_arb,
-        ImuCalib {
+        ImuNoise {
             gyro_noise: 1e-3,
             accel_noise: 1e-2,
             gyro_bias_noise: 1e-5,
@@ -123,7 +123,7 @@ fn synth_map(s_true: f64, r_arb: Mat3F64) -> Map {
     )
 }
 
-fn synth_map_with_calib(s_true: f64, r_arb: Mat3F64, calib: ImuCalib, omega: f64) -> Map {
+fn synth_map_with_calib(s_true: f64, r_arb: Mat3F64, calib: ImuNoise, omega: f64) -> Map {
     let bias_gyro_true = Vec3F64::new(0.01, -0.02, 0.005);
     let bias_accel_true = Vec3F64::new(0.05, -0.03, 0.02);
     let gravity_true = Vec3F64::new(0.0, GRAVITY_MAGNITUDE, 0.0);
@@ -219,7 +219,7 @@ fn viba2_accel_bias_stays_bounded_under_pose_inconsistency() {
     let r_arb = SO3F64::exp(Vec3F64::new(0.3, -0.5, 0.2)).matrix();
     let bias_accel_true = Vec3F64::new(0.05, -0.03, 0.02);
     // Realistic noise makes the synthetic pose inconsistency representative.
-    let euroc_calib = ImuCalib {
+    let euroc_calib = ImuNoise {
         gyro_noise: 1.6968e-4,
         accel_noise: 2.0e-3,
         gyro_bias_noise: 1.9393e-5,
@@ -316,7 +316,7 @@ fn recovers_scale_bias_gravity_from_synthetic_trajectory() {
     let bias_accel_true = Vec3F64::new(0.05, -0.03, 0.02);
     let gravity_true = Vec3F64::new(0.0, GRAVITY_MAGNITUDE, 0.0); // kornia's Y-down convention
 
-    let calib = ImuCalib {
+    let calib = ImuNoise {
         gyro_noise: 1e-3,
         accel_noise: 1e-2,
         gyro_bias_noise: 1e-5,

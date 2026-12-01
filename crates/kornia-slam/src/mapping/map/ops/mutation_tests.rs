@@ -597,8 +597,8 @@ fn an_invalid_imu_edge_rejects_the_batch() {
     );
 }
 
-fn test_calib() -> kornia_sensors::imu::ImuCalib {
-    kornia_sensors::imu::ImuCalib {
+fn test_calib() -> kornia_sensors::imu::ImuNoise {
+    kornia_sensors::imu::ImuNoise {
         gyro_noise: 1.0e-4,
         accel_noise: 1.0e-3,
         gyro_bias_noise: 1.0e-5,

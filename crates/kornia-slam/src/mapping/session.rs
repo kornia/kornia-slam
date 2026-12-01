@@ -65,7 +65,7 @@ pub struct SessionRig {
     /// has no IMU extrinsic.
     pub camera_to_body: Option<SessionPose>,
     /// `[gyro_noise, accel_noise, gyro_bias_noise, accel_bias_noise]`, as
-    /// `ImuCalib` (continuous-time densities).
+    /// `ImuNoise` (continuous-time densities).
     pub imu_noise: [f64; 4],
 }
 

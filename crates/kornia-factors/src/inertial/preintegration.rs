@@ -264,10 +264,10 @@ mod tests {
     use super::*;
     use crate::testing::{Lcg, perturbed};
     use kornia_algebra::{SMatF64, Vec6F64};
-    use kornia_sensors::imu::{ImuBias, ImuCalib, ImuMeasurement};
+    use kornia_sensors::imu::{ImuBias, ImuMeasurement, ImuNoise};
 
     fn preintegrated(rng: &mut Lcg) -> PreintegratedImu {
-        let calib = ImuCalib {
+        let calib = ImuNoise {
             gyro_noise: 1.7e-4,
             accel_noise: 2.0e-3,
             gyro_bias_noise: 1.9e-5,
@@ -358,7 +358,7 @@ mod tests {
     /// covariance but a diverged one: it propagates to a non-finite matrix.
     #[test]
     fn a_non_finite_window_propagates_to_a_non_finite_covariance() {
-        let calib = ImuCalib {
+        let calib = ImuNoise {
             gyro_noise: 1.7e-4,
             accel_noise: 2.0e-3,
             gyro_bias_noise: 1.9e-5,
@@ -398,7 +398,7 @@ mod tests {
     /// state and the sensor noise within 10 %.
     #[test]
     fn propagated_position_spread_matches_monte_carlo() {
-        let calib = ImuCalib {
+        let calib = ImuNoise {
             gyro_noise: 1.7e-4,
             accel_noise: 2.0e-3,
             gyro_bias_noise: 1.9e-5,
@@ -500,7 +500,7 @@ mod tests {
     /// see a frame or sign error.
     #[test]
     fn propagated_camera_pose_spread_matches_monte_carlo_on_a_rotated_rig() {
-        let calib = ImuCalib {
+        let calib = ImuNoise {
             gyro_noise: 1.7e-4,
             accel_noise: 2.0e-3,
             gyro_bias_noise: 1.9e-5,

@@ -31,7 +31,7 @@ use kornia_3d::pose::Pose3d;
 use kornia_algebra::Vec3F64;
 use kornia_image::Image;
 use kornia_sensors::SensorRig;
-use kornia_sensors::imu::{GRAVITY_MAGNITUDE, ImuBias, ImuCalib, ImuMeasurement, PreintegratedImu};
+use kornia_sensors::imu::{GRAVITY_MAGNITUDE, ImuBias, ImuMeasurement, ImuNoise, PreintegratedImu};
 
 use crate::tracking::flow_pool::FlowPoolError;
 use crate::tracking::optical_flow::TrackSetError;
@@ -197,7 +197,7 @@ impl OdometryCounters {
 /// [`Self::push_imu`] and each rectified stereo pair with
 /// [`Self::process_pair`].
 pub struct SlidingWindowOdometry {
-    noise: ImuCalib,
+    noise: ImuNoise,
     t_bc: Pose3d,
     imu: VecDeque<ImuMeasurement>,
     /// Timestamp (s) of the newest sample pruned from `imu`.
@@ -245,7 +245,7 @@ impl SlidingWindowOdometry {
         tuning: &VioTuning,
         cameras: [StereoView; 2],
         t_bc: Pose3d,
-        noise: ImuCalib,
+        noise: ImuNoise,
         corners: usize,
     ) -> Result<Self, OdometryError> {
         let gravity = Vec3F64::new(0.0, 0.0, -GRAVITY_MAGNITUDE);

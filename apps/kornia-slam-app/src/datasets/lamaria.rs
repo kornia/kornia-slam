@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use kornia_3d::camera::{Camera, Fisheye624Camera, PinholeCamera};
 use kornia_3d::pose::Pose3d;
 use kornia_algebra::{Mat3F64, SO3F64, Vec3F64};
-use kornia_sensors::imu::ImuCalib;
+use kornia_sensors::imu::ImuNoise;
 use serde::Deserialize;
 
 use super::euroc::{DatasetError, DatasetSample, ImuSample, read_camera_csv, read_imu_csv};
@@ -47,7 +47,7 @@ pub struct RawImages<'a> {
 #[derive(Debug, Clone)]
 pub struct LamariaCalibration {
     pub cameras: [LamariaCamera; 2],
-    pub imu_noise: ImuCalib,
+    pub imu_noise: ImuNoise,
 }
 
 /// `real = rectification_inv * (raw - bias)` for one IMU sensor.
@@ -206,7 +206,7 @@ fn read_calibration(path: &Path, raw: Option<&Path>) -> Result<LamariaCalibratio
     };
     Ok(LamariaCalibration {
         cameras,
-        imu_noise: ImuCalib {
+        imu_noise: ImuNoise {
             gyro_noise: json.imu0.gyro_noise_density,
             accel_noise: json.imu0.acc_noise_density,
             gyro_bias_noise: json.imu0.gyro_bias_random_walk_sigma,

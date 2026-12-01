@@ -258,7 +258,7 @@ mod tests {
     use kornia_algebra::{Mat15F64, Vec3F64};
     use kornia_factors::inertial::NavState;
     use kornia_factors::inertial::preintegration::propagate_state_covariance;
-    use kornia_sensors::imu::{ImuBias, ImuCalib, ImuMeasurement, PreintegratedImu};
+    use kornia_sensors::imu::{ImuBias, ImuMeasurement, ImuNoise, PreintegratedImu};
 
     fn camera() -> PinholeCamera {
         PinholeCamera {
@@ -415,7 +415,7 @@ mod tests {
             marginal[(d + 9, d + 9)] = 1e-3f64.powi(2);
             marginal[(d + 12, d + 12)] = 0.05f64.powi(2);
         }
-        let calib = ImuCalib {
+        let calib = ImuNoise {
             gyro_noise: 1.7e-4,
             accel_noise: 2e-3,
             gyro_bias_noise: 1.9e-5,

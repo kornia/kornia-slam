@@ -10,6 +10,14 @@ written for users of the `kornia-slam` and `kornia-sensors` crates and the
 
 ## [Unreleased]
 
+**Renamed: `kornia_sensors::imu::ImuCalib` is now `ImuNoise`.** It holds only the noise densities, and the old
+name read like `ImuCalibration` (noise plus `T_BC`). Fields and serialized form are unchanged; rename the type
+in your code.
+
+**Removed: `kornia_slam::loop_closure::optimize_pose_graph`.** Since the closer moved to its pose graph it was
+used only as a test oracle. Loop closing has one entry point: the closer's pose graph, whose default
+`ScalarWeights` information gives the same output bits.
+
 **Removed: the CLI's own trajectory scoring.** `--evaluate`, `--eval-out`, their `kornia_slam_raw.csv` and
 `kornia_slam_aligned.csv` files and the stderr "Trajectory Evaluation" block are gone. They paired each pose
 with the nearest ground truth, with no time limit, after a Sim(3) alignment: a second scorer beside

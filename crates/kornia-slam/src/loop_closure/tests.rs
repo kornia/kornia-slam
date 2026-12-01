@@ -5,7 +5,9 @@ use crate::Frame;
 use crate::features::{Features, RBrief};
 use crate::loop_closure::fusion_plan::{FusionOp, FusionSnapshot, apply_fusion};
 use crate::loop_closure::graph::{Edge, EdgeKind};
-use crate::loop_closure::sparse_pgo::{Se3Manifold, sparse_pose_graph_optimize};
+use crate::loop_closure::sparse_pgo::{
+    Se3Manifold, sparse_pose_graph_optimize, weighted_relative_residual,
+};
 use crate::mapping::map::{Keyframe, LandmarkSeed, Map, ObservationKey};
 use crate::pose_conversion::pose_to_se3;
 use kornia_3d::camera::PinholeCamera;
@@ -246,6 +248,23 @@ fn direct_loop_edge() -> VerifiedLoopEdge {
     verified_edge(10, 0, 35, 0.8, 1.0, 8)
 }
 
+/// Half the summed squared weighted residuals of `edges` at `poses`.
+fn edge_cost(poses: &[Pose3d], edges: &[PgoEdge]) -> f64 {
+    edges
+        .iter()
+        .flat_map(|edge| {
+            weighted_relative_residual(
+                &poses[edge.pose_a],
+                &poses[edge.pose_b],
+                &edge.t_ab_meas,
+                edge.weight,
+            )
+            .unwrap()
+        })
+        .map(|value| 0.5 * f64::from(value).powi(2))
+        .sum()
+}
+
 #[test]
 fn sparse_se3_pgo_matches_dense_on_rotated_drifting_loop() {
     let poses = (0..5)
@@ -279,7 +298,7 @@ fn sparse_se3_pgo_matches_dense_on_rotated_drifting_loop() {
         weight: 0.5,
     });
     let params = PgoParams::default();
-    let initial_cost = pose_graph_cost(&poses, &edges);
+    let initial_cost = edge_cost(&poses, &edges);
 
     let dense = pose_graph_optimize(&poses, &edges, &[0], &params).unwrap();
     let sparse = sparse_pose_graph_optimize(&poses, &edges, &[0], &params, &Se3Manifold).unwrap();
@@ -287,8 +306,8 @@ fn sparse_se3_pgo_matches_dense_on_rotated_drifting_loop() {
     assert!(dense.converged);
     assert!(sparse.converged);
     assert_eq!(dense.poses.len(), sparse.poses.len());
-    assert!(pose_graph_cost(&dense.poses, &edges) < initial_cost);
-    assert!(pose_graph_cost(&sparse.poses, &edges) < initial_cost);
+    assert!(edge_cost(&dense.poses, &edges) < initial_cost);
+    assert!(edge_cost(&sparse.poses, &edges) < initial_cost);
     assert_eq!(dense.poses[0], poses[0]);
     assert_eq!(sparse.poses[0], poses[0]);
     for (dense_pose, sparse_pose) in dense.poses.iter().zip(&sparse.poses) {
@@ -526,7 +545,14 @@ fn pgo_reduces_terminal_loop_gap_without_moving_anchor() {
         reprojection_rmse_px: 1.0,
         occupied_cells: 8,
     };
-    let result = optimize_pose_graph(&map, &[verified], &PgoConfig::default(), None).unwrap();
+    let result = optimize_through_graph(
+        &map,
+        &[verified],
+        &PgoConfig::default(),
+        LoopGraphInformation::ScalarWeights,
+        None,
+    )
+    .unwrap();
     assert_eq!(result.optimized_poses[0], result.original_poses[0]);
     assert!(result.iterations > 0);
     assert!(result.usable);
@@ -561,10 +587,11 @@ fn inertial_pgo_uses_four_dof_and_preserves_gravity() {
         occupied_cells: 8,
     };
 
-    let result = optimize_pose_graph(
+    let result = optimize_through_graph(
         &map,
         &[verified],
         &PgoConfig::default(),
+        LoopGraphInformation::ScalarWeights,
         Some(InertialPgoContext {
             gravity_world: gravity,
         }),
@@ -782,28 +809,40 @@ fn pgo_result_fingerprint(result: &PgoResult) -> u64 {
 }
 
 #[test]
-fn optimize_pose_graph_output_matches_its_golden_fingerprint() {
+fn pose_graph_output_matches_its_golden_fingerprint() {
     let gravity = Vec3F64::new(0.1, -9.7, 0.4);
     let (map, loops) = drifting_lap_map(gravity.normalize());
-    let se3 = optimize_pose_graph(&map, &loops, &PgoConfig::default(), None).unwrap();
-    let inertial = optimize_pose_graph(
-        &map,
-        &loops,
-        &PgoConfig::default(),
-        Some(InertialPgoContext {
-            gravity_world: gravity,
-        }),
-    )
-    .unwrap();
+    let solve = |inertial| {
+        optimize_through_graph(
+            &map,
+            &loops,
+            &PgoConfig::default(),
+            LoopGraphInformation::ScalarWeights,
+            inertial,
+        )
+        .unwrap()
+    };
+    let se3 = solve(None);
+    let inertial = solve(Some(InertialPgoContext {
+        gravity_world: gravity,
+    }));
     // The default solver's output bits: any change in its arithmetic order fails here.
     assert_eq!((se3.iterations, se3.usable), (9, true));
     assert_eq!((inertial.iterations, inertial.usable), (6, true));
     assert_eq!(pgo_result_fingerprint(&se3), 0xc41d_4b73_a9e1_94a0);
     assert_eq!(pgo_result_fingerprint(&inertial), 0xd892_637a_5121_1385);
+    for result in [&se3, &inertial] {
+        let moved = result
+            .original_poses
+            .iter()
+            .zip(&result.optimized_poses)
+            .map(|(b, a)| (b.inverse().translation - a.inverse().translation).length())
+            .fold(0.0, f64::max);
+        assert!(moved > 0.05, "the loops must move the lap: {moved} m");
+    }
 }
 
-/// [`optimize_pose_graph`]'s snapshot, edges, solver and usability test through a [`PoseGraph`]
-/// of every keyframe, at `information`.
+/// The closer's solve of a [`PoseGraph`] of every keyframe in `map`, at `information`.
 fn optimize_through_graph(
     map: &Map,
     verified_loops: &[VerifiedLoopEdge],
@@ -838,43 +877,6 @@ fn machine_hall_drift() -> LoopGraphInformation {
     }
 }
 
-/// The closer's PoseGraph path with `w * I` information takes the snapshot optimizer's LM path
-/// bit for bit, on both manifolds.
-#[test]
-fn pose_graph_with_scalar_information_matches_optimize_pose_graph() {
-    let gravity = Vec3F64::new(0.1, -9.7, 0.4);
-    let (map, loops) = drifting_lap_map(gravity.normalize());
-    for inertial in [
-        None,
-        Some(InertialPgoContext {
-            gravity_world: gravity,
-        }),
-    ] {
-        let expected = optimize_pose_graph(&map, &loops, &PgoConfig::default(), inertial).unwrap();
-        let actual = optimize_through_graph(
-            &map,
-            &loops,
-            &PgoConfig::default(),
-            LoopGraphInformation::ScalarWeights,
-            inertial,
-        )
-        .unwrap();
-        assert_eq!(actual.keyframe_indices, expected.keyframe_indices);
-        assert_eq!(actual.original_poses, expected.original_poses);
-        assert_eq!(actual.usable, expected.usable);
-        assert!(actual.usable);
-        assert_eq!(actual.iterations, expected.iterations);
-        assert_eq!(actual.optimized_poses, expected.optimized_poses);
-        let moved = expected
-            .original_poses
-            .iter()
-            .zip(&expected.optimized_poses)
-            .map(|(b, a)| (b.inverse().translation - a.inverse().translation).length())
-            .fold(0.0, f64::max);
-        assert!(moved > 0.05, "the loops must move the lap: {moved} m");
-    }
-}
-
 /// Map rotations off orthonormal by 1e-6, as bundle adjustment leaves them: the graph must seed
 /// its solve with the map's own poses, not with poses chained through `R^T` as an inverse.
 #[test]
@@ -904,7 +906,6 @@ fn pose_graph_seeds_from_map_poses_that_are_not_quite_rotations() {
     let inertial = Some(InertialPgoContext {
         gravity_world: gravity,
     });
-    let expected = optimize_pose_graph(&map, &loops, &PgoConfig::default(), inertial).unwrap();
     let actual = optimize_through_graph(
         &map,
         &loops,
@@ -913,8 +914,9 @@ fn pose_graph_seeds_from_map_poses_that_are_not_quite_rotations() {
         inertial,
     )
     .unwrap();
-    assert_eq!(actual.iterations, expected.iterations);
-    assert_eq!(actual.optimized_poses, expected.optimized_poses);
+    // The bits of the snapshot optimizer this graph replaced, on the same map.
+    assert_eq!((actual.iterations, actual.usable), (6, true));
+    assert_eq!(pgo_result_fingerprint(&actual), 0x513d_ebf3_78ac_5654);
 }
 
 /// A 24-keyframe square lap, 0.5 m apart, drifting `drift` rad of yaw and a few mm per
@@ -1130,8 +1132,14 @@ fn false_loop_edge_distorts_pose_graph_and_gate_rejects_it() {
         loop_edge_weight: 10.0,
         ..PgoConfig::default()
     };
-    let distorted =
-        optimize_pose_graph(&map, std::slice::from_ref(&false_edge), &config, None).unwrap();
+    let distorted = optimize_through_graph(
+        &map,
+        std::slice::from_ref(&false_edge),
+        &config,
+        LoopGraphInformation::ScalarWeights,
+        None,
+    )
+    .unwrap();
     let largest_shift = distorted
         .original_poses
         .iter()

@@ -93,14 +93,19 @@ impl Map {
         for factor in &self.imu_factors {
             let _ = writeln!(
                 out,
-                "imu {} -> {} [{}, {}] walk+{} pre {:?} raw {:?}",
+                "imu {} -> {} [{}, {}] walk+{} pre {} raw {}",
                 factor.prev_kf_idx,
                 factor.curr_kf_idx,
                 factor.t0,
                 factor.t1,
                 factor.bias_walk_extra_s,
-                factor.preintegrated,
-                factor.raw_samples,
+                preintegration_bits(&factor.preintegrated),
+                hex_bits(factor.raw_samples.iter().flat_map(|m| {
+                    [m.timestamp]
+                        .into_iter()
+                        .chain(m.gyro.to_array())
+                        .chain(m.accel.to_array())
+                })),
             );
         }
         out
@@ -262,4 +267,42 @@ pub(crate) fn assert_map_consistent(map: &Map) {
             factor.curr_kf_idx
         );
     }
+}
+
+/// The numbers of a preintegration as bits, so renaming a type or field
+/// leaves the fingerprint alone.
+fn preintegration_bits(pre: &kornia_sensors::imu::PreintegratedImu) -> String {
+    let noise = &pre.calib;
+    let mat3 = |m: &kornia_algebra::Mat3F64| m.to_cols_array();
+    hex_bits(
+        mat3(&pre.delta_rotation)
+            .into_iter()
+            .chain(pre.delta_velocity.to_array())
+            .chain(pre.delta_position.to_array())
+            .chain([pre.dt])
+            .chain(pre.bias.gyro.to_array())
+            .chain(pre.bias.accel.to_array())
+            .chain([
+                noise.gyro_noise,
+                noise.accel_noise,
+                noise.gyro_bias_noise,
+                noise.accel_bias_noise,
+            ])
+            .chain(pre.covariance.iter().copied())
+            .chain(pre.bias_covariance.iter().copied())
+            .chain(mat3(&pre.d_rotation_d_bias_gyro))
+            .chain(mat3(&pre.d_velocity_d_bias_gyro))
+            .chain(mat3(&pre.d_velocity_d_bias_accel))
+            .chain(mat3(&pre.d_position_d_bias_gyro))
+            .chain(mat3(&pre.d_position_d_bias_accel)),
+    )
+}
+
+fn hex_bits(values: impl IntoIterator<Item = f64>) -> String {
+    values
+        .into_iter()
+        // NaN payloads differ across targets; one canonical NaN keeps digests portable.
+        .map(|v| format!("{:016x}", if v.is_nan() { f64::NAN } else { v }.to_bits()))
+        .collect::<Vec<_>>()
+        .join(" ")
 }

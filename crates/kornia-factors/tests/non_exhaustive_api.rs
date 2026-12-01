@@ -8,11 +8,11 @@ use kornia_algebra::{Mat3F64, Vec3F64};
 use kornia_factors::inertial::preintegration::ImuFactor;
 use kornia_factors::inertial::stationary::{StationaryFactor, StationaryGyro};
 use kornia_factors::wheel_odometry::{WheelOdomFactor, WheelOdomMeasurement};
-use kornia_sensors::imu::{ImuBias, ImuCalib, PreintegratedImu};
+use kornia_sensors::imu::{ImuBias, ImuNoise, PreintegratedImu};
 use kornia_sensors::wheel::PlanarMotion;
 
-fn calib() -> ImuCalib {
-    ImuCalib {
+fn calib() -> ImuNoise {
+    ImuNoise {
         gyro_noise: 1.7e-4,
         accel_noise: 2.0e-3,
         gyro_bias_noise: 1.9e-5,

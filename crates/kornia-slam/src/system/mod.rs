@@ -51,7 +51,8 @@ pub use state::{TrackingResult, TrackingStatus};
 pub use validation::ConfigError;
 
 use crate::frontend::{FrontendObservation, OrbFrontend};
-use recovery::{BridgeAnchor, OwnWindow, RunawayDetector, Segments, TiltMonitor};
+use crate::inertial::divergence::{self, RunawayDetector, TiltMonitor};
+use recovery::{BridgeAnchor, OwnWindow, Segments};
 use state::{SystemMode, SystemState};
 
 use crate::tracking::{
@@ -376,7 +377,7 @@ impl SlamSystem {
             recovery: settings.recovery,
             relocalization: settings.relocalization,
             runaway: RunawayDetector::new(
-                recovery::RUNAWAY_WINDOW_SEC,
+                divergence::RUNAWAY_WINDOW_SEC,
                 settings.recovery.max_coast_speed_mps,
             ),
             tilt: TiltMonitor::default(),
@@ -2370,7 +2371,7 @@ impl SlamSystem {
     /// last keyframe; otherwise at the last tracked position, at rest. Either
     /// way the seed takes the gyro's attitude, levelled when the measured
     /// specific force reads gravity alone and is tilted past
-    /// [`recovery::MAX_TILT_DEG`]. Under
+    /// [`divergence::MAX_TILT_DEG`]. Under
     /// [`SeedPlacement::Held`] the seed is always held. A give-up before VIBA2
     /// starts cold. Returns whether the inertial state was kept.
     fn give_up(&mut self, frame: &Frame, lost_for_sec: f64) -> bool {
@@ -2430,15 +2431,15 @@ impl SlamSystem {
         };
         let gravity_world = self.inertial.gravity_world;
         let measured_up = self.tilt.measured_up();
-        let tilt = measured_up.map_or(f64::NAN, |up| recovery::tilt_deg(up, gravity_world));
+        let tilt = measured_up.map_or(f64::NAN, |up| divergence::tilt_deg(up, gravity_world));
         // A sustained acceleration turns the mean force too, but lengthens it.
-        let relevel = tilt > recovery::MAX_TILT_DEG
+        let relevel = tilt > divergence::MAX_TILT_DEG
             && self
                 .tilt
                 .mean_force()
-                .is_some_and(|force| recovery::reads_gravity(force, gravity_world));
+                .is_some_and(|force| divergence::reads_gravity(force, gravity_world));
         if let Some(up) = measured_up.filter(|_| relevel) {
-            seed = recovery::leveled(&seed, up, gravity_world);
+            seed = divergence::leveled(&seed, up, gravity_world);
             velocity_world = Vec3F64::ZERO;
             anchor = None;
             self.tilt.clear();

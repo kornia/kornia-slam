@@ -13,7 +13,7 @@ use std::collections::HashMap;
 
 use kornia_3d::pose::Pose3d;
 use kornia_algebra::{Mat3F64, SE3F64, SMatF64, SO3F64, SVecF64, Vec3F64};
-use kornia_sensors::imu::{ImuBias, ImuCalib};
+use kornia_sensors::imu::{ImuBias, ImuNoise};
 
 use super::{MAX_KEYFRAMES, MAX_SYSTEM_ENTRIES, OfflineBaError};
 use crate::features::ScalePyramid;
@@ -321,7 +321,7 @@ pub(super) struct Problem<'a> {
     pub(super) cameras: Vec<Camera>,
     /// `T_bc` of the primary camera.
     pub(super) body_from_primary: Pose3d,
-    pub(super) noise: ImuCalib,
+    pub(super) noise: ImuNoise,
     pub(super) gravity: Vec3F64,
     /// Strictly increasing in time ([`check_session`]).
     pub(super) imu: &'a [ImuSample],
@@ -388,7 +388,7 @@ impl<'a> Problem<'a> {
         let problem = Self {
             cameras,
             body_from_primary,
-            noise: ImuCalib {
+            noise: ImuNoise {
                 gyro_noise,
                 accel_noise,
                 gyro_bias_noise,

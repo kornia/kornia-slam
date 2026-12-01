@@ -12,7 +12,7 @@ use crate::mapping::ba::online_calibration::{
     FocalSlicePrior, GyroIntrinsicsPrior, RotationSlicePrior,
 };
 use kornia_algebra::Mat3F64;
-use kornia_sensors::imu::{ImuCalib, ImuMeasurement};
+use kornia_sensors::imu::{ImuMeasurement, ImuNoise};
 
 /// 5 keyframes, 4 edges of 0.5 s, all but the first keyframe free.
 const KEYFRAMES: usize = 5;
@@ -27,8 +27,8 @@ const V0: f64 = 0.5;
 const SWAY: f64 = 0.05;
 
 /// LaMAria's IMU noise (`R_11_5cp.json`, `imu0`).
-fn lamaria_calib() -> ImuCalib {
-    ImuCalib {
+fn lamaria_calib() -> ImuNoise {
+    ImuNoise {
         gyro_noise: 1.75e-4,
         accel_noise: 7.8e-4,
         gyro_bias_noise: 2e-6,

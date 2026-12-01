@@ -11,7 +11,7 @@ use kornia_algebra::Mat3F64;
 use kornia_algebra::Vec3F64;
 use kornia_factors::inertial::stationary::StationaryFactor;
 use kornia_factors::wheel_odometry::{WheelOdomFactor, WheelOdomMeasurement};
-use kornia_sensors::imu::{ImuBias, ImuCalib, ImuMeasurement, PreintegratedImu};
+use kornia_sensors::imu::{ImuBias, ImuMeasurement, ImuNoise, PreintegratedImu};
 use kornia_sensors::wheel::PlanarMotion;
 
 /// Frame ids of the keyframe fixture: non-contiguous so ids and slots differ.
@@ -273,8 +273,8 @@ fn default_tolerance_counts_observers_one_level_coarser() {
     );
 }
 
-fn calib() -> ImuCalib {
-    ImuCalib {
+fn calib() -> ImuNoise {
+    ImuNoise {
         gyro_noise: 1e-4,
         accel_noise: 1e-3,
         gyro_bias_noise: 1e-5,

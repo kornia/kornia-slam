@@ -190,7 +190,7 @@ fn a_vio_pipeline_needs_the_imu_and_a_rectified_pair() {
         ));
     }
     let explicit = VioPipeline {
-        imu_noise: OdometryImuNoise::Explicit(kornia_sensors::imu::ImuCalib {
+        imu_noise: OdometryImuNoise::Explicit(kornia_sensors::imu::ImuNoise {
             gyro_noise: 0.0,
             accel_noise: 2.0e-3,
             gyro_bias_noise: 1.9e-5,

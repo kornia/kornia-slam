@@ -7,7 +7,7 @@ use kornia_3d::pose::Pose3d;
 use kornia_algebra::{Mat3F64, Vec3F64};
 use kornia_image::ImageSize;
 
-use crate::imu::ImuCalib;
+use crate::imu::ImuNoise;
 use crate::rig::{
     ImuBiasLimits, ImuCalibration, MAX_ROTATION_DEFECT, RigCamera, RigError, SensorRig,
     WheelCalibration,
@@ -23,7 +23,7 @@ pub struct RigCalibration {
     pub cameras: Vec<RigCameraCalibration>,
     /// `T_BC` of the primary, row-major, last row `0 0 0 1`.
     pub camera_to_body: Option<[[f64; 4]; 4]>,
-    pub imu_noise: Option<ImuCalib>,
+    pub imu_noise: Option<ImuNoise>,
     /// The IMU's plausible bias range; absent in files written before it was
     /// carried, which load the defaults.
     #[serde(default)]
@@ -460,7 +460,7 @@ mod tests {
 
     fn imu() -> ImuCalibration {
         ImuCalibration {
-            noise: ImuCalib {
+            noise: ImuNoise {
                 gyro_noise: 1.3e-4,
                 accel_noise: 2.7e-3,
                 gyro_bias_noise: 3.1e-6,

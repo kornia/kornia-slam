@@ -1671,7 +1671,7 @@ mod validation_tests {
         ImuFactor, Keyframe, LandmarkSeed, MapInsertion, ObservationKey, tests::test_frame,
     };
     use kornia_algebra::{Mat3F64, SO3F64};
-    use kornia_sensors::imu::{ImuCalib, PreintegratedImu};
+    use kornia_sensors::imu::{ImuNoise, PreintegratedImu};
 
     fn seeded(kf: usize, feature: usize, position: Vec3F64) -> LandmarkSeed {
         LandmarkSeed {
@@ -1705,7 +1705,7 @@ mod validation_tests {
             curr_kf_idx: curr,
             preintegrated: PreintegratedImu::new(
                 ImuBias::default(),
-                ImuCalib {
+                ImuNoise {
                     gyro_noise: 1e-4,
                     accel_noise: 1e-3,
                     gyro_bias_noise: 1e-5,

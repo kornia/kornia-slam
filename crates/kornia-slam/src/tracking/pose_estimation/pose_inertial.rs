@@ -443,7 +443,7 @@ pub(crate) struct ReprojectionRow {
 mod tests {
     use super::*;
     use kornia_algebra::SO3F64;
-    use kornia_sensors::imu::{ImuBias, ImuCalib, ImuMeasurement};
+    use kornia_sensors::imu::{ImuBias, ImuMeasurement, ImuNoise};
 
     fn camera() -> PinholeCamera {
         PinholeCamera {
@@ -468,7 +468,7 @@ mod tests {
 
     /// 50 ms at rest without gravity, with loose noise.
     fn still_edge() -> PreintegratedImu {
-        let calib = ImuCalib {
+        let calib = ImuNoise {
             gyro_noise: 1.0,
             accel_noise: 1.0,
             gyro_bias_noise: 1.0,
@@ -630,7 +630,7 @@ mod tests {
         use super::super::*;
         use super::camera;
         use kornia_algebra::Mat3F64;
-        use kornia_sensors::imu::{ImuBias, ImuCalib, ImuMeasurement};
+        use kornia_sensors::imu::{ImuBias, ImuMeasurement, ImuNoise};
 
         const IMU_RATE_HZ: f64 = 1000.0;
 
@@ -638,8 +638,8 @@ mod tests {
             Vec3F64::new(0.0, 0.0, -9.81)
         }
 
-        fn noise() -> ImuCalib {
-            ImuCalib {
+        fn noise() -> ImuNoise {
+            ImuNoise {
                 gyro_noise: 1.6968e-4,
                 accel_noise: 2.0e-3,
                 gyro_bias_noise: 1.9393e-5,

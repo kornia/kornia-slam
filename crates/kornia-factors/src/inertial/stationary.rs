@@ -37,7 +37,7 @@ use crate::relative_pose;
 use kornia_3d::pose::Pose3d;
 use kornia_3d::ransac::{HuberKernel, RobustKernel};
 use kornia_algebra::{Mat6F64, Vec3F64, Vec6F64};
-use kornia_sensors::imu::ImuCalib;
+use kornia_sensors::imu::ImuNoise;
 
 /// The mean raw gyro rate measured while the rig was still.
 ///
@@ -75,7 +75,7 @@ pub struct StationaryFactor {
     pub gyro: Option<StationaryGyro>,
     /// IMU noise densities: `gyro_noise` weighs the mean-gyro row,
     /// `gyro_bias_noise` and `accel_bias_noise` the bias random walk.
-    pub calib: ImuCalib,
+    pub calib: ImuNoise,
     /// Sigma of the zero relative camera translation, metres.
     pub translation_sigma_m: f64,
     /// Sigma of the zero relative camera rotation, radians.
@@ -98,7 +98,7 @@ impl StationaryFactor {
     pub const DEFAULT_HUBER_CHI2: f64 = 21.03;
 
     /// A factor with the default sigmas and Huber threshold and no gyro mean.
-    pub fn new(from_idx: usize, to_idx: usize, span_s: f64, calib: ImuCalib) -> Self {
+    pub fn new(from_idx: usize, to_idx: usize, span_s: f64, calib: ImuNoise) -> Self {
         Self {
             from_idx,
             to_idx,
@@ -289,8 +289,8 @@ pub fn residual(
 mod tests {
     use super::*;
 
-    fn calib() -> ImuCalib {
-        ImuCalib {
+    fn calib() -> ImuNoise {
+        ImuNoise {
             gyro_noise: 1.7e-4,
             accel_noise: 2e-3,
             gyro_bias_noise: 2e-5,

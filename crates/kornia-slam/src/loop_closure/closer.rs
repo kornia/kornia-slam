@@ -61,9 +61,7 @@ impl Default for LoopClosingConfig {
 }
 
 /// How accepted loops are solved: a pose graph of the map's keyframes, built at every solve.
-/// The default is [`optimize_pose_graph`]'s computation, `w * I` information.
-///
-/// [`optimize_pose_graph`]: crate::loop_closure::optimize_pose_graph
+/// The default is `w * I` information from [`PgoConfig`].
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
@@ -75,9 +73,7 @@ pub struct LoopGraphSettings {
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum LoopGraphInformation {
-    /// `w * I` from [`PgoConfig`]: the scalar weights of [`optimize_pose_graph`].
-    ///
-    /// [`optimize_pose_graph`]: crate::loop_closure::optimize_pose_graph
+    /// `w * I` from [`PgoConfig`]: its scalar loop-edge weight, 1 on odometry edges.
     #[default]
     ScalarWeights,
     /// Odometry edges a random walk in path; loop edges at the verified pose's own noise
@@ -1212,9 +1208,7 @@ pub(super) fn keyframe_poses<D: Descriptor>(map: &Map<D>) -> Vec<(usize, Pose3d)
 
 /// Builds the pose graph of `keyframes` (map order, world-to-camera), each joined across its
 /// entry in `gaps` as the gap says, adds `loops` (the last is the new one) and solves. A loop
-/// whose keyframe is not among `keyframes` is refused, as [`optimize_pose_graph`] refuses it.
-///
-/// [`optimize_pose_graph`]: crate::loop_closure::optimize_pose_graph
+/// whose keyframe is not among `keyframes` is refused.
 pub(super) fn solve_in_graph(
     keyframes: &[(usize, Pose3d)],
     gaps: &HashMap<usize, KeyframeGap>,

@@ -263,7 +263,7 @@ mod tests {
     use crate::mapping::map::{ImuFactor, MapInsertion};
     use kornia_algebra::{Mat3F64, SO3F64};
     use kornia_image::ImageSize;
-    use kornia_sensors::imu::{ImuCalib, PreintegratedImu};
+    use kornia_sensors::imu::{ImuNoise, PreintegratedImu};
 
     const RATE_HZ: f64 = 200.0;
 
@@ -362,7 +362,7 @@ mod tests {
         let r_bc = extrinsic().rotation;
         let r_wc_vis = r_vis * r_wb_true * r_bc;
         let cam_in_world = Pose3d::new(r_wc_vis, centre);
-        let calib = ImuCalib {
+        let calib = ImuNoise {
             gyro_noise: 1.2e-4,
             accel_noise: 1.9e-3,
             gyro_bias_noise: 2e-6,

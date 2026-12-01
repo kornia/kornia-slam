@@ -7,7 +7,7 @@ use kornia_3d::pose::Pose3d;
 use kornia_algebra::{Mat3F64, SMatF64, SO3F64, SVecF64, Vec3F64};
 use kornia_factors::inertial::preintegration::information;
 use kornia_factors::reprojection::AnchoredLandmark;
-use kornia_sensors::imu::{ImuBias, ImuCalib, ImuMeasurement, PreintegratedImu};
+use kornia_sensors::imu::{ImuBias, ImuMeasurement, ImuNoise, PreintegratedImu};
 
 use crate::inertial::nav_state::FrameNavState;
 use crate::odometry::config::{VioTuning, VisualJacobians};
@@ -87,7 +87,7 @@ fn two_state_window() -> Window {
         },
     };
     window.initialize_at(0, state(pose0));
-    let calib = ImuCalib {
+    let calib = ImuNoise {
         gyro_noise: 1.7e-4,
         accel_noise: 2e-3,
         gyro_bias_noise: 1.9e-5,

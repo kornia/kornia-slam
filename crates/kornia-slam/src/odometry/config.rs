@@ -1,7 +1,7 @@
 //! The VIO pipeline's RON settings and the estimator's constants.
 
 use kornia_image::ImageSize;
-use kornia_sensors::imu::ImuCalib;
+use kornia_sensors::imu::ImuNoise;
 
 /// The sliding-window VIO's settings. `tuning` is set from Rust only.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -43,7 +43,7 @@ pub enum OdometryImuNoise {
     /// The rig's (datasheet) values, `SensorRig::imu_noise`.
     #[default]
     Rig,
-    Explicit(ImuCalib),
+    Explicit(ImuNoise),
 }
 
 /// Corners per camera-0 refill for an image of `size`: one per whole
