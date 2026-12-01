@@ -764,7 +764,7 @@ impl fmt::Display for SystemConfig {
         if *reseed != RecoveryConfig::default() {
             writeln!(
                 f,
-                "  re-seed: inertial state {}, seed {:?}, {} stereo points ({} cold){}",
+                "  re-seed: inertial state {}, seed {:?}, {} stereo points ({} cold){}{}",
                 if reseed.keep_inertial {
                     "kept"
                 } else {
@@ -777,6 +777,11 @@ impl fmt::Display for SystemConfig {
                     ", relocalizes when lost"
                 } else {
                     ""
+                },
+                if reseed.own_window_keyframes > 0 {
+                    format!(", own window {} keyframes", reseed.own_window_keyframes)
+                } else {
+                    String::new()
                 },
             )?;
         }

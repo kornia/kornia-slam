@@ -39,6 +39,19 @@ pub struct RecoveryConfig {
     pub min_cold_start_points: usize,
     /// Where a re-seed that keeps the inertial state starts.
     pub seed: SeedPlacement,
+    /// With `N > 0`, a re-seeded segment tracks and grows only against its
+    /// own keyframes until it holds `N` of them (ORB-SLAM3 starts a new
+    /// Atlas map when lost). `0` is off; at most 100, and needs
+    /// `keep_inertial`.
+    pub own_window_keyframes: usize,
+}
+
+/// A re-seeded segment's own window: its first keyframe and how many
+/// keyframes it holds, counted at insertion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OwnWindow {
+    pub start_kf: usize,
+    pub keyframes: usize,
 }
 
 impl Default for RecoveryConfig {
@@ -49,6 +62,7 @@ impl Default for RecoveryConfig {
             min_seed_points: crate::initialization::bootstrap::MIN_STEREO_POINTS,
             min_cold_start_points: crate::initialization::bootstrap::MIN_STEREO_POINTS,
             seed: SeedPlacement::CoastedIfPlausible,
+            own_window_keyframes: 0,
         }
     }
 }

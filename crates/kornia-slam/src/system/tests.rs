@@ -4474,3 +4474,69 @@ mod anchors {
         assert_eq!(system.inertial.bias.accel, Vec3F64::ZERO);
     }
 }
+
+mod own_window {
+    use super::*;
+    use crate::tracking::parallax::tests::frame_seeing_points;
+
+    /// A stereo-inertial system under a 3-keyframe own window over a map
+    /// of keyframes 0, 2 and 100, the IMU initialized, still bootstrapping.
+    fn system(own_window_keyframes: usize) -> SlamSystem {
+        let mut config = config(CameraSelection::Stereo, true, LoopClosingMode::Disabled);
+        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
+        orb.tracking_loss.reseed.keep_inertial = true;
+        orb.tracking_loss.reseed.own_window_keyframes = own_window_keyframes;
+        let mut system = SlamSystem::build(config, stereo_imu_rig()).unwrap();
+        let mut map = Map::new();
+        for idx in [0, 2, 100] {
+            map.insert_keyframe(Keyframe::from_frame(frame(idx)))
+                .unwrap();
+        }
+        *system.map.lock().unwrap() = map;
+        system.state.imu_initialized = true;
+        system
+    }
+
+    fn frame(idx: usize) -> Frame {
+        frame_seeing_points(idx, Pose3d::IDENTITY, &[])
+    }
+
+    fn window(system: &SlamSystem) -> Option<usize> {
+        system.tracker.local_map_config().window_start_kf
+    }
+
+    #[test]
+    fn a_cold_start_or_the_default_opens_no_window() {
+        let mut cold = system(3);
+        cold.state.imu_initialized = false;
+        cold.finish_bootstrap(100, 100, 10.0);
+        assert_eq!(window(&cold), None);
+        let mut default = system(0);
+        default.finish_bootstrap(100, 100, 10.0);
+        assert_eq!(window(&default), None);
+        assert_eq!(default.own_window, None);
+    }
+
+    /// The seed is the first of the window's keyframes; the third lifts it.
+    #[test]
+    fn the_window_lifts_at_n_keyframes() {
+        let mut system = system(3);
+        system.finish_bootstrap(100, 100, 10.0);
+        assert_eq!(window(&system), Some(100));
+        assert!(system.insert_keyframe(&frame(101), 10.1, 0, &[]));
+        assert_eq!(window(&system), Some(100));
+        assert!(system.insert_keyframe(&frame(102), 10.2, 0, &[]));
+        assert_eq!(window(&system), None);
+        assert_eq!(system.own_window, None);
+    }
+
+    #[test]
+    fn a_lost_relocalization_into_an_older_segment_lifts_the_own_window() {
+        let mut system = system(3);
+        system.finish_bootstrap(100, 100, 10.0);
+        assert_eq!(window(&system), Some(100));
+        system.adopt_relocalized_pose(Pose3d::IDENTITY, 2, 10.5, true);
+        assert_eq!(window(&system), None);
+        assert_eq!(system.own_window, None);
+    }
+}

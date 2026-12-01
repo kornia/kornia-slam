@@ -38,7 +38,7 @@ pub use state::{TrackingResult, TrackingStatus};
 pub use validation::ConfigError;
 
 use crate::frontend::{FrontendObservation, OrbFrontend};
-use recovery::{BridgeAnchor, RunawayDetector, Segments, TiltMonitor};
+use recovery::{BridgeAnchor, OwnWindow, RunawayDetector, Segments, TiltMonitor};
 use state::{SystemMode, SystemState};
 
 use crate::tracking::{
@@ -217,6 +217,9 @@ pub struct SlamSystem {
     reseed_tracked_sec: f64,
     /// The map's segments, kept only with `recovery.relocalize_when_lost`.
     segments: Segments,
+    /// The re-seeded segment's own window while it is open
+    /// (`reseed.own_window_keyframes`).
+    own_window: Option<OwnWindow>,
     /// `None` unless a session is recorded.
     session: Option<session_log::SessionLog>,
     tracking_config: TrackingConfig,
@@ -357,6 +360,7 @@ impl SlamSystem {
             reseed_level_rad: 0.0,
             reseed_tracked_sec: 0.0,
             segments: Segments::default(),
+            own_window: None,
             session: None,
             tracking_config: settings.tracking,
             growth_neighbours: settings.growth_neighbours,
@@ -1352,6 +1356,12 @@ impl SlamSystem {
     /// the camera-to-body extrinsic is known, since it relates IMU deltas to
     /// camera poses; otherwise tracking is visual-only.
     fn finish_bootstrap(&mut self, first_kf_idx: usize, kf_idx: usize, timestamp_sec: f64) {
+        let own_window = (self.state.reseeding() && self.recovery.own_window_keyframes > 1)
+            .then_some(OwnWindow {
+                start_kf: first_kf_idx,
+                keyframes: 1,
+            });
+        self.set_own_window(own_window);
         // A seed queues no growth: its landmarks exist once it is published.
         self.growth_done_through = self.growth_done_through.max(Some(kf_idx));
         if self.recovery.relocalize_when_lost {
@@ -1372,6 +1382,24 @@ impl SlamSystem {
             SystemMode::Tracking
         };
         self.inertial.last_keyframe_timestamp_sec = Some(timestamp_sec);
+    }
+
+    /// Opens or closes the own window, in the tracker's local map too.
+    fn set_own_window(&mut self, own_window: Option<OwnWindow>) {
+        self.own_window = own_window;
+        self.tracker
+            .set_window_start(own_window.map(|window| window.start_kf));
+    }
+
+    /// Counts a keyframe into the open own window, closing it once it holds
+    /// `own_window_keyframes`.
+    fn count_own_window_keyframe(&mut self) {
+        let Some(mut window) = self.own_window else {
+            return;
+        };
+        window.keyframes += 1;
+        let open = window.keyframes < self.recovery.own_window_keyframes;
+        self.set_own_window(open.then_some(window));
     }
 
     /// Tracks on from a relocalization found while re-seeding. The pose jumped
@@ -3028,6 +3056,9 @@ impl SlamSystem {
         let predicted_position = self.state.pose_world_to_cam.camera_centre();
         let max_jump_m = self.relocalization.max_jump_m;
         let mut refused = Vec::new();
+        // The own window would hold out the older segment a candidate comes
+        // from; it is put back when nothing is found.
+        self.tracker.set_window_start(None);
         let segments = &self.segments;
         let found = {
             let map = self.map.lock().unwrap();
@@ -3059,6 +3090,7 @@ impl SlamSystem {
             ));
         }
         let Some(found) = found else {
+            self.set_own_window(self.own_window);
             return false;
         };
         self.dbg(format!(
@@ -3080,6 +3112,8 @@ impl SlamSystem {
         timestamp_sec: f64,
         lost: bool,
     ) {
+        // A relocalized segment tracks against the map it was found in.
+        self.set_own_window(None);
         // While lost the inertial state is kept, so the camera keeps its
         // camera-frame velocity across the jump.
         if self.relocalization.while_lost || lost {
@@ -3250,11 +3284,22 @@ impl SlamSystem {
         // that already contains the current keyframe would triangulate it
         // against itself and drop the oldest real neighbour. Selection policy
         // belongs to mapping.
-        let growth_plan = keyframe_mapping::prepare_keyframe_growth(
-            &self.map.lock().unwrap(),
-            frame.idx,
-            self.growth_neighbours,
-        );
+        let growth_plan = {
+            let map = self.map.lock().unwrap();
+            match self.own_window {
+                Some(window) => keyframe_mapping::prepare_seeded_window_growth(
+                    &map,
+                    frame.idx,
+                    self.growth_neighbours,
+                    window.start_kf,
+                ),
+                None => keyframe_mapping::prepare_keyframe_growth(
+                    &map,
+                    frame.idx,
+                    self.growth_neighbours,
+                ),
+            }
+        };
 
         // An edge across a relocalization jump would hold the jump rigid: this
         // keyframe starts the next edge instead. An anchor gets none.
@@ -3301,6 +3346,7 @@ impl SlamSystem {
         }
 
         self.state.current_keyframe_idx = Some(frame.idx);
+        self.count_own_window_keyframe();
         if anchor {
             // The IMU chain, its sample buffer, the next keyframe's edge and a
             // pending relocalization jump stay with the last tracked keyframe.

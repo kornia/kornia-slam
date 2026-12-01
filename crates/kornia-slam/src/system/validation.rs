@@ -74,6 +74,11 @@ pub enum ConfigError {
     )]
     LostRelocalizationWithoutKeptInertialState,
     #[error(
+        "tracking_loss.reseed.own_window_keyframes holds a re-seed that keeps the inertial \
+         state: set tracking_loss.reseed.keep_inertial"
+    )]
+    OwnWindowWithoutKeptInertialState,
+    #[error(
         "tracking.pose_inertial_min_inliers WithPrediction has no effect with tracking.pose_inertial \
          Off: it is the bar after the pose-inertial solve"
     )]
@@ -699,6 +704,9 @@ fn validate_recovery(recovery: &RecoveryConfig, imu: bool) -> Result<(), ConfigE
     if recovery.relocalize_when_lost && !recovery.keep_inertial {
         return Err(ConfigError::LostRelocalizationWithoutKeptInertialState);
     }
+    if recovery.own_window_keyframes > 0 && !recovery.keep_inertial {
+        return Err(ConfigError::OwnWindowWithoutKeptInertialState);
+    }
     if recovery.keep_inertial && !imu {
         return Err(ConfigError::InertialKnobWithoutImu(
             "tracking_loss.reseed.keep_inertial",
@@ -714,6 +722,11 @@ fn validate_recovery(recovery: &RecoveryConfig, imu: bool) -> Result<(), ConfigE
         at("min_cold_start_points"),
         recovery.min_cold_start_points as f64,
         AT_LEAST_ONE,
+    )?;
+    check(
+        at("own_window_keyframes"),
+        recovery.own_window_keyframes as f64,
+        OWN_WINDOW_KEYFRAMES,
     )
 }
 
@@ -1010,6 +1023,7 @@ const AT_LEAST_ONE: Requirement = Requirement("finite and >= 1", |v| v >= 1.0);
 const ACTIVE_KEYFRAMES: Requirement = Requirement("in [1, 100]", |v| {
     (1.0..=MAX_ACTIVE_KEYFRAMES as f64).contains(&v)
 });
+const OWN_WINDOW_KEYFRAMES: Requirement = Requirement("in [0, 100]", |v| v <= 100.0);
 const UNIT_INTERVAL: Requirement = Requirement("in [0, 1]", |v| (0.0..=1.0).contains(&v));
 const OPEN_UNIT: Requirement = Requirement("in (0, 1)", |v| v > 0.0 && v < 1.0);
 const OPEN_UNIT_UPPER: Requirement = Requirement("in (0, 1]", |v| v > 0.0 && v <= 1.0);

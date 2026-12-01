@@ -810,6 +810,7 @@ fn tracking_loss_defaults_reproduce_the_base() {
     assert_eq!(grace.min_imu_confidence_sec, 2.0);
     assert_eq!(grace.keyframe_interval_while_lost_sec, 0.2);
     assert!(!orb.tracking_loss.reseed.relocalize_when_lost);
+    assert_eq!(orb.tracking_loss.reseed.own_window_keyframes, 0);
     assert_eq!(
         orb.tracking_loss.keyframes_while_lost,
         crate::tracking::KeyframesWhileLost::Enabled
@@ -1370,6 +1371,36 @@ fn a_kept_inertial_state_needs_the_imu_and_a_held_seed_needs_it_kept() {
             Some(format!("tracking_loss.reseed.{name}"))
         );
     }
+}
+
+/// The own window holds a kept re-seed, so it needs the inertial state
+/// kept, and is bounded so it lifts.
+#[test]
+fn the_own_window_needs_a_kept_inertial_state_and_at_most_100_keyframes() {
+    let with = |keep: bool, own: usize| {
+        let mut config = SystemConfig {
+            sensors: sensors(CameraSelection::Stereo, true),
+            ..SystemConfig::default()
+        };
+        let reseed = &mut orb_mut(&mut config).tracking_loss.reseed;
+        reseed.keep_inertial = keep;
+        reseed.own_window_keyframes = own;
+        config
+    };
+    assert_eq!(with(true, 100).validate(), Ok(()));
+    assert_eq!(
+        with(false, 3).validate(),
+        Err(ConfigError::OwnWindowWithoutKeptInertialState)
+    );
+    assert_eq!(
+        invalid_setting(&with(true, 101)),
+        Some("tracking_loss.reseed.own_window_keyframes".to_string())
+    );
+    let header = with(true, 3).to_string();
+    assert!(
+        header.contains("(50 cold), own window 3 keyframes\n"),
+        "{header}"
+    );
 }
 
 /// The knob runs only on the frames of a kept re-seed and draws its

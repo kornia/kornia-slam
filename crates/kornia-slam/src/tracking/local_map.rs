@@ -29,6 +29,9 @@ pub struct LocalMapSelectionConfig {
     pub min_selected_before_fallback: usize,
     /// Which keyframes the selection admits.
     pub rules: LocalMapRules,
+    /// Keep only points observed by a keyframe at or after this one: a
+    /// re-seeded segment tracking its own window. `None` keeps every point.
+    pub window_start_kf: Option<usize>,
 }
 
 /// How tracking picks its local keyframes.
@@ -65,6 +68,7 @@ impl Default for LocalMapSelectionConfig {
             min_covis_weight: 15,
             min_selected_before_fallback: 4,
             rules: LocalMapRules::Kornia,
+            window_start_kf: None,
         }
     }
 }
@@ -77,7 +81,7 @@ pub fn select_local_map_points<D: Descriptor>(
     current_keyframe: Option<&Keyframe<D>>,
     config: LocalMapSelectionConfig,
 ) -> LocalMapSelection {
-    match config.rules {
+    let mut selection = match config.rules {
         LocalMapRules::Kornia => LocalMapSelection {
             points: select_voted_points(map, tracked_matches, current_keyframe, config),
             most_voted_keyframe: None,
@@ -85,7 +89,21 @@ pub fn select_local_map_points<D: Descriptor>(
         LocalMapRules::OrbSlam3 => {
             select_orb_slam3_points(map, tracked_matches, current_keyframe, config)
         }
+    };
+    if let Some(start) = config.window_start_kf {
+        filter_to_window(map, &mut selection.points, start);
     }
+    selection
+}
+
+/// Keeps the points of `points` observed by a keyframe at or after
+/// `window_start_kf`.
+fn filter_to_window<D: Descriptor>(map: &Map<D>, points: &mut Vec<usize>, window_start_kf: usize) {
+    points.retain(|&idx| {
+        map.map_points()
+            .get(idx)
+            .is_some_and(|mp| mp.observer_keyframes().any(|kf| kf >= window_start_kf))
+    });
 }
 
 /// ORB-SLAM3's local keyframes stop growing past 80 (`Tracking.cc:3535`).
@@ -354,6 +372,46 @@ mod tests {
             }
         }
         map
+    }
+
+    #[test]
+    fn no_window_keeps_every_selected_point() {
+        let map = chain_map(30);
+        let tracked: Vec<(usize, usize)> = (0..20).map(|i| (i, i)).collect();
+        let select = |window_start_kf| {
+            select_local_map_points(
+                &map,
+                &tracked,
+                map.get_keyframe(29),
+                LocalMapSelectionConfig {
+                    window_start_kf,
+                    ..LocalMapSelectionConfig::default()
+                },
+            )
+            .points
+        };
+        assert_eq!(LocalMapSelectionConfig::default().window_start_kf, None);
+        assert!(select(None).iter().any(|&point| point < 560));
+        assert_eq!(select(None), select(Some(0)));
+    }
+
+    /// A segment re-seeded at keyframe 29 keeps only the points its own
+    /// keyframes observe, the 20 it seeded and the 20 it shares with 28,
+    /// though the tracked points vote for keyframes 0 and 1.
+    #[test]
+    fn a_reseeded_segment_selects_only_its_own_points() {
+        let map = chain_map(30);
+        let tracked: Vec<(usize, usize)> = (0..20).map(|i| (i, i)).collect();
+        let selection = select_local_map_points(
+            &map,
+            &tracked,
+            map.get_keyframe(29),
+            LocalMapSelectionConfig {
+                window_start_kf: Some(29),
+                ..LocalMapSelectionConfig::default()
+            },
+        );
+        assert_eq!(selection.points, (560..600).collect::<Vec<_>>());
     }
 
     /// Captured on the selection before `LocalMapRules` existed: the
