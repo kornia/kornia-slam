@@ -1,6 +1,22 @@
 //! Run counters of the per-frame estimators, so their decisions are visible
 //! without debug logs.
 
+/// Why the latest frame was [`TrackingStatus::Skipped`](super::TrackingStatus::Skipped).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SkipKind {
+    /// No map to track against: bootstrap is waiting, failed, or restarted
+    /// after a give-up. The reported pose is the last one before the loss.
+    Bootstrap,
+    /// Tracking failed and the pose was carried on the motion prediction:
+    /// the IMU when `inertial`, otherwise the constant-velocity model.
+    /// `trusted` when the IMU was confident and the coast was not a runaway.
+    Coasting { inertial: bool, trusted: bool },
+    /// A re-seed is waiting for its map, and the pose was carried on the kept
+    /// inertial state rather than held.
+    Reseeding,
+}
+
 /// Tallies since [`SlamSystem::build`](super::SlamSystem::build).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]

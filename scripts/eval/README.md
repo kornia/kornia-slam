@@ -23,7 +23,7 @@ BIN=target/release/kornia-slam VOCAB=weights/ORBvoc.txt KNOBS='mapping: ( execut
 python scripts/eval/score.py runs/main_* > scores.jsonl
 
 # 4. Tabulate one scored file and one metric.
-python scripts/eval/table.py scores.jsonl --key kornia_slam_raw.csv@nearest --metric ate_se3_rmse
+python scripts/eval/table.py scores.jsonl --key traj.txt --metric ate_se3_rmse
 ```
 
 `run.sh` takes its settings from the environment; the header of each script lists them. `RUNS`
@@ -55,7 +55,7 @@ gets `{"error": reason}`.
 
 | key | meaning |
 |---|---|
-| `pose` | `body` (TUM trajectories) or `camera_centre` (`kornia_slam_raw.csv`) |
+| `pose` | `body` (TUM trajectories) |
 | `n_est`, `n_assoc` | estimated poses, and those associated with a ground-truth pose |
 | `total_frames`, `tracked_pct` | cam0 frames with a cam1 partner (all cam0 frames without cam1), and `n_assoc / total_frames` |
 | `ate_se3_rmse`, `ate_se3_mean` | ATE (m) after SE(3) alignment, scale fixed: the primary number |
@@ -66,26 +66,21 @@ gets `{"error": reason}`.
 
 Scored files:
 
-- `traj.txt`, `traj_smoothed.txt`, `traj_vio.txt`: body poses, written when the binary has the
-  matching output flags (`run.sh` adds `--trajectory-out` when `--help` lists it).
-- `kornia_slam_raw.csv`: the `--evaluate` camera centres, associated within 5 ms. Its rows carry
-  no timestamps; row *i* takes the cam0 stamp of the frame named by the *i*-th status line in
-  `err.log`.
-- `kornia_slam_raw.csv@nearest`: the same with the nearest ground-truth pose at any distance. Its
-  `ate_sim3_rmse` and `n_assoc` equal the app's own `ATE RMSE` and `Frames evaluated`.
+- `traj.txt`, `traj_smoothed.txt`, `traj_vio.txt`: body poses of the scored frames (tracked
+  frames and trusted inertial coasts), written when the binary has the matching output flags
+  (`run.sh` adds `--trajectory-out` when `--help` lists it). Stamps and poses come from these
+  files alone; `err.log`, when present, only adds the `[summary]` counters under `s`.
 - `<file>@crop`, with `score.py --crop-to TEMPLATE`: only the frames the trajectory at `TEMPLATE`
   covers (`{seq}` expands to the sequence), to compare with a system that drops frames.
 
-Camera-centre and body trajectories differ by the constant cam0 lever arm, so their ATEs differ
-too (by a few millimetres to centimetres on EuRoC). Never put the two in one table: `table.py`
-takes one `--key` per table for this reason. Its footer counts each status, plus the ok runs with
+`table.py` takes one `--key` per table. Its footer counts each status, plus the ok runs with
 no entry for the key or no value for the metric, which are in no median.
 
 `evaluate.py` scores a single trajectory without a run directory:
 
 ```bash
 python scripts/eval/evaluate.py data/euroc/MH_01_easy traj.txt --rpe 1,10
-python scripts/eval/evaluate.py data/euroc/MH_01_easy kornia_slam_raw.csv --fmt kornia --log err.log --nearest-gt
+python scripts/eval/evaluate.py data/euroc/MH_01_easy kornia_slam_raw.csv --fmt kornia --log err.log --nearest-gt  # runs before --trajectory-out
 ```
 
 ## TUM-VI

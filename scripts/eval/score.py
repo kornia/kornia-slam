@@ -5,8 +5,8 @@ Reads arm, seq, data, start and rep from RUNDIR/meta.txt. Status is "not done" (
 "invalid" (header guard tripped), "failed" (done with rc != 0), "error" (the directory could not be
 read; the reason is in "error") or "ok". For an ok or failed run, scores with evaluate.py:
   traj.txt, traj_smoothed.txt, traj_vio.txt   body poses (tum), with RPE over 1 s and 10 s
-  kornia_slam_raw.csv                         camera centres, 5 ms association
-  kornia_slam_raw.csv@nearest                 the same with nearest ground truth (the app's printout)
+Stamps and poses come from the trajectory files only. err.log, when present, gives the [summary]
+counters under "s"; a run without it still scores.
 --crop-to TEMPLATE (with {seq}, e.g. results/orbslam3/{seq}/f_run.txt) adds <file>@crop, scored only on
 the frames that trajectory covers. A file that cannot be scored gets {"error": reason}.
 Exits 1 when any directory has status "error", after printing every line.
@@ -20,9 +20,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from evaluate import BadInput, evaluate, lines  # noqa: E402
 
-TUM_FILES = ('traj.txt', 'traj_smoothed.txt', 'traj_vio.txt')
-KORNIA_FILE = 'kornia_slam_raw.csv'
-ALLOWED = TUM_FILES + (KORNIA_FILE,)
+ALLOWED = ('traj.txt', 'traj_smoothed.txt', 'traj_vio.txt')
 
 
 def read_meta(d):
@@ -53,10 +51,7 @@ def ev(run_dir, data, name, crop=None, **kw):
     if name not in ALLOWED:
         sys.exit(f'score.py: refusing {name}: only {ALLOWED} are scored')
     path = os.path.join(run_dir, name)
-    if name == KORNIA_FILE:
-        kw.update(fmt='kornia', log=os.path.join(run_dir, 'err.log'))
-    else:
-        kw.update(fmt='tum', rpe_deltas='1,10')
+    kw.update(fmt='tum', rpe_deltas='1,10')
     try:
         return evaluate(data, path, keep=crop, **kw)
     except BadInput as e:
@@ -90,15 +85,14 @@ def one(d, crop_to=None):
         raise BadInput(f'{d}/done has no rc= and wall=')
     r['rc'], r['wall'] = int(rc.group(1)), int(wall.group(1))
     r['meta'] = meta
-    r['s'] = summary('\n'.join(lines(os.path.join(d, 'err.log'))))
+    log = os.path.join(d, 'err.log')
+    r['s'] = summary('\n'.join(lines(log))) if os.path.exists(log) else {}
     crop = crop_stamps(crop_to.format(seq=meta['seq'])) if crop_to else None
     for f in ALLOWED:
         p = os.path.join(d, f)
         if not (os.path.exists(p) and os.path.getsize(p)):
             continue
         r[f] = ev(d, meta['data'], f)
-        if f == KORNIA_FILE:
-            r[f + '@nearest'] = ev(d, meta['data'], f, nearest_gt=True)
         if crop is not None:
             r[f + '@crop'] = ev(d, meta['data'], f, crop=crop)
     # A timeout (124) or crash leaves a partial trajectory: scored for diagnosis, kept out of tables.

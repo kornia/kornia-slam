@@ -298,6 +298,14 @@ fn imu_buffer_stays_bounded_while_bootstrap_keeps_failing() {
 }
 
 #[test]
+fn a_frame_before_the_map_is_a_bootstrap_skip() {
+    let mut system = SlamSystem::build(mono(), stereo_imu_rig()).unwrap();
+    let result = system.process_image(stamp(0), &textured(0)).unwrap();
+    assert_eq!(result.status, TrackingStatus::Skipped);
+    assert_eq!(result.skip, Some(SkipKind::Bootstrap));
+}
+
+#[test]
 fn image_history_follows_successful_frames_only() {
     let mut system = SlamSystem::build(mono(), stereo_imu_rig()).unwrap();
     let (first, second, third) = (textured(0), textured(2), textured(4));
@@ -1637,6 +1645,30 @@ mod pose_gate {
         )
     }
 
+    /// A refused frame coasts on the IMU and says so; a tracked one has no skip.
+    #[test]
+    fn tracking_result_skip_is_none_on_tracked_frames() {
+        let mut system = sliding_stereo_inertial(15);
+        for idx in 0..5 {
+            process(&mut system, idx);
+        }
+        let tracked = process(&mut system, 5);
+        trust_a_tiny_covariance(&mut system);
+        let refused = process(&mut system, 6);
+
+        assert_ne!(tracked.status, TrackingStatus::Skipped);
+        assert_eq!(tracked.skip, None);
+        assert_eq!(refused.status, TrackingStatus::Skipped);
+        assert!(
+            matches!(
+                refused.skip,
+                Some(SkipKind::Coasting { inertial: true, .. })
+            ),
+            "{:?}",
+            refused.skip
+        );
+    }
+
     /// The scale needs 50 accepted frames: with 49 the frame a tiny
     /// covariance would refuse is taken and feeds the scale, and the next one
     /// is refused.
@@ -2410,6 +2442,43 @@ mod recovery_after_loss {
     }
 
     #[test]
+    fn a_carried_give_up_frame_keeps_its_reseed_reason() {
+        let mut system = kept(7.0);
+        system.inertial.latest_image_timestamp_sec = Some(15.0);
+        system.process_imu(&level_samples(14.0, 400, Vec3F64::ZERO));
+        let mut status = TrackingStatus::Skipped;
+
+        let result = system
+            .recover_or_coast(&mut status, stereo_frame(140), centred_at(7.0), 15.0)
+            .expect("an empty map gives up at once");
+
+        assert_eq!(result.status, TrackingStatus::Skipped);
+        assert!(system.state.reseeding());
+        assert!(!system.reseed_held, "the coast was plausible");
+        assert_eq!(system.last_skip, Some(SkipKind::Reseeding));
+    }
+
+    /// A re-seed frame through the public entry point reports `Reseeding` on
+    /// its result, where the trajectory writer reads it.
+    #[test]
+    fn a_reseed_frame_reports_reseeding_on_its_result() {
+        let mut system = reseeding_system();
+        let dark = Image::from_size_val(
+            ImageSize {
+                width: 376,
+                height: 240,
+            },
+            0u8,
+        )
+        .unwrap();
+
+        let result = system.process_stereo(15.05, &dark, &dark).unwrap();
+
+        assert_eq!(result.status, TrackingStatus::Skipped);
+        assert_eq!(result.skip, Some(SkipKind::Reseeding));
+    }
+
+    #[test]
     fn a_plausible_coast_seeds_the_next_map_there_and_keeps_the_inertial_state() {
         let mut system = kept(7.0);
 
@@ -3115,6 +3184,7 @@ mod recovery_after_loss {
         let result = system.bootstrap_step(empty, 15.05);
 
         assert_eq!(result.status, TrackingStatus::Skipped);
+        assert_eq!(system.last_skip, Some(SkipKind::Reseeding));
         assert_eq!(system.state.last_frame_timestamp_sec, 15.05);
         let centre = system.state.pose_world_to_cam.camera_centre();
         assert!((centre.x - (7.0 + 1.2 * 0.05)).abs() < 1e-6, "{centre:?}");

@@ -30,6 +30,8 @@ pub struct TrackingResult {
     pub pose_world_to_cam: Pose3d,
     /// Status for this frame.
     pub status: TrackingStatus,
+    /// Why the frame was skipped; `None` unless `status` is `Skipped`.
+    pub skip: Option<super::SkipKind>,
 }
 
 /// Mutable pipeline state carried across frames.
