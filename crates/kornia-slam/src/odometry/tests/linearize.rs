@@ -13,7 +13,7 @@ use crate::inertial::nav_state::FrameNavState;
 use crate::odometry::config::{VioTuning, VisualJacobians};
 use crate::odometry::landmarks::{Landmark, LandmarkStore};
 use crate::odometry::linearize::{
-    Cost, Linearization, Order, Rows, VarKind, cost, landmark_rows, linearize,
+    Cost, Linearization, Order, Rows, VarKind, cost, landmark_rows, linearize, trial_cost,
 };
 use crate::odometry::solve::{SolveScratch, apply_landmark_step, optimize};
 use crate::odometry::state::{STATE_DOF, StateWithLin};
@@ -554,4 +554,65 @@ fn a_lambda_max_exit_is_not_convergence() {
     assert_eq!(stop_after_reject(1e3, 1e2, 0.0), Some(false));
     assert_eq!(stop_after_reject(1.0, 1e2, 0.0), Some(true));
     assert_eq!(stop_after_reject(1.0, 1e2, 1.0), None);
+}
+
+/// A row whose point is in front of the target camera at its current pose
+/// but behind it at the first estimate has no Jacobian under
+/// `FirstEstimate`. The LM baseline (the linearization's cost) and a trial
+/// at the same values must then count the same rows.
+#[test]
+fn the_trial_cost_counts_the_linearized_rows_only() {
+    let mut window = two_state_window();
+    let id1 = 100_000_000;
+    let state = window.states.get_mut(&id1).unwrap();
+    state.set_linearized();
+    let back = SVecF64::<STATE_DOF>::from_fn(|r, _| if r == 0 { 0.1 } else { 0.0 });
+    state.apply_increment(&back);
+    let pose0 = window.frame_pose(0).unwrap();
+    let point_h = Vec3F64::new(0.0, 0.0, 0.07);
+    let point_w = pose0.inverse().transform_point(&point_h);
+    assert!(
+        window
+            .frame_jacobian_pose(id1)
+            .unwrap()
+            .transform_point(&point_w)
+            .z
+            < 0.0
+    );
+    let current = window.frame_pose(id1).unwrap();
+    assert!(current.transform_point(&point_w).z > 0.0);
+    let mut observations = BTreeMap::new();
+    observations.insert((0, 0u8), project(&views()[0], &pose0, &point_w));
+    let mut seen = project(&views()[0], &current, &point_w);
+    seen[0] += 3.0;
+    observations.insert((id1, 0u8), seen);
+    window.landmarks.insert(
+        60,
+        Landmark {
+            host: 0,
+            value: AnchoredLandmark::from_host_point(&point_h).unwrap(),
+            observations,
+        },
+    );
+    let mut lin = Linearization::default();
+    linearize(&window, &mut lin).unwrap();
+    let trial = trial_cost(&window, &lin, &mut Vec::new());
+    assert_eq!(trial.total(), lin.cost.total());
+}
+
+/// A trial that pushes a linearized row past the depth gate is not cheaper
+/// for losing that row: its cost is infinite, so LM rejects the step.
+#[test]
+fn a_trial_that_drops_a_linearized_row_is_rejected() {
+    let mut window = two_state_window();
+    let mut lin = Linearization::default();
+    linearize(&window, &mut lin).unwrap();
+    let baseline = trial_cost(&window, &lin, &mut Vec::new());
+    assert!(baseline.total().is_finite());
+    // The target frame sits 12 cm ahead along the host's view: a large
+    // inverse distance puts the point behind it.
+    window.landmarks.get_mut(0).unwrap().value.inverse_distance = 20.0;
+    let trial = trial_cost(&window, &lin, &mut Vec::new());
+    assert!(trial.skipped > 0);
+    assert!(trial.total().is_infinite(), "{trial:?}");
 }

@@ -11,7 +11,7 @@ use kornia_factors::reprojection::{
 };
 
 use super::config::VisualJacobians;
-use super::landmarks::{Landmark, LandmarkId};
+use super::landmarks::{Landmark, LandmarkId, ObservationKey};
 use super::marginalize::MissingVariable;
 use super::state::{FrameId, POSE_DOF, STATE_DOF};
 use super::window::{ImuEdge, Window};
@@ -125,6 +125,19 @@ pub(crate) fn landmark_rows(
     block: &mut LandmarkBlock,
     cost: &mut Cost,
 ) -> Option<()> {
+    landmark_rows_keyed(window, lm, order, rows, block, cost, None)
+}
+
+/// [`landmark_rows`], appending the key of every row that entered to `keys`.
+fn landmark_rows_keyed(
+    window: &Window,
+    lm: &Landmark,
+    order: &Order,
+    rows: Rows<'_>,
+    block: &mut LandmarkBlock,
+    cost: &mut Cost,
+    mut keys: Option<&mut Vec<ObservationKey>>,
+) -> Option<()> {
     let host_offset = order.pose_offset(lm.host)?;
     let host = window.frame_pose(lm.host)?;
     let arm = window.tuning.visual_jacobians;
@@ -178,6 +191,9 @@ pub(crate) fn landmark_rows(
         let (weight, row_cost) = huber(&residual, tuning.pixel_sigma, tuning.huber_px);
         cost.vision += row_cost;
         cost.rows[usize::from(camera).min(1)] += 1;
+        if let Some(keys) = keys.as_deref_mut() {
+            keys.push((frame, camera));
+        }
         if frame == lm.host {
             block.add_row(None, None, &row.d_landmark, &residual, weight);
             continue;
@@ -243,6 +259,7 @@ fn tangent_jacobian(window: &Window, arm: VisualJacobians, id: FrameId) -> Optio
 }
 
 /// The cost of landmark `lm`'s rows at the current values.
+#[cfg(test)]
 fn landmark_cost(window: &Window, lm: &Landmark, cost: &mut Cost) {
     let Some(host) = window.frame_pose(lm.host) else {
         return;
@@ -311,6 +328,8 @@ pub(crate) struct Linearization {
     pub used_blocks: usize,
     pub fixed_landmarks: usize,
     pub cost: Cost,
+    /// The rows that entered, per used block: the trial cost counts these.
+    row_keys: Vec<Vec<ObservationKey>>,
     /// Scratch: the prior's deltas and its system offsets.
     delta: Vec<f64>,
     offsets: Vec<usize>,
@@ -343,10 +362,24 @@ pub(crate) fn linearize(window: &Window, lin: &mut Linearization) -> Result<(), 
     for (&id, lm) in window.landmarks.iter() {
         if lin.used_blocks == lin.blocks.len() {
             lin.blocks.push((id, LandmarkBlock::default()));
+            lin.row_keys.push(Vec::new());
         }
         let (slot_id, block) = &mut lin.blocks[lin.used_blocks];
         *slot_id = id;
-        if landmark_rows(window, lm, &lin.order, Rows::All, block, &mut lin.cost).is_none() {
+        let keys = &mut lin.row_keys[lin.used_blocks];
+        keys.clear();
+        let rows = Rows::All;
+        if landmark_rows_keyed(
+            window,
+            lm,
+            &lin.order,
+            rows,
+            block,
+            &mut lin.cost,
+            Some(keys),
+        )
+        .is_none()
+        {
             continue;
         }
         if !block.prepare() {
@@ -367,13 +400,62 @@ pub(crate) fn reduce(lin: &mut Linearization, lambda: f64, lambda_min: f64) {
     }
 }
 
-/// The window's cost at its current values.
+/// The window's cost at its current values, every observation counted.
 #[cfg(test)]
 pub(crate) fn cost(window: &Window) -> Cost {
     cost_with(window, &mut Vec::new())
 }
 
+/// The cost at the current values of the factors `lin` linearized: prior,
+/// IMU edges and exactly the visual rows that entered, so LM compares a
+/// trial with its baseline on one objective. A row that now fails the
+/// depth gate makes the cost infinite, which rejects the step. `delta` is
+/// scratch for the prior's deltas.
+pub(crate) fn trial_cost(window: &Window, lin: &Linearization, delta: &mut Vec<f64>) -> Cost {
+    window.prior_delta_into(&window.prior, delta);
+    let mut cost = Cost {
+        prior: window.prior.cost(delta),
+        ..Cost::default()
+    };
+    for (&from, edge) in &window.imu {
+        if let Some((c, ..)) = imu_edge(window, from, edge) {
+            cost.imu += c;
+        }
+    }
+    let tuning = &window.tuning;
+    for ((id, _), keys) in lin.blocks[..lin.used_blocks].iter().zip(&lin.row_keys) {
+        let (Some(lm), true) = (window.landmarks.get(*id), !keys.is_empty()) else {
+            continue;
+        };
+        let Some(host) = window.frame_pose(lm.host) else {
+            continue;
+        };
+        for &(frame, camera) in keys {
+            let (Some(view), Some(target), Some(pixel)) = (
+                window.cameras.get(usize::from(camera)),
+                window.frame_pose(frame),
+                lm.observations.get(&(frame, camera)),
+            ) else {
+                continue;
+            };
+            let target = view.camera_from_primary.compose(&target);
+            match anchored_residual(&host, &target, &lm.value, *pixel, &view.camera, MIN_DEPTH_M) {
+                Some(residual) => {
+                    cost.vision += huber(&residual, tuning.pixel_sigma, tuning.huber_px).1;
+                    cost.rows[usize::from(camera).min(1)] += 1;
+                }
+                None => {
+                    cost.skipped += 1;
+                    cost.vision = f64::INFINITY;
+                }
+            }
+        }
+    }
+    cost
+}
+
 /// [`cost`] with `delta` as scratch for the prior's deltas.
+#[cfg(test)]
 pub(crate) fn cost_with(window: &Window, delta: &mut Vec<f64>) -> Cost {
     window.prior_delta_into(&window.prior, delta);
     let mut cost = Cost {

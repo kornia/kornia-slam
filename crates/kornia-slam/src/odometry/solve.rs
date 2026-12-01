@@ -6,7 +6,7 @@ use kornia_algebra::SVecF64;
 use kornia_factors::reprojection::AnchoredLandmark;
 
 use super::landmarks::{LandmarkId, LandmarkStore};
-use super::linearize::{Linearization, VarKind, cost_with, linearize, reduce};
+use super::linearize::{Linearization, VarKind, linearize, reduce, trial_cost};
 use super::state::{FrameId, POSE_DOF, PoseWithLin, STATE_DOF, StateWithLin};
 use super::window::Window;
 use crate::solver::lm::{DampedScratch, damped_solve, lambda_after_accept, lambda_after_reject};
@@ -197,16 +197,21 @@ fn levenberg_marquardt(window: &mut Window, scratch: &mut SolveScratch) -> Solve
         return report;
     }
     let mut current = scratch.lin.cost.total();
-    report.rows = scratch.lin.cost.rows;
-    report.vision_cost = scratch.lin.cost.vision;
+    let (initial_rows, initial_vision) = (scratch.lin.cost.rows, scratch.lin.cost.vision);
+    report.rows = initial_rows;
+    report.vision_cost = initial_vision;
     report.initial_cost = current;
     report.landmarks_fixed = scratch.lin.fixed_landmarks;
     let mut iteration = 0;
     while iteration <= tuning.lm_iterations {
         if !damped_step(scratch, &mut lambda, &mut vee, tuning.lm_lambda_min) {
+            // The states go back to the prediction, and so do the visual
+            // diagnostics of an accepted step.
             scratch.start.restore(window);
             report.failed = true;
             report.final_cost = report.initial_cost;
+            report.rows = initial_rows;
+            report.vision_cost = initial_vision;
             return report;
         }
         let max_step = scratch
@@ -222,7 +227,7 @@ fn levenberg_marquardt(window: &mut Window, scratch: &mut SolveScratch) -> Solve
             &scratch.increment,
             &scratch.landmark_steps,
         );
-        let evaluated = cost_with(window, &mut scratch.delta);
+        let evaluated = trial_cost(window, &scratch.lin, &mut scratch.delta);
         let next = evaluated.total();
         let actual = current - next;
         let quality = actual / decrease;
@@ -244,6 +249,8 @@ fn levenberg_marquardt(window: &mut Window, scratch: &mut SolveScratch) -> Solve
             if linearize(window, &mut scratch.lin).is_err() {
                 break;
             }
+            // The new linearization may keep other rows: compare against it.
+            current = scratch.lin.cost.total();
             report.landmarks_fixed = report.landmarks_fixed.max(scratch.lin.fixed_landmarks);
         } else {
             scratch.backup.restore(window);
