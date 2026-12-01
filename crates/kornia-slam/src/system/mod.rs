@@ -18,6 +18,7 @@ mod session_log;
 mod state;
 mod stillness;
 mod validation;
+mod wheel;
 
 pub use build::BuildError;
 pub use config::{
@@ -98,6 +99,7 @@ use kornia_algebra::{Mat3F64, Mat9F64, SO3F64, Vec3F64};
 use kornia_image::Image;
 use kornia_sensors::SensorRig;
 use kornia_sensors::imu::ImuMeasurement;
+use kornia_sensors::wheel::WheelMeasurement;
 
 /// The images of one capture, kept until its features are extracted.
 #[derive(Clone, Copy)]
@@ -281,6 +283,8 @@ pub struct SlamSystem {
     adopted_keyframe: Option<usize>,
     // Number given to the next frame; it becomes the keyframe's id in the map.
     next_frame_idx: usize,
+    /// `None` unless the rig has wheels.
+    wheel: Option<wheel::WheelOdometry>,
 }
 
 impl SlamSystem {
@@ -307,13 +311,15 @@ impl SlamSystem {
             )?),
             LkKernel::F32 | LkKernel::FixedPointU8 => None,
         };
-        Ok(Self::assemble(
-            rig,
-            settings,
-            frontend,
-            loop_closer,
-            rig_flow,
-        ))
+        let wheel = rig
+            .wheels
+            .as_ref()
+            .map(wheel::WheelOdometry::new)
+            .transpose()?;
+        Ok(Self {
+            wheel,
+            ..Self::assemble(rig, settings, frontend, loop_closer, rig_flow)
+        })
     }
 
     fn assemble(
@@ -402,6 +408,7 @@ impl SlamSystem {
             gyro_rotation: None,
             adopted_keyframe: None,
             next_frame_idx: 0,
+            wheel: None,
         }
     }
 
@@ -448,6 +455,19 @@ impl SlamSystem {
             return;
         }
         self.inertial.insert_buffer_samples(samples);
+    }
+
+    /// Buffers wheel-encoder samples for the keyframes to come. Call it as
+    /// samples arrive, every sample up to an image's timestamp before that
+    /// image, like [`Self::process_imu`]. Each pair of consecutive keyframes
+    /// the samples cover becomes a wheel factor in local visual-inertial BA;
+    /// an interval with more than 0.5 s between samples, or between a
+    /// keyframe and its nearest sample, gets none. Ignored when the rig has
+    /// no wheels.
+    pub fn process_wheel(&mut self, samples: &[WheelMeasurement]) {
+        if let Some(wheel) = &mut self.wheel {
+            wheel.push(samples);
+        }
     }
 
     /// Extracts features from one image captured at `timestamp_sec` (on the
@@ -2396,6 +2416,9 @@ impl SlamSystem {
     /// online calibration of the next map from the factory value.
     fn reset_tracking(&mut self) {
         self.map.lock().unwrap().note_reset();
+        if let Some(wheel) = &mut self.wheel {
+            wheel.reset_map();
+        }
         self.state.reset();
         self.estimator.anchor_next_frame = false;
     }
@@ -3073,6 +3096,10 @@ impl SlamSystem {
                 ..self.local_ba
             },
             tracked_inliers,
+            wheel_factors: self.wheel.as_ref().map_or_else(Vec::new, |wheel| {
+                let window = self.local_ba.large().active_keyframes;
+                wheel.recent_factors(self.local_ba.active_keyframes.max(window) + 1)
+            }),
         }
     }
 
@@ -3378,6 +3405,9 @@ impl SlamSystem {
 
         // An edge across a relocalization jump would hold the jump rigid: this
         // keyframe starts the next edge instead. An anchor gets none.
+        let chained_from = (!anchor && self.state.relocalization_jump.is_none())
+            .then_some(self.state.last_keyframe_idx)
+            .flatten();
         let imu_edge = match (
             self.state.last_keyframe_idx,
             self.inertial.last_keyframe_timestamp_sec,
@@ -3412,6 +3442,10 @@ impl SlamSystem {
                 frame.idx
             ));
             return false;
+        }
+        if let Some(wheel) = &mut self.wheel {
+            let interval = wheel.keyframe(chained_from, frame.idx, timestamp_sec);
+            self.dbg(format!("[wheel] frame={} {interval:?}", frame.idx));
         }
         if self.stereo_close_depth.is_some() && is_stereo {
             self.dbg(format!(

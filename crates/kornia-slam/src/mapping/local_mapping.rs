@@ -6,6 +6,7 @@ use std::thread::{self, JoinHandle};
 use kornia_3d::camera::PinholeCamera;
 use kornia_3d::pose::{Pose3d, TriangulationConfig};
 use kornia_algebra::Vec3F64;
+use kornia_factors::wheel_odometry::WheelOdomFactor;
 
 use crate::features::{Descriptor, RBrief};
 use crate::mapping::ba::online_calibration::OnlineCalibrationState;
@@ -49,6 +50,9 @@ pub struct KeyframeJob {
     /// PnP inliers the keyframe was tracked with, 0 when not tracked; selects
     /// [`LargeWindow`](crate::mapping::ba::LargeWindow).
     pub tracked_inliers: usize,
+    /// Wheel factors local VI-BA adds, keyed by `Frame::idx`; empty without
+    /// wheels. Visual-only BA ignores them.
+    pub wheel_factors: Vec<WheelOdomFactor>,
 }
 
 impl KeyframeJob {
@@ -80,7 +84,7 @@ fn solve_snapshot(
             camera,
             job.imu_t_bc,
             job.gravity_world,
-            &[],
+            &job.wheel_factors,
             &[],
             &params,
             calibration,
@@ -91,7 +95,7 @@ fn solve_snapshot(
             camera,
             job.imu_t_bc,
             job.gravity_world,
-            &[],
+            &job.wheel_factors,
             &[],
             &params,
         )
@@ -753,6 +757,7 @@ mod tests {
             gravity_world: Vec3F64::ZERO,
             local_ba: LocalBaParams::default(),
             tracked_inliers: 0,
+            wheel_factors: Vec::new(),
         }
     }
 
