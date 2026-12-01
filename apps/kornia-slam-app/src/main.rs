@@ -19,6 +19,7 @@ mod summary;
 mod trajectory;
 mod tui;
 mod utils;
+mod vio;
 use config::RunConfig;
 use kornia_sensors::rig_calibration::RigCalibration;
 use kornia_slam::SlamSystem;
@@ -61,6 +62,13 @@ struct Args {
     /// to its reference keyframe's final pose (ORB-SLAM3's SaveTrajectoryEuRoC)
     #[argh(option)]
     trajectory_smoothed: Option<String>,
+
+    /// like --trajectory-out, each line followed by the state and its
+    /// counts: `vx vy vz bgx bgy bgz bax bay baz landmarks obs_left
+    /// obs_right rows_left rows_right keyframe segment`; needs
+    /// `pipeline: Vio(..)`
+    #[argh(option)]
+    vio_states: Option<String>,
 
     /// spawn a Rerun viewer and stream to it (requires `--features viz`)
     #[argh(switch)]
@@ -190,6 +198,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rig = run.apply_rig_calibration(source.rig())?;
     if !tui_active && let Some(summary) = summary {
         eprintln!("{summary}");
+    }
+    if run.system.pipeline.orb().is_none() {
+        return vio::run(&args, run.system, rig, source.as_mut());
+    }
+    if args.vio_states.is_some() {
+        return Err("--vio-states needs pipeline: Vio(..)".into());
     }
     let n_frames_hint = source.n_frames_hint();
     let recording = session_recorder.is_some();
@@ -429,6 +443,7 @@ fn refuse_online_flags(args: &Args) -> Result<(), String> {
             args.trajectory_exclude_coasted,
         ),
         ("--trajectory-smoothed", args.trajectory_smoothed.is_some()),
+        ("--vio-states", args.vio_states.is_some()),
         ("--pace-timestamps", args.pace_timestamps),
         (
             "--write-rig-calibration",

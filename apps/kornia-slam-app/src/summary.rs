@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use kornia_slam::SlamSystem;
+use kornia_slam::odometry::{OdometryCounters, TimingStats};
 
 use crate::run::PacingReport;
 
@@ -111,9 +112,64 @@ pub fn pacing(p: &PacingReport) -> String {
     )
 }
 
+/// The `[summary] vio` lines of a `pipeline: Vio` run; `errors` counts the
+/// pairs the estimator saw and gave no estimate for.
+pub fn format_vio(c: &OdometryCounters, errors: usize) -> String {
+    let timing = |t: &TimingStats| format!("mean={:.1} max={:.1}", t.mean_ms(), t.max_ms);
+    format!(
+        "[summary] vio frames={} poses={} keyframes={} solves={} solve_failures={} resets={} \
+         errors={errors} iterations_mean={:.3} rejected_steps={} landmarks_mean={:.1} \
+         rows_left_mean={:.1} rows_right_mean={:.1} stereo_links={} fb_rejects={} \
+         row_gate_rejects={} movement_rejects={} landmarks_fixed={} marg_pinv={} \
+         marg_indefinite={} imu_chi2_nav={:.4} imu_chi2_marg={:.4} bias_walk_chi2={:.4} \
+         visual_chi2={:.4}\n\
+         [summary] vio_ms {}\n\
+         [summary] vio_flow_ms {}\n\
+         [summary] vio_solve_ms {}",
+        c.frames,
+        c.poses,
+        c.keyframes,
+        c.solves,
+        c.solve_failures,
+        c.resets,
+        c.iterations_mean(),
+        c.rejected_steps,
+        c.landmarks_mean(),
+        c.rows_left_mean(),
+        c.rows_right_mean(),
+        c.stereo_links,
+        c.fb_rejects,
+        c.row_gate_rejects,
+        c.movement_rejects,
+        c.landmarks_fixed,
+        c.marg_pinv,
+        c.marg_indefinite,
+        c.imu_chi2_nav(),
+        c.imu_chi2_marg(),
+        c.bias_walk_chi2(),
+        c.visual_chi2(),
+        timing(&c.total),
+        timing(&c.flow),
+        timing(&c.solve),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `score.py` reads `(\w+)=(-?[\d.]+)`: every vio field is plain
+    /// fixed-point, an empty run prints zeros, and no nullspace field is left.
+    #[test]
+    fn the_vio_lines_are_fixed_point_fields() {
+        let text = format_vio(&kornia_slam::odometry::OdometryCounters::default(), 0);
+        assert!(text.starts_with("[summary] vio frames=0 poses=0"), "{text}");
+        assert!(text.contains(" errors=0 "), "{text}");
+        assert!(text.contains("imu_chi2_marg=0.0000"), "{text}");
+        assert!(text.contains("[summary] vio_ms mean=0.0 max=0.0"), "{text}");
+        assert!(!text.contains("nullspace"), "{text}");
+        assert!(!text.contains("NaN") && !text.contains("inf"), "{text}");
+    }
 
     #[test]
     fn relocalizations_while_lost_print_only_when_counted() {
