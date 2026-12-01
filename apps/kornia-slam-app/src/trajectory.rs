@@ -31,6 +31,17 @@ impl TrajectoryWriter {
         })
     }
 
+    /// [`Self::create`] without a buffer, so a write error shows at once.
+    #[cfg(test)]
+    pub fn unbuffered(path: &Path, camera_to_body: Option<Pose3d>) -> std::io::Result<Self> {
+        Ok(Self {
+            out: std::io::BufWriter::with_capacity(0, std::fs::File::create(path)?),
+            body_to_camera: camera_to_body.map(|t_bc| t_bc.inverse()),
+            written: 0,
+            non_finite: 0,
+        })
+    }
+
     /// Writes one line at the source's own stamp unless the pose is
     /// non-finite, which is counted; returns whether it wrote.
     pub fn write(
@@ -80,7 +91,10 @@ pub fn is_finite_pose(pose: &Pose3d) -> bool {
 /// One row: the stamp as given, then `world_from_frame`.
 pub fn format_line(timestamp_ns: i64, world_from_frame: &Pose3d) -> String {
     let t = world_from_frame.translation;
-    let [qx, qy, qz, qw] = SO3F64::from_matrix(&world_from_frame.rotation).to_array();
+    let q = SO3F64::from_matrix(&world_from_frame.rotation).to_array();
+    // A rotation composed along a chain can drift off SO(3).
+    let norm = q.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let [qx, qy, qz, qw] = q.map(|v| v / norm);
     format!(
         "{timestamp_ns} {:.9} {:.9} {:.9} {qx:.9} {qy:.9} {qz:.9} {qw:.9}",
         t.x, t.y, t.z
@@ -110,7 +124,7 @@ mod tests {
             .collect()
     }
 
-    /// R073: a diverged pose is skipped and counted.
+    /// A diverged pose is skipped and counted.
     #[test]
     fn a_non_finite_pose_is_never_written() {
         let path = temp_path("nonfinite");
@@ -130,7 +144,7 @@ mod tests {
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
-    /// R076: a EuRoC stamp is written with the source's own digits.
+    /// A EuRoC stamp is written with the source's own digits.
     #[test]
     fn a_euroc_stamp_round_trips_to_the_same_digits() {
         let path = temp_path("stamp");
@@ -150,6 +164,21 @@ mod tests {
         let t_cb = t_bc.inverse();
         let pose = world_from_frame(&translation(-2.0), Some(&t_cb));
         assert!((pose.translation.x - 1.5).abs() < 1e-12, "{pose:?}");
+    }
+
+    /// A rotation that drifted off SO(3) (here scaled by 1.02, as a long
+    /// composed chain can) is still written with a unit quaternion.
+    #[test]
+    fn the_quaternion_is_written_normalized() {
+        let drifted = Pose3d::new(Mat3F64::IDENTITY * 1.02, Vec3F64::ZERO);
+        let line = format_line(0, &drifted);
+        let q: Vec<f64> = line
+            .split(' ')
+            .skip(4)
+            .map(|v| v.parse().unwrap())
+            .collect();
+        let norm = q.iter().map(|v| v * v).sum::<f64>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-8, "{line}");
     }
 
     #[test]

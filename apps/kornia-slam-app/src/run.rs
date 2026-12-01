@@ -157,7 +157,7 @@ impl Evaluation {
     }
 
     /// Pairs the body pose `T_wb` at `timestamp_sec` with the nearest
-    /// ground-truth pose; a diverged pose is left out (R073).
+    /// ground-truth pose; a diverged pose is left out.
     fn push(&mut self, timestamp_sec: f64, world_from_body: &Pose3d) {
         if !is_finite_pose(world_from_body) {
             return;
@@ -183,7 +183,7 @@ pub struct RunReport {
 }
 
 /// `--pace-timestamps`: frames refused for lateness, and the time spent
-/// reading frames, which the per-frame `ms` leaves out (R075).
+/// reading frames, which the per-frame `ms` leaves out.
 #[derive(Default)]
 pub struct PacingReport {
     pub frames_dropped_late: usize,
@@ -233,6 +233,10 @@ pub fn run_loop(
             std::thread::sleep(pacer.delay(item.timestamp_sec, Instant::now()));
             if !pacer.admit(item.timestamp_sec, Instant::now()) {
                 drop_late(item, system, outputs, &mut report);
+                // Frames can stay late for long, and Quit must still be read.
+                if let Next::Stop = poll_tui(system, outputs)? {
+                    break;
+                }
                 continue;
             }
         } else {
@@ -341,15 +345,15 @@ fn step(
     let traj_pt = trajectory_point_from_pose(&result.pose_world_to_cam);
     outputs.trajectory.push(traj_pt);
 
-    if writes_scored_pose(result.status, result.skip, outputs.scored.include_coasted) {
-        // Live sources have no integer stamp of their own.
-        let timestamp_ns = timestamp_ns.unwrap_or_else(|| (timestamp_sec * 1e9).round() as i64);
-        outputs.score(
-            system,
-            timestamp_sec,
-            timestamp_ns,
-            &result.pose_world_to_cam,
-        )?;
+    if let Next::Stop = score_frame(
+        system,
+        outputs,
+        &result,
+        timestamp_sec,
+        timestamp_ns,
+        report,
+    ) {
+        return Ok(Next::Stop);
     }
     #[cfg(feature = "viz")]
     if let Some(viewer) = outputs.rerun.as_ref() {
@@ -367,6 +371,34 @@ fn step(
         debug_msgs,
     };
     update_tui(system, outputs, report.processed, &result, frame)
+}
+
+/// Feeds a scored frame to the outputs. A write error ends the loop into the
+/// report, so the session is still written and the terminal restored.
+fn score_frame(
+    system: &SlamSystem,
+    outputs: &mut RunOutputs,
+    result: &TrackingResult,
+    timestamp_sec: f64,
+    timestamp_ns: Option<i64>,
+    report: &mut RunReport,
+) -> Next {
+    if !writes_scored_pose(result.status, result.skip, outputs.scored.include_coasted) {
+        return Next::Continue;
+    }
+    // Live sources have no integer stamp of their own.
+    let timestamp_ns = timestamp_ns.unwrap_or_else(|| (timestamp_sec * 1e9).round() as i64);
+    let scored = outputs.score(
+        system,
+        timestamp_sec,
+        timestamp_ns,
+        &result.pose_world_to_cam,
+    );
+    if let Err(error) = scored {
+        report.error = Some(error.into());
+        return Next::Stop;
+    }
+    Next::Continue
 }
 
 /// What the terminal UI shows of one frame.
@@ -405,6 +437,14 @@ fn update_tui(
     app.mean_ms = app.mean_ms + (frame.frame_ms - app.mean_ms) / n_so_far;
     app.update_pose(&result.pose_world_to_cam);
     app.draw(term)?;
+    poll_tui(system, outputs)
+}
+
+/// Reads one terminal UI action; `Stop` on Quit. Nothing without a UI.
+fn poll_tui(system: &mut SlamSystem, outputs: &mut RunOutputs) -> Result<Next, Error> {
+    let Some((_, app, _)) = outputs.tui.as_mut() else {
+        return Ok(Next::Continue);
+    };
     match tui::poll_action()? {
         tui::TuiAction::Quit => return Ok(Next::Stop),
         tui::TuiAction::ToggleDebug => {
@@ -459,14 +499,18 @@ pub fn finish(
     if let Some(pacing) = &report.pacing {
         eprintln!("{}", summary::pacing(pacing));
     }
-    finish_trajectories(outputs.scored, system)?;
-    if let Some(evaluation) = outputs.evaluation {
+    // Like the session write, a failed trajectory write must not cost the run
+    // its evaluation: the first error returns after both.
+    let trajectories = finish_trajectories(outputs.scored, system);
+    let evaluated = outputs.evaluation.map_or(Ok(()), |evaluation| {
         evaluation::report(
             &evaluation.est_positions,
             &evaluation.gt_positions,
             &evaluation.out_dir,
-        )?;
-    }
+        )
+    });
+    trajectories?;
+    evaluated?;
     if let Some(error) = session_failed {
         return Err(error.into());
     }
@@ -641,7 +685,7 @@ mod tests {
         }
     }
 
-    /// R071: a refused frame feeds its IMU samples to the recording (and the
+    /// A refused frame feeds its IMU samples to the recording (and the
     /// system) and is counted, and the pacing line shows it.
     #[test]
     fn a_late_frame_keeps_its_imu_and_is_counted() {
@@ -714,7 +758,95 @@ mod tests {
         }
     }
 
-    /// R073: a non-finite pose never reaches the evaluation.
+    fn mono_imu_system() -> SlamSystem {
+        let rig = kornia_sensors::SensorRig::mono(test_camera(), test_size())
+            .with_imu(kornia_3d::pose::Pose3d::IDENTITY);
+        let mut config = kornia_slam::system::SystemConfig::default();
+        config.sensors.imu = true;
+        SlamSystem::build(config, rig).unwrap()
+    }
+
+    fn full_disk_writer() -> TrajectoryWriter {
+        TrajectoryWriter::unbuffered(std::path::Path::new("/dev/full"), None).unwrap()
+    }
+
+    fn tracked_at(x: f64) -> TrackingResult {
+        TrackingResult {
+            pose_world_to_cam: Pose3d::new(
+                kornia_algebra::Mat3F64::IDENTITY,
+                Vec3F64::new(x, 0.0, 0.0),
+            ),
+            status: TrackingStatus::Tracked,
+            skip: None,
+        }
+    }
+
+    /// A trajectory write that fails ends the loop into the report, as a
+    /// source error does, rather than returning past `finish`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_trajectory_write_ends_the_loop_into_the_report() {
+        let system = mono_imu_system();
+        let scored = ScoredOutputs {
+            include_coasted: true,
+            writer: Some(full_disk_writer()),
+            ..Default::default()
+        };
+        let mut outputs = RunOutputs::new(None, None, String::new(), None, None, scored);
+        let mut report = RunReport::default();
+
+        let next = score_frame(
+            &system,
+            &mut outputs,
+            &tracked_at(1.0),
+            0.0,
+            Some(0),
+            &mut report,
+        );
+
+        assert!(matches!(next, Next::Stop));
+        assert!(report.error.is_some());
+    }
+
+    /// A smoothed file that cannot be written still lets the evaluation run;
+    /// the run then fails with that error.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_smoothed_write_still_reports_the_evaluation() {
+        let mut system = mono_imu_system();
+        let mut smoothed = KeyframeAnchoredTrajectory::default();
+        let causal = tracked_at(1.0).pose_world_to_cam;
+        smoothed.record(0, &causal, None, &Default::default());
+        let scored = ScoredOutputs {
+            smoothed: Some((smoothed, full_disk_writer())),
+            ..Default::default()
+        };
+        let out_dir = std::env::temp_dir().join(format!("smoothed-eval-{}", std::process::id()));
+        let gt = |t: f64| GroundTruthPose {
+            timestamp_sec: t,
+            tx: t,
+            ty: 0.0,
+            tz: 0.0,
+            qw: 1.0,
+            qx: 0.0,
+            qy: 0.0,
+            qz: 0.0,
+        };
+        let mut evaluation = Evaluation::new(vec![gt(0.0), gt(1.0), gt(2.0)], out_dir.clone());
+        for t in [0.0, 1.0, 2.0] {
+            evaluation.push(t, &tracked_at(t).pose_world_to_cam);
+        }
+        let outputs = RunOutputs::new(None, None, String::new(), Some(evaluation), None, scored);
+
+        let result = finish(RunReport::default(), &mut system, outputs, false);
+
+        let evaluated = out_dir.join("kornia_slam_raw.csv").exists();
+        let _ = std::fs::remove_dir_all(&out_dir);
+        assert!(result.is_err());
+        assert!(evaluated, "the evaluation ran before the error returned");
+    }
+
+    /// A non-finite pose never reaches the evaluation.
     #[test]
     fn a_non_finite_pose_is_not_evaluated() {
         let gt = GroundTruthPose {

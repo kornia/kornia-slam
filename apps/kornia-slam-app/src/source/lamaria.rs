@@ -203,6 +203,7 @@ impl FrameSource for LamariaSource {
         self.cursor += 1;
         let sample = &self.dataset.cameras[self.camera][idx];
         let timestamp_sec = sample.timestamp_sec;
+        let timestamp_ns = i64::try_from(sample.timestamp_ns).ok();
         let image = read_gray(&sample.image_path)?;
         let rig_images = if self.rig {
             vec![read_gray(
@@ -215,7 +216,7 @@ impl FrameSource for LamariaSource {
         Ok(Some(FrameItem {
             idx,
             timestamp_sec,
-            timestamp_ns: None,
+            timestamp_ns,
             image,
             right_image: None,
             rig_images,

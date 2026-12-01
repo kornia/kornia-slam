@@ -122,6 +122,19 @@ class EvaluateTest(SequenceCase):
             evaluate(self.seq, csv_path, fmt='kornia', log=log)
         self.assertEqual(e.exception.code, 2)
 
+    def test_kornia_refuses_the_body_position_csv(self):
+        csv_path = os.path.join(self.dir, 'kornia_slam_raw.csv')
+        log = os.path.join(self.dir, 'err.log')
+        synth.write_kornia(csv_path, self.gt)
+        with open(csv_path) as f:
+            body = f.read().replace('idx,x,y,z', 'idx,body_x,body_y,body_z', 1)
+        with open(csv_path, 'w') as f:
+            f.write(body)
+        synth.write_status_log(log, range(N))
+        with self.assertRaises(SystemExit) as e:
+            evaluate(self.seq, csv_path, fmt='kornia', log=log)
+        self.assertIn('--trajectory-out', e.exception.reason)
+
     def test_kornia_rows_take_the_status_line_frames(self):
         start = 5
         csv_path = os.path.join(self.dir, 'kornia_slam_raw.csv')

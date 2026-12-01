@@ -136,7 +136,9 @@ pub fn report(est: &[Vec3F64], gt: &[Vec3F64], out_dir: &Path) -> std::io::Resul
 
     // Raw (unaligned, monocular-scale) trajectory.
     let mut raw = std::fs::File::create(out_dir.join("kornia_slam_raw.csv"))?;
-    writeln!(raw, "idx,x,y,z")?;
+    // Body positions, named so evaluate.py --fmt kornia, made for the camera
+    // centres it held before, refuses the file.
+    writeln!(raw, "idx,body_x,body_y,body_z")?;
     for (i, p) in est.iter().enumerate() {
         writeln!(raw, "{i},{:.9},{:.9},{:.9}", p.x, p.y, p.z)?;
     }

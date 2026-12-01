@@ -23,13 +23,15 @@ impl TimestampPacer {
 
     /// Whether the frame at `timestamp_sec` is processed at `now`: not when
     /// it is more than one frame period behind its arrival, as a live
-    /// pipeline drops a frame it cannot keep up with (R071). The first frame
-    /// has no period and is always processed.
+    /// pipeline drops a frame it cannot keep up with. A frame without a
+    /// positive period (the first, or a repeated or backwards stamp) is
+    /// processed, so the repeated-stamp check sees it.
     pub fn admit(&mut self, timestamp_sec: f64, now: Instant) -> bool {
         let period = self
             .previous_sec
             .replace(timestamp_sec)
-            .and_then(|previous| Duration::try_from_secs_f64(timestamp_sec - previous).ok());
+            .and_then(|previous| Duration::try_from_secs_f64(timestamp_sec - previous).ok())
+            .filter(|period| !period.is_zero());
         period.is_none_or(|period| self.lateness(timestamp_sec, now) <= period)
     }
 
@@ -52,6 +54,19 @@ mod tests {
         start + Duration::from_secs_f64(sec)
     }
 
+    /// A repeated or backwards stamp has no period: it is admitted, so the
+    /// repeated-stamp check counts it rather than the late-frame count.
+    #[test]
+    fn a_frame_without_a_positive_period_is_admitted() {
+        let start = Instant::now();
+        let mut pacer = TimestampPacer::default();
+        pacer.delay(0.0, start);
+        assert!(pacer.admit(0.0, start));
+        assert!(pacer.admit(0.05, at(start, 0.06)));
+        assert!(pacer.admit(0.05, at(start, 0.30)));
+        assert!(pacer.admit(0.04, at(start, 0.30)));
+    }
+
     #[test]
     fn a_frame_waits_for_its_source_time() {
         let start = Instant::now();
@@ -62,7 +77,7 @@ mod tests {
         assert_eq!(pacer.delay(10.1, at(start, 0.2)), Duration::ZERO);
     }
 
-    /// R071: at 20 Hz, a frame two periods behind its arrival is refused; one
+    /// At 20 Hz, a frame two periods behind its arrival is refused; one
     /// less than a period behind, and the first frame, are processed.
     #[test]
     fn a_frame_more_than_a_period_late_is_refused() {

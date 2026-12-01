@@ -25,7 +25,8 @@ Formats:
   kornia : kornia_slam_raw.csv "idx,x,y,z" of an app from before --trajectory-out (camera centres of
            every frame, position only). Needs --log, the app's stderr: row i takes the cam0 timestamp
            of the frame named by the i-th status line. Newer apps write body positions of scored
-           frames only, which this format cannot place in time: score their TUM file.
+           frames only (header idx,body_x,body_y,body_z), which this format refuses: score their
+           TUM file.
 """
 import argparse
 import csv
@@ -93,7 +94,11 @@ def status_frame_indices(log):
 
 
 def load_kornia(seq, path, log):
-    rows = [r for r in csv_rows(path) if r[0] != 'idx']
+    rows = csv_rows(path)
+    if rows and rows[0][:2] == ['idx', 'body_x']:
+        fail(f'{path} holds body positions of the scored frames, which the status lines cannot place '
+             'in time: score the --trajectory-out TUM file')
+    rows = [r for r in rows if r[0] != 'idx']
     if not rows:
         fail(f'{path}: no poses')
     short = next((r for r in rows if len(r) < 4), None)
