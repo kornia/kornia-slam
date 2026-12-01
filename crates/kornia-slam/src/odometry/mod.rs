@@ -1,7 +1,11 @@
 //! Sliding-window visual-inertial odometry: a Basalt-style fixed-lag
 //! smoother over the rectified stereo pair.
+//!
+//! [`SlidingWindowOdometry`] owns its IMU queue, a two-camera flow frontend
+//! and the window, and reads nothing but its inputs.
 
 mod config;
+mod frontend;
 mod init;
 mod keyframes;
 mod landmarks;
@@ -17,12 +21,28 @@ mod window;
 
 pub use config::{OdometryImuNoise, VioPipeline, VioTuning, VisualJacobians};
 
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+use kornia_3d::pose::Pose3d;
+use kornia_algebra::Vec3F64;
+use kornia_image::Image;
+use kornia_sensors::SensorRig;
+use kornia_sensors::imu::{GRAVITY_MAGNITUDE, ImuBias, ImuCalib, ImuMeasurement, PreintegratedImu};
+
 use crate::tracking::flow_pool::FlowPoolError;
 use crate::tracking::optical_flow::TrackSetError;
+use frontend::FlowFrontend;
+use state::FrameId;
+use window::{FrameInput, FrameReport, Observation, StereoView, Window};
+
+/// IMU samples kept behind the newest sample, s.
+const IMU_KEEP_SEC: f64 = 1.0;
 
 /// Why a frame got no estimate.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum OdometryError {
+#[non_exhaustive]
+pub enum OdometryError {
     #[error("the window is not initialized")]
     NotInitialized,
     #[error("no finite accelerometer sample to start from")]
@@ -39,4 +59,356 @@ pub(crate) enum OdometryError {
     Flow(#[from] FlowPoolError),
     #[error(transparent)]
     Tracks(#[from] TrackSetError),
+}
+
+/// The estimate after one frame: the newest state of the window.
+#[derive(Debug, Clone, Copy)]
+pub struct OdometryOutput {
+    pub timestamp_sec: f64,
+    /// World to left camera; the world is z-up, its origin the first body
+    /// position.
+    pub pose_world_to_cam: Pose3d,
+    /// World frame, m/s.
+    pub velocity_world: Vec3F64,
+    pub bias: ImuBias,
+    pub keyframe: bool,
+    pub optimized: bool,
+    /// Landmarks in the window after the frame.
+    pub landmarks: usize,
+    /// The frame's flow observations, left and right camera.
+    pub observations: [usize; 2],
+    /// Visual rows of the last accepted linearization, left and right.
+    pub rows: [usize; 2],
+}
+
+/// Count, sum and largest value of a per-frame duration, ms.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TimingStats {
+    pub count: u64,
+    pub sum_ms: f64,
+    pub max_ms: f64,
+}
+
+impl TimingStats {
+    fn add(&mut self, d: Duration) {
+        let ms = d.as_secs_f64() * 1e3;
+        self.count += 1;
+        self.sum_ms += ms;
+        self.max_ms = self.max_ms.max(ms);
+    }
+
+    pub fn mean_ms(&self) -> f64 {
+        OdometryCounters::mean(self.sum_ms, self.count)
+    }
+}
+
+/// Run totals of the estimator.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct OdometryCounters {
+    pub frames: u64,
+    pub poses: u64,
+    pub keyframes: u64,
+    pub solves: u64,
+    pub solve_failures: u64,
+    pub resets: u64,
+    pub attempts: u64,
+    pub rejected_steps: u64,
+    pub landmarks_sum: u64,
+    pub rows_left_sum: u64,
+    pub rows_right_sum: u64,
+    pub stereo_links: u64,
+    pub fb_rejects: u64,
+    pub row_gate_rejects: u64,
+    /// Forward solves or survivor-filter rejects (the 60 px cap among them).
+    pub movement_rejects: u64,
+    pub landmarks_fixed: u64,
+    pub marg_pinv: u64,
+    pub imu_chi2_nav_sum: f64,
+    pub bias_walk_chi2_sum: f64,
+    pub chi2_count: u64,
+    /// Each IMU edge's `r_navᵀ Ω r_nav / 9` as it enters the prior
+    /// (`imu_chi2_nav` reads the newest edge, which the newest state absorbs).
+    pub imu_chi2_marg_sum: f64,
+    pub imu_chi2_marg_count: u64,
+    pub visual_chi2_sum: f64,
+    pub visual_chi2_count: u64,
+    /// Flow, of every frame that reached the window.
+    pub flow: TimingStats,
+    /// Window step, of every frame with an estimate.
+    pub solve: TimingStats,
+    /// Flow and window step, of every frame with an estimate.
+    pub total: TimingStats,
+}
+
+impl OdometryCounters {
+    fn mean(sum: f64, count: u64) -> f64 {
+        if count == 0 { 0.0 } else { sum / count as f64 }
+    }
+
+    pub fn iterations_mean(&self) -> f64 {
+        Self::mean(self.attempts as f64, self.solves)
+    }
+
+    pub fn landmarks_mean(&self) -> f64 {
+        Self::mean(self.landmarks_sum as f64, self.frames)
+    }
+
+    pub fn rows_left_mean(&self) -> f64 {
+        Self::mean(self.rows_left_sum as f64, self.solves)
+    }
+
+    pub fn rows_right_mean(&self) -> f64 {
+        Self::mean(self.rows_right_sum as f64, self.solves)
+    }
+
+    pub fn imu_chi2_nav(&self) -> f64 {
+        Self::mean(self.imu_chi2_nav_sum, self.chi2_count)
+    }
+
+    pub fn imu_chi2_marg(&self) -> f64 {
+        Self::mean(self.imu_chi2_marg_sum, self.imu_chi2_marg_count)
+    }
+
+    pub fn bias_walk_chi2(&self) -> f64 {
+        Self::mean(self.bias_walk_chi2_sum, self.chi2_count)
+    }
+
+    pub fn visual_chi2(&self) -> f64 {
+        Self::mean(self.visual_chi2_sum, self.visual_chi2_count)
+    }
+}
+
+/// The sliding-window VIO, run on the calling thread: feed IMU samples with
+/// [`Self::push_imu`] and each rectified stereo pair with
+/// [`Self::process_pair`].
+pub struct SlidingWindowOdometry {
+    noise: ImuCalib,
+    t_bc: Pose3d,
+    imu: VecDeque<ImuMeasurement>,
+    /// Timestamp (s) of the newest sample pruned from `imu`.
+    imu_pruned_to: f64,
+    frontend: FlowFrontend,
+    window: Window,
+    /// Timestamp (s) of the newest frame in the window.
+    last: Option<f64>,
+    observations: Vec<Observation>,
+    counters: OdometryCounters,
+}
+
+impl SlidingWindowOdometry {
+    /// The estimator for `rig`, `None` unless the rig is a rectified stereo
+    /// pair (`SensorRig::rectified_stereo_baseline_m`) with an IMU. Camera 0
+    /// is the left (primary) camera.
+    pub fn new(config: &VioPipeline, rig: &SensorRig) -> Result<Option<Self>, OdometryError> {
+        let (Some(t_bc), Some(_)) = (rig.camera_to_body(), rig.rectified_stereo_baseline_m())
+        else {
+            return Ok(None);
+        };
+        let [left, right] = rig.cameras() else {
+            return Ok(None);
+        };
+        let view = |c: &kornia_sensors::RigCamera| StereoView {
+            camera: c.pinhole(),
+            camera_from_primary: c.primary_from_camera.inverse(),
+        };
+        let cameras = [view(left), view(right)];
+        let noise = match config.imu_noise {
+            OdometryImuNoise::Rig => rig.imu_noise(),
+            OdometryImuNoise::Explicit(noise) => noise,
+        };
+        let tuning = &VioTuning {
+            visual_jacobians: config.visual_jacobians,
+            ..config.tuning
+        };
+        let gravity = Vec3F64::new(0.0, 0.0, -GRAVITY_MAGNITUDE);
+        Ok(Some(Self {
+            noise,
+            t_bc,
+            imu: VecDeque::new(),
+            imu_pruned_to: f64::NEG_INFINITY,
+            frontend: FlowFrontend::new(tuning, &cameras)?,
+            window: Window::new(tuning, cameras, t_bc, gravity),
+            last: None,
+            observations: Vec::new(),
+            counters: OdometryCounters::default(),
+        }))
+    }
+
+    /// Queues IMU samples (body frame, timestamps in s, increasing); keeps
+    /// one second behind the newest sample, so a stream without frames stays
+    /// bounded.
+    pub fn push_imu(&mut self, samples: &[ImuMeasurement]) {
+        self.imu
+            .extend(samples.iter().filter(|s| s.timestamp.is_finite()).copied());
+        if let Some(newest) = self.imu.back().map(|s| s.timestamp) {
+            self.prune_imu(newest - IMU_KEEP_SEC);
+        }
+    }
+
+    pub fn counters(&self) -> &OdometryCounters {
+        &self.counters
+    }
+
+    /// The first accelerometer reading at or after `t`, else the latest.
+    fn accel_at(&mut self, t: f64) -> Option<Vec3F64> {
+        let samples = self.imu.make_contiguous();
+        samples
+            .iter()
+            .find(|s| s.timestamp >= t)
+            .or_else(|| samples.last())
+            .map(|s| s.accel)
+    }
+
+    /// One rectified stereo pair at `timestamp_sec`: tracks it, adds it to
+    /// the window and returns the newest state.
+    pub fn process_pair(
+        &mut self,
+        timestamp_sec: f64,
+        left: &Image<u8, 1>,
+        right: &Image<u8, 1>,
+    ) -> Result<OdometryOutput, OdometryError> {
+        let started = Instant::now();
+        self.counters.frames += 1;
+        let id = (timestamp_sec * 1e9).round() as FrameId;
+        // Samples of the interval since the last frame were pruned.
+        let cut = self.last.is_some_and(|t0| self.imu_pruned_to > t0);
+        let pim = match (self.last, self.window.newest()) {
+            (Some(t0), Some((_, state))) => {
+                let bias = state.value().bias;
+                Some(PreintegratedImu::from_measurements(
+                    bias,
+                    self.noise,
+                    self.imu.make_contiguous(),
+                    t0,
+                    timestamp_sec,
+                ))
+            }
+            _ => None,
+        };
+        // R_cur_prev of the left camera: R_cb ΔRᵀ R_bc.
+        let r_bc = self.t_bc.rotation;
+        let rotation = pim
+            .as_ref()
+            .map(|p| r_bc.transpose() * p.delta_rotation.transpose() * r_bc);
+        self.observations.clear();
+        self.observations
+            .extend_from_slice(self.frontend.process(left, right, rotation)?);
+        let flow_done = Instant::now();
+        self.counters.flow.add(flow_done - started);
+        self.update_frontend_counts();
+
+        let observations = std::mem::take(&mut self.observations);
+        let result = match pim {
+            Some(pim) if pim.dt > 0.0 && !cut => self.window.add_frame(FrameInput {
+                id,
+                imu: Some(pim),
+                observations: &observations,
+            }),
+            Some(_) => Err(OdometryError::ImuGap),
+            None => self.start(id, timestamp_sec, &observations),
+        };
+        let result = match result {
+            Err(
+                OdometryError::ImuGap | OdometryError::NonFinite | OdometryError::Marginalization,
+            ) if self.last.is_some() => {
+                self.counters.resets += 1;
+                self.start(id, timestamp_sec, &observations)
+            }
+            other => other,
+        };
+        self.observations = observations;
+        let report = result?;
+        self.last = Some(timestamp_sec);
+        self.prune_imu(timestamp_sec - IMU_KEEP_SEC);
+        let done = Instant::now();
+        self.counters.solve.add(done - flow_done);
+        self.counters.total.add(done - started);
+        self.record(&report);
+        self.output(timestamp_sec, &report)
+    }
+
+    /// Starts the window at this frame (`sqrt_keypoint_vio.cpp:185-220`).
+    fn start(
+        &mut self,
+        id: FrameId,
+        timestamp_sec: f64,
+        observations: &[Observation],
+    ) -> Result<FrameReport, OdometryError> {
+        let accel = self
+            .accel_at(timestamp_sec)
+            .ok_or(OdometryError::NoGravity)?;
+        self.window.initialize(id, accel)?;
+        self.window.add_frame(FrameInput {
+            id,
+            imu: None,
+            observations,
+        })
+    }
+
+    /// Drops the samples stamped before `cutoff`.
+    fn prune_imu(&mut self, cutoff: f64) {
+        while let Some(sample) = self.imu.front().filter(|s| s.timestamp < cutoff) {
+            self.imu_pruned_to = self.imu_pruned_to.max(sample.timestamp);
+            self.imu.pop_front();
+        }
+    }
+
+    fn update_frontend_counts(&mut self) {
+        let counts = self.frontend.counts();
+        self.counters.stereo_links = counts.stereo_links;
+        self.counters.fb_rejects = counts.fb_rejects;
+        self.counters.row_gate_rejects = counts.row_gate_rejects;
+        self.counters.movement_rejects = counts.flow_failures;
+    }
+
+    fn record(&mut self, report: &FrameReport) {
+        let c = &mut self.counters;
+        c.keyframes += u64::from(report.keyframe);
+        c.landmarks_sum += self.window.landmark_count() as u64;
+        c.marg_pinv += u64::from(report.pseudo_inverse);
+        if let Some(solve) = report.solve {
+            c.solves += 1;
+            c.solve_failures += u64::from(solve.failed);
+            c.attempts += solve.attempts as u64;
+            c.rejected_steps += solve.rejected as u64;
+            c.landmarks_fixed += solve.landmarks_fixed as u64;
+            c.rows_left_sum += solve.rows[0] as u64;
+            c.rows_right_sum += solve.rows[1] as u64;
+            let rows = solve.rows[0] + solve.rows[1];
+            if rows > 0 {
+                c.visual_chi2_sum += solve.vision_cost / rows as f64;
+                c.visual_chi2_count += 1;
+            }
+        }
+        if let (Some(nav), Some(bias)) = (report.imu_chi2_nav, report.bias_walk_chi2) {
+            c.imu_chi2_nav_sum += nav;
+            c.bias_walk_chi2_sum += bias;
+            c.chi2_count += 1;
+        }
+        c.imu_chi2_marg_sum += report.imu_chi2_marg.iter().sum::<f64>();
+        c.imu_chi2_marg_count += report.imu_chi2_marg.len() as u64;
+    }
+
+    fn output(
+        &mut self,
+        timestamp_sec: f64,
+        report: &FrameReport,
+    ) -> Result<OdometryOutput, OdometryError> {
+        let (_, state) = self.window.newest().ok_or(OdometryError::NotInitialized)?;
+        let value = state.value();
+        self.counters.poses += 1;
+        Ok(OdometryOutput {
+            timestamp_sec,
+            pose_world_to_cam: value.pose_cw,
+            velocity_world: value.velocity,
+            bias: value.bias,
+            keyframe: report.keyframe,
+            optimized: report.optimized,
+            landmarks: self.window.landmark_count(),
+            observations: [0u8, 1]
+                .map(|c| self.observations.iter().filter(|o| o.camera == c).count()),
+            rows: report.solve.map_or([0; 2], |s| s.rows),
+        })
+    }
 }

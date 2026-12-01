@@ -50,7 +50,7 @@ pub mod inertial;
 pub mod initialization;
 pub mod loop_closure;
 pub mod mapping;
-mod odometry;
+pub mod odometry;
 pub(crate) mod overlap;
 mod pose_conversion;
 pub mod rectify;
