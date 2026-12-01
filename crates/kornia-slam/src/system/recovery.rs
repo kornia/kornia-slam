@@ -112,12 +112,6 @@ const _: () = assert!(MAX_BRIDGE_SEC <= crate::inertial::MAX_BUFFERED_SEC);
 /// world up at a give-up before the seed is levelled: about 3 deg is
 /// walking noise, and 10 deg leaks 1.7 m/s^2 into the coast.
 pub(crate) const MAX_TILT_DEG: f64 = 10.0;
-/// Largest accelerometer bias, m/s^2, a re-seed keeps; EuRoC ground truth
-/// stays under 0.2.
-pub(crate) const MAX_ACCEL_BIAS: f64 = 0.5;
-/// Largest gyroscope bias, rad/s, a re-seed keeps; EuRoC ground truth stays
-/// under 0.08.
-pub(crate) const MAX_GYRO_BIAS: f64 = 0.3;
 
 /// A segment of the map: the keyframes from one seed on, a cold start or a
 /// re-seed after a give-up.

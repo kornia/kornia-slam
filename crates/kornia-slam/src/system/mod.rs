@@ -2404,13 +2404,14 @@ impl SlamSystem {
     /// Zeroes a bias a re-seed should not carry into the next map; returns
     /// what it zeroed, for the debug line.
     fn reset_bias_outside_the_envelope(&mut self) -> String {
+        let limits = self.rig.imu_bias_limits();
         let bias = &mut self.inertial.bias;
         let mut reset = String::new();
-        if bias.accel.length() > recovery::MAX_ACCEL_BIAS {
+        if bias.accel.length() > limits.accel {
             reset.push_str(&format!(" bias reset ba={:.3}", bias.accel.length()));
             bias.accel = Vec3F64::ZERO;
         }
-        if bias.gyro.length() > recovery::MAX_GYRO_BIAS {
+        if bias.gyro.length() > limits.gyro {
             reset.push_str(&format!(" bias reset bg={:.3}", bias.gyro.length()));
             bias.gyro = Vec3F64::ZERO;
         }
@@ -2525,7 +2526,7 @@ impl SlamSystem {
         let gyro_noise = self.rig.imu_noise().gyro_noise;
         KeyframeGap::Reseeded {
             sigma_m: self.recovery.max_coast_speed_mps * gap_sec,
-            sigma_rad: (gyro_noise * gap_sec.sqrt() + recovery::MAX_GYRO_BIAS * gap_sec)
+            sigma_rad: (gyro_noise * gap_sec.sqrt() + self.rig.imu_bias_limits().gyro * gap_sec)
                 .max(self.reseed_level_rad),
         }
     }

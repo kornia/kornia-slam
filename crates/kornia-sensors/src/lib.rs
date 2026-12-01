@@ -4,4 +4,4 @@ pub mod rig;
 pub mod rig_calibration;
 pub mod wheel;
 
-pub use rig::{ImuCalibration, RigCamera, RigError, SensorRig, WheelCalibration};
+pub use rig::{ImuBiasLimits, ImuCalibration, RigCamera, RigError, SensorRig, WheelCalibration};

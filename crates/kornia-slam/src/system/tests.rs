@@ -3058,7 +3058,8 @@ mod recovery_after_loss {
             sigma_m,
             recovery::RecoveryConfig::default().max_coast_speed_mps * 2.5
         );
-        let expected = gyro_noise * 2.5f64.sqrt() + recovery::MAX_GYRO_BIAS * 2.5;
+        let expected =
+            gyro_noise * 2.5f64.sqrt() + kornia_sensors::ImuBiasLimits::default().gyro * 2.5;
         assert!(
             (sigma_rad - expected).abs() < 1e-12,
             "{sigma_rad} {expected}"
@@ -3086,7 +3087,8 @@ mod recovery_after_loss {
         );
         assert!((sigma_m - 20.2).abs() < 1e-9);
         let gyro_noise = system.rig.imu_noise().gyro_noise;
-        let rotation = gyro_noise * gap_sec.sqrt() + recovery::MAX_GYRO_BIAS * gap_sec;
+        let rotation =
+            gyro_noise * gap_sec.sqrt() + kornia_sensors::ImuBiasLimits::default().gyro * gap_sec;
         assert!((sigma_rad - rotation).abs() < 1e-12, "{sigma_rad}");
     }
 
@@ -3371,6 +3373,23 @@ mod recovery_after_loss {
 
         assert_eq!(system.inertial.bias.accel, Vec3F64::ZERO);
         assert_eq!(system.inertial.bias.gyro, Vec3F64::new(0.01, 0.0, 0.0));
+    }
+
+    /// The envelope is the IMU's, from the rig calibration: 0.4 m/s^2 is
+    /// kept under the default 0.5 and zeroed under a rig limit of 0.3.
+    #[test]
+    fn the_bias_envelope_is_the_rigs() {
+        let reseeded_accel = |limit: Option<f64>| {
+            let mut system = kept(7.0);
+            if let (Some(limit), Some(imu)) = (limit, system.rig.imu.as_mut()) {
+                imu.bias_limits.accel = limit;
+            }
+            system.inertial.bias.accel = Vec3F64::new(0.4, 0.0, 0.0);
+            system.give_up(&stereo_frame(140), 5.0);
+            system.inertial.bias.accel
+        };
+        assert_eq!(reseeded_accel(None), Vec3F64::new(0.4, 0.0, 0.0));
+        assert_eq!(reseeded_accel(Some(0.3)), Vec3F64::ZERO);
     }
 
     /// The coast was integrated with the bias a reset throws away, so its
