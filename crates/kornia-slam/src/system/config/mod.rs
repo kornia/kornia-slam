@@ -82,6 +82,9 @@ pub enum CameraSelection {
 /// Graph family and its stage settings.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+// Built once per run; boxing `OrbSlam` would change every caller that
+// constructs or matches it.
+#[allow(clippy::large_enum_variant)]
 pub enum PipelineDefinition {
     OrbSlam(OrbSlamPipeline),
     /// Sliding-window visual-inertial odometry on a rectified stereo pair and
