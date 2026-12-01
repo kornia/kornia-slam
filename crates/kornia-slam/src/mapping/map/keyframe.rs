@@ -15,6 +15,12 @@ pub struct Keyframe<D = RBrief> {
     pub velocity_world: Vec3F64,
     /// IMU bias estimate associated with this keyframe.
     pub imu_bias: ImuBias,
+    /// Held fixed in every BA and left out of the IMU chain: a lost pose
+    /// that only gives tracking new landmarks to recover on.
+    pub anchor: bool,
+    /// First keyframe of a segment re-seeded after a give-up. A bridge edge
+    /// may reach it from the old segment, but its state is its own.
+    pub segment_start: bool,
 }
 
 impl<D> Keyframe<D> {
@@ -26,6 +32,8 @@ impl<D> Keyframe<D> {
             map_point_by_desc_idx,
             velocity_world: Vec3F64::ZERO,
             imu_bias: ImuBias::default(),
+            anchor: false,
+            segment_start: false,
         }
     }
 

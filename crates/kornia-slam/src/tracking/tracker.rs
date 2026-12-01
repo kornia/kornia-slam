@@ -482,6 +482,11 @@ impl Tracker {
         self
     }
 
+    /// Restricts the local map to keyframes at or after `window_start_kf`.
+    pub(crate) fn set_window_start(&mut self, window_start_kf: Option<usize>) {
+        self.estimator.set_window_start(window_start_kf);
+    }
+
     /// The local-map selection the estimator searches with.
     pub(crate) fn local_map_config(&self) -> LocalMapSelectionConfig {
         self.estimator.local_map_config()

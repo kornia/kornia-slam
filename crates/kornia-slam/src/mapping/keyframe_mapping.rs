@@ -219,6 +219,21 @@ pub(crate) fn prepare_keyframe_growth<D: Descriptor>(
     }
 }
 
+/// [`prepare_keyframe_growth`] for a re-seeded segment still inside its own
+/// window: both lists keep only keyframes at or after `window_start_kf`.
+pub(crate) fn prepare_seeded_window_growth<D: Descriptor>(
+    map: &Map<D>,
+    keyframe_idx: usize,
+    rule: GrowthNeighbours,
+    window_start_kf: usize,
+) -> KeyframeGrowthPlan {
+    let mut plan = prepare_keyframe_growth(map, keyframe_idx, rule);
+    plan.triangulation_neighbours
+        .retain(|&idx| idx >= window_start_kf);
+    plan.fusion_neighbours.retain(|&idx| idx >= window_start_kf);
+    plan
+}
+
 /// ORB-SLAM3 links keyframes sharing at least 15 landmarks
 /// (`KeyFrame::UpdateConnections`).
 const MIN_COVISIBILITY_WEIGHT: usize = 15;
@@ -619,6 +634,25 @@ mod tests {
 
         assert_eq!(plan.triangulation_neighbours, vec![5, 4]);
         assert_eq!(plan.fusion_neighbours, vec![5, 4, 3, 2, 1]);
+    }
+
+    /// A segment re-seeded at keyframe 4 grows only against keyframes from 4
+    /// on, under either neighbour rule.
+    #[test]
+    fn a_seeded_window_grows_against_its_own_keyframes_only() {
+        let mut map = Map::new();
+        for idx in 1..=6 {
+            map.insert_keyframe(Keyframe::from_frame(empty_frame(idx)))
+                .unwrap();
+        }
+
+        let plan = prepare_seeded_window_growth(&map, 7, GrowthNeighbours::RecentTen, 4);
+        assert_eq!(plan.triangulation_neighbours, vec![6, 5, 4]);
+        assert_eq!(plan.fusion_neighbours, vec![6, 5, 4]);
+        let rule = GrowthNeighbours::OrbSlam3 { covisible: 2 };
+        let plan = prepare_seeded_window_growth(&map, 6, rule, 4);
+        assert_eq!(plan.triangulation_neighbours, vec![5, 4]);
+        assert_eq!(plan.fusion_neighbours, vec![5, 4]);
     }
 
     /// Each pair is published before the next is prepared, so the second
