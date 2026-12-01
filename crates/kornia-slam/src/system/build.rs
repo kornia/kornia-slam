@@ -19,7 +19,7 @@ use crate::tracking::pose_estimation::map_projection::MapProjectionConfig;
 use crate::tracking::pose_gate::PoseGate;
 
 use super::recovery::RecoveryConfig;
-use crate::tracking::{KeyframePolicy, TrackingLossRecoveryPolicy};
+use crate::tracking::{KeyframePolicy, KeyframesWhileLost, TrackingLossRecoveryPolicy};
 
 /// A [`SlamSystem`](crate::SlamSystem) that cannot be built from its
 /// configuration and rig.
@@ -42,6 +42,7 @@ pub(crate) struct SystemSettings {
     pub map_projection: MapProjectionConfig,
     pub keyframe_policy: KeyframePolicy,
     pub tracking_loss_grace: TrackingLossRecoveryPolicy,
+    pub keyframes_while_lost: KeyframesWhileLost,
     pub recovery: RecoveryConfig,
     pub relocalization: LostRelocalization,
     pub tracking: TrackingConfig,
@@ -170,6 +171,7 @@ impl SystemConfig {
             },
             keyframe_policy: orb.keyframes,
             tracking_loss_grace: orb.tracking_loss.grace,
+            keyframes_while_lost: orb.tracking_loss.keyframes_while_lost,
             recovery: orb.tracking_loss.reseed,
             relocalization: orb.tracking_loss.relocalization,
             tracking: orb.tracking,

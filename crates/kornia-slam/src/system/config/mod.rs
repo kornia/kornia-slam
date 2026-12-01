@@ -18,7 +18,9 @@ use crate::tracking::optical_flow::LkKernel;
 use crate::tracking::pose_estimation::map_projection::{KeyframeObservations, MapProjectionConfig};
 use crate::tracking::pose_gate::PoseGate;
 use crate::tracking::relocalization::RelocalizationSolver;
-use crate::tracking::{KeyframePolicy, KeyframeRules, LocalMapRules, TrackingLossRecoveryPolicy};
+use crate::tracking::{
+    KeyframePolicy, KeyframeRules, KeyframesWhileLost, LocalMapRules, TrackingLossRecoveryPolicy,
+};
 
 use super::recovery::RecoveryConfig;
 use super::stillness::{HEARTBEAT_SETTLED_SEC, HEARTBEAT_UNSETTLED_SEC};
@@ -356,6 +358,8 @@ impl StereoCloseDepth {
 pub struct TrackingLossConfig {
     /// How long tracking coasts before the map is reset.
     pub grace: TrackingLossRecoveryPolicy,
+    /// What a keyframe inserted while coasting is to the map.
+    pub keyframes_while_lost: KeyframesWhileLost,
     /// How the map is re-seeded after a give-up.
     pub reseed: RecoveryConfig,
     /// Whether a tracked pose that disagrees with the inertial prediction is
@@ -747,6 +751,13 @@ impl fmt::Display for SystemConfig {
                 grace.min_keyframes_for_grace,
                 grace.min_imu_confidence_sec,
                 grace.keyframe_interval_while_lost_sec,
+            )?;
+        }
+        if orb.tracking_loss.keyframes_while_lost != KeyframesWhileLost::default() {
+            writeln!(
+                f,
+                "  keyframes while lost: {:?}",
+                orb.tracking_loss.keyframes_while_lost
             )?;
         }
         let reseed = &orb.tracking_loss.reseed;

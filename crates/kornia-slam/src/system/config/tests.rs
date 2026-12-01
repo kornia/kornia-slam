@@ -810,10 +810,24 @@ fn tracking_loss_defaults_reproduce_the_base() {
     assert_eq!(grace.min_imu_confidence_sec, 2.0);
     assert_eq!(grace.keyframe_interval_while_lost_sec, 0.2);
     assert!(!orb.tracking_loss.reseed.relocalize_when_lost);
+    assert_eq!(
+        orb.tracking_loss.keyframes_while_lost,
+        crate::tracking::KeyframesWhileLost::Enabled
+    );
+    let header = SystemConfig::default().to_string();
+    assert!(!header.contains("tracking loss"), "{header}");
+    assert!(!header.contains("keyframes while lost"), "{header}");
+}
+
+#[test]
+fn anchors_while_lost_are_named_in_the_header() {
+    let mut config = SystemConfig::default();
+    orb_mut(&mut config).tracking_loss.keyframes_while_lost =
+        crate::tracking::KeyframesWhileLost::Anchor;
     assert!(
-        !SystemConfig::default()
+        config
             .to_string()
-            .contains("tracking loss")
+            .contains("  keyframes while lost: Anchor\n")
     );
 }
 
@@ -2137,6 +2151,31 @@ mod ron_files {
             Err(LoadError::Parse(error)) => error.code,
             other => panic!("{text}: expected a parse error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn tracking_loss_selects_anchors_and_defaults_to_lost_keyframes() {
+        use crate::tracking::KeyframesWhileLost;
+        assert_eq!(
+            orb(&parse("(version: 1)").unwrap())
+                .tracking_loss
+                .keyframes_while_lost,
+            KeyframesWhileLost::Enabled
+        );
+        let config = parse(
+            "(version: 1, pipeline: OrbSlam((tracking_loss: (keyframes_while_lost: Anchor))))",
+        )
+        .unwrap();
+        assert_eq!(
+            orb(&config).tracking_loss.keyframes_while_lost,
+            KeyframesWhileLost::Anchor
+        );
+        assert!(
+            parse(
+                "(version: 1, pipeline: OrbSlam((tracking_loss: (keyframes_while_lost: Disabled))))"
+            )
+            .is_err()
+        );
     }
 
     /// A file without `keyframes.rules` keeps the default rules, and the

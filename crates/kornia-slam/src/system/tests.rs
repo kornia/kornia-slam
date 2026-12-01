@@ -4346,3 +4346,131 @@ mod pose_inertial_information {
         assert_eq!(information_at_octave_2(pyramid), 0.0625);
     }
 }
+
+mod anchors {
+    use super::*;
+    use crate::tracking::KeyframesWhileLost;
+    use crate::tracking::parallax::tests::{frame_seeing_points, map_with_keyframe_at};
+
+    const ACCEL_X: f64 = 0.3;
+
+    /// A monocular-inertial system tracking against keyframe 0 (inserted at
+    /// t = 0), with an initialized IMU and 2 s of constant-acceleration
+    /// samples buffered.
+    fn system(keyframes_while_lost: KeyframesWhileLost) -> SlamSystem {
+        let mut config = config(CameraSelection::Mono, true, LoopClosingMode::Disabled);
+        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
+        orb.tracking_loss.keyframes_while_lost = keyframes_while_lost;
+        let rig = SensorRig::mono(camera(), IMAGE_SIZE).with_imu(Pose3d::IDENTITY);
+        let mut system = SlamSystem::build(config, rig).unwrap();
+        *system.map.lock().unwrap() = map_with_keyframe_at(Pose3d::IDENTITY);
+        system.state.current_keyframe_idx = Some(0);
+        system.state.last_keyframe_idx = Some(0);
+        system.state.imu_initialized = true;
+        system.inertial.last_keyframe_timestamp_sec = Some(0.0);
+        system.inertial.gravity_world = Vec3F64::ZERO;
+        let samples: Vec<ImuMeasurement> = (0..=400)
+            .map(|i| ImuMeasurement {
+                timestamp: i as f64 * 0.005,
+                gyro: Vec3F64::ZERO,
+                accel: Vec3F64::new(ACCEL_X, 0.0, 0.0),
+            })
+            .collect();
+        system.process_imu(&samples);
+        system
+    }
+
+    fn frame(idx: usize) -> Frame {
+        frame_seeing_points(idx, Pose3d::IDENTITY, &[])
+    }
+
+    fn edges(system: &SlamSystem) -> Vec<(usize, usize, f64, f64)> {
+        let map = system.map.lock().unwrap();
+        map.imu_factors()
+            .iter()
+            .map(|f| (f.prev_kf_idx, f.curr_kf_idx, f.t0, f.t1))
+            .collect()
+    }
+
+    #[test]
+    fn the_config_selects_anchors_and_defaults_to_lost_keyframes() {
+        assert_eq!(
+            TrackingLossConfig::default().keyframes_while_lost,
+            KeyframesWhileLost::Enabled
+        );
+        let system = system(KeyframesWhileLost::Anchor);
+        assert_eq!(system.keyframes_while_lost, KeyframesWhileLost::Anchor);
+    }
+
+    #[test]
+    fn a_lost_keyframe_under_the_default_gets_its_imu_edge_as_before() {
+        let mut system = system(KeyframesWhileLost::Enabled);
+        assert!(system.insert_keyframe(&frame(4), 0.2, 0, &[]));
+        assert_eq!(edges(&system), vec![(0, 4, 0.0, 0.2)]);
+        let anchor = system.map.lock().unwrap().get_keyframe(4).unwrap().anchor;
+        assert!(!anchor);
+        assert_eq!(system.state.last_keyframe_idx, Some(4));
+        assert_eq!(system.inertial.last_keyframe_timestamp_sec, Some(0.2));
+        assert_eq!(system.state.last_anchor_timestamp_sec, None);
+    }
+
+    #[test]
+    fn an_anchor_gets_no_imu_edge_and_leaves_the_imu_chain_at_the_last_tracked_keyframe() {
+        let mut system = system(KeyframesWhileLost::Anchor);
+        assert!(system.insert_anchor(&frame(4), 0.2));
+        let anchor = system.map.lock().unwrap().get_keyframe(4).unwrap().anchor;
+        assert!(anchor);
+        assert!(edges(&system).is_empty());
+        assert_eq!(system.state.current_keyframe_idx, Some(4));
+        assert_eq!(system.state.last_keyframe_idx, Some(0));
+        assert_eq!(system.inertial.last_keyframe_timestamp_sec, Some(0.0));
+        assert_eq!(system.state.last_anchor_timestamp_sec, Some(0.2));
+    }
+
+    #[test]
+    fn the_next_tracked_keyframe_bridges_the_anchor_with_one_imu_edge() {
+        let mut system = system(KeyframesWhileLost::Anchor);
+        assert!(system.insert_anchor(&frame(4), 0.2));
+        assert!(system.insert_keyframe(&frame(8), 0.4, 0, &[]));
+        assert_eq!(edges(&system), vec![(0, 8, 0.0, 0.4)]);
+        let anchor = system.map.lock().unwrap().get_keyframe(8).unwrap().anchor;
+        assert!(!anchor);
+        assert_eq!(system.state.last_keyframe_idx, Some(8));
+    }
+
+    /// Anchors keep the lost-keyframe interval (0.2 s) from the newest one,
+    /// though the last keyframe timestamp stays at the tracked keyframe;
+    /// tracking and a reset clear it.
+    #[test]
+    fn anchors_follow_the_lost_keyframe_interval() {
+        let mut system = system(KeyframesWhileLost::Anchor);
+        assert!(system.keyframe_due_while_lost(0.2));
+        assert!(system.insert_anchor(&frame(4), 0.2));
+        assert!(!system.keyframe_due_while_lost(0.3));
+        assert!(system.keyframe_due_while_lost(0.4));
+        system.state.mark_tracked();
+        assert_eq!(system.state.last_anchor_timestamp_sec, None);
+        system.state.last_anchor_timestamp_sec = Some(1.0);
+        system.state.reset();
+        assert_eq!(system.state.last_anchor_timestamp_sec, None);
+    }
+
+    /// Against an anchor the refresh keeps the coasted velocity and takes the
+    /// last tracked keyframe's bias, whatever the anchor carries.
+    #[test]
+    fn an_anchor_reference_keeps_the_coasted_velocity_and_the_tracked_bias() {
+        let mut system = system(KeyframesWhileLost::Anchor);
+        system.state.velocity_world = Vec3F64::new(1.0, 0.0, 0.0);
+        assert!(system.insert_anchor(&frame(4), 0.2));
+        system.map.lock().unwrap().edit_keyframes_for_test(|_, kf| {
+            if kf.frame.idx == 4 {
+                kf.velocity_world = Vec3F64::new(-5.0, 0.0, 0.0);
+                kf.imu_bias.accel = Vec3F64::new(1.0, 0.0, 0.0);
+            }
+        });
+        system.inertial.bias.accel = Vec3F64::new(2.0, 0.0, 0.0);
+        system.refresh_reference_inertial_state();
+        assert_eq!(system.state.velocity_world, Vec3F64::new(1.0, 0.0, 0.0));
+        assert_eq!(system.inertial.bias.accel, Vec3F64::ZERO);
+    }
+}

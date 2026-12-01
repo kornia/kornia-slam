@@ -360,6 +360,20 @@ pub struct TrackingLossRecoveryPolicy {
     pub keyframe_interval_while_lost_sec: f64,
 }
 
+/// Whether keyframes are inserted at the IMU-predicted pose while coasting
+/// as full BA states or as anchors.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum KeyframesWhileLost {
+    /// A full BA state with an IMU edge, as a tracked keyframe.
+    #[default]
+    Enabled,
+    /// Held fixed in every BA, with no IMU edge, so a pose nothing observed
+    /// never becomes an optimised state. The offline BA and the session dump
+    /// do not carry the flag: there an anchor is a free pose.
+    Anchor,
+}
+
 impl Default for TrackingLossRecoveryPolicy {
     fn default() -> Self {
         Self {
