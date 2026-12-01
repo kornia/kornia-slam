@@ -8,7 +8,6 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 
 use kornia_3d::pose::Pose3d;
-use kornia_algebra::SO3F64;
 use kornia_sensors::imu::ImuMeasurement;
 use kornia_slam::SlamSystem;
 use kornia_slam::mapping::global_vi_ba::OfflineBaReport;
@@ -164,12 +163,10 @@ pub fn write_keyframe_trajectory(
     rows.sort_by_key(|&(ns, _)| ns);
     let mut out = create_file(path)?;
     for (timestamp_ns, pose_wb) in &rows {
-        let t = pose_wb.translation;
-        let [qx, qy, qz, qw] = SO3F64::from_matrix(&pose_wb.rotation).to_array();
         writeln!(
             out,
-            "{} {:.9} {:.9} {:.9} {qx:.9} {qy:.9} {qz:.9} {qw:.9}",
-            timestamp_ns, t.x, t.y, t.z
+            "{}",
+            crate::trajectory::format_line(*timestamp_ns, pose_wb)
         )?;
     }
     out.flush()?;

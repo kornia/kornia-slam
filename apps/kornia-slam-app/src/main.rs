@@ -13,6 +13,7 @@ mod datasets;
 mod evaluation;
 mod session;
 mod source;
+mod trajectory;
 mod tui;
 mod utils;
 use config::RunConfig;
