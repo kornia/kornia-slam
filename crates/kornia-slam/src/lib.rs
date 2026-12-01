@@ -59,6 +59,7 @@ pub(crate) mod solver;
 pub mod stereo;
 pub mod system;
 pub mod tracking;
+pub mod trajectory;
 
 pub use features::{Descriptor, DescriptorSet, Features, RBrief, ScalePyramid};
 pub use frame::Frame;

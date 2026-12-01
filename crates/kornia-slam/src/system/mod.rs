@@ -28,7 +28,7 @@ pub use config::{
     PoseInertialMinInliers, SYSTEM_CONFIG_VERSION, SensorSelection, SnapbackFix, StereoCloseDepth,
     SystemConfig, TrackRefill, TrackingConfig, TrackingLossConfig,
 };
-pub use counters::{RunCounters, StillnessCounters};
+pub use counters::{RunCounters, SkipKind, StillnessCounters};
 #[cfg(feature = "serde")]
 pub use file::LoadError;
 pub use flow_counters::FlowCounters;
@@ -90,6 +90,7 @@ use crate::mapping::session::{
     ImuSample, SESSION_DUMP_VERSION, SessionDump, nearest_ns, session_rig, snapshot_map,
 };
 use crate::mapping::{GrowthNeighbours, KeyframeGrowth, KeyframeJob, LocalMapping};
+use crate::trajectory::KeyframePoses;
 use build::{FlowSettings, SystemSettings};
 use kornia_3d::camera::PinholeCamera;
 use kornia_3d::pose::Pose3d;
@@ -210,6 +211,8 @@ pub struct SlamSystem {
     /// The current re-seed holds its translation at the last tracked
     /// position; the attitude still follows the gyro.
     reseed_held: bool,
+    /// Why the frame in progress was skipped; read into its [`TrackingResult`].
+    last_skip: Option<SkipKind>,
     /// Start of the current re-seed's IMU-only stretch: the bridge anchor, or
     /// the give-up when there is none.
     reseed_coast_from_sec: f64,
@@ -358,6 +361,7 @@ impl SlamSystem {
             tilt: TiltMonitor::default(),
             recovery_world_epoch,
             reseed_held: false,
+            last_skip: None,
             reseed_coast_from_sec: 0.0,
             reseed_level_rad: 0.0,
             reseed_tracked_sec: 0.0,
@@ -612,6 +616,7 @@ impl SlamSystem {
         self.tracking_timings = TrackingTimings::default();
         self.deferred_extraction = Duration::ZERO;
         let tracking_start = Instant::now();
+        self.last_skip = None;
         self.prepare_flow(images, next_frame_idx as u64);
         match self.process_prepared(
             source,
@@ -620,7 +625,11 @@ impl SlamSystem {
             images,
             timestamp_sec,
         ) {
-            Ok(result) => {
+            Ok(mut result) => {
+                if result.status != TrackingStatus::Skipped {
+                    self.last_skip = None;
+                }
+                result.skip = self.last_skip;
                 self.tracking_duration = tracking_start
                     .elapsed()
                     .saturating_sub(self.deferred_extraction);
@@ -839,6 +848,34 @@ impl SlamSystem {
                 .get_keyframe(ki)
                 .map(|kf| kf.frame.idx)
         })
+    }
+
+    /// `T_cw` of each keyframe numbered in `frame_indices` that the map
+    /// holds, and the world scale, read under one map lock so no correction
+    /// lands between them. Empty if the map lock is poisoned.
+    pub fn keyframe_poses_of(&self, frame_indices: &[usize]) -> KeyframePoses {
+        let Ok(map) = self.map.lock() else {
+            return KeyframePoses::default();
+        };
+        let poses = frame_indices.iter().filter_map(|&idx| {
+            map.get_keyframe(idx)
+                .map(|kf| (idx, kf.frame.pose_world_to_cam))
+        });
+        KeyframePoses::new(poses, map.world_scale())
+    }
+
+    /// Every keyframe's `T_cw` and the world scale, read under one map lock.
+    /// An asynchronous local BA still in flight lands after it. Empty if the
+    /// map lock is poisoned.
+    pub fn keyframe_poses(&self) -> KeyframePoses {
+        let Ok(map) = self.map.lock() else {
+            return KeyframePoses::default();
+        };
+        let poses = map
+            .keyframes()
+            .iter()
+            .map(|kf| (kf.frame.idx, kf.frame.pose_world_to_cam));
+        KeyframePoses::new(poses, map.world_scale())
     }
 
     /// Returns the number of active (non-culled) map points.
@@ -1095,19 +1132,39 @@ impl SlamSystem {
         // instead of waiting for two-view parallax.
         // A re-seed starts only from stereo; a frame without keypoints (no
         // depth, so not metric) must still coast and keep the bridge's samples.
-        if self.state.reseeding() {
-            self.coast_while_reseeding(curr_frame.idx, timestamp_sec);
+        let mut carried = false;
+        let result = if self.state.reseeding() {
+            carried = self.coast_while_reseeding(curr_frame.idx, timestamp_sec);
             if self.recovery.relocalize_when_lost && relocalize(self, &curr_frame, timestamp_sec) {
                 self.counters.relocalizations_after_give_up += 1;
                 self.resume_after_lost_relocalization(timestamp_sec);
                 return self.frame_result(TrackingStatus::Tracked);
             }
-            return self.bootstrap_stereo(curr_frame, timestamp_sec);
+            self.bootstrap_stereo(curr_frame, timestamp_sec)
+        } else if curr_frame.is_metric() {
+            self.bootstrap_stereo(curr_frame, timestamp_sec)
+        } else {
+            self.bootstrap_mono(curr_frame, timestamp_sec)
+        };
+        if result.status == TrackingStatus::Skipped {
+            self.last_skip = Some(if carried {
+                SkipKind::Reseeding
+            } else {
+                SkipKind::Bootstrap
+            });
         }
-        if curr_frame.is_metric() {
-            return self.bootstrap_stereo(curr_frame, timestamp_sec);
+        result
+    }
+
+    /// Marks this frame's coast trusted when the IMU is confident and the
+    /// coasted pose is not a runaway; the runaway check sees every frame.
+    fn settle_coast_trust(&mut self, imu_confident: bool) {
+        if let Some(SkipKind::Coasting { inertial, .. }) = self.last_skip {
+            self.last_skip = Some(SkipKind::Coasting {
+                inertial,
+                trusted: imu_confident && !self.runaway.runaway(),
+            });
         }
-        self.bootstrap_mono(curr_frame, timestamp_sec)
     }
 
     /// Single-frame metric initialization from stereo depth.
@@ -1421,6 +1478,7 @@ impl SlamSystem {
         TrackingResult {
             pose_world_to_cam: self.state.pose_world_to_cam,
             status,
+            skip: None,
         }
     }
 
@@ -1864,6 +1922,12 @@ impl SlamSystem {
                 // reality, making the projection search miss again and
                 // compounding a single bad frame into a full tracking loss.
                 self.state.pose_world_to_cam = candidate_pose;
+                // `trusted` is settled in the lost branch, once the runaway
+                // check has seen this pose.
+                self.last_skip = Some(SkipKind::Coasting {
+                    inertial: predicted_velocity.is_some(),
+                    trusted: false,
+                });
                 (
                     TrackingStatus::Skipped,
                     (Vec::new(), Vec::new()),
@@ -2120,8 +2184,6 @@ impl SlamSystem {
                 return None;
             }
         }
-        let policy = &self.tracking_loss_grace;
-
         let lost_since = self.state.mark_lost(
             timestamp_sec,
             pose_before,
@@ -2130,6 +2192,8 @@ impl SlamSystem {
         let recently_lost_for = timestamp_sec - lost_since;
 
         let imu_confident = self.imu_confident(timestamp_sec);
+        self.settle_coast_trust(imu_confident);
+        let policy = &self.tracking_loss_grace;
         let grace_period_sec = policy.grace_period_sec(imu_confident);
         let map_established =
             self.map.lock().unwrap().keyframes().len() > policy.min_keyframes_for_grace;
@@ -2140,11 +2204,18 @@ impl SlamSystem {
                 frame.idx, recently_lost_for, map_established,
             ));
             self.tracker.reset_tracks();
-            if self.give_up(&frame, recently_lost_for) {
+            let kept = self.give_up(&frame, recently_lost_for);
+            if kept {
                 // This frame's coast is already in the seed.
                 self.state.last_frame_timestamp_sec = timestamp_sec;
             }
-            return Some(self.bootstrap_step(frame, timestamp_sec));
+            let result = self.bootstrap_step(frame, timestamp_sec);
+            // The re-coast in `bootstrap_step` spans no time, so it cannot
+            // tell that the seed carried this frame's coast.
+            if kept && !self.reseed_held && result.status == TrackingStatus::Skipped {
+                self.last_skip = Some(SkipKind::Reseeding);
+            }
+            return Some(result);
         }
         let due = imu_confident && self.keyframe_due_while_lost(timestamp_sec);
         let withheld = self.withhold_lost_keyframe(frame.idx, timestamp_sec, due);

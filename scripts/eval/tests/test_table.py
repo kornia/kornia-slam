@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 TABLE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'table.py')
-KEY = 'kornia_slam_raw.csv@nearest'
+KEY = 'traj.txt'
 
 
 def rec(seq, arm, status='ok', ate=None, key=KEY):
@@ -45,7 +45,7 @@ class TableTest(unittest.TestCase):
                       p.stdout)
 
     def test_unknown_key_exits_1(self):
-        p = self.table([rec('MH_01', 'main', ate=0.1, key='traj.txt')])
+        p = self.table([rec('MH_01', 'main', ate=0.1, key='traj_smoothed.txt')])
         self.assertEqual(p.returncode, 1)
         self.assertIn(f"no record has key '{KEY}'", p.stderr)
 
