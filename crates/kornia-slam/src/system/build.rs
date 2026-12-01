@@ -15,6 +15,7 @@ use crate::loop_closure::place_recognition::{VocabularyLoadError, load_vocabular
 use crate::loop_closure::{LoopCloser, LoopClosingConfig, LoopSolver};
 use crate::mapping::ba::LocalBaParams;
 use crate::mapping::{GrowthNeighbours, KeyframeGrowth, LocalMappingMode};
+use crate::odometry::OdometryError;
 use crate::tracking::flow_pool::FlowPoolError;
 use crate::tracking::optical_flow::LkKernel;
 use crate::tracking::pose_estimation::map_projection::MapProjectionConfig;
@@ -23,7 +24,8 @@ use crate::tracking::pose_gate::PoseGate;
 use super::recovery::RecoveryConfig;
 use crate::tracking::{KeyframePolicy, KeyframesWhileLost, TrackingLossRecoveryPolicy};
 
-/// A [`SlamSystem`](crate::SlamSystem) that cannot be built from its
+/// A [`SlamSystem`](crate::SlamSystem) or
+/// [`VioSystem`](crate::odometry::VioSystem) that cannot be built from its
 /// configuration and rig.
 #[derive(Debug, thiserror::Error)]
 pub enum BuildError {
@@ -35,6 +37,8 @@ pub enum BuildError {
     LoopWorker(#[from] std::io::Error),
     #[error(transparent)]
     FlowPool(#[from] FlowPoolError),
+    #[error(transparent)]
+    Odometry(#[from] OdometryError),
 }
 
 /// Settings a [`SlamSystem`](crate::SlamSystem) is assembled from, resolved

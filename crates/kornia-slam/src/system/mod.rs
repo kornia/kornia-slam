@@ -12,7 +12,7 @@ mod estimator;
 mod file;
 mod flow_counters;
 mod innovation;
-mod input;
+pub(crate) mod input;
 mod recovery;
 mod session_log;
 mod state;
