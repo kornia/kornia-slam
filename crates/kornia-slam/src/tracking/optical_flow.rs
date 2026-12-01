@@ -1566,8 +1566,7 @@ mod tests {
 
     /// Built from the system default, as the tracker the system runs.
     fn default_tracker() -> KltTracker {
-        let crate::system::FrontendConfig::Orb(frontend) = crate::system::FrontendConfig::default();
-        KltTracker::default().with_kernel(frontend.klt_kernel)
+        KltTracker::default().with_kernel(crate::system::FlowConfig::default().kernel.lk())
     }
 
     #[test]

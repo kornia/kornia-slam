@@ -10,6 +10,62 @@ written for users of the `kornia-slam` and `kornia-sensors` crates and the
 
 ## [Unreleased]
 
+**Opt-in bridge bias from the IMU's random walk (not scored on datasets).**
+`tracking_loss.reseed.bridge_bias: ImuRandomWalk` makes a bridged re-seed's gap add the rig's bias random
+walk over the gap (`bias_noise * sqrt(gap)`) instead of the fixed 0.2 m/s^2 and 0.08 rad/s; the default
+`Fixed` keeps them. For the EuRoC IMU at a 10 s gap the walk is about 21x (accel) and 1300x (gyro) tighter,
+because the constants model the kept estimate's error, not drift. Only `keep_inertial` runs bridge, so
+default runs are unchanged. `ImuRandomWalk` without `reseed.keep_inertial` is refused
+(`BridgeBiasWithoutKeptInertialState`). Library users: `RecoveryConfig` gains `bridge_bias` (`BridgeBias`).
+
+**IMU bias limits travel with the rig calibration.** The largest accelerometer and gyroscope biases a
+re-seed keeps (0.5 m/s^2, 0.3 rad/s) were crate constants; they are now `ImuBiasLimits` on
+`ImuCalibration`, read through `SensorRig::imu_bias_limits()`, and the rig calibration file carries them as
+`imu_bias_limits: Some((accel: .., gyro: ..))` beside `imu_noise`. A file without the field loads the old
+values, so default runs are unchanged; non-finite or non-positive limits are refused
+(`RigCalibrationError::InvalidImuBiasLimits`). `--write-rig-calibration` now writes the field, and the
+file is `deny_unknown_fields`, so a binary older than this change refuses a rig file that contains
+`imu_bias_limits`; delete the field to read such a file with an older binary. Library users:
+`ImuCalibration` and `RigCalibration` gain a field.
+
+**Coast speed cap in the run file.** `tracking_loss.reseed.max_coast_speed_mps` (default 4.0, finite and
+positive) replaces the fixed walking speed a coast may imply before a re-seed distrusts it, used by the
+runaway check, the coast plausibility test and an unbridged re-seed's position bound. A car or a fast
+drone sets its own; the default is the old constant, so default runs are unchanged. The re-seed header
+line names it only off 4.0. Library users: `RecoveryConfig` gains `max_coast_speed_mps`.
+
+**Breaking: optical flow is configured in its own typed `flow` section.** The twelve flat flow fields of
+`frontend: Orb((..))` move to `pipeline: OrbSlam((flow: (..)))`, and a knob that only one LK kernel reads now
+exists only inside that kernel, so the parser refuses what `validate` used to. Flow runs on every frame and
+seeds ORB, so `first: Off` keeps the other knobs. Defaults are unchanged and the default config header is
+byte-identical; a run file that sets a flat field fails with an unknown-field error. No file in `configs/`
+set one.
+
+| Flat field (`frontend: Orb((..))`) | Typed field (`flow: (..)`) |
+| --- | --- |
+| `klt_first: Disabled` | `first: Off` |
+| `klt_first: Enabled(min_tracks: N)` | `first: Enabled((min_tracks: N))` |
+| `flow_pose: P` | `first: Enabled((min_tracks: N, pose: P))` (needs `first`) |
+| `klt_prediction` | `prediction` |
+| `gyro_guess` | `gyro_guess` |
+| `klt_rig: PrimaryOnly \| AllCameras` | `cameras: PrimaryOnly \| AllCameras` |
+| `adopt_landmarks` | `adopt_landmarks` |
+| `klt_kernel: F32` | `kernel: F32` (window 21) |
+| `klt_kernel: FixedPointU8, klt_window: W` | `kernel: FixedPointU8((window: W))` |
+| `klt_kernel: WindowedU8, klt_window: W` | `kernel: WindowedU8((window: W, ..))` |
+| `flow_threads: T` | `kernel: WindowedU8((threads: T))` |
+| `klt_retry: R` | `kernel: WindowedU8((retry: R))` |
+| `forward_backward: F` | `kernel: WindowedU8((forward_backward: F))` |
+| `track_refill: R` | `kernel: WindowedU8((refill: R))` |
+
+Library users: `OrbSlamPipeline` gains `flow: FlowConfig` (`FlowKernel`, `FixedPointFlow`, `WindowedFlow`,
+`FlowOnlyFrames`, `KLT_WINDOW`); `OrbFrontendConfig` keeps `n_keypoints` and `stereo_close_depth`. `KltRig`
+is renamed `FlowCameras`; `KltFirst::Disabled` is `KltFirst::Off` and `Enabled` carries `FlowOnlyFrames`.
+`ConfigError::FrontendKnobNeeds` is `FlowKnobNeeds`, kept for the five rules the types cannot carry
+(threads need `AllCameras` on a rig, `AllCameras` needs a rig, `gyro_guess` needs `prediction` or
+`WindowedU8`, `adopt_landmarks` with `Mapping` growth needs `WindowedU8`, `first` with `AllCameras` needs
+pinhole rig images).
+
 **Wheel odometry reaches local VI-BA (unit-tested only).** `SlamSystem::process_wheel(&[WheelMeasurement])`
 buffers encoder samples; with `rig.wheels` set, each pair of consecutive keyframes they cover becomes a
 `WheelOdomFactor` built from `kornia_sensors::wheel::WheelPreintegration`, and local visual-inertial BA adds

@@ -239,6 +239,13 @@ impl SensorRig {
             .as_ref()
             .map_or_else(default_imu_noise, |imu| imu.noise)
     }
+
+    /// Largest plausible IMU biases; the defaults for a rig without IMU
+    /// calibration.
+    pub fn imu_bias_limits(&self) -> ImuBiasLimits {
+        self.imu
+            .map_or_else(ImuBiasLimits::default, |imu| imu.bias_limits)
+    }
 }
 
 /// Refuses a transform that is not a finite, proper rigid motion; `camera`
@@ -263,10 +270,12 @@ fn check_rigid(pose: &Pose3d, camera: usize) -> Result<(), RigError> {
     Ok(())
 }
 
-/// IMU noise parameters and its rigid relationship to the camera.
+/// IMU noise parameters, its plausible bias range and its rigid relationship
+/// to the camera.
 #[derive(Debug, Clone, Copy)]
 pub struct ImuCalibration {
     pub noise: ImuCalib,
+    pub bias_limits: ImuBiasLimits,
     /// Camera-to-body transform `T_BC`: `X_body = T_BC * X_camera`.
     /// The body frame is the frame of the supplied IMU measurements.
     pub camera_to_body: Pose3d,
@@ -279,8 +288,41 @@ impl ImuCalibration {
     pub fn new(camera_to_body: Pose3d) -> Self {
         Self {
             noise: default_imu_noise(),
+            bias_limits: ImuBiasLimits::default(),
             camera_to_body,
         }
+    }
+}
+
+/// Largest bias norms an IMU plausibly holds: a bias estimate past them is
+/// a diverged estimate, not the sensor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+pub struct ImuBiasLimits {
+    /// Accelerometer bias, m/s^2.
+    pub accel: f64,
+    /// Gyroscope bias, rad/s.
+    pub gyro: f64,
+}
+
+/// EuRoC ADIS16448 ground-truth biases stay under 0.2 m/s^2 and 0.08 rad/s;
+/// the limits leave room for a sensor with more.
+impl Default for ImuBiasLimits {
+    fn default() -> Self {
+        Self {
+            accel: 0.5,
+            gyro: 0.3,
+        }
+    }
+}
+
+impl ImuBiasLimits {
+    /// Both finite and positive.
+    pub fn is_valid(&self) -> bool {
+        [self.accel, self.gyro]
+            .iter()
+            .all(|limit| limit.is_finite() && *limit > 0.0)
     }
 }
 

@@ -24,7 +24,7 @@ use crate::tracking::{
     KeyframePolicy, KeyframeRules, KeyframesWhileLost, LocalMapRules, TrackingLossRecoveryPolicy,
 };
 
-use super::recovery::RecoveryConfig;
+use super::recovery::{BridgeBias, RecoveryConfig};
 use super::stillness::{HEARTBEAT_SETTLED_SEC, HEARTBEAT_UNSETTLED_SEC};
 
 /// Schema version of [`SystemConfig`] this crate reads and writes.
@@ -98,6 +98,7 @@ impl Default for PipelineDefinition {
 #[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
 pub struct OrbSlamPipeline {
     pub frontend: FrontendConfig,
+    pub flow: FlowConfig,
     pub keyframes: KeyframePolicy,
     pub mapping: MappingConfig,
     pub loop_closing: LoopClosingMode,
@@ -130,29 +131,132 @@ pub struct OrbFrontendConfig {
     /// Stereo keypoints closer than this are back-projected directly into map
     /// points at each keyframe. Unused without stereo cameras.
     pub stereo_close_depth: StereoCloseDepth,
-    /// Whether frames between keyframes are tracked by optical flow alone,
-    /// extracting ORB only when the flow cannot carry the frame.
-    pub klt_first: KltFirst,
-    /// Optical-flow search when the inertial prediction is trusted.
-    pub klt_prediction: KltPrediction,
-    /// The pyramidal LK implementation optical flow runs on.
-    pub klt_kernel: LkKernel,
-    /// Threads the `WindowedU8` flow step runs on, the tracking thread
-    /// included: 1, the rig's camera count, or one more.
-    pub flow_threads: usize,
-    /// Which rig cameras optical flow tracks.
-    pub klt_rig: KltRig,
-    /// LK window side, odd; the f32 kernel supports 21 only.
-    pub klt_window: usize,
-    /// A second, coarser search for the tracks that failed at the first.
-    pub klt_retry: KltRetry,
-    pub forward_backward: ForwardBackward,
-    pub track_refill: TrackRefill,
+}
+
+/// Optical flow. It runs on every frame and seeds ORB with its survivors;
+/// `first` decides whether it also replaces ORB between keyframes, so the
+/// other knobs act with `first: Off` too.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
+pub struct FlowConfig {
+    pub first: KltFirst,
+    /// The search when the inertial prediction is trusted.
+    pub prediction: KltPrediction,
+    pub gyro_guess: GyroGuess,
+    pub cameras: FlowCameras,
     /// Tracks start from the landmarks each new keyframe creates.
     pub adopt_landmarks: bool,
-    pub gyro_guess: GyroGuess,
-    /// How a frame tracked from flow alone gets its pose.
-    pub flow_pose: FlowPose,
+    pub kernel: FlowKernel,
+}
+
+/// LK window side of kornia-imgproc's f32 kernel, and the default of the
+/// fixed-point ones (OpenCV's and VINS-Fusion's).
+pub const KLT_WINDOW: usize = 21;
+
+/// The pyramidal LK implementation flow runs on, with the knobs only it reads.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum FlowKernel {
+    /// kornia-imgproc's f32 LK, window [`KLT_WINDOW`].
+    #[default]
+    F32,
+    /// OpenCV's scheme: u8 pyramid, i16 Scharr, Q14 fixed-point windows.
+    FixedPointU8(FixedPointFlow),
+    /// Window-only fixed-point LK on cached per-track templates.
+    WindowedU8(WindowedFlow),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
+pub struct FixedPointFlow {
+    /// LK window side, odd.
+    pub window: usize,
+}
+
+impl Default for FixedPointFlow {
+    fn default() -> Self {
+        Self { window: KLT_WINDOW }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
+pub struct WindowedFlow {
+    /// LK window side, odd.
+    pub window: usize,
+    /// Threads the flow step runs on, the tracking thread included: 1, the
+    /// rig's camera count, or one more.
+    pub threads: usize,
+    /// A second, coarser search for the tracks that failed at the first.
+    pub retry: KltRetry,
+    pub forward_backward: ForwardBackward,
+    pub refill: TrackRefill,
+}
+
+impl Default for WindowedFlow {
+    fn default() -> Self {
+        Self {
+            window: KLT_WINDOW,
+            threads: 1,
+            retry: KltRetry::default(),
+            forward_backward: ForwardBackward::default(),
+            refill: TrackRefill::default(),
+        }
+    }
+}
+
+impl FlowKernel {
+    /// The runtime kernel.
+    pub fn lk(self) -> LkKernel {
+        match self {
+            Self::F32 => LkKernel::F32,
+            Self::FixedPointU8(_) => LkKernel::FixedPointU8,
+            Self::WindowedU8(_) => LkKernel::WindowedU8,
+        }
+    }
+
+    pub fn window(self) -> usize {
+        match self {
+            Self::F32 => KLT_WINDOW,
+            Self::FixedPointU8(kernel) => kernel.window,
+            Self::WindowedU8(kernel) => kernel.window,
+        }
+    }
+
+    /// The `WindowedU8` knobs, `None` on the other kernels.
+    pub fn windowed(self) -> Option<WindowedFlow> {
+        match self {
+            Self::WindowedU8(kernel) => Some(kernel),
+            Self::F32 | Self::FixedPointU8(_) => None,
+        }
+    }
+
+    /// What every kernel but `WindowedU8` runs with.
+    fn windowed_or_off(self) -> WindowedFlow {
+        self.windowed().unwrap_or(WindowedFlow {
+            window: self.window(),
+            ..WindowedFlow::default()
+        })
+    }
+
+    pub fn threads(self) -> usize {
+        self.windowed_or_off().threads
+    }
+
+    pub fn retry(self) -> KltRetry {
+        self.windowed_or_off().retry
+    }
+
+    pub fn forward_backward(self) -> ForwardBackward {
+        self.windowed_or_off().forward_backward
+    }
+
+    pub fn refill(self) -> TrackRefill {
+        self.windowed_or_off().refill
+    }
 }
 
 /// Most flow threads a frontend runs, the tracking thread included.
@@ -166,7 +270,7 @@ pub const MAX_KLT_WINDOW: usize = 63;
 /// Which rig cameras optical flow tracks.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub enum KltRig {
+pub enum FlowCameras {
     /// The primary camera; a multi-camera rig extracts ORB on every frame.
     #[default]
     PrimaryOnly,
@@ -198,18 +302,6 @@ impl Default for OrbFrontendConfig {
         Self {
             n_keypoints: 1000,
             stereo_close_depth: StereoCloseDepth::default(),
-            klt_first: KltFirst::default(),
-            klt_prediction: KltPrediction::default(),
-            klt_kernel: LkKernel::default(),
-            flow_threads: 1,
-            klt_rig: KltRig::default(),
-            klt_window: 21,
-            klt_retry: KltRetry::default(),
-            forward_backward: ForwardBackward::default(),
-            track_refill: TrackRefill::default(),
-            adopt_landmarks: false,
-            gyro_guess: GyroGuess::default(),
-            flow_pose: FlowPose::default(),
         }
     }
 }
@@ -217,25 +309,41 @@ impl Default for OrbFrontendConfig {
 /// Optical-flow-first tracking: a frame is tracked from its flow survivors
 /// alone, without ORB, unless a keyframe is due, the flow-only pose is
 /// refused, or fewer than `min_tracks` survivors carry a map point.
-/// A multi-camera rig extracts ORB on every frame unless `klt_rig` is
+/// A multi-camera rig extracts ORB on every frame unless `cameras` is
 /// `AllCameras`; a raw fisheye primary does regardless.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum KltFirst {
     /// ORB on every frame.
     #[default]
-    Disabled,
-    Enabled {
-        min_tracks: usize,
-    },
+    Off,
+    Enabled(FlowOnlyFrames),
+}
+
+/// When a frame is tracked from flow alone, and how it gets its pose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+pub struct FlowOnlyFrames {
+    pub min_tracks: usize,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub pose: FlowPose,
 }
 
 impl KltFirst {
-    /// The survivor floor, or `None` when disabled.
+    /// The survivor floor, or `None` when off.
     pub fn min_tracks(self) -> Option<usize> {
         match self {
-            Self::Disabled => None,
-            Self::Enabled { min_tracks } => Some(min_tracks),
+            Self::Off => None,
+            Self::Enabled(frames) => Some(frames.min_tracks),
+        }
+    }
+
+    /// The flow-only pose; `RansacPnp` when off, where no frame reads it.
+    pub fn pose(self) -> FlowPose {
+        match self {
+            Self::Off => FlowPose::default(),
+            Self::Enabled(frames) => frames.pose,
         }
     }
 }
@@ -608,31 +716,7 @@ impl fmt::Display for SystemConfig {
         let FrontendConfig::Orb(frontend) = orb.frontend;
         writeln!(f, "OrbSlam pipeline (config version {})", self.version)?;
         writeln!(f, "  frontend: ORB, {} keypoints", frontend.n_keypoints)?;
-        match frontend.klt_kernel {
-            LkKernel::F32 => {}
-            LkKernel::FixedPointU8 => writeln!(f, "  klt kernel: fixed-point u8")?,
-            LkKernel::WindowedU8 => writeln!(f, "  klt kernel: window-only fixed-point u8")?,
-        }
-        match frontend.klt_first.min_tracks() {
-            Some(_)
-                if self.sensors.cameras == CameraSelection::Rig
-                    && frontend.klt_rig != KltRig::AllCameras =>
-            {
-                writeln!(f, "  klt-first: inactive on a rig, ORB on every frame")?;
-            }
-            Some(min_tracks) => writeln!(
-                f,
-                "  klt-first: ORB when a keyframe is due, the flow pose is refused or fewer than {min_tracks} tracks survive"
-            )?,
-            None => {}
-        }
-        if let Some((max_level, max_iter)) = frontend.klt_prediction.search() {
-            writeln!(
-                f,
-                "  klt prediction: levels 0..={max_level}, {max_iter} iterations when trusted"
-            )?;
-        }
-        write_flow_knobs(f, &frontend)?;
+        write_flow(f, &orb.flow, self.sensors.cameras)?;
         if self.sensors.cameras == CameraSelection::Stereo {
             match frontend.stereo_close_depth {
                 StereoCloseDepth::Baselines(n) => writeln!(
@@ -712,7 +796,7 @@ impl fmt::Display for SystemConfig {
         if *reseed != RecoveryConfig::default() {
             writeln!(
                 f,
-                "  re-seed: inertial state {}, seed {:?}, {} stereo points ({} cold){}{}",
+                "  re-seed: inertial state {}, seed {:?}, {} stereo points ({} cold){}{}{}{}",
                 if reseed.keep_inertial {
                     "kept"
                 } else {
@@ -728,6 +812,16 @@ impl fmt::Display for SystemConfig {
                 },
                 if reseed.own_window_keyframes > 0 {
                     format!(", own window {} keyframes", reseed.own_window_keyframes)
+                } else {
+                    String::new()
+                },
+                if reseed.max_coast_speed_mps != RecoveryConfig::default().max_coast_speed_mps {
+                    format!(", coast at most {} m/s", reseed.max_coast_speed_mps)
+                } else {
+                    String::new()
+                },
+                if reseed.bridge_bias != BridgeBias::default() {
+                    format!(", bridge bias {:?}", reseed.bridge_bias)
                 } else {
                     String::new()
                 },
@@ -839,35 +933,66 @@ impl fmt::Display for SystemConfig {
     }
 }
 
-/// One line per optical-flow knob that is not at its default.
-fn write_flow_knobs(f: &mut fmt::Formatter<'_>, frontend: &OrbFrontendConfig) -> fmt::Result {
-    let default = OrbFrontendConfig::default();
-    if frontend.flow_threads != default.flow_threads {
-        writeln!(f, "  flow threads: {}", frontend.flow_threads)?;
+/// The kernel and `first` lines, then one line per other flow knob that is
+/// not at its default.
+fn write_flow(
+    f: &mut fmt::Formatter<'_>,
+    flow: &FlowConfig,
+    cameras: CameraSelection,
+) -> fmt::Result {
+    match flow.kernel.lk() {
+        LkKernel::F32 => {}
+        LkKernel::FixedPointU8 => writeln!(f, "  klt kernel: fixed-point u8")?,
+        LkKernel::WindowedU8 => writeln!(f, "  klt kernel: window-only fixed-point u8")?,
     }
-    if frontend.klt_rig != default.klt_rig {
-        writeln!(f, "  klt rig: {:?}", frontend.klt_rig)?;
+    match flow.first.min_tracks() {
+        Some(_) if cameras == CameraSelection::Rig && flow.cameras != FlowCameras::AllCameras => {
+            writeln!(f, "  klt-first: inactive on a rig, ORB on every frame")?;
+        }
+        Some(min_tracks) => writeln!(
+            f,
+            "  klt-first: ORB when a keyframe is due, the flow pose is refused or fewer than {min_tracks} tracks survive"
+        )?,
+        None => {}
     }
-    if frontend.klt_window != default.klt_window {
-        writeln!(f, "  klt window: {}", frontend.klt_window)?;
+    if let Some((max_level, max_iter)) = flow.prediction.search() {
+        writeln!(
+            f,
+            "  klt prediction: levels 0..={max_level}, {max_iter} iterations when trusted"
+        )?;
     }
-    if frontend.klt_retry != default.klt_retry {
-        writeln!(f, "  klt retry: {:?}", frontend.klt_retry)?;
+    write_flow_knobs(f, flow)
+}
+
+fn write_flow_knobs(f: &mut fmt::Formatter<'_>, flow: &FlowConfig) -> fmt::Result {
+    let default = WindowedFlow::default();
+    let kernel = flow.kernel;
+    if kernel.threads() != default.threads {
+        writeln!(f, "  flow threads: {}", kernel.threads())?;
     }
-    if frontend.forward_backward != default.forward_backward {
-        writeln!(f, "  forward-backward: {:?}", frontend.forward_backward)?;
+    if flow.cameras != FlowCameras::default() {
+        writeln!(f, "  klt rig: {:?}", flow.cameras)?;
     }
-    if frontend.track_refill != default.track_refill {
-        writeln!(f, "  track refill: {:?}", frontend.track_refill)?;
+    if kernel.window() != default.window {
+        writeln!(f, "  klt window: {}", kernel.window())?;
     }
-    if frontend.adopt_landmarks {
+    if kernel.retry() != default.retry {
+        writeln!(f, "  klt retry: {:?}", kernel.retry())?;
+    }
+    if kernel.forward_backward() != default.forward_backward {
+        writeln!(f, "  forward-backward: {:?}", kernel.forward_backward())?;
+    }
+    if kernel.refill() != default.refill {
+        writeln!(f, "  track refill: {:?}", kernel.refill())?;
+    }
+    if flow.adopt_landmarks {
         writeln!(f, "  flow adopts new landmarks")?;
     }
-    if frontend.gyro_guess != default.gyro_guess {
-        writeln!(f, "  gyro guess: {:?}", frontend.gyro_guess)?;
+    if flow.gyro_guess != GyroGuess::default() {
+        writeln!(f, "  gyro guess: {:?}", flow.gyro_guess)?;
     }
-    if frontend.flow_pose != default.flow_pose {
-        writeln!(f, "  flow pose: {:?}", frontend.flow_pose)?;
+    if flow.first.pose() != FlowPose::default() {
+        writeln!(f, "  flow pose: {:?}", flow.first.pose())?;
     }
     Ok(())
 }

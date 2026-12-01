@@ -3,8 +3,8 @@ use kornia_sensors::SensorRig;
 use kornia_sensors::wheel::WheelError;
 
 use super::config::{
-    CameraSelection, FlowPose, ForwardBackward, FrontendConfig, GyroGuess, KltRetry, KltRig,
-    LocalBaConfig, LoopClosingExecution, LoopClosingMode, LostRelocalization, OrbFrontendConfig,
+    CameraSelection, FlowCameras, FlowConfig, FlowPose, ForwardBackward, FrontendConfig, GyroGuess,
+    KltRetry, LocalBaConfig, LoopClosingExecution, LoopClosingMode, LostRelocalization,
     OrbSlamPipeline, PipelineDefinition, SensorSelection, SystemConfig, TrackRefill,
     TrackingConfig,
 };
@@ -66,7 +66,7 @@ pub(crate) struct SystemSettings {
     /// keypoints directly into metric map points.
     pub stereo_close_depth_m: Option<f64>,
     /// Survivors with a map point a frame needs to be tracked by optical flow
-    /// alone; `None` without `klt_first`, on a multi-camera rig unless flow
+    /// alone; `None` without `flow.first`, on a multi-camera rig unless flow
     /// tracks every camera (a primary-only flow frame would drop the other
     /// cameras), and on a raw fisheye primary, whose flow pixels are raw
     /// while its frame's keypoints are virtual-pinhole ones.
@@ -83,7 +83,7 @@ pub(crate) struct SystemSettings {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct FlowSettings {
     pub threads: usize,
-    pub rig: KltRig,
+    pub rig: FlowCameras,
     pub window: usize,
     pub retry: KltRetry,
     pub forward_backward: ForwardBackward,
@@ -94,17 +94,17 @@ pub(crate) struct FlowSettings {
 }
 
 impl FlowSettings {
-    fn new(frontend: &OrbFrontendConfig) -> Self {
+    fn new(flow: &FlowConfig) -> Self {
         Self {
-            threads: frontend.flow_threads,
-            rig: frontend.klt_rig,
-            window: frontend.klt_window,
-            retry: frontend.klt_retry,
-            forward_backward: frontend.forward_backward,
-            refill: frontend.track_refill,
-            adopt_landmarks: frontend.adopt_landmarks,
-            gyro_guess: frontend.gyro_guess,
-            pose: frontend.flow_pose,
+            threads: flow.kernel.threads(),
+            rig: flow.cameras,
+            window: flow.kernel.window(),
+            retry: flow.kernel.retry(),
+            forward_backward: flow.kernel.forward_backward(),
+            refill: flow.kernel.refill(),
+            adopt_landmarks: flow.adopt_landmarks,
+            gyro_guess: flow.gyro_guess,
+            pose: flow.first.pose(),
         }
     }
 }
@@ -166,6 +166,7 @@ impl SystemConfig {
             stereo_baseline_m
         };
         let FrontendConfig::Orb(frontend) = orb.frontend;
+        let flow = &orb.flow;
         let tuning = &orb.tuning;
         SystemSettings {
             two_view_init: tuning.initialization.clone(),
@@ -189,40 +190,39 @@ impl SystemConfig {
             multi_camera,
             stereo_close_depth_m: close_depth_baseline_m
                 .and_then(|baseline| frontend.stereo_close_depth.metres(baseline)),
-            klt_min_tracks: frontend.klt_first.min_tracks().filter(|_| {
-                (!multi_camera || frontend.klt_rig == KltRig::AllCameras)
+            klt_min_tracks: flow.first.min_tracks().filter(|_| {
+                (!multi_camera || flow.cameras == FlowCameras::AllCameras)
                     && !rig.primary().is_fisheye()
             }),
-            klt_kernel: frontend.klt_kernel,
-            klt_prediction: frontend
-                .klt_prediction
+            klt_kernel: flow.kernel.lk(),
+            klt_prediction: flow
+                .prediction
                 .search()
                 .filter(|_| !rig.primary().is_fisheye()),
-            flow: FlowSettings::new(&frontend),
+            flow: FlowSettings::new(flow),
         }
     }
 
-    /// Checks `frontend.flow_threads` against a rig returned by
+    /// Checks `flow.kernel.threads` against a rig returned by
     /// [`SensorSelection::select_rig`].
     pub(crate) fn validate_flow_threads(&self, rig: &SensorRig) -> Result<(), ConfigError> {
-        let FrontendConfig::Orb(frontend) = self.orb().frontend;
         let cameras = match self.sensors.cameras {
             CameraSelection::Rig => rig.cameras().len(),
             CameraSelection::Mono | CameraSelection::Stereo => 1,
         };
-        frontend.validate_flow_threads(cameras)
+        self.orb().flow.validate_threads(cameras)
     }
 
-    /// Rejects `frontend.klt_first` with `klt_rig: AllCameras` on raw
-    /// fisheye rig cameras: flowing them reads raw pixels as pinhole pixels.
-    /// On the primary alone `klt_first` stays inert on a raw primary.
+    /// Rejects `flow.first` with `cameras: AllCameras` on raw fisheye rig
+    /// cameras: flowing them reads raw pixels as pinhole pixels. On the
+    /// primary alone `first` stays inert on a raw primary.
     pub(crate) fn validate_raw_fisheye(&self, rig: &SensorRig) -> Result<(), ConfigError> {
-        let FrontendConfig::Orb(frontend) = self.orb().frontend;
+        let flow = &self.orb().flow;
         let raw = rig.cameras().iter().any(|camera| camera.is_fisheye());
-        let flowed = frontend.klt_rig == KltRig::AllCameras;
-        if raw && flowed && frontend.klt_first.min_tracks().is_some() {
-            return Err(ConfigError::FrontendKnobNeeds {
-                knob: "klt_first",
+        let flowed = flow.cameras == FlowCameras::AllCameras;
+        if raw && flowed && flow.first.min_tracks().is_some() {
+            return Err(ConfigError::FlowKnobNeeds {
+                knob: "first",
                 needs: "pinhole rig images",
             });
         }

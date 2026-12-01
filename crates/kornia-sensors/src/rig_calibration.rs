@@ -9,7 +9,8 @@ use kornia_image::ImageSize;
 
 use crate::imu::ImuCalib;
 use crate::rig::{
-    ImuCalibration, MAX_ROTATION_DEFECT, RigCamera, RigError, SensorRig, WheelCalibration,
+    ImuBiasLimits, ImuCalibration, MAX_ROTATION_DEFECT, RigCamera, RigError, SensorRig,
+    WheelCalibration,
 };
 use crate::wheel::{DifferentialDrive, WheelKinematics, WheelNoise};
 
@@ -23,6 +24,10 @@ pub struct RigCalibration {
     /// `T_BC` of the primary, row-major, last row `0 0 0 1`.
     pub camera_to_body: Option<[[f64; 4]; 4]>,
     pub imu_noise: Option<ImuCalib>,
+    /// The IMU's plausible bias range; absent in files written before it was
+    /// carried, which load the defaults.
+    #[serde(default)]
+    pub imu_bias_limits: Option<ImuBiasLimits>,
     /// Absent in files written before wheels were carried; they load without.
     #[serde(default)]
     pub wheels: Option<RigWheelCalibration>,
@@ -110,6 +115,8 @@ pub enum RigCalibrationError {
     InvalidIntrinsics { camera: usize },
     #[error("imu_noise: every density must be finite and non-negative")]
     InvalidImuNoise,
+    #[error("imu_bias_limits: both limits must be finite and positive")]
+    InvalidImuBiasLimits,
     #[error("wheels: a kinematic parameter or noise density is not usable")]
     InvalidWheels,
     #[error("wheels.base_to_camera: {0}")]
@@ -131,6 +138,7 @@ impl RigCalibration {
                 .collect(),
             camera_to_body: rig.camera_to_body().as_ref().map(matrix_of),
             imu_noise: rig.imu.map(|imu| imu.noise),
+            imu_bias_limits: rig.imu.map(|imu| imu.bias_limits),
             wheels: rig.wheels.as_ref().map(|wheels| RigWheelCalibration {
                 kinematics: wheels.kinematics,
                 noise: wheels.noise,
@@ -154,6 +162,9 @@ impl RigCalibration {
             let mut imu = ImuCalibration::new(pose_of(camera_to_body));
             if let Some(noise) = self.imu_noise {
                 imu.noise = noise;
+            }
+            if let Some(limits) = self.imu_bias_limits {
+                imu.bias_limits = limits;
             }
             rig.imu = Some(imu);
         }
@@ -185,6 +196,12 @@ impl RigCalibration {
             if !densities.iter().all(|d| d.is_finite() && *d >= 0.0) {
                 return Err(RigCalibrationError::InvalidImuNoise);
             }
+        }
+        if self
+            .imu_bias_limits
+            .is_some_and(|limits| !limits.is_valid())
+        {
+            return Err(RigCalibrationError::InvalidImuBiasLimits);
         }
         // `camera_to_body` enters every IMU residual; it gets the same checks.
         if let Some(camera_to_body) = &self.camera_to_body {
@@ -449,6 +466,10 @@ mod tests {
                 gyro_bias_noise: 3.1e-6,
                 accel_bias_noise: 4.3e-4,
             },
+            bias_limits: ImuBiasLimits {
+                accel: 0.35,
+                gyro: 0.05,
+            },
             camera_to_body: Pose3d::new(
                 SO3F64::exp(Vec3F64::new(0.3, -0.2, 0.9)).matrix(),
                 Vec3F64::new(-0.0042, 0.0113, 0.0071),
@@ -599,6 +620,7 @@ mod tests {
             cameras: vec![fisheye(identity), fisheye(matrix_of(&yaw_70()))],
             camera_to_body: None,
             imu_noise: None,
+            imu_bias_limits: None,
             wheels: None,
         };
         let rig = file.to_sensor_rig().unwrap();
@@ -833,6 +855,53 @@ mod tests {
         assert_eq!(wheels.noise.wheel_rate.to_bits(), 0.031f64.to_bits());
         assert_eq!(wheels.noise.lateral_velocity.to_bits(), 0.0047f64.to_bits());
         assert_eq!(wheels.base_to_camera, base_to_camera);
+    }
+
+    /// The bias limits travel with the IMU through the file.
+    #[test]
+    fn the_imu_bias_limits_round_trip() {
+        let written = RigCalibration::from_sensor_rig(&yawed_rig());
+        assert_eq!(written.imu_bias_limits, Some(imu().bias_limits));
+        let rig = round_trip(&written).to_sensor_rig().unwrap();
+        assert_eq!(rig.imu_bias_limits(), imu().bias_limits);
+        for limits in [
+            ImuBiasLimits {
+                accel: 0.0,
+                gyro: 0.3,
+            },
+            ImuBiasLimits {
+                accel: 0.5,
+                gyro: f64::NAN,
+            },
+        ] {
+            let bad = RigCalibration {
+                imu_bias_limits: Some(limits),
+                ..written.clone()
+            };
+            assert_eq!(
+                bad.to_sensor_rig().map(|_| ()),
+                Err(RigCalibrationError::InvalidImuBiasLimits)
+            );
+        }
+    }
+
+    /// Files written before the bias limits were carried load the defaults.
+    #[test]
+    fn rig_file_without_bias_limits_loads_the_defaults() {
+        let text = "(cameras: [(model: Pinhole(fx: 400.0, fy: 400.0, cx: 320.0, cy: 240.0), \
+            width: 640, height: 480, primary_from_camera: ((1.0, 0.0, 0.0, 0.0), \
+            (0.0, 1.0, 0.0, 0.0), (0.0, 0.0, 1.0, 0.0), (0.0, 0.0, 0.0, 1.0)))], \
+            camera_to_body: Some(((1.0, 0.0, 0.0, 0.0), (0.0, 1.0, 0.0, 0.0), \
+            (0.0, 0.0, 1.0, 0.0), (0.0, 0.0, 0.0, 1.0))), imu_noise: None)";
+        let file: RigCalibration = ron::from_str(text).unwrap();
+        let rig = file.to_sensor_rig().unwrap();
+        assert_eq!(
+            rig.imu_bias_limits(),
+            ImuBiasLimits {
+                accel: 0.5,
+                gyro: 0.3
+            }
+        );
     }
 
     /// Files written before wheels were carried still load, without wheels.

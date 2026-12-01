@@ -2,14 +2,14 @@ use kornia_imgproc::features::OrbMatchConfig;
 use kornia_sensors::SensorRig;
 
 use super::config::{
-    CameraSelection, FlowPose, ForwardBackward, FrameVelocity, FrontendConfig, GyroGuess, KltFirst,
-    KltRetry, KltRig, LocalBaConfig, LoopClosingMode, LostRelocalization, MAX_ACTIVE_KEYFRAMES,
-    MAX_FLOW_THREADS, MAX_KLT_WINDOW, OrbFrontendConfig, OrbSlamPipeline, OrbTuning,
-    PipelineDefinition, PoseInertial, PoseInertialMinInliers, SYSTEM_CONFIG_VERSION,
-    SensorSelection, SnapbackFix, StereoCloseDepth, SystemConfig, TrackRefill, TrackingConfig,
-    TrackingLossConfig,
+    CameraSelection, FlowCameras, FlowConfig, FlowKernel, FlowPose, ForwardBackward, FrameVelocity,
+    FrontendConfig, GyroGuess, KltFirst, KltRetry, LocalBaConfig, LoopClosingMode,
+    LostRelocalization, MAX_ACTIVE_KEYFRAMES, MAX_FLOW_THREADS, MAX_KLT_WINDOW, OrbFrontendConfig,
+    OrbSlamPipeline, OrbTuning, PipelineDefinition, PoseInertial, PoseInertialMinInliers,
+    SYSTEM_CONFIG_VERSION, SensorSelection, SnapbackFix, StereoCloseDepth, SystemConfig,
+    TrackRefill, TrackingConfig, TrackingLossConfig, WindowedFlow,
 };
-use super::recovery::{RecoveryConfig, SeedPlacement};
+use super::recovery::{BridgeBias, RecoveryConfig, SeedPlacement};
 use crate::inertial::trust::ImuTrustMode;
 use crate::initialization::two_view::TwoViewInitConfig;
 use crate::loop_closure::{
@@ -23,7 +23,6 @@ use crate::mapping::ba::outlier_erase::OutlierErase;
 use crate::mapping::global_vi_ba::{OfflineBaConfig, OfflineCalibrationConfig};
 use crate::mapping::map::LocalBaMerge;
 use crate::mapping::{GrowthNeighbours, KeyframeGrowth};
-use crate::tracking::optical_flow::LkKernel;
 use crate::tracking::pose_estimation::map_projection::ProjectionMatchConfig;
 use crate::tracking::relocalization::RelocalizationSolver;
 use crate::tracking::{KeyframePolicy, KeyframeRules, LocalMapRules};
@@ -80,6 +79,11 @@ pub enum ConfigError {
     )]
     OwnWindowWithoutKeptInertialState,
     #[error(
+        "tracking_loss.reseed.bridge_bias sets the bridge of a re-seed that keeps the inertial \
+         state: set tracking_loss.reseed.keep_inertial"
+    )]
+    BridgeBiasWithoutKeptInertialState,
+    #[error(
         "mapping.local_ba.merge PropagateToNewer re-predicts velocities at the factory calibration: \
          it cannot run with mapping.local_ba.online_calibration"
     )]
@@ -100,25 +104,26 @@ pub enum ConfigError {
     FrameVelocityWithPoseInertial,
     #[error(
         "tracking.pose_inertial needs descriptors on every frame it can reject, but with \
-         frontend.klt_first, klt_kernel WindowedU8 and flow_pose AnalyticGn a flow frame has \
-         none (the pose gate does not judge these frames either): set flow_pose RansacPnp or \
-         pose_inertial Off"
+         flow.first Enabled with pose AnalyticGn on flow.kernel WindowedU8 a flow frame has \
+         none (the pose gate does not judge these frames either): set flow.first's pose \
+         RansacPnp or pose_inertial Off"
     )]
     PoseInertialWithLockFreeFlow,
     #[error(
         "tracking.snapback_fix AnchorNextFrame runs a pose-inertial solve, which needs descriptors \
-         on every frame it can reject, but with frontend.klt_first, klt_kernel WindowedU8 and \
-         flow_pose AnalyticGn a flow frame has none: set flow_pose RansacPnp or snapback_fix Off"
+         on every frame it can reject, but with flow.first Enabled with pose AnalyticGn on \
+         flow.kernel WindowedU8 a flow frame has none: set flow.first's pose RansacPnp or \
+         snapback_fix Off"
     )]
     SnapbackFixWithLockFreeFlow,
-    #[error("frontend.{knob} needs {needs}")]
-    FrontendKnobNeeds {
+    #[error("flow.{knob} needs {needs}")]
+    FlowKnobNeeds {
         knob: &'static str,
         needs: &'static str,
     },
     #[error("{0} needs loop closing's vocabulary: enable loop_closing")]
     RelocalizationWithoutVocabulary(&'static str),
-    #[error("frontend.flow_threads {threads} needs 1, {cameras} or {} threads on this rig", cameras + 1)]
+    #[error("flow.kernel.threads {threads} needs 1, {cameras} or {} threads on this rig", cameras + 1)]
     FlowThreadsForRig { threads: usize, cameras: usize },
 }
 
@@ -148,21 +153,19 @@ impl SystemConfig {
 impl OrbSlamPipeline {
     fn validate(&self, sensors: &SensorSelection) -> Result<(), ConfigError> {
         match &self.frontend {
-            FrontendConfig::Orb(orb) => {
-                orb.validate()?;
-                validate_flow(orb, sensors)?;
-                // Growth on the worker can land after the next frame; only
-                // WindowedU8 carries a landmark into a later frame.
-                if orb.adopt_landmarks
-                    && self.mapping.keyframe_growth == KeyframeGrowth::Mapping
-                    && orb.klt_kernel != LkKernel::WindowedU8
-                {
-                    return Err(ConfigError::FrontendKnobNeeds {
-                        knob: "adopt_landmarks",
-                        needs: "klt_kernel WindowedU8 with mapping.keyframe_growth Mapping",
-                    });
-                }
-            }
+            FrontendConfig::Orb(orb) => orb.validate()?,
+        }
+        self.flow.validate(sensors)?;
+        // Growth on the worker can land after the next frame; only
+        // WindowedU8 carries a landmark into a later frame.
+        if self.flow.adopt_landmarks
+            && self.mapping.keyframe_growth == KeyframeGrowth::Mapping
+            && self.flow.kernel.windowed().is_none()
+        {
+            return Err(ConfigError::FlowKnobNeeds {
+                knob: "adopt_landmarks",
+                needs: "kernel WindowedU8 with mapping.keyframe_growth Mapping",
+            });
         }
         validate_keyframes(&self.keyframes, sensors.imu)?;
         validate_local_ba(&self.mapping.local_ba)?;
@@ -214,9 +217,7 @@ impl OrbSlamPipeline {
         validate_lost_relocalization(&self.tracking_loss, &self.loop_closing)?;
         validate_recovery(&self.tracking_loss.reseed, sensors.imu)?;
         validate_estimator(&self.tracking, sensors.imu)?;
-        match &self.frontend {
-            FrontendConfig::Orb(orb) => validate_lock_free_flow(orb, &self.tracking)?,
-        }
+        validate_lock_free_flow(&self.flow, &self.tracking)?;
         validate_tuning(&self.tuning, self.loop_closing.is_enabled())
     }
 }
@@ -240,16 +241,6 @@ impl OrbFrontendConfig {
                 max: *range.end(),
             });
         }
-        if let Some((_, max_iter)) = self.klt_prediction.search() {
-            check(
-                "frontend.klt_prediction.max_iter",
-                max_iter as f64,
-                POSITIVE,
-            )?;
-        }
-        if let Some(min_tracks) = self.klt_first.min_tracks() {
-            check("frontend.klt_first.min_tracks", min_tracks as f64, POSITIVE)?;
-        }
         match self.stereo_close_depth {
             StereoCloseDepth::Baselines(value) | StereoCloseDepth::Metres(value) => {
                 check("frontend.stereo_close_depth", value, POSITIVE)
@@ -259,50 +250,86 @@ impl OrbFrontendConfig {
     }
 }
 
-impl OrbFrontendConfig {
-    /// `flow_threads` against a rig of `cameras` cameras: one shard per
+impl FlowConfig {
+    /// `kernel.threads` against a rig of `cameras` cameras: one shard per
     /// thread needs 1, one thread per camera, or one more.
-    pub(crate) fn validate_flow_threads(&self, cameras: usize) -> Result<(), ConfigError> {
-        let threads = self.flow_threads;
+    pub(crate) fn validate_threads(&self, cameras: usize) -> Result<(), ConfigError> {
+        let threads = self.kernel.threads();
         if threads == 1 || threads == cameras || threads == cameras + 1 {
             Ok(())
         } else {
             Err(ConfigError::FlowThreadsForRig { threads, cameras })
         }
     }
+
+    /// Ranges, and the knobs each one needs that its type cannot carry.
+    fn validate(&self, sensors: &SensorSelection) -> Result<(), ConfigError> {
+        let needs = |knob: &'static str, needs: &'static str| -> Result<(), ConfigError> {
+            Err(ConfigError::FlowKnobNeeds { knob, needs })
+        };
+        if let KltFirst::Enabled(frames) = self.first {
+            check("flow.first.min_tracks", frames.min_tracks as f64, POSITIVE)?;
+            if let FlowPose::AnalyticGn { max_iter } = frames.pose {
+                check("flow.first.pose.max_iter", max_iter as f64, AT_LEAST_ONE)?;
+            }
+        }
+        if let Some((_, max_iter)) = self.prediction.search() {
+            check("flow.prediction.max_iter", max_iter as f64, POSITIVE)?;
+        }
+        match self.kernel {
+            FlowKernel::F32 => {}
+            FlowKernel::FixedPointU8(kernel) => validate_window(kernel.window)?,
+            FlowKernel::WindowedU8(kernel) => validate_windowed(&kernel)?,
+        }
+        let rig = sensors.cameras == CameraSelection::Rig;
+        if self.kernel.threads() > 1 && (self.cameras != FlowCameras::AllCameras || !rig) {
+            return needs("kernel.threads", "cameras AllCameras on a rig");
+        }
+        // Only a rig frontend has the other cameras' geometry; elsewhere the
+        // knob would silently track the primary alone.
+        if self.cameras == FlowCameras::AllCameras && !rig {
+            return needs("cameras", "sensors.cameras Rig");
+        }
+        // The full-pyramid kernels start from a guess only on the predicted
+        // search, so without one the gyro would never be read.
+        if self.gyro_guess == GyroGuess::RotatedRay
+            && self.kernel.windowed().is_none()
+            && self.prediction.search().is_none()
+        {
+            return needs("gyro_guess", "prediction or kernel WindowedU8");
+        }
+        Ok(())
+    }
 }
 
-/// The optical-flow knobs: ranges, and the knobs each one needs.
-fn validate_flow(
-    frontend: &OrbFrontendConfig,
-    sensors: &SensorSelection,
-) -> Result<(), ConfigError> {
-    let at = |field| format!("frontend.{field}");
-    let needs = |knob: &'static str, needs: &'static str| -> Result<(), ConfigError> {
-        Err(ConfigError::FrontendKnobNeeds { knob, needs })
-    };
+fn validate_window(window: usize) -> Result<(), ConfigError> {
     check(
-        at("flow_threads"),
-        frontend.flow_threads as f64,
+        "flow.kernel.window",
+        window as f64,
+        Requirement("odd and in 3..=MAX_KLT_WINDOW", |v| {
+            (3.0..=MAX_KLT_WINDOW as f64).contains(&v) && v % 2.0 == 1.0
+        }),
+    )
+}
+
+fn validate_windowed(kernel: &WindowedFlow) -> Result<(), ConfigError> {
+    let at = |field| format!("flow.kernel.{field}");
+    validate_window(kernel.window)?;
+    check(
+        at("threads"),
+        kernel.threads as f64,
         Requirement("in 1..=MAX_FLOW_THREADS", |v| {
             (1.0..=MAX_FLOW_THREADS as f64).contains(&v)
         }),
     )?;
-    check(
-        at("klt_window"),
-        frontend.klt_window as f64,
-        Requirement("odd and in 3..=MAX_KLT_WINDOW", |v| {
-            (3.0..=MAX_KLT_WINDOW as f64).contains(&v) && v % 2.0 == 1.0
-        }),
-    )?;
-    if let KltRetry::CoarseLevel { max_level } = frontend.klt_retry {
-        check(at("klt_retry.max_level"), max_level as f64, AT_LEAST_ONE)?;
+    if let KltRetry::CoarseLevel { max_level } = kernel.retry {
+        check(at("retry.max_level"), max_level as f64, AT_LEAST_ONE)?;
     }
     if let ForwardBackward::Enabled {
         max_round_trip_px,
         max_iter,
         every_n_frames,
-    } = frontend.forward_backward
+    } = kernel.forward_backward
     {
         check(
             at("forward_backward.max_round_trip_px"),
@@ -325,67 +352,15 @@ fn validate_flow(
         min_spacing_px,
         refill_below,
         ..
-    } = frontend.track_refill
+    } = kernel.refill
     {
+        check(at("refill.per_camera"), per_camera as f64, AT_LEAST_ONE)?;
+        check(at("refill.min_spacing_px"), min_spacing_px.into(), POSITIVE)?;
         check(
-            at("track_refill.per_camera"),
-            per_camera as f64,
-            AT_LEAST_ONE,
-        )?;
-        check(
-            at("track_refill.min_spacing_px"),
-            min_spacing_px.into(),
-            POSITIVE,
-        )?;
-        check(
-            at("track_refill.refill_below"),
+            at("refill.refill_below"),
             refill_below.into(),
             OPEN_UNIT_UPPER,
         )?;
-    }
-    if let FlowPose::AnalyticGn { max_iter } = frontend.flow_pose {
-        check(at("flow_pose.max_iter"), max_iter as f64, AT_LEAST_ONE)?;
-    }
-    let threaded = frontend.flow_threads > 1;
-    if threaded
-        && (frontend.klt_rig != KltRig::AllCameras || sensors.cameras != CameraSelection::Rig)
-    {
-        return needs("flow_threads", "klt_rig AllCameras on a rig");
-    }
-    // Only a rig frontend has the other cameras' geometry; elsewhere the
-    // knob would silently track the primary alone.
-    if frontend.klt_rig == KltRig::AllCameras && sensors.cameras != CameraSelection::Rig {
-        return needs("klt_rig", "sensors.cameras Rig");
-    }
-    // The full-pyramid kernels start from a guess only on the predicted
-    // search, so without one the gyro would never be read.
-    if frontend.gyro_guess == GyroGuess::RotatedRay
-        && frontend.klt_kernel != LkKernel::WindowedU8
-        && frontend.klt_prediction.search().is_none()
-    {
-        return needs("gyro_guess", "klt_prediction or klt_kernel WindowedU8");
-    }
-    // kornia-imgproc's f32 LK supports this window only.
-    if frontend.klt_window != 21 && frontend.klt_kernel == LkKernel::F32 {
-        return needs(
-            "klt_window",
-            "klt_kernel FixedPointU8 or WindowedU8 unless it is 21",
-        );
-    }
-    // These run on WindowedU8's per-track template cache.
-    if frontend.klt_kernel != LkKernel::WindowedU8 {
-        let windowed = [
-            ("klt_retry", frontend.klt_retry != KltRetry::Off),
-            (
-                "forward_backward",
-                frontend.forward_backward != ForwardBackward::Off,
-            ),
-            ("track_refill", frontend.track_refill != TrackRefill::Off),
-            ("flow_threads", threaded),
-        ];
-        if let Some((knob, _)) = windowed.into_iter().find(|&(_, on)| on) {
-            return needs(knob, "klt_kernel WindowedU8");
-        }
     }
     Ok(())
 }
@@ -628,12 +603,12 @@ fn validate_estimator(tracking: &TrackingConfig, imu: bool) -> Result<(), Config
 /// reach the lost path, which a late pose-inertial reject sends it to. Its
 /// matches index the flow seeds, so the pose gate does not judge it either.
 fn validate_lock_free_flow(
-    frontend: &OrbFrontendConfig,
+    flow: &FlowConfig,
     tracking: &TrackingConfig,
 ) -> Result<(), ConfigError> {
-    let lock_free = frontend.klt_first != KltFirst::Disabled
-        && frontend.klt_kernel == LkKernel::WindowedU8
-        && matches!(frontend.flow_pose, FlowPose::AnalyticGn { .. });
+    let lock_free = flow.kernel.windowed().is_some()
+        && matches!(flow.first.pose(), FlowPose::AnalyticGn { .. })
+        && flow.first != KltFirst::Off;
     if lock_free && tracking.pose_inertial != PoseInertial::Off {
         return Err(ConfigError::PoseInertialWithLockFreeFlow);
     }
@@ -724,6 +699,9 @@ fn validate_recovery(recovery: &RecoveryConfig, imu: bool) -> Result<(), ConfigE
     if recovery.own_window_keyframes > 0 && !recovery.keep_inertial {
         return Err(ConfigError::OwnWindowWithoutKeptInertialState);
     }
+    if recovery.bridge_bias != BridgeBias::Fixed && !recovery.keep_inertial {
+        return Err(ConfigError::BridgeBiasWithoutKeptInertialState);
+    }
     if recovery.keep_inertial && !imu {
         return Err(ConfigError::InertialKnobWithoutImu(
             "tracking_loss.reseed.keep_inertial",
@@ -744,6 +722,11 @@ fn validate_recovery(recovery: &RecoveryConfig, imu: bool) -> Result<(), ConfigE
         at("own_window_keyframes"),
         recovery.own_window_keyframes as f64,
         OWN_WINDOW_KEYFRAMES,
+    )?;
+    check(
+        at("max_coast_speed_mps"),
+        recovery.max_coast_speed_mps,
+        POSITIVE,
     )
 }
 

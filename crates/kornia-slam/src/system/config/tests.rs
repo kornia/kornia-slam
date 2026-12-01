@@ -122,67 +122,81 @@ fn display_describes_the_pipeline() {
 }
 
 /// Every window-only flow knob on, at the values the flow tests use.
-fn windowed_frontend() -> OrbFrontendConfig {
-    OrbFrontendConfig {
-        klt_kernel: LkKernel::WindowedU8,
-        flow_threads: 3,
-        klt_rig: KltRig::AllCameras,
-        klt_window: 11,
-        klt_retry: KltRetry::CoarseLevel { max_level: 1 },
+fn windowed_kernel() -> WindowedFlow {
+    WindowedFlow {
+        window: 11,
+        threads: 3,
+        retry: KltRetry::CoarseLevel { max_level: 1 },
         forward_backward: ForwardBackward::Enabled {
             max_round_trip_px: 0.6,
             max_iter: 4,
             every_n_frames: 1,
         },
-        track_refill: TrackRefill::Enabled {
+        refill: TrackRefill::Enabled {
             per_camera: 64,
             min_spacing_px: 23.0,
             refill_below: 0.8,
             border_px: 9,
         },
-        adopt_landmarks: true,
-        gyro_guess: GyroGuess::RotatedRay,
-        flow_pose: FlowPose::AnalyticGn { max_iter: 3 },
-        ..OrbFrontendConfig::default()
     }
 }
 
-/// A config whose frontend is `frontend` on `cameras`, with the IMU.
-fn with_frontend(frontend: OrbFrontendConfig, cameras: CameraSelection) -> SystemConfig {
+/// Every flow knob on, at the values the flow tests use.
+fn windowed_flow() -> FlowConfig {
+    FlowConfig {
+        first: KltFirst::Enabled(FlowOnlyFrames {
+            min_tracks: 30,
+            pose: FlowPose::AnalyticGn { max_iter: 3 },
+        }),
+        prediction: KltPrediction::Disabled,
+        gyro_guess: GyroGuess::RotatedRay,
+        cameras: FlowCameras::AllCameras,
+        adopt_landmarks: true,
+        kernel: FlowKernel::WindowedU8(windowed_kernel()),
+    }
+}
+
+/// `first` with RANSAC PnP poses.
+fn flow_first(min_tracks: usize) -> KltFirst {
+    KltFirst::Enabled(FlowOnlyFrames {
+        min_tracks,
+        pose: FlowPose::RansacPnp,
+    })
+}
+
+fn windowed(kernel: WindowedFlow) -> FlowConfig {
+    FlowConfig {
+        kernel: FlowKernel::WindowedU8(kernel),
+        ..FlowConfig::default()
+    }
+}
+
+/// A config whose flow is `flow` on `cameras`, with the IMU.
+fn with_flow(flow: FlowConfig, cameras: CameraSelection) -> SystemConfig {
     let mut config = SystemConfig {
         sensors: sensors(cameras, true),
         ..SystemConfig::default()
     };
-    orb_mut(&mut config).frontend = FrontendConfig::Orb(frontend);
+    orb_mut(&mut config).flow = flow;
     config
 }
 
 #[test]
 fn the_window_only_flow_knobs_default_off() {
-    let frontend = OrbFrontendConfig::default();
-    assert_eq!(frontend.flow_threads, 1);
-    assert_eq!(frontend.klt_rig, KltRig::PrimaryOnly);
-    assert_eq!(frontend.klt_window, 21);
-    assert_eq!(frontend.klt_retry, KltRetry::Off);
-    assert_eq!(frontend.forward_backward, ForwardBackward::Off);
-    assert_eq!(frontend.track_refill, TrackRefill::Off);
-    assert!(!frontend.adopt_landmarks);
-    assert_eq!(frontend.gyro_guess, GyroGuess::Off);
-    assert_eq!(frontend.flow_pose, FlowPose::RansacPnp);
-    for (knob, default) in [
-        (KltRig::default() == KltRig::PrimaryOnly, "klt_rig"),
-        (KltRetry::default() == KltRetry::Off, "klt_retry"),
-        (
-            ForwardBackward::default() == ForwardBackward::Off,
-            "forward_backward",
-        ),
-        (TrackRefill::default() == TrackRefill::Off, "track_refill"),
-        (GyroGuess::default() == GyroGuess::Off, "gyro_guess"),
-        (FlowPose::default() == FlowPose::RansacPnp, "flow_pose"),
-    ] {
-        assert!(knob, "{default}");
-    }
-    let preset = with_frontend(windowed_frontend(), CameraSelection::Rig);
+    let flow = FlowConfig::default();
+    assert_eq!(flow.kernel, FlowKernel::F32);
+    assert_eq!(flow.kernel.threads(), 1);
+    assert_eq!(flow.cameras, FlowCameras::PrimaryOnly);
+    assert_eq!(flow.kernel.window(), 21);
+    assert_eq!(flow.kernel.retry(), KltRetry::Off);
+    assert_eq!(flow.kernel.forward_backward(), ForwardBackward::Off);
+    assert_eq!(flow.kernel.refill(), TrackRefill::Off);
+    assert!(!flow.adopt_landmarks);
+    assert_eq!(flow.gyro_guess, GyroGuess::Off);
+    assert_eq!(flow.first.pose(), FlowPose::RansacPnp);
+    assert_eq!(WindowedFlow::default().window, KLT_WINDOW);
+    assert_eq!(FixedPointFlow::default().window, KLT_WINDOW);
+    let preset = with_flow(windowed_flow(), CameraSelection::Rig);
     assert_eq!(preset.validate(), Ok(()));
     let header = preset.to_string();
     for line in [
@@ -199,10 +213,6 @@ fn the_window_only_flow_knobs_default_off() {
 
 #[test]
 fn flow_knob_ranges_are_checked() {
-    let windowed = OrbFrontendConfig {
-        klt_kernel: LkKernel::WindowedU8,
-        ..OrbFrontendConfig::default()
-    };
     let refill = |per_camera, min_spacing_px, refill_below| TrackRefill::Enabled {
         per_camera,
         min_spacing_px,
@@ -214,107 +224,103 @@ fn flow_knob_ranges_are_checked() {
         max_iter,
         every_n_frames,
     };
-    for (frontend, setting) in [
+    let base = WindowedFlow::default();
+    let kernel = |kernel: WindowedFlow| windowed(kernel);
+    for (flow, setting) in [
         (
-            OrbFrontendConfig {
-                flow_threads: 0,
-                ..windowed
-            },
-            "frontend.flow_threads",
+            kernel(WindowedFlow { threads: 0, ..base }),
+            "flow.kernel.threads",
         ),
         (
-            OrbFrontendConfig {
-                flow_threads: MAX_FLOW_THREADS + 1,
-                ..windowed
-            },
-            "frontend.flow_threads",
+            kernel(WindowedFlow {
+                threads: MAX_FLOW_THREADS + 1,
+                ..base
+            }),
+            "flow.kernel.threads",
         ),
         (
-            OrbFrontendConfig {
-                klt_window: 10,
-                ..windowed
-            },
-            "frontend.klt_window",
+            kernel(WindowedFlow { window: 10, ..base }),
+            "flow.kernel.window",
         ),
         (
-            OrbFrontendConfig {
-                klt_window: 1,
-                ..windowed
-            },
-            "frontend.klt_window",
+            kernel(WindowedFlow { window: 1, ..base }),
+            "flow.kernel.window",
         ),
         (
-            OrbFrontendConfig {
-                klt_retry: KltRetry::CoarseLevel { max_level: 0 },
-                ..windowed
-            },
-            "frontend.klt_retry.max_level",
+            kernel(WindowedFlow {
+                retry: KltRetry::CoarseLevel { max_level: 0 },
+                ..base
+            }),
+            "flow.kernel.retry.max_level",
         ),
         (
-            OrbFrontendConfig {
+            kernel(WindowedFlow {
                 forward_backward: round_trip(0.0, 4, 1),
-                ..windowed
-            },
-            "frontend.forward_backward.max_round_trip_px",
+                ..base
+            }),
+            "flow.kernel.forward_backward.max_round_trip_px",
         ),
         (
-            OrbFrontendConfig {
+            kernel(WindowedFlow {
                 forward_backward: round_trip(f32::NAN, 4, 1),
-                ..windowed
-            },
-            "frontend.forward_backward.max_round_trip_px",
+                ..base
+            }),
+            "flow.kernel.forward_backward.max_round_trip_px",
         ),
         (
-            OrbFrontendConfig {
+            kernel(WindowedFlow {
                 forward_backward: round_trip(0.6, 0, 1),
-                ..windowed
-            },
-            "frontend.forward_backward.max_iter",
+                ..base
+            }),
+            "flow.kernel.forward_backward.max_iter",
         ),
         (
-            OrbFrontendConfig {
+            kernel(WindowedFlow {
                 forward_backward: round_trip(0.6, 4, 0),
-                ..windowed
-            },
-            "frontend.forward_backward.every_n_frames",
+                ..base
+            }),
+            "flow.kernel.forward_backward.every_n_frames",
         ),
         (
-            OrbFrontendConfig {
-                track_refill: refill(0, 23.0, 0.8),
-                ..windowed
-            },
-            "frontend.track_refill.per_camera",
+            kernel(WindowedFlow {
+                refill: refill(0, 23.0, 0.8),
+                ..base
+            }),
+            "flow.kernel.refill.per_camera",
         ),
         (
-            OrbFrontendConfig {
-                track_refill: refill(48, 0.0, 0.8),
-                ..windowed
-            },
-            "frontend.track_refill.min_spacing_px",
+            kernel(WindowedFlow {
+                refill: refill(48, 0.0, 0.8),
+                ..base
+            }),
+            "flow.kernel.refill.min_spacing_px",
         ),
         (
-            OrbFrontendConfig {
-                track_refill: refill(48, 23.0, 0.0),
-                ..windowed
-            },
-            "frontend.track_refill.refill_below",
+            kernel(WindowedFlow {
+                refill: refill(48, 23.0, 0.0),
+                ..base
+            }),
+            "flow.kernel.refill.refill_below",
         ),
         (
-            OrbFrontendConfig {
-                track_refill: refill(48, 23.0, 1.5),
-                ..windowed
-            },
-            "frontend.track_refill.refill_below",
+            kernel(WindowedFlow {
+                refill: refill(48, 23.0, 1.5),
+                ..base
+            }),
+            "flow.kernel.refill.refill_below",
         ),
         (
-            OrbFrontendConfig {
-                flow_pose: FlowPose::AnalyticGn { max_iter: 0 },
-                ..windowed
+            FlowConfig {
+                first: KltFirst::Enabled(FlowOnlyFrames {
+                    min_tracks: 30,
+                    pose: FlowPose::AnalyticGn { max_iter: 0 },
+                }),
+                ..FlowConfig::default()
             },
-            "frontend.flow_pose.max_iter",
+            "flow.first.pose.max_iter",
         ),
     ] {
-        let config = with_frontend(frontend, CameraSelection::Rig);
+        let config = with_flow(flow, CameraSelection::Rig);
         assert_eq!(invalid_setting(&config).as_deref(), Some(setting));
     }
 }
@@ -324,143 +330,106 @@ fn flow_knob_ranges_are_checked() {
 /// is odd and exact in f64.
 #[test]
 fn klt_window_is_bounded() {
-    for klt_kernel in [LkKernel::FixedPointU8, LkKernel::WindowedU8] {
-        let frontend = |klt_window| OrbFrontendConfig {
-            klt_kernel,
-            klt_window,
-            ..OrbFrontendConfig::default()
+    let kernels: [fn(usize) -> FlowKernel; 2] = [
+        |window| FlowKernel::FixedPointU8(FixedPointFlow { window }),
+        |window| {
+            FlowKernel::WindowedU8(WindowedFlow {
+                window,
+                ..WindowedFlow::default()
+            })
+        },
+    ];
+    for kernel in kernels {
+        let flow = |window| FlowConfig {
+            kernel: kernel(window),
+            ..FlowConfig::default()
         };
-        let config = with_frontend(frontend(MAX_KLT_WINDOW), CameraSelection::Mono);
+        let config = with_flow(flow(MAX_KLT_WINDOW), CameraSelection::Mono);
         assert_eq!(config.validate(), Ok(()));
-        for klt_window in [MAX_KLT_WINDOW + 2, (1 << 53) + 1] {
-            let config = with_frontend(frontend(klt_window), CameraSelection::Mono);
+        for window in [MAX_KLT_WINDOW + 2, (1 << 53) + 1] {
+            let config = with_flow(flow(window), CameraSelection::Mono);
             assert_eq!(
                 invalid_setting(&config).as_deref(),
-                Some("frontend.klt_window")
+                Some("flow.kernel.window")
             );
         }
     }
 }
 
+/// The rules the types cannot carry: they span the flow config and the
+/// sensors, or two flow knobs.
 #[test]
 fn flow_knobs_are_refused_without_the_knobs_they_need() {
     let needs = |knob: &'static str, needs: &'static str| -> Result<(), ConfigError> {
-        Err(ConfigError::FrontendKnobNeeds { knob, needs })
+        Err(ConfigError::FlowKnobNeeds { knob, needs })
     };
-    let windowed = OrbFrontendConfig {
-        klt_kernel: LkKernel::WindowedU8,
-        ..OrbFrontendConfig::default()
+    let threaded = FlowConfig {
+        cameras: FlowCameras::AllCameras,
+        ..windowed(WindowedFlow {
+            threads: 2,
+            ..WindowedFlow::default()
+        })
     };
-    let threaded = OrbFrontendConfig {
-        flow_threads: 2,
-        klt_rig: KltRig::AllCameras,
-        ..windowed
-    };
-    let on_rig = |frontend| with_frontend(frontend, CameraSelection::Rig).validate();
+    let on_rig = |flow| with_flow(flow, CameraSelection::Rig).validate();
     assert_eq!(on_rig(threaded), Ok(()));
     assert_eq!(
-        on_rig(OrbFrontendConfig {
-            klt_rig: KltRig::PrimaryOnly,
+        on_rig(FlowConfig {
+            cameras: FlowCameras::PrimaryOnly,
             ..threaded
         }),
-        needs("flow_threads", "klt_rig AllCameras on a rig")
+        needs("kernel.threads", "cameras AllCameras on a rig")
     );
     assert_eq!(
-        with_frontend(threaded, CameraSelection::Mono).validate(),
-        needs("flow_threads", "klt_rig AllCameras on a rig")
+        with_flow(threaded, CameraSelection::Mono).validate(),
+        needs("kernel.threads", "cameras AllCameras on a rig")
     );
     // Off a rig the knob would track the primary alone, silently.
-    let all_cameras = OrbFrontendConfig {
-        klt_rig: KltRig::AllCameras,
-        ..OrbFrontendConfig::default()
+    let all_cameras = FlowConfig {
+        cameras: FlowCameras::AllCameras,
+        ..FlowConfig::default()
     };
     for cameras in [CameraSelection::Mono, CameraSelection::Stereo] {
         assert_eq!(
-            with_frontend(all_cameras, cameras).validate(),
-            needs("klt_rig", "sensors.cameras Rig")
+            with_flow(all_cameras, cameras).validate(),
+            needs("cameras", "sensors.cameras Rig")
         );
     }
     assert_eq!(on_rig(all_cameras), Ok(()));
     // The full-pyramid kernels read the gyro on the predicted search only.
-    let gyro = |klt_kernel, klt_prediction| OrbFrontendConfig {
-        klt_kernel,
-        klt_prediction,
+    let gyro = |kernel, prediction| FlowConfig {
+        kernel,
+        prediction,
         gyro_guess: GyroGuess::RotatedRay,
-        ..OrbFrontendConfig::default()
+        ..FlowConfig::default()
     };
     let predicted = KltPrediction::Enabled {
         max_level: 1,
         max_iter: 10,
     };
-    for kernel in [LkKernel::F32, LkKernel::FixedPointU8] {
+    for kernel in [
+        FlowKernel::F32,
+        FlowKernel::FixedPointU8(FixedPointFlow::default()),
+    ] {
         assert_eq!(
             on_rig(gyro(kernel, KltPrediction::Disabled)),
-            needs("gyro_guess", "klt_prediction or klt_kernel WindowedU8")
+            needs("gyro_guess", "prediction or kernel WindowedU8")
         );
         assert_eq!(on_rig(gyro(kernel, predicted)), Ok(()));
     }
     assert_eq!(
-        on_rig(gyro(LkKernel::WindowedU8, KltPrediction::Disabled)),
+        on_rig(gyro(
+            FlowKernel::WindowedU8(WindowedFlow::default()),
+            KltPrediction::Disabled
+        )),
         Ok(())
     );
     assert_eq!(
-        on_rig(OrbFrontendConfig {
-            klt_window: 11,
-            ..OrbFrontendConfig::default()
-        }),
-        needs(
-            "klt_window",
-            "klt_kernel FixedPointU8 or WindowedU8 unless it is 21"
-        )
-    );
-    assert_eq!(
-        on_rig(OrbFrontendConfig {
-            klt_window: 11,
-            klt_kernel: LkKernel::FixedPointU8,
-            ..OrbFrontendConfig::default()
+        on_rig(FlowConfig {
+            kernel: FlowKernel::FixedPointU8(FixedPointFlow { window: 11 }),
+            ..FlowConfig::default()
         }),
         Ok(())
     );
-    let fixed_point = OrbFrontendConfig {
-        klt_kernel: LkKernel::FixedPointU8,
-        ..OrbFrontendConfig::default()
-    };
-    for (frontend, knob) in [
-        (
-            OrbFrontendConfig {
-                klt_retry: KltRetry::CoarseLevel { max_level: 1 },
-                ..fixed_point
-            },
-            "klt_retry",
-        ),
-        (
-            OrbFrontendConfig {
-                forward_backward: windowed_frontend().forward_backward,
-                ..fixed_point
-            },
-            "forward_backward",
-        ),
-        (
-            OrbFrontendConfig {
-                track_refill: windowed_frontend().track_refill,
-                ..fixed_point
-            },
-            "track_refill",
-        ),
-        (
-            OrbFrontendConfig {
-                klt_kernel: LkKernel::FixedPointU8,
-                ..threaded
-            },
-            "flow_threads",
-        ),
-    ] {
-        assert_eq!(
-            on_rig(frontend),
-            needs(knob, "klt_kernel WindowedU8"),
-            "{knob}"
-        );
-    }
 }
 
 #[test]
@@ -474,17 +443,17 @@ fn flow_threads_need_a_shard_layout_for_the_rig() {
         (2, 1, true),
         (3, 1, false),
     ] {
-        let frontend = OrbFrontendConfig {
-            flow_threads: threads,
-            ..OrbFrontendConfig::default()
-        };
+        let flow = windowed(WindowedFlow {
+            threads,
+            ..WindowedFlow::default()
+        });
         let expected = if ok {
             Ok(())
         } else {
             Err(ConfigError::FlowThreadsForRig { threads, cameras })
         };
         assert_eq!(
-            frontend.validate_flow_threads(cameras),
+            flow.validate_threads(cameras),
             expected,
             "{threads} threads, {cameras} cameras"
         );
@@ -495,12 +464,12 @@ fn flow_threads_need_a_shard_layout_for_the_rig() {
 /// the default configuration prints the same header as before.
 #[test]
 fn frontend_defaults_reproduce_main() {
-    let frontend = OrbFrontendConfig::default();
-    assert_eq!(frontend.klt_kernel, LkKernel::default());
-    assert_eq!(frontend.klt_kernel, LkKernel::F32);
-    assert_eq!(frontend.klt_prediction, KltPrediction::Disabled);
-    assert_eq!(frontend.klt_first, KltFirst::Disabled);
-    assert_eq!(frontend.klt_first, KltFirst::default());
+    let flow = FlowConfig::default();
+    assert_eq!(flow.kernel.lk(), LkKernel::default());
+    assert_eq!(flow.kernel.lk(), LkKernel::F32);
+    assert_eq!(flow.prediction, KltPrediction::Disabled);
+    assert_eq!(flow.first, KltFirst::Off);
+    assert_eq!(flow.first, KltFirst::default());
     assert_eq!(
         SystemConfig::default().to_string(),
         "OrbSlam pipeline (config version 1)
@@ -512,15 +481,18 @@ fn frontend_defaults_reproduce_main() {
     );
 
     let mut flow = SystemConfig::default();
-    orb_mut(&mut flow).frontend = FrontendConfig::Orb(OrbFrontendConfig {
-        klt_first: KltFirst::Enabled { min_tracks: 80 },
-        klt_kernel: LkKernel::FixedPointU8,
-        klt_prediction: KltPrediction::Enabled {
+    orb_mut(&mut flow).flow = FlowConfig {
+        first: KltFirst::Enabled(FlowOnlyFrames {
+            min_tracks: 80,
+            pose: FlowPose::RansacPnp,
+        }),
+        kernel: FlowKernel::FixedPointU8(FixedPointFlow::default()),
+        prediction: KltPrediction::Enabled {
             max_level: 1,
             max_iter: 10,
         },
-        ..OrbFrontendConfig::default()
-    });
+        ..FlowConfig::default()
+    };
     assert_eq!(
         flow.to_string(),
         "OrbSlam pipeline (config version 1)
@@ -540,22 +512,86 @@ fn frontend_defaults_reproduce_main() {
         "{flow}"
     );
     assert!(flow.validate().is_ok());
-    let FrontendConfig::Orb(frontend) = &mut orb_mut(&mut flow).frontend;
-    frontend.klt_prediction = KltPrediction::Enabled {
+    orb_mut(&mut flow).flow.prediction = KltPrediction::Enabled {
         max_level: 1,
         max_iter: 0,
     };
     assert_eq!(
         invalid_setting(&flow).as_deref(),
-        Some("frontend.klt_prediction.max_iter")
+        Some("flow.prediction.max_iter")
     );
-    let FrontendConfig::Orb(frontend) = &mut orb_mut(&mut flow).frontend;
-    frontend.klt_prediction = KltPrediction::Disabled;
-    frontend.klt_first = KltFirst::Enabled { min_tracks: 0 };
+    let settings = &mut orb_mut(&mut flow).flow;
+    settings.prediction = KltPrediction::Disabled;
+    settings.first = KltFirst::Enabled(FlowOnlyFrames {
+        min_tracks: 0,
+        pose: FlowPose::RansacPnp,
+    });
     assert_eq!(
         invalid_setting(&flow).as_deref(),
-        Some("frontend.klt_first.min_tracks")
+        Some("flow.first.min_tracks")
     );
+}
+
+/// The settings the runtime reads from the default config are the flat
+/// fields' defaults before the flow config was typed.
+#[test]
+fn flow_defaults_reproduce_the_flat_fields() {
+    let rig = rig();
+    let settings = SystemConfig::default().settings(&rig);
+    assert_eq!(
+        settings.flow,
+        crate::system::build::FlowSettings {
+            threads: 1,
+            rig: FlowCameras::PrimaryOnly,
+            window: 21,
+            retry: KltRetry::Off,
+            forward_backward: ForwardBackward::Off,
+            refill: TrackRefill::Off,
+            adopt_landmarks: false,
+            gyro_guess: GyroGuess::Off,
+            pose: FlowPose::RansacPnp,
+        }
+    );
+    assert_eq!(settings.klt_kernel, LkKernel::F32);
+    assert_eq!(settings.klt_min_tracks, None);
+    assert_eq!(settings.klt_prediction, None);
+}
+
+/// Each typed knob reaches the field the flat one fed.
+#[test]
+fn each_flow_knob_reaches_its_runtime_field() {
+    let rig = rig();
+    let mut config = with_flow(windowed_flow(), CameraSelection::Mono);
+    orb_mut(&mut config).flow.prediction = KltPrediction::Enabled {
+        max_level: 1,
+        max_iter: 10,
+    };
+    let settings = config.settings(&rig);
+    let kernel = windowed_kernel();
+    assert_eq!(
+        settings.flow,
+        crate::system::build::FlowSettings {
+            threads: kernel.threads,
+            rig: FlowCameras::AllCameras,
+            window: kernel.window,
+            retry: kernel.retry,
+            forward_backward: kernel.forward_backward,
+            refill: kernel.refill,
+            adopt_landmarks: true,
+            gyro_guess: GyroGuess::RotatedRay,
+            pose: FlowPose::AnalyticGn { max_iter: 3 },
+        }
+    );
+    assert_eq!(settings.klt_kernel, LkKernel::WindowedU8);
+    assert_eq!(settings.klt_min_tracks, Some(30));
+    assert_eq!(settings.klt_prediction, Some((1, 10)));
+    let fixed = FlowKernel::FixedPointU8(FixedPointFlow { window: 15 });
+    orb_mut(&mut config).flow.kernel = fixed;
+    let settings = config.settings(&rig);
+    assert_eq!(settings.klt_kernel, LkKernel::FixedPointU8);
+    assert_eq!(settings.flow.window, 15);
+    assert_eq!(settings.flow.threads, 1);
+    assert_eq!(settings.flow.refill, TrackRefill::Off);
 }
 
 #[test]
@@ -811,6 +847,7 @@ fn tracking_loss_defaults_reproduce_the_base() {
     assert_eq!(grace.keyframe_interval_while_lost_sec, 0.2);
     assert!(!orb.tracking_loss.reseed.relocalize_when_lost);
     assert_eq!(orb.tracking_loss.reseed.own_window_keyframes, 0);
+    assert_eq!(orb.tracking_loss.reseed.max_coast_speed_mps, 4.0);
     assert_eq!(
         orb.tracking_loss.keyframes_while_lost,
         crate::tracking::KeyframesWhileLost::Enabled
@@ -818,6 +855,49 @@ fn tracking_loss_defaults_reproduce_the_base() {
     let header = SystemConfig::default().to_string();
     assert!(!header.contains("tracking loss"), "{header}");
     assert!(!header.contains("keyframes while lost"), "{header}");
+}
+
+/// The coast speed cap is a platform speed: any finite positive one, named
+/// in the header only off the walking default.
+#[test]
+fn the_coast_speed_cap_is_checked_and_named_off_its_default() {
+    let mut config = SystemConfig {
+        sensors: sensors(CameraSelection::Stereo, true),
+        ..SystemConfig::default()
+    };
+    for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        orb_mut(&mut config)
+            .tracking_loss
+            .reseed
+            .max_coast_speed_mps = bad;
+        assert_eq!(
+            invalid_setting(&config).as_deref(),
+            Some("tracking_loss.reseed.max_coast_speed_mps"),
+            "{bad}"
+        );
+    }
+    orb_mut(&mut config)
+        .tracking_loss
+        .reseed
+        .max_coast_speed_mps = 12.5;
+    assert_eq!(config.validate(), Ok(()));
+    assert!(
+        config.to_string().contains(", coast at most 12.5 m/s\n"),
+        "{config}"
+    );
+}
+
+#[test]
+fn the_bridge_bias_defaults_to_the_fixed_sigmas_and_is_named_off_them() {
+    use crate::system::BridgeBias;
+    let mut config = SystemConfig::default();
+    let reseed = &mut orb_mut(&mut config).tracking_loss.reseed;
+    assert_eq!(reseed.bridge_bias, BridgeBias::Fixed);
+    reseed.bridge_bias = BridgeBias::ImuRandomWalk;
+    assert!(
+        config.to_string().contains(", bridge bias ImuRandomWalk\n"),
+        "{config}"
+    );
 }
 
 #[test]
@@ -1432,6 +1512,27 @@ fn a_kept_inertial_state_needs_the_imu_and_a_held_seed_needs_it_kept() {
 /// The own window holds a kept re-seed, so it needs the inertial state
 /// kept, and is bounded so it lifts.
 #[test]
+fn the_bridge_bias_needs_a_kept_inertial_state() {
+    use crate::system::BridgeBias;
+    let with = |keep: bool, bridge_bias| {
+        let mut config = SystemConfig {
+            sensors: sensors(CameraSelection::Stereo, true),
+            ..SystemConfig::default()
+        };
+        let reseed = &mut orb_mut(&mut config).tracking_loss.reseed;
+        reseed.keep_inertial = keep;
+        reseed.bridge_bias = bridge_bias;
+        config.validate()
+    };
+    assert_eq!(with(true, BridgeBias::ImuRandomWalk), Ok(()));
+    assert_eq!(with(false, BridgeBias::Fixed), Ok(()));
+    assert_eq!(
+        with(false, BridgeBias::ImuRandomWalk),
+        Err(ConfigError::BridgeBiasWithoutKeptInertialState)
+    );
+}
+
+#[test]
 fn the_own_window_needs_a_kept_inertial_state_and_at_most_100_keyframes() {
     let with = |keep: bool, own: usize| {
         let mut config = SystemConfig {
@@ -1598,12 +1699,13 @@ fn the_pose_inertial_solve_needs_the_imu_and_its_bar_needs_the_solve() {
     config.sensors.imu = true;
     let orb = orb_mut(&mut config);
     orb.tracking.pose_inertial = PoseInertial::OrbSlam3;
-    orb.frontend = FrontendConfig::Orb(OrbFrontendConfig {
-        klt_first: KltFirst::Enabled { min_tracks: 30 },
-        klt_kernel: LkKernel::WindowedU8,
-        flow_pose: FlowPose::AnalyticGn { max_iter: 5 },
-        ..OrbFrontendConfig::default()
-    });
+    orb.flow = FlowConfig {
+        first: KltFirst::Enabled(FlowOnlyFrames {
+            min_tracks: 30,
+            pose: FlowPose::AnalyticGn { max_iter: 5 },
+        }),
+        ..windowed(WindowedFlow::default())
+    };
     assert_eq!(
         config.validate(),
         Err(ConfigError::PoseInertialWithLockFreeFlow)
@@ -1616,8 +1718,7 @@ fn the_pose_inertial_solve_needs_the_imu_and_its_bar_needs_the_solve() {
         config.validate(),
         Err(ConfigError::SnapbackFixWithLockFreeFlow)
     );
-    let FrontendConfig::Orb(frontend) = &mut orb_mut(&mut config).frontend;
-    frontend.flow_pose = FlowPose::RansacPnp;
+    orb_mut(&mut config).flow.first = flow_first(30);
     assert_eq!(config.validate(), Ok(()));
 }
 
@@ -2030,46 +2131,46 @@ mod runtime_settings {
     }
 
     /// The flow tracker reads raw pixels as pinhole pixels only when it
-    /// flows the rig cameras; with the primary alone `klt_first` stays inert
+    /// flows the rig cameras; with the primary alone `flow.first` stays inert
     /// on a raw primary, so nothing needs refusing.
     #[test]
     fn klt_first_on_a_raw_rig_is_refused_only_with_rig_flow() {
-        let rig_config = |klt_first, klt_rig| {
+        let rig_config = |first, cameras| {
             let mut config = SystemConfig {
                 sensors: sensors(CameraSelection::Rig, false),
                 ..SystemConfig::default()
             };
-            orb_mut(&mut config).frontend = FrontendConfig::Orb(OrbFrontendConfig {
-                klt_first,
-                klt_rig,
-                ..OrbFrontendConfig::default()
-            });
+            orb_mut(&mut config).flow = FlowConfig {
+                first,
+                cameras,
+                ..FlowConfig::default()
+            };
             config
         };
-        let enabled = KltFirst::Enabled { min_tracks: 80 };
+        let enabled = flow_first(80);
         let selected = sensors(CameraSelection::Rig, false)
             .select_rig(raw_fisheye_rig())
             .unwrap();
         assert!(
             crate::SlamSystem::build(
-                rig_config(KltFirst::Disabled, KltRig::PrimaryOnly),
+                rig_config(KltFirst::Off, FlowCameras::PrimaryOnly),
                 raw_fisheye_rig()
             )
             .is_ok()
         );
         assert_eq!(
-            rig_config(enabled, KltRig::PrimaryOnly).validate_raw_fisheye(&selected),
+            rig_config(enabled, FlowCameras::PrimaryOnly).validate_raw_fisheye(&selected),
             Ok(())
         );
         assert_eq!(
-            rig_config(enabled, KltRig::AllCameras).validate_raw_fisheye(&selected),
-            Err(ConfigError::FrontendKnobNeeds {
-                knob: "klt_first",
+            rig_config(enabled, FlowCameras::AllCameras).validate_raw_fisheye(&selected),
+            Err(ConfigError::FlowKnobNeeds {
+                knob: "first",
                 needs: "pinhole rig images",
             })
         );
         assert_eq!(
-            rig_config(enabled, KltRig::AllCameras).validate_raw_fisheye(&rig()),
+            rig_config(enabled, FlowCameras::AllCameras).validate_raw_fisheye(&rig()),
             Ok(())
         );
     }
@@ -2102,7 +2203,7 @@ mod runtime_settings {
         );
     }
 
-    /// `klt_rig: AllCameras` lets a rig defer ORB to flow frames; the default
+    /// `cameras: AllCameras` lets a rig defer ORB to flow frames; the default
     /// keeps ORB on every rig frame.
     #[test]
     fn klt_first_reaches_a_rig_only_with_every_camera_tracked() {
@@ -2121,20 +2222,20 @@ mod runtime_settings {
         let selected = sensors(CameraSelection::Rig, false)
             .select_rig(two_cameras)
             .unwrap();
-        let klt_min_tracks = |klt_rig| {
+        let klt_min_tracks = |cameras| {
             let mut config = SystemConfig {
                 sensors: sensors(CameraSelection::Rig, false),
                 ..SystemConfig::default()
             };
-            orb_mut(&mut config).frontend = FrontendConfig::Orb(OrbFrontendConfig {
-                klt_first: KltFirst::Enabled { min_tracks: 80 },
-                klt_rig,
-                ..OrbFrontendConfig::default()
-            });
+            orb_mut(&mut config).flow = FlowConfig {
+                first: flow_first(80),
+                cameras,
+                ..FlowConfig::default()
+            };
             config.settings(&selected).klt_min_tracks
         };
-        assert_eq!(klt_min_tracks(KltRig::PrimaryOnly), None);
-        assert_eq!(klt_min_tracks(KltRig::AllCameras), Some(80));
+        assert_eq!(klt_min_tracks(FlowCameras::PrimaryOnly), None);
+        assert_eq!(klt_min_tracks(FlowCameras::AllCameras), Some(80));
     }
 
     #[test]
@@ -2181,14 +2282,14 @@ mod runtime_settings {
             sensors: sensors(CameraSelection::Mono, false),
             ..SystemConfig::default()
         };
-        orb_mut(&mut config).frontend = FrontendConfig::Orb(OrbFrontendConfig {
-            klt_first: KltFirst::Enabled { min_tracks: 30 },
-            klt_prediction: KltPrediction::Enabled {
+        orb_mut(&mut config).flow = FlowConfig {
+            first: flow_first(30),
+            prediction: KltPrediction::Enabled {
                 max_level: 1,
                 max_iter: 10,
             },
-            ..OrbFrontendConfig::default()
-        });
+            ..FlowConfig::default()
+        };
         let size = ImageSize {
             width: 640,
             height: 480,
@@ -2241,6 +2342,50 @@ mod ron_files {
             Err(LoadError::Parse(error)) => error.code,
             other => panic!("{text}: expected a parse error, got {other:?}"),
         }
+    }
+
+    /// A knob that only one kernel reads is refused by the parser, not by
+    /// `validate`: it exists only inside that kernel.
+    #[test]
+    fn flow_knobs_outside_their_kernel_do_not_parse() {
+        for text in [
+            "(version: 1, pipeline: OrbSlam((frontend: Orb((klt_window: 31)))))",
+            "(version: 1, pipeline: OrbSlam((frontend: Orb((klt_kernel: FixedPointU8, \
+             klt_retry: CoarseLevel(max_level: 1))))))",
+            "(version: 1, pipeline: OrbSlam((flow: (kernel: F32((window: 31))))))",
+            "(version: 1, pipeline: OrbSlam((flow: (kernel: FixedPointU8((retry: \
+             CoarseLevel(max_level: 1)))))))",
+        ] {
+            parse_error(text);
+        }
+    }
+
+    /// The written form of each kernel and of `first`, read back.
+    #[test]
+    fn the_typed_flow_config_parses() {
+        let config = parse(
+            "(version: 1, sensors: (cameras: Rig), pipeline: OrbSlam((flow: (\
+               first: Enabled((min_tracks: 30, pose: AnalyticGn(max_iter: 3))), \
+               gyro_guess: RotatedRay, cameras: AllCameras, adopt_landmarks: true, \
+               kernel: WindowedU8((window: 11, threads: 3, retry: CoarseLevel(max_level: 1), \
+                 forward_backward: Enabled(max_round_trip_px: 0.6, max_iter: 4, every_n_frames: 1), \
+                 refill: Enabled(per_camera: 64, min_spacing_px: 23.0, refill_below: 0.8, \
+                   border_px: 9)))))))",
+        )
+        .unwrap();
+        assert_eq!(orb(&config).flow, windowed_flow());
+        let text = ron(&config);
+        assert_eq!(orb(&parse(&text).unwrap()).flow, windowed_flow());
+        let fixed =
+            parse("(version: 1, pipeline: OrbSlam((flow: (kernel: FixedPointU8(())))))").unwrap();
+        assert_eq!(
+            orb(&fixed).flow.kernel,
+            FlowKernel::FixedPointU8(FixedPointFlow::default())
+        );
+        let first =
+            parse("(version: 1, pipeline: OrbSlam((flow: (first: Enabled((min_tracks: 80))))))")
+                .unwrap();
+        assert_eq!(orb(&first).flow.first, flow_first(80));
     }
 
     #[test]
@@ -2836,6 +2981,23 @@ mod ron_files {
         assert!(matches!(err, LoadError::Io { .. }));
     }
 
+    /// Every flow knob on that a stereo config allows: several flow threads
+    /// and every camera need a rig.
+    fn stereo_windowed_flow() -> FlowConfig {
+        FlowConfig {
+            prediction: KltPrediction::Enabled {
+                max_level: 1,
+                max_iter: 10,
+            },
+            cameras: FlowCameras::PrimaryOnly,
+            kernel: FlowKernel::WindowedU8(WindowedFlow {
+                threads: 1,
+                ..windowed_kernel()
+            }),
+            ..windowed_flow()
+        }
+    }
+
     #[test]
     fn serialization_round_trips() {
         let mut config = with_loop_closing(
@@ -2850,18 +3012,8 @@ mod ron_files {
         settings.frontend = FrontendConfig::Orb(OrbFrontendConfig {
             n_keypoints: 2000,
             stereo_close_depth: StereoCloseDepth::Metres(4.0),
-            klt_first: KltFirst::Enabled { min_tracks: 80 },
-            klt_prediction: KltPrediction::Enabled {
-                max_level: 1,
-                max_iter: 10,
-            },
-            klt_kernel: LkKernel::WindowedU8,
-            // Several flow threads and every camera need a rig; this one is
-            // stereo.
-            flow_threads: 1,
-            klt_rig: KltRig::PrimaryOnly,
-            ..windowed_frontend()
         });
+        settings.flow = stereo_windowed_flow();
         settings.keyframes.ref_ratio = 0.75;
         settings.mapping.execution = LocalMappingMode::Synchronous;
 
@@ -2874,16 +3026,8 @@ mod ron_files {
             FrontendConfig::Orb(OrbFrontendConfig {
                 n_keypoints: 2000,
                 stereo_close_depth: StereoCloseDepth::Metres(4.0),
-                klt_first: KltFirst::Enabled { min_tracks: 80 },
-                klt_prediction: KltPrediction::Enabled {
-                    max_level: 1,
-                    max_iter: 10,
-                },
-                klt_kernel: LkKernel::WindowedU8,
-                flow_threads: 1,
-                klt_rig: KltRig::PrimaryOnly,
-                ..windowed_frontend()
             })
         );
+        assert_eq!(orb(&parsed).flow, stereo_windowed_flow());
     }
 }

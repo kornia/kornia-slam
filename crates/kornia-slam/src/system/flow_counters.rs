@@ -1,6 +1,6 @@
-//! Tallies of optical-flow-first tracking (`klt_first`) over a run.
+//! Tallies of optical-flow-first tracking (`flow.first`) over a run.
 
-/// What became of the frames `klt_first` deferred, and the flow they ran on.
+/// What became of the frames `flow.first` deferred, and the flow they ran on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FlowCounters {
     /// Frames tracked by optical flow alone, without ORB.

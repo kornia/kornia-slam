@@ -44,6 +44,12 @@ pub struct RecoveryConfig {
     /// Atlas map when lost). `0` is off; otherwise in `[2, 100]` (the seed
     /// is the first of the `N`), and needs `keep_inertial`.
     pub own_window_keyframes: usize,
+    /// Fastest average speed, m/s, a coast may imply and still be trusted,
+    /// over the gap and over the runaway window: a platform speed (a walker
+    /// does not hold 4 m/s; a car or a fast drone does).
+    pub max_coast_speed_mps: f64,
+    /// The bias error a bridge edge adds over the gap.
+    pub bridge_bias: BridgeBias,
 }
 
 /// A re-seeded segment's own window: its first keyframe and how many
@@ -63,6 +69,35 @@ impl Default for RecoveryConfig {
             min_cold_start_points: crate::initialization::bootstrap::MIN_STEREO_POINTS,
             seed: SeedPlacement::CoastedIfPlausible,
             own_window_keyframes: 0,
+            max_coast_speed_mps: 4.0,
+            bridge_bias: BridgeBias::Fixed,
+        }
+    }
+}
+
+/// One-sigma bias error a bridge is integrated at.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum BridgeBias {
+    /// 0.2 m/s^2 and 0.08 rad/s, EuRoC's ground-truth bias bounds: the error
+    /// of the kept estimate, not drift over the gap.
+    #[default]
+    Fixed,
+    /// The rig's bias random walk over the gap, `bias_noise * sqrt(gap)`:
+    /// drift alone, about 21x (accel) and 1300x (gyro) tighter than `Fixed`
+    /// for the EuRoC IMU at 10 s. Not scored on datasets.
+    ImuRandomWalk,
+}
+
+impl BridgeBias {
+    /// `(accel m/s^2, gyro rad/s)` bias sigmas over `gap_sec`.
+    pub(crate) fn sigmas(self, noise: &ImuCalib, gap_sec: f64) -> (f64, f64) {
+        match self {
+            Self::Fixed => (BRIDGE_ACCEL_BIAS_SIGMA, BRIDGE_GYRO_BIAS_SIGMA),
+            Self::ImuRandomWalk => {
+                let root = gap_sec.max(0.0).sqrt();
+                (noise.accel_bias_noise * root, noise.gyro_bias_noise * root)
+            }
         }
     }
 }
@@ -80,9 +115,6 @@ pub enum SeedPlacement {
     Held,
 }
 
-/// Fastest average speed, m/s, a coast may imply and still be trusted; a
-/// walker does not hold 4 m/s.
-pub(crate) const MAX_COAST_SPEED_MPS: f64 = 4.0;
 /// Seconds of trajectory the runaway speed is averaged over.
 pub(crate) const RUNAWAY_WINDOW_SEC: f64 = 10.0;
 /// Most camera centres the runaway check holds: 10 s at 100 Hz. A faster
@@ -110,12 +142,6 @@ const _: () = assert!(MAX_BRIDGE_SEC <= crate::inertial::MAX_BUFFERED_SEC);
 /// world up at a give-up before the seed is levelled: about 3 deg is
 /// walking noise, and 10 deg leaks 1.7 m/s^2 into the coast.
 pub(crate) const MAX_TILT_DEG: f64 = 10.0;
-/// Largest accelerometer bias, m/s^2, a re-seed keeps; EuRoC ground truth
-/// stays under 0.2.
-pub(crate) const MAX_ACCEL_BIAS: f64 = 0.5;
-/// Largest gyroscope bias, rad/s, a re-seed keeps; EuRoC ground truth stays
-/// under 0.08.
-pub(crate) const MAX_GYRO_BIAS: f64 = 0.3;
 
 /// A segment of the map: the keyframes from one seed on, a cold start or a
 /// re-seed after a give-up.
