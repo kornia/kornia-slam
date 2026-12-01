@@ -198,7 +198,7 @@ impl Window {
         };
         let mut frames: Vec<FrameId> = Vec::new();
         for row in &block.recorded {
-            for offset in [row.0, row.1].into_iter().flatten() {
+            for (offset, _) in [row.0, row.1].into_iter().flatten() {
                 if let Some(id) = frame_of(offset)
                     && !frames.contains(&id)
                 {
@@ -209,11 +209,12 @@ impl Window {
         let n = 6 * frames.len() + 3;
         let mut h = Mat::<f64>::zeros(n, n);
         let mut g = vec![0.0; n];
-        for (target, host, d_pose, d_landmark, residual, weight) in &block.recorded {
+        for (target, host, d_landmark, residual, weight) in &block.recorded {
             let mut j = vec![[0.0f64; 2]; n];
             let mut r = *residual;
-            for (offset, sign) in [(*target, 1.0), (*host, -1.0)] {
-                let Some(id) = offset.and_then(frame_of) else {
+            for (offset, d_pose) in [*target, *host].into_iter().flatten() {
+                let sign = 1.0;
+                let Some(id) = frame_of(offset) else {
                     continue;
                 };
                 let slot = frames.iter().position(|f| *f == id).unwrap_or(0);

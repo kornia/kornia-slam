@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use kornia_3d::camera::PinholeCamera;
 use kornia_3d::pose::Pose3d;
-use kornia_algebra::{Mat15F64, Vec3F64};
+use kornia_algebra::{Mat15F64, SVecF64, Vec3F64};
 use kornia_factors::inertial::preintegration::information;
 use kornia_sensors::imu::PreintegratedImu;
 
@@ -20,7 +20,7 @@ use super::linearize::{Cost, Order, Rows, VarKind, imu_edge, landmark_rows};
 use super::marginalize::nullspace_residual;
 use super::marginalize::{Fate, MargPrior, MarginalizeError, PriorEntry, marginalize_system};
 use super::solve::{SolveReport, SolveScratch, optimize};
-use super::state::{FrameId, PoseWithLin, StateWithLin};
+use super::state::{FrameId, POSE_DOF, PoseWithLin, StateWithLin};
 use crate::inertial::nav_state::FrameNavState;
 use crate::solver::dense_system::DenseSystem;
 use crate::solver::landmark_schur::LandmarkBlock;
@@ -380,6 +380,15 @@ impl Window {
             .get(&id)
             .map(|s| s.jacobian_point().pose_cw)
             .or_else(|| self.poses.get(&id).map(PoseWithLin::jacobian_point))
+    }
+
+    /// The pose part of `δ` of window frame `id`, when it is linearized.
+    pub(super) fn frame_linearized_delta(&self, id: FrameId) -> Option<SVecF64<POSE_DOF>> {
+        match (self.states.get(&id), self.poses.get(&id)) {
+            (Some(s), _) if s.is_linearized() => Some(s.delta().fixed_rows::<POSE_DOF>(0).into()),
+            (None, Some(p)) if p.is_linearized() => Some(*p.delta()),
+            _ => None,
+        }
     }
 
     /// Camera `camera`'s current world-to-camera pose of frame `id`.

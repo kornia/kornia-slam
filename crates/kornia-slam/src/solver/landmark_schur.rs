@@ -30,9 +30,8 @@ pub(crate) struct LandmarkBlock {
 
 #[cfg(test)]
 pub(crate) type RecordedRow = (
-    Option<usize>,
-    Option<usize>,
-    SMatF64<2, 6>,
+    Option<(usize, SMatF64<2, 6>)>,
+    Option<(usize, SMatF64<2, 6>)>,
     SMatF64<2, 3>,
     SVecF64<2>,
     f64,
@@ -75,41 +74,42 @@ impl LandmarkBlock {
         self.frames.iter().position(|&o| o == offset)
     }
 
-    /// One 2-dof row `r + J_t δ_t − J_t δ_h + J_l δ_l` under weight `w`:
-    /// `target` and `host` are the pose offsets, absent for a frame outside
-    /// the order or for a row whose two poses are one variable.
+    /// One 2-dof row `r + J_t δ_t + J_h δ_h + J_l δ_l` under weight `w`:
+    /// `target` and `host` are each pose's offset and Jacobian, absent for a
+    /// frame outside the order or for a row whose two poses are one
+    /// variable.
     pub(crate) fn add_row(
         &mut self,
-        target: Option<usize>,
-        host: Option<usize>,
-        d_pose: &SMatF64<2, 6>,
+        target: Option<(usize, &SMatF64<2, 6>)>,
+        host: Option<(usize, &SMatF64<2, 6>)>,
         d_landmark: &SMatF64<2, 3>,
         residual: &SVecF64<2>,
         weight: f64,
     ) {
         self.rows += 1;
         #[cfg(test)]
-        self.recorded
-            .push((target, host, *d_pose, *d_landmark, *residual, weight));
-        let mut slots: [(usize, f64); 2] = [(0, 0.0); 2];
+        self.recorded.push((
+            target.map(|(o, j)| (o, *j)),
+            host.map(|(o, j)| (o, *j)),
+            *d_landmark,
+            *residual,
+            weight,
+        ));
+        let mut slots = [(0, SMatF64::<2, 6>::zeros(), SMatF64::<6, 2>::zeros()); 2];
         let mut n = 0;
-        for (offset, sign) in [(target, 1.0), (host, -1.0)] {
-            if let Some(slot) = offset.and_then(|o| self.slot(o)) {
-                slots[n] = (slot, sign);
+        for (offset, jacobian) in [target, host].into_iter().flatten() {
+            if let Some(slot) = self.slot(offset) {
+                slots[n] = (slot, *jacobian, jacobian.transpose() * weight);
                 n += 1;
             }
         }
         let m = self.frames.len();
-        let jtw = d_pose.transpose() * weight;
-        let jtj = jtw * d_pose;
-        let jtl = jtw * d_landmark;
-        let jtr = jtw * residual;
-        for &(a, sa) in &slots[..n] {
-            for &(b, sb) in &slots[..n] {
-                self.h_pp[a * m + b] += jtj * (sa * sb);
+        for &(a, _, jtw) in &slots[..n] {
+            for &(b, j_b, _) in &slots[..n] {
+                self.h_pp[a * m + b] += jtw * j_b;
             }
-            self.h_pl[a] += jtl * sa;
-            self.b_p[a] += jtr * sa;
+            self.h_pl[a] += jtw * d_landmark;
+            self.b_p[a] += jtw * residual;
         }
         let ltw = d_landmark.transpose() * weight;
         self.h_ll += ltw * d_landmark;
@@ -207,4 +207,40 @@ pub(crate) fn huber(residual: &SVecF64<2>, sigma: f64, huber_px: f64) -> (f64, f
         HuberKernel.weight(s, knee) / (sigma * sigma),
         0.5 * HuberKernel.rho(s, knee),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A row whose host Jacobian is the target's negated sums bit for bit
+    /// as the signed form `r + J δ_t − J δ_h`, which the visual rows used
+    /// before host and target Jacobians could differ.
+    #[test]
+    fn a_negated_host_jacobian_sums_as_the_signed_form() {
+        let d_pose = SMatF64::<2, 6>::from_fn(|r, c| ((r * 6 + c) as f64 * 0.37).sin() * 3.1);
+        let d_landmark = SMatF64::<2, 3>::from_fn(|r, c| ((r * 3 + c) as f64 * 0.71).cos());
+        let residual = SVecF64::<2>::new(0.43, -1.27);
+        let weight = 0.83;
+        let mut block = LandmarkBlock::default();
+        block.begin([0, 6]);
+        block.add_row(
+            Some((6, &d_pose)),
+            Some((0, &(-d_pose))),
+            &d_landmark,
+            &residual,
+            weight,
+        );
+
+        let jtw = d_pose.transpose() * weight;
+        let jtj = jtw * d_pose;
+        let (target, host) = (1, 0);
+        for (a, sa) in [(target, 1.0), (host, -1.0)] {
+            for (b, sb) in [(target, 1.0), (host, -1.0)] {
+                assert_eq!(block.h_pp[a * 2 + b], jtj * (sa * sb));
+            }
+            assert_eq!(block.h_pl[a], (jtw * d_landmark) * sa);
+            assert_eq!(block.b_p[a], (jtw * residual) * sa);
+        }
+    }
 }

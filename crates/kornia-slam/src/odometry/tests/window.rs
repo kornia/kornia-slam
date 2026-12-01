@@ -11,7 +11,7 @@ use kornia_sensors::imu::{ImuBias, ImuCalib, PreintegratedImu};
 use super::super::synthetic::Gauss;
 use super::Ledger;
 use crate::inertial::nav_state::FrameNavState;
-use crate::odometry::config::VioTuning;
+use crate::odometry::config::{VioTuning, VisualJacobians};
 use crate::odometry::keyframes::{KeyframeCounts, MargPlan, is_keyframe, plan_marginalization};
 use crate::odometry::linearize::{VarKind, cost};
 use crate::odometry::state::{FrameId, PoseWithLin, StateWithLin};
@@ -132,9 +132,16 @@ struct WalkRun {
     landmarks_fixed: usize,
 }
 
-fn walk_run() -> &'static WalkRun {
-    static RUN: OnceLock<WalkRun> = OnceLock::new();
-    RUN.get_or_init(|| {
+const ARMS: [VisualJacobians; 3] = [
+    VisualJacobians::FirstEstimate,
+    VisualJacobians::Current,
+    VisualJacobians::BasaltHybrid,
+];
+
+fn walk_run(arm: VisualJacobians) -> &'static WalkRun {
+    static RUNS: [OnceLock<WalkRun>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+    let slot = ARMS.iter().position(|a| *a == arm).unwrap_or(0);
+    RUNS[slot].get_or_init(|| {
         let walk = StereoWalk::new(20.0, biased(), None);
         let frames = walk.frames();
         let mut run = WalkRun {
@@ -149,9 +156,13 @@ fn walk_run() -> &'static WalkRun {
             landmarks_fixed: 0,
         };
         let (mut est, mut truth) = (Vec::new(), Vec::new());
+        let tuning = VioTuning {
+            visual_jacobians: arm,
+            ..VioTuning::default()
+        };
         drive(
             &walk,
-            &VioTuning::default(),
+            &tuning,
             0,
             frames,
             None,
@@ -184,72 +195,87 @@ fn walk_run() -> &'static WalkRun {
 }
 
 /// From rest and zero biases, exact pixels and IMU, the window finds
-/// the biases and gravity within 10 s and holds the path.
+/// the biases and gravity within 10 s and holds the path, under every
+/// visual-Jacobian arm.
 #[test]
 fn the_synthetic_walk_recovers_bias_gravity_and_path() {
-    let run = walk_run();
-    eprintln!(
-        "walk: accel bias error {:.5} m/s², gyro {:.2e} rad/s, tilt {:.4} deg at 10 s; \
-         position {:.4} m at 20 s; resets {}; landmarks fixed {}",
-        run.accel_error_10s,
-        run.gyro_error_10s,
-        run.tilt_10s_deg,
-        run.position_error_20s,
-        run.resets,
-        run.landmarks_fixed
-    );
-    assert!(
-        run.accel_error_10s <= 0.01,
-        "accel bias {}",
-        run.accel_error_10s
-    );
-    assert!(
-        run.gyro_error_10s <= 1e-4,
-        "gyro bias {}",
-        run.gyro_error_10s
-    );
-    assert!(run.tilt_10s_deg <= 0.1, "tilt {}", run.tilt_10s_deg);
-    assert!(
-        run.position_error_20s <= 0.02,
-        "position {}",
-        run.position_error_20s
-    );
-    assert_eq!(run.resets, 0);
-    assert_eq!(run.landmarks_fixed, 0);
+    for arm in ARMS {
+        let run = walk_run(arm);
+        eprintln!(
+            "walk {arm:?}: accel bias error {:.5} m/s², gyro {:.2e} rad/s, tilt {:.4} deg at 10 s; \
+             position {:.4} m at 20 s; resets {}; landmarks fixed {}",
+            run.accel_error_10s,
+            run.gyro_error_10s,
+            run.tilt_10s_deg,
+            run.position_error_20s,
+            run.resets,
+            run.landmarks_fixed
+        );
+        assert!(
+            run.accel_error_10s <= 0.01,
+            "{arm:?}: accel bias {}",
+            run.accel_error_10s
+        );
+        assert!(
+            run.gyro_error_10s <= 1e-4,
+            "{arm:?}: gyro bias {}",
+            run.gyro_error_10s
+        );
+        assert!(
+            run.tilt_10s_deg <= 0.1,
+            "{arm:?}: tilt {}",
+            run.tilt_10s_deg
+        );
+        assert!(
+            run.position_error_20s <= 0.02,
+            "{arm:?}: position {}",
+            run.position_error_20s
+        );
+        assert_eq!(run.resets, 0, "{arm:?}");
+        assert_eq!(run.landmarks_fixed, 0, "{arm:?}");
+    }
 }
 
-/// After 400 frames the twin prior keeps x, y, z and yaw
-/// unobservable, while gravity makes roll and pitch observable.
+/// After 400 frames the twin prior keeps x, y, z and yaw unobservable,
+/// while gravity makes roll and pitch observable. Only `FirstEstimate`
+/// builds every factor at the points the nullspace is taken at; the
+/// opt-in arms evaluate visual Jacobians at the current values, so their
+/// prior leaks into the gauge directions by up to about 1e-5 on this walk
+/// (logged, not asserted).
 #[test]
 fn the_prior_keeps_the_four_dof_nullspace() {
-    let run = walk_run();
-    let n = run.nullspace_final;
-    eprintln!(
-        "nullspace: final x {:.2e} y {:.2e} z {:.2e} roll {:.2e} pitch {:.2e} yaw {:.2e}; worst gauge {:.2e}",
-        n[0], n[1], n[2], n[3], n[4], n[5], run.nullspace_worst_gauge
-    );
+    for arm in ARMS {
+        let run = walk_run(arm);
+        let n = run.nullspace_final;
+        eprintln!(
+            "nullspace {arm:?}: final x {:.2e} y {:.2e} z {:.2e} roll {:.2e} pitch {:.2e} yaw {:.2e}; worst gauge {:.2e}",
+            n[0], n[1], n[2], n[3], n[4], n[5], run.nullspace_worst_gauge
+        );
+        for d in [3, 4] {
+            assert!(
+                n[d] >= 1e3 * n[5],
+                "{arm:?} direction {d}: {:.3e} against yaw {:.3e}",
+                n[d],
+                n[5]
+            );
+        }
+    }
+    let run = walk_run(VisualJacobians::FirstEstimate);
     for d in [0, 1, 2, 5] {
-        assert!(n[d] <= 1e-9, "direction {d}: {:.3e}", n[d]);
+        let n = run.nullspace_final[d];
+        assert!(n <= 1e-9, "direction {d}: {n:.3e}");
     }
     assert!(
         run.nullspace_worst_gauge <= 1e-9,
         "worst {:.3e}",
         run.nullspace_worst_gauge
     );
-    for d in [3, 4] {
-        assert!(
-            n[d] >= 1e3 * n[5],
-            "direction {d}: {:.3e} against yaw {:.3e}",
-            n[d],
-            n[5]
-        );
-    }
 }
 
 /// The 8-attempt cap holds on every solve of the walk.
 #[test]
 fn no_solve_takes_more_than_eight_attempts() {
-    let run = walk_run();
+    let run = walk_run(VisualJacobians::FirstEstimate);
     assert!(run.attempts_max <= 8, "{}", run.attempts_max);
     assert!(run.attempts_max >= 1);
 }

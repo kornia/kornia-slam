@@ -124,7 +124,13 @@ fn landmark_block(
     for (state, a, b, z) in &lm.rows {
         let pose = x[*state].fixed_rows::<6>(0).into_owned();
         let r = a * pose + b * l - z;
-        block.add_row(order.pose_offset(*state as i64), None, a, b, &r, 1.0);
+        block.add_row(
+            order.pose_offset(*state as i64).map(|o| (o, a)),
+            None,
+            b,
+            &r,
+            1.0,
+        );
     }
 }
 

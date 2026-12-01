@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use kornia_3d::pose::Pose3d;
-use kornia_algebra::{Mat3F64, SO3F64, SVecF64, Vec3F64};
+use kornia_algebra::{Mat3F64, SMatF64, SO3F64, SVecF64, Vec3F64};
 use kornia_factors::inertial::preintegration::information;
 use kornia_factors::reprojection::AnchoredLandmark;
 use kornia_sensors::imu::{ImuBias, ImuCalib, ImuMeasurement, PreintegratedImu};
@@ -321,9 +321,9 @@ fn rows_outside_the_order_are_left_out() {
     assert_eq!(all.rows(), 4);
 }
 
-/// Under `VisualJacobians::Current` a pose in the prior with
-/// a delta gives the visual rows of the same pose linearized afresh at its
-/// value; under `FirstEstimate` it does not.
+/// Under `VisualJacobians::Current` a pose in the prior moved by `δ` gives
+/// the visual rows of the same pose linearized afresh at its value, its
+/// columns mapped by `J_r(δ)`; under `FirstEstimate` it does not.
 #[test]
 fn current_visual_jacobians_read_the_current_pose() {
     let blocks = |window: &Window| {
@@ -335,6 +335,10 @@ fn current_visual_jacobians_read_the_current_pose() {
         block.recorded.clone()
     };
     let step = SVecF64::<STATE_DOF>::from_fn(|r, _| if r < 6 { 2e-2 } else { 0.0 });
+    let j_r = kornia_algebra::SE3F64::right_jacobian(
+        Vec3F64::new(2e-2, 2e-2, 2e-2),
+        Vec3F64::new(2e-2, 2e-2, 2e-2),
+    );
     for (jacobians, same) in [
         (VisualJacobians::Current, true),
         (VisualJacobians::FirstEstimate, false),
@@ -351,10 +355,17 @@ fn current_visual_jacobians_read_the_current_pose() {
         fresh.states.get_mut(&0).unwrap().set_linearized();
         let (a, b) = (blocks(&moved), blocks(&fresh));
         assert_eq!(a.len(), b.len());
+        let pose = |p: Option<(usize, SMatF64<2, 6>)>| p.map_or(SMatF64::zeros(), |(_, j)| j);
         let max = a
             .iter()
             .zip(&b)
-            .map(|(x, y)| (x.2 - y.2).abs().max().max((x.3 - y.3).abs().max()))
+            .map(|(x, y)| {
+                (pose(x.0) - pose(y.0))
+                    .abs()
+                    .max()
+                    .max((pose(x.1) - pose(y.1) * j_r).abs().max())
+                    .max((x.2 - y.2).abs().max())
+            })
             .fold(0.0, f64::max);
         if same {
             assert!(max < 1e-9, "{jacobians:?}: {max}");
@@ -414,4 +425,54 @@ fn a_landmark_without_rows_leaves_after_the_solve() {
     assert!(report.landmarks_fixed >= 1);
     assert!(window.landmarks.get(99).is_none());
     assert_eq!(window.landmarks.len(), 12);
+}
+
+/// Under `Current`, a linearized pose moved by `δ` (0.3 rad) has the system
+/// gradient of its step `Δ`, added to `δ`: the vision cost's central
+/// difference along `Δ`. IMU edges and the prior are removed so only the
+/// visual rows count.
+#[test]
+fn current_jacobians_follow_the_first_estimate_tangent() {
+    let mut window = two_state_window();
+    window.tuning.visual_jacobians = VisualJacobians::Current;
+    window.imu.clear();
+    window.prior = crate::odometry::marginalize::MargPrior::zero(0);
+    let axis = Vec3F64::new(1.0, -2.0, 0.5) * (0.3 / Vec3F64::new(1.0, -2.0, 0.5).length());
+    let delta = SVecF64::<STATE_DOF>::from_fn(|r, _| match r {
+        0..3 => 0.05 * (r as f64 - 1.0),
+        3..6 => axis.to_array()[r - 3],
+        _ => 0.0,
+    });
+    window.states.get_mut(&0).unwrap().apply_increment(&delta);
+    let mut lin = Linearization::default();
+    linearize(&window, &mut lin).unwrap();
+    let offset = lin.order.find(0).unwrap().offset;
+    let h = 1e-6;
+    let (mut analytic, mut numeric) = ([0.0; 6], [0.0; 6]);
+    for d in 0..6 {
+        let at = |step: f64| {
+            let mut moved = two_state_window();
+            moved.tuning.visual_jacobians = VisualJacobians::Current;
+            moved.imu.clear();
+            moved.prior = crate::odometry::marginalize::MargPrior::zero(0);
+            let state = moved.states.get_mut(&0).unwrap();
+            state.apply_increment(&delta);
+            let mut inc = SVecF64::<STATE_DOF>::zeros();
+            inc[d] = step;
+            state.apply_increment(&inc);
+            cost(&moved).total()
+        };
+        numeric[d] = (at(h) - at(-h)) / (2.0 * h);
+        analytic[d] = gradient_without_landmark_elimination(&window, offset + d);
+    }
+    let scale = numeric.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+    let error = analytic
+        .iter()
+        .zip(&numeric)
+        .fold(0.0f64, |a, (x, y)| a.max((x - y).abs()))
+        / scale;
+    assert!(
+        error <= 1e-6,
+        "relative {error:.3e}: system {analytic:?}, cost derivative {numeric:?}"
+    );
 }

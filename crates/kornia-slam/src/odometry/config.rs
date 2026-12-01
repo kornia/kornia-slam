@@ -14,18 +14,24 @@ pub struct VioPipeline {
     pub tuning: VioTuning,
 }
 
-/// The linearization point of the visual rows' Jacobians.
+/// The linearization point of the visual rows' Jacobians. A pose that is in
+/// the marginal prior is `lin · Exp(δ)`; the solver's step adds to `δ`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum VisualJacobians {
-    /// Every pose at its first estimate once it is in the prior.
+    /// Every pose at its first estimate once it is in the prior, as the
+    /// prior's own Jacobians.
     #[default]
     FirstEstimate,
-    /// Every pose at its current value. A visual row depends only on the
-    /// host-to-target relative pose, so its 6-DOF nullspace holds at any
-    /// point; Basalt evaluates that relative pose at the current state
-    /// (`linearization_abs_qr.cpp:206-221`).
+    /// Every pose at its current value, mapped to the step by `J_r(δ)`. A
+    /// visual row depends only on the host-to-target relative pose, so its
+    /// nullspace holds for a common right perturbation at the current
+    /// values, not in the first-estimate tangent the prior uses.
     Current,
+    /// Basalt's split: the projection and its derivative at the current
+    /// state, the absolute-pose chain at the first estimate
+    /// (`linearization_abs_qr.cpp:206-221`), mapped by `J_r(δ)`.
+    BasaltHybrid,
 }
 
 /// The IMU noise densities the estimator preintegrates with.

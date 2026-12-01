@@ -1,10 +1,14 @@
 //! The window's linear system: the variable order, the IMU edges and the
 //! landmark rows, each landmark eliminated by its 3×3 Schur block.
 
+use kornia_3d::camera::PinholeCamera;
 use kornia_3d::pose::Pose3d;
-use kornia_algebra::{Mat15F64, Vec15F64};
+use kornia_algebra::{Mat15F64, SE3F64, SMatF64, Vec3F64, Vec15F64};
 use kornia_factors::inertial::preintegration::residual_and_jacobians;
-use kornia_factors::reprojection::{anchored_residual, anchored_residual_and_jacobians};
+use kornia_factors::reprojection::{
+    AnchoredLandmark, AnchoredRow, anchored_residual, anchored_residual_and_jacobians,
+    anchored_residual_and_jacobians_split,
+};
 
 use super::config::VisualJacobians;
 use super::landmarks::{Landmark, LandmarkId};
@@ -109,10 +113,10 @@ pub(crate) enum Rows<'a> {
 }
 
 /// The rows of landmark `lm` into `block`, pose blocks at their offsets in
-/// `order`: residual at the current values, Jacobians at the first-estimate
-/// poses. A row whose poses are one variable (host
-/// and stereo rows) has no pose columns. Returns the rows' cost, or `None`
-/// when the host is not in the order.
+/// `order`: residual at the current values, Jacobians where
+/// [`VisualJacobians`] says. A row whose poses are one variable (host and
+/// stereo rows) has no pose columns. Returns `None` when the host is not in
+/// the order.
 pub(crate) fn landmark_rows(
     window: &Window,
     lm: &Landmark,
@@ -123,15 +127,9 @@ pub(crate) fn landmark_rows(
 ) -> Option<()> {
     let host_offset = order.pose_offset(lm.host)?;
     let host = window.frame_pose(lm.host)?;
-    let current = window.tuning.visual_jacobians == VisualJacobians::Current;
-    let jacobian_pose = |id: FrameId| {
-        if current {
-            window.frame_pose(id)
-        } else {
-            window.frame_jacobian_pose(id)
-        }
-    };
-    let host_lin = jacobian_pose(lm.host)?;
+    let arm = window.tuning.visual_jacobians;
+    let host_lin = window.frame_jacobian_pose(lm.host)?;
+    let host_tangent = tangent_jacobian(window, arm, lm.host);
     let allowed = |frame: FrameId| match rows {
         Rows::All => true,
         Rows::In(o) => o.find(frame).is_some(),
@@ -150,26 +148,28 @@ pub(crate) fn landmark_rows(
         let Some(view) = window.cameras.get(usize::from(camera)) else {
             continue;
         };
-        let (Some(target), Some(target_lin)) = (window.frame_pose(frame), jacobian_pose(frame))
+        let (Some(target), Some(target_lin)) =
+            (window.frame_pose(frame), window.frame_jacobian_pose(frame))
         else {
             continue;
         };
         let to_camera = |pose: &Pose3d| view.camera_from_primary.compose(pose);
         let residual = anchored_residual(
             &host,
-            &to_camera(&target),
+            &view.camera_from_primary.compose(&target),
             &lm.value,
             pixel,
             &view.camera,
             MIN_DEPTH_M,
         );
-        let jacobians = anchored_residual_and_jacobians(
-            &host_lin,
-            &to_camera(&target_lin),
+        let (target_cam, target_cam_lin) = (to_camera(&target), to_camera(&target_lin));
+        let jacobians = jacobians_of(
+            arm,
+            (&host, &target_cam),
+            (&host_lin, &target_cam_lin),
             &lm.value,
             pixel,
             &view.camera,
-            MIN_DEPTH_M,
         );
         let (Some(residual), Some(row)) = (residual, jacobians) else {
             cost.skipped += 1;
@@ -178,14 +178,66 @@ pub(crate) fn landmark_rows(
         let (weight, row_cost) = huber(&residual, tuning.pixel_sigma, tuning.huber_px);
         cost.vision += row_cost;
         cost.rows[usize::from(camera).min(1)] += 1;
-        let (t, h) = if frame == lm.host {
-            (None, None)
-        } else {
-            (order.pose_offset(frame), Some(host_offset))
-        };
-        block.add_row(t, h, &row.d_target, &row.d_landmark, &residual, weight);
+        if frame == lm.host {
+            block.add_row(None, None, &row.d_landmark, &residual, weight);
+            continue;
+        }
+        let mut d_host = -row.d_target;
+        let mut d_target = row.d_target;
+        if let Some(j_r) = host_tangent {
+            d_host *= j_r;
+        }
+        if let Some(j_r) = tangent_jacobian(window, arm, frame) {
+            d_target *= j_r;
+        }
+        block.add_row(
+            order.pose_offset(frame).map(|o| (o, &d_target)),
+            Some((host_offset, &d_host)),
+            &row.d_landmark,
+            &residual,
+            weight,
+        );
     }
     Some(())
+}
+
+/// One row's Jacobians under `arm`, from the current and first-estimate
+/// `(host, target camera)` poses.
+fn jacobians_of(
+    arm: VisualJacobians,
+    current: (&Pose3d, &Pose3d),
+    first: (&Pose3d, &Pose3d),
+    lm: &AnchoredLandmark,
+    pixel: [f64; 2],
+    camera: &PinholeCamera,
+) -> Option<AnchoredRow> {
+    match arm {
+        VisualJacobians::FirstEstimate => {
+            anchored_residual_and_jacobians(first.0, first.1, lm, pixel, camera, MIN_DEPTH_M)
+        }
+        VisualJacobians::Current => {
+            anchored_residual_and_jacobians(current.0, current.1, lm, pixel, camera, MIN_DEPTH_M)
+        }
+        VisualJacobians::BasaltHybrid => {
+            anchored_residual_and_jacobians_split(current, first, lm, pixel, camera, MIN_DEPTH_M)
+        }
+    }
+}
+
+/// `J_r(δ)` of frame `id`'s pose when it is linearized and `arm` takes
+/// Jacobians away from its first estimate: the solver adds its step `Δ` to
+/// `δ`, and `lin · Exp(δ + Δ) ≈ lin · Exp(δ) · Exp(J_r(δ) Δ)`, so a
+/// Jacobian for a right perturbation of the current value maps to the step
+/// through `J_r(δ)`. `None` means the identity.
+fn tangent_jacobian(window: &Window, arm: VisualJacobians, id: FrameId) -> Option<SMatF64<6, 6>> {
+    if arm == VisualJacobians::FirstEstimate {
+        return None;
+    }
+    let delta = window.frame_linearized_delta(id)?;
+    Some(SE3F64::right_jacobian(
+        Vec3F64::new(delta[0], delta[1], delta[2]),
+        Vec3F64::new(delta[3], delta[4], delta[5]),
+    ))
 }
 
 /// The cost of landmark `lm`'s rows at the current values.
