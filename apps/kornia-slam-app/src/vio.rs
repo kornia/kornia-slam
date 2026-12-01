@@ -244,7 +244,6 @@ pub fn refuse_pipeline_flags(args: &Args, pipeline: &PipelineDefinition) -> Resu
     #[cfg(not(feature = "viz"))]
     let rerun = false;
     let given = [
-        ("--evaluate", args.evaluate),
         ("--trajectory-smoothed", args.trajectory_smoothed.is_some()),
         (
             "--trajectory-exclude-coasted",

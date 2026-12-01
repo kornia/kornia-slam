@@ -1,20 +1,16 @@
 //! The online run: the per-frame loop over a source, then the shutdown
-//! summary, session write and evaluation.
+//! summary and session write.
 
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use kornia_3d::pose::Pose3d;
-use kornia_algebra::Vec3F64;
 use kornia_slam::system::SkipKind;
 use kornia_slam::trajectory::KeyframeAnchoredTrajectory;
 use kornia_slam::{LoopClosureEvent, ProcessError, SlamSystem, TrackingResult, TrackingStatus};
 
-use crate::datasets::euroc::GroundTruthPose;
-use crate::evaluation::{self, associate_gt};
 use crate::pace::TimestampPacer;
 use crate::source::{FrameItem, FrameSource};
-use crate::trajectory::{TrajectoryWriter, is_finite_pose, world_from_frame};
+use crate::trajectory::{TrajectoryWriter, is_finite_pose};
 use crate::utils::trajectory_point_from_pose;
 use crate::{session, summary, tui};
 
@@ -33,22 +29,18 @@ pub struct RunOutputs {
     pub rerun: Option<Rerun>,
     session: Option<session::SessionRecorder>,
     session_path: String,
-    /// `--evaluate`: the estimates paired with ground truth so far.
-    evaluation: Option<Evaluation>,
     n_frames_hint: Option<usize>,
     trajectory: Vec<[f32; 3]>,
     scored: ScoredOutputs,
 }
 
-/// Where the scored frames go: `--trajectory-out`, `--trajectory-smoothed`
-/// and `--evaluate` all see the same frames, as body poses.
+/// Where the scored frames go: `--trajectory-out` and `--trajectory-smoothed`
+/// see the same frames, as body poses.
 #[derive(Default)]
 pub struct ScoredOutputs {
     /// Whether the trusted inertial coasts and re-seed frames are scored;
     /// off under `--trajectory-exclude-coasted`.
     pub include_coasted: bool,
-    /// `T_BC`; `None` without an IMU, when the camera pose is scored.
-    pub camera_to_body: Option<Pose3d>,
     pub writer: Option<TrajectoryWriter>,
     /// `--trajectory-smoothed`: the frames, and the file they go to at
     /// shutdown, opened before the run.
@@ -56,22 +48,16 @@ pub struct ScoredOutputs {
 }
 
 impl RunOutputs {
-    /// Feeds one scored frame to the trajectory writers and the evaluation.
+    /// Feeds one scored frame to the trajectory writers.
     fn score(
         &mut self,
         system: &SlamSystem,
-        timestamp_sec: f64,
         timestamp_ns: i64,
         pose_world_to_cam: &Pose3d,
     ) -> std::io::Result<()> {
         let scored = &mut self.scored;
         if let Some(writer) = scored.writer.as_mut() {
             writer.write(timestamp_ns, pose_world_to_cam)?;
-        }
-        if let Some(evaluation) = self.evaluation.as_mut() {
-            let body_to_camera = scored.camera_to_body.map(|t_bc| t_bc.inverse());
-            let body = world_from_frame(pose_world_to_cam, body_to_camera.as_ref());
-            evaluation.push(timestamp_sec, &body);
         }
         if let Some((smoothed, _)) = scored.smoothed.as_mut()
             && is_finite_pose(pose_world_to_cam)
@@ -120,7 +106,6 @@ impl RunOutputs {
         tui: Option<(tui::Tui, tui::TuiApp, tui::StderrGuard)>,
         session: Option<session::SessionRecorder>,
         session_path: String,
-        evaluation: Option<Evaluation>,
         n_frames_hint: Option<usize>,
         scored: ScoredOutputs,
     ) -> Self {
@@ -130,42 +115,9 @@ impl RunOutputs {
             rerun: None,
             session,
             session_path,
-            evaluation,
             n_frames_hint,
             trajectory: Vec::new(),
             scored,
-        }
-    }
-}
-
-/// Each estimate paired with the nearest ground-truth pose.
-pub struct Evaluation {
-    ground_truth: Vec<GroundTruthPose>,
-    out_dir: PathBuf,
-    est_positions: Vec<Vec3F64>,
-    gt_positions: Vec<Vec3F64>,
-}
-
-impl Evaluation {
-    pub fn new(ground_truth: Vec<GroundTruthPose>, out_dir: PathBuf) -> Self {
-        Self {
-            ground_truth,
-            out_dir,
-            est_positions: Vec::new(),
-            gt_positions: Vec::new(),
-        }
-    }
-
-    /// Pairs the body pose `T_wb` at `timestamp_sec` with the nearest
-    /// ground-truth pose; a diverged pose is left out.
-    fn push(&mut self, timestamp_sec: f64, world_from_body: &Pose3d) {
-        if !is_finite_pose(world_from_body) {
-            return;
-        }
-        if let Some(gt) = associate_gt(timestamp_sec, &self.ground_truth) {
-            let gt_position = Vec3F64::new(gt.tx, gt.ty, gt.tz);
-            self.est_positions.push(world_from_body.translation);
-            self.gt_positions.push(gt_position);
         }
     }
 }
@@ -388,12 +340,7 @@ fn score_frame(
     }
     // Live sources have no integer stamp of their own.
     let timestamp_ns = timestamp_ns.unwrap_or_else(|| (timestamp_sec * 1e9).round() as i64);
-    let scored = outputs.score(
-        system,
-        timestamp_sec,
-        timestamp_ns,
-        &result.pose_world_to_cam,
-    );
+    let scored = outputs.score(system, timestamp_ns, &result.pose_world_to_cam);
     if let Err(error) = scored {
         report.error = Some(error.into());
         return Next::Stop;
@@ -456,8 +403,8 @@ fn poll_tui(system: &mut SlamSystem, outputs: &mut RunOutputs) -> Result<Next, E
     Ok(Next::Continue)
 }
 
-/// After the loop: the run's error, or the final map, the summary lines, the
-/// session write and the evaluation.
+/// After the loop: the run's error, or the final map, the summary lines and
+/// the session write.
 pub fn finish(
     report: RunReport,
     system: &mut SlamSystem,
@@ -482,8 +429,8 @@ pub fn finish(
     }
     system.finish();
     print_loop_closure_events(system.drain_loop_closure_events());
-    // A failed write must not cost the run its summary and evaluation: it is
-    // reported here and fails the run after them.
+    // A failed write must not cost the run its summary: it is reported here
+    // and fails the run after it.
     let session_failed = outputs
         .session
         .and_then(|recorder| write_session(recorder, system, session_path));
@@ -499,18 +446,7 @@ pub fn finish(
     if let Some(pacing) = &report.pacing {
         eprintln!("{}", summary::pacing(pacing));
     }
-    // Like the session write, a failed trajectory write must not cost the run
-    // its evaluation: the first error returns after both.
-    let trajectories = finish_trajectories(outputs.scored, system);
-    let evaluated = outputs.evaluation.map_or(Ok(()), |evaluation| {
-        evaluation::report(
-            &evaluation.est_positions,
-            &evaluation.gt_positions,
-            &evaluation.out_dir,
-        )
-    });
-    trajectories?;
-    evaluated?;
+    finish_trajectories(outputs.scored, system)?;
     if let Some(error) = session_failed {
         return Err(error.into());
     }
@@ -656,6 +592,7 @@ fn print_loop_closure_events(events: Vec<LoopClosureEvent>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kornia_algebra::Vec3F64;
 
     /// Only tracked frames, trusted inertial coasts and IMU-carried re-seed
     /// frames are scored, the last two only while coasts are included.
@@ -700,7 +637,6 @@ mod tests {
             None,
             Some(recorder),
             String::new(),
-            None,
             None,
             Default::default(),
         );
@@ -792,7 +728,7 @@ mod tests {
             writer: Some(full_disk_writer()),
             ..Default::default()
         };
-        let mut outputs = RunOutputs::new(None, None, String::new(), None, None, scored);
+        let mut outputs = RunOutputs::new(None, None, String::new(), None, scored);
         let mut report = RunReport::default();
 
         let next = score_frame(
@@ -808,11 +744,10 @@ mod tests {
         assert!(report.error.is_some());
     }
 
-    /// A smoothed file that cannot be written still lets the evaluation run;
-    /// the run then fails with that error.
+    /// A smoothed file that cannot be written fails the run.
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_failed_smoothed_write_still_reports_the_evaluation() {
+    fn a_failed_smoothed_write_fails_the_run() {
         let mut system = mono_imu_system();
         let mut smoothed = KeyframeAnchoredTrajectory::default();
         let causal = tracked_at(1.0).pose_world_to_cam;
@@ -821,57 +756,11 @@ mod tests {
             smoothed: Some((smoothed, full_disk_writer())),
             ..Default::default()
         };
-        let out_dir = std::env::temp_dir().join(format!("smoothed-eval-{}", std::process::id()));
-        let gt = |t: f64| GroundTruthPose {
-            timestamp_sec: t,
-            tx: t,
-            ty: 0.0,
-            tz: 0.0,
-            qw: 1.0,
-            qx: 0.0,
-            qy: 0.0,
-            qz: 0.0,
-        };
-        let mut evaluation = Evaluation::new(vec![gt(0.0), gt(1.0), gt(2.0)], out_dir.clone());
-        for t in [0.0, 1.0, 2.0] {
-            evaluation.push(t, &tracked_at(t).pose_world_to_cam);
-        }
-        let outputs = RunOutputs::new(None, None, String::new(), Some(evaluation), None, scored);
+        let outputs = RunOutputs::new(None, None, String::new(), None, scored);
 
         let result = finish(RunReport::default(), &mut system, outputs, false);
 
-        let evaluated = out_dir.join("kornia_slam_raw.csv").exists();
-        let _ = std::fs::remove_dir_all(&out_dir);
         assert!(result.is_err());
-        assert!(evaluated, "the evaluation ran before the error returned");
-    }
-
-    /// A non-finite pose never reaches the evaluation.
-    #[test]
-    fn a_non_finite_pose_is_not_evaluated() {
-        let gt = GroundTruthPose {
-            timestamp_sec: 0.0,
-            tx: 0.0,
-            ty: 0.0,
-            tz: 0.0,
-            qw: 1.0,
-            qx: 0.0,
-            qy: 0.0,
-            qz: 0.0,
-        };
-        let mut evaluation = Evaluation::new(vec![gt], PathBuf::new());
-        let finite = Pose3d::new(
-            kornia_algebra::Mat3F64::IDENTITY,
-            Vec3F64::new(1.0, 0.0, 0.0),
-        );
-        let nan = Pose3d::new(
-            kornia_algebra::Mat3F64::IDENTITY,
-            Vec3F64::new(f64::NAN, 0.0, 0.0),
-        );
-        evaluation.push(0.0, &finite);
-        evaluation.push(0.0, &nan);
-        assert_eq!(evaluation.est_positions, vec![finite.translation]);
-        assert_eq!(evaluation.gt_positions.len(), 1);
     }
 
     /// A run ended by an input error still writes its session, then returns

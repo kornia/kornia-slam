@@ -10,6 +10,13 @@ written for users of the `kornia-slam` and `kornia-sensors` crates and the
 
 ## [Unreleased]
 
+**Removed: the CLI's own trajectory scoring.** `--evaluate`, `--eval-out`, their `kornia_slam_raw.csv` and
+`kornia_slam_aligned.csv` files and the stderr "Trajectory Evaluation" block are gone. They paired each pose
+with the nearest ground truth, with no time limit, after a Sim(3) alignment: a second scorer beside
+`scripts/eval/evaluate.py`. Write `--trajectory-out` and score it with `scripts/eval/evaluate.py`, which
+reports SE(3) and Sim(3) ATE. `scripts/eval/run.sh` drops `EVALUATE`, and `evaluate.py` drops `--fmt kornia`,
+`--log` and `--nearest-gt`, which read those files.
+
 **Stereo-inertial VIO as its own pipeline (not scored on datasets).** `pipeline: Vio(..)` runs the
 sliding-window odometry of `kornia_slam::odometry` (a Basalt-style fixed-lag smoother) on a rectified stereo
 pair and the IMU, beside `OrbSlam(..)`; it builds no map and closes no loops. Default runs are unchanged: the
@@ -24,7 +31,7 @@ default pipeline is still `OrbSlam` and its config header text is the same.
   the origin. The segments share no frame: `scripts/eval` refuses a trajectory with more than one segment
   (generic TUM readers skip the line), and `[summary] vio segments=N` says how many a run had.
   `--vio-states` adds velocity, biases, counts and the segment. `[summary] vio` lines report the
-  estimator's counters. `--evaluate`,
+  estimator's counters.
   `--trajectory-smoothed`, `--trajectory-exclude-coasted`, `--session-out` and `--rerun-stream` read OrbSlam
   state and are refused under Vio.
 

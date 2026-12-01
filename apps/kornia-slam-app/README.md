@@ -55,7 +55,7 @@ Sensors each source can provide:
 
 `Oakd` requires `--features oakd` and `Uvc` requires `--features uvc`; a run file naming them in a build without the feature fails with a message saying which. The default build needs no extra system dependencies.
 
-Command-line options are only about evaluation and display: `--evaluate` and `--eval-out DIR` (sources with ground truth: EuRoC, Hilti, TUM-VI), and the visualizer flags below.
+Command-line options are only about output and display: `--trajectory-out FILE` and its companions, and the visualizer flags below. The app does not score itself: `scripts/eval/evaluate.py` scores the `--trajectory-out` file against ground truth.
 
 `--session-out FILE` records the run for an offline pass: the file is created at startup and written at shutdown (CBOR). `offline-ba --session FILE --trajectory-out FILE [--report FILE]` then runs one global visual-inertial BA over that recording with the run file's `offline_ba` settings, instead of an online run, and writes each keyframe's solved body pose as `timestamp_ns tx ty tz qx qy qz qw` (for EuRoC and Hilti, the dataset's own stamp). The online-only flags are refused with `offline-ba`:
 
@@ -82,11 +82,11 @@ V1_01_easy/
     │       └── ...
     ├── cam1/                          (stereo)
     ├── imu0/                          (IMU)
-    └── state_groundtruth_estimate0/   (--evaluate)
+    └── state_groundtruth_estimate0/   (scripts/eval)
         └── data.csv
 ```
 
-`mav0/cam0/{data.csv,sensor.yaml}` and the PNGs under `data/` are always required; `cam1/` with stereo cameras, `imu0/` with the IMU, and ground truth with `--evaluate`.
+`mav0/cam0/{data.csv,sensor.yaml}` and the PNGs under `data/` are always required; `cam1/` with stereo cameras, `imu0/` with the IMU; `scripts/eval/evaluate.py` reads the ground truth.
 
 [Machine Hall sequences](https://www.research-collection.ethz.ch/entities/researchdata/bcaf173e-5dac-484b-bc37-faf97a594f1f) (MH_01–MH_05) are recommended for initial testing.
 
@@ -171,9 +171,10 @@ For an OAK-D this is the device's factory calibration (readable once via the dep
 ### Examples
 
 ```bash
-# EuRoC stereo + IMU with loop closing, and evaluation CSVs:
+# EuRoC stereo + IMU with loop closing, scored against ground truth:
 cargo run --release -p kornia-slam-app -- \
-    --config configs/euroc-stereo-imu-loop.ron --evaluate
+    --config configs/euroc-stereo-imu-loop.ron --trajectory-out traj.txt
+python scripts/eval/evaluate.py /path/to/MH_01_easy traj.txt
 
 # Offline MCAP stereo (raw OAK-D recording + calibration):
 cargo run --release -p kornia-slam-app -- --config configs/mcap-stereo.ron

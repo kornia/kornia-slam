@@ -148,7 +148,6 @@ impl LamariaConfig {
         };
         Ok(OpenedSource {
             source: Box::new(source),
-            ground_truth: None,
             summary: Some(summary),
         })
     }

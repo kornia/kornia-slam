@@ -76,7 +76,6 @@ impl OakdConfig {
         };
         Ok(OpenedSource {
             summary: None,
-            ground_truth: None,
             source: Box::new(source),
         })
     }

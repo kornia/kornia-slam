@@ -29,10 +29,8 @@ use kornia_slam::SensorSelection;
 use serde::Deserialize;
 
 use super::{
-    FrameItem, FrameSource, OpenedSource, SourceError, dataset_summary, mono_only, non_empty,
-    resolve,
+    FrameItem, FrameSource, OpenedSource, SourceError, dataset_summary, mono_only, resolve,
 };
-use crate::datasets::euroc::GroundTruthPose;
 use crate::datasets::hilti::HiltiDataset;
 
 /// A Hilti-Trimble SLAM Challenge 2026 sequence extracted to the EuRoC-style
@@ -183,7 +181,6 @@ impl HiltiSource {
                 start_frame,
                 self.n_frames_hint(),
             )),
-            ground_truth: non_empty(self.ground_truth_poses_cloned()),
             source: Box::new(self),
         }
     }
@@ -198,10 +195,6 @@ impl HiltiSource {
                 .partition_point(|sample| sample.timestamp <= timestamp_sec);
         self.imu_cursor = end;
         self.dataset.imu_samples[start..end].to_vec()
-    }
-
-    pub fn ground_truth_poses_cloned(&self) -> Vec<GroundTruthPose> {
-        self.dataset.ground_truth().to_vec()
     }
 
     /// Total `cam0` sample count (ignoring start/max).

@@ -51,7 +51,7 @@ def ev(run_dir, data, name, crop=None, **kw):
     if name not in ALLOWED:
         sys.exit(f'score.py: refusing {name}: only {ALLOWED} are scored')
     path = os.path.join(run_dir, name)
-    kw.update(fmt='tum', rpe_deltas='1,10')
+    kw.update(rpe_deltas='1,10')
     try:
         return evaluate(data, path, keep=crop, **kw)
     except BadInput as e:

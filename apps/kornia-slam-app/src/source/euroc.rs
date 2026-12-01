@@ -14,10 +14,10 @@ use serde::Deserialize;
 
 use super::{
     FrameItem, FrameSource, OpenedSource, PairRectifier, Rectification, SourceError,
-    dataset_summary, non_empty, resolve, rig_from_body_extrinsics,
+    dataset_summary, resolve, rig_from_body_extrinsics,
 };
 use crate::datasets::EurocDataset;
-use crate::datasets::euroc::{GroundTruthPose, ImuSample};
+use crate::datasets::euroc::ImuSample;
 use crate::datasets::rectifier_from_euroc;
 
 /// An EuRoC MAV sequence; stereo and IMU calibration come from its `sensor.yaml` files.
@@ -56,7 +56,6 @@ impl EurocConfig {
                 self.start_frame,
                 source.n_frames_hint(),
             )),
-            ground_truth: non_empty(source.ground_truth_poses_cloned()),
             source: Box::new(source),
         })
     }
@@ -155,10 +154,6 @@ impl EurocSource {
             with_imu,
             imu_cursor,
         })
-    }
-
-    pub fn ground_truth_poses_cloned(&self) -> Vec<GroundTruthPose> {
-        self.dataset.ground_truth().to_vec()
     }
 
     /// Total sample count in the dataset (ignoring start/max).
