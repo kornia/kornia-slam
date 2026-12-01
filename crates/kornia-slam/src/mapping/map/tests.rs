@@ -301,7 +301,8 @@ fn preintegration_bits(pre: &kornia_sensors::imu::PreintegratedImu) -> String {
 fn hex_bits(values: impl IntoIterator<Item = f64>) -> String {
     values
         .into_iter()
-        .map(|v| format!("{:016x}", v.to_bits()))
+        // NaN payloads differ across targets; one canonical NaN keeps digests portable.
+        .map(|v| format!("{:016x}", if v.is_nan() { f64::NAN } else { v }.to_bits()))
         .collect::<Vec<_>>()
         .join(" ")
 }
