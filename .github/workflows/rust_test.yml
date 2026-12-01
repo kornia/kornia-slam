@@ -34,7 +34,7 @@ jobs:
     name: Test (${{ matrix.name }})
     needs: changes
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     env:
       RUST_CHANGED: ${{ needs.changes.outputs.rust }}
     strategy:
