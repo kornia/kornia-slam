@@ -298,6 +298,14 @@ fn imu_buffer_stays_bounded_while_bootstrap_keeps_failing() {
 }
 
 #[test]
+fn a_frame_before_the_map_is_a_bootstrap_skip() {
+    let mut system = SlamSystem::build(mono(), stereo_imu_rig()).unwrap();
+    let result = system.process_image(stamp(0), &textured(0)).unwrap();
+    assert_eq!(result.status, TrackingStatus::Skipped);
+    assert_eq!(result.skip, Some(SkipKind::Bootstrap));
+}
+
+#[test]
 fn image_history_follows_successful_frames_only() {
     let mut system = SlamSystem::build(mono(), stereo_imu_rig()).unwrap();
     let (first, second, third) = (textured(0), textured(2), textured(4));
@@ -1635,6 +1643,30 @@ mod pose_gate {
             system.tracker.tracks(),
             system.tracker.followed_baseline(),
         )
+    }
+
+    /// A refused frame coasts on the IMU and says so; a tracked one has no skip.
+    #[test]
+    fn tracking_result_skip_is_none_on_tracked_frames() {
+        let mut system = sliding_stereo_inertial(15);
+        for idx in 0..5 {
+            process(&mut system, idx);
+        }
+        let tracked = process(&mut system, 5);
+        trust_a_tiny_covariance(&mut system);
+        let refused = process(&mut system, 6);
+
+        assert_ne!(tracked.status, TrackingStatus::Skipped);
+        assert_eq!(tracked.skip, None);
+        assert_eq!(refused.status, TrackingStatus::Skipped);
+        assert!(
+            matches!(
+                refused.skip,
+                Some(SkipKind::Coasting { inertial: true, .. })
+            ),
+            "{:?}",
+            refused.skip
+        );
     }
 
     /// The scale needs 50 accepted frames: with 49 the frame a tiny
@@ -3115,6 +3147,7 @@ mod recovery_after_loss {
         let result = system.bootstrap_step(empty, 15.05);
 
         assert_eq!(result.status, TrackingStatus::Skipped);
+        assert_eq!(system.last_skip, Some(SkipKind::Reseeding));
         assert_eq!(system.state.last_frame_timestamp_sec, 15.05);
         let centre = system.state.pose_world_to_cam.camera_centre();
         assert!((centre.x - (7.0 + 1.2 * 0.05)).abs() < 1e-6, "{centre:?}");
