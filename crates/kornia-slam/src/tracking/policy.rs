@@ -369,8 +369,12 @@ pub enum KeyframesWhileLost {
     #[default]
     Enabled,
     /// Held fixed in every BA, with no IMU edge, so a pose nothing observed
-    /// never becomes an optimised state. The offline BA and the session dump
-    /// do not carry the flag: there an anchor is a free pose.
+    /// never becomes an optimised state. An anchor only grows the map: it
+    /// submits no local-mapping job, is no place-recognition candidate, and
+    /// its landmarks are not adopted as flow tracks (adoption follows the
+    /// last tracked keyframe, which an anchor leaves alone). The offline BA
+    /// and the session dump do not carry the flag: there an anchor is a
+    /// free pose.
     Anchor,
 }
 

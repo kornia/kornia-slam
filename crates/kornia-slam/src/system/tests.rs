@@ -4534,6 +4534,37 @@ mod own_window {
         assert_eq!(system.own_window, None);
     }
 
+    /// The search lifts the window so a candidate from an older segment can
+    /// be found; finding none puts it back.
+    #[test]
+    fn a_failed_relocalization_restores_the_own_window() {
+        let vocabulary = saved_vocabulary("own-window");
+        let mut config = config(
+            CameraSelection::Stereo,
+            true,
+            LoopClosingMode::Enabled {
+                vocabulary: vocabulary.0.clone(),
+                graph: LoopGraphSettings::default(),
+                execution: LoopClosingExecution::default(),
+            },
+        );
+        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
+        orb.tracking_loss.reseed.keep_inertial = true;
+        orb.tracking_loss.reseed.own_window_keyframes = 3;
+        let mut system = SlamSystem::build(config, stereo_imu_rig()).unwrap();
+        let mut map = Map::new();
+        for idx in [0, 2, 100] {
+            map.insert_keyframe(Keyframe::from_frame(frame(idx)))
+                .unwrap();
+        }
+        *system.map.lock().unwrap() = map;
+        system.state.imu_initialized = true;
+        system.finish_bootstrap(100, 100, 10.0);
+        assert_eq!(window(&system), Some(100));
+        assert!(!system.relocalize_with(&frame(105), 10.5, true));
+        assert_eq!(window(&system), Some(100));
+    }
+
     #[test]
     fn a_lost_relocalization_into_an_older_segment_lifts_the_own_window() {
         let mut system = system(3);

@@ -15,20 +15,24 @@ knobs, each off by default, so default runs are unchanged bit for bit; the confi
 when it is set.
 - `tracking_loss.keyframes_while_lost: Anchor`: a keyframe inserted while coasting is an anchor: held fixed
   in every local BA window and outside the inertial initialization window, with no IMU edge; the next
-  tracked keyframe bridges it with one edge from the last tracked keyframe. Anchors only grow the map. The
-  offline BA and the session dump do not carry the flag. The default `Enabled` keeps today's lost keyframes.
+  tracked keyframe bridges it with one edge from the last tracked keyframe. Anchors only grow the map: no
+  local-mapping job, no place-recognition candidate, and no landmark adoption as flow tracks. The offline BA
+  and the session dump do not carry the flag. The default `Enabled` keeps today's lost keyframes.
 - `tracking_loss.reseed.own_window_keyframes: N`: a re-seed that keeps the inertial state tracks and grows
   only against its own keyframes until it holds `N` (ORB-SLAM3 starts a new Atlas map when lost); an
-  adopted relocalization lifts it. Needs `reseed.keep_inertial`; `N <= 100`.
+  adopted relocalization lifts it. Needs `reseed.keep_inertial`; `N` is 0 or in `[2, 100]` (the seed is the
+  first of the `N`).
 - `mapping.local_ba.merge: PropagateToNewer`: a local-BA merge also carries the newest solved keyframe's
   correction to the keyframes inserted during the solve (pose rigidly, velocity re-predicted on the IMU
-  edge, bias, their own landmarks). It stops at an anchor and at a re-seeded segment's first keyframe.
+  edge, bias, their own landmarks). It stops at an anchor and at a re-seeded segment's first keyframe. Needs
+  an IMU, and is refused with `online_calibration` (`PropagatedMergeWithOnlineCalibration`): it re-predicts
+  at the factory calibration.
 
 Library users: exhaustive struct literals need the new pub fields. `Keyframe` gains `anchor` and
 `segment_start`; `TrackingLossConfig` gains `keyframes_while_lost`; `RecoveryConfig` gains
 `own_window_keyframes`; `LocalMapSelectionConfig` gains `window_start_kf`; `LocalBaConfig` and
 `LocalBaParams` gain `merge`; `KeyframeBaCorrection` gains `propagated`. `ConfigError` gains
-`OwnWindowWithoutKeptInertialState`.
+`OwnWindowWithoutKeptInertialState` and `PropagatedMergeWithOnlineCalibration`.
 
 **Opt-in keyframe growth on the mapping worker and a per-camera baseline gate.** `mapping.keyframe_growth:
 Mapping` moves keyframe growth (pair triangulation of new landmarks) from the tracking thread to the
