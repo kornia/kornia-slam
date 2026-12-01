@@ -656,7 +656,7 @@ mod keyframe_evidence {
 
 mod klt_first {
     use super::*;
-    use crate::system::config::KltFirst;
+    use crate::system::config::{FlowOnlyFrames, KltFirst};
 
     /// A synchronous stereo system tracking by optical flow first.
     fn stereo_klt_first(min_tracks: usize) -> SlamSystem {
@@ -669,9 +669,9 @@ mod klt_first {
     ) -> SlamSystem {
         let mut config = config(CameraSelection::Stereo, false, LoopClosingMode::Disabled);
         let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
-        orb.frontend = FrontendConfig::Orb(OrbFrontendConfig {
-            klt_first: KltFirst::Enabled { min_tracks },
-            ..OrbFrontendConfig::default()
+        orb.flow.first = KltFirst::Enabled(FlowOnlyFrames {
+            min_tracks,
+            pose: FlowPose::RansacPnp,
         });
         orb.keyframes.stillness = stillness;
         SlamSystem::build(
@@ -736,13 +736,10 @@ mod klt_first {
     fn the_predicted_search_needs_an_inertial_prediction() {
         let mut config = mono();
         let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
-        orb.frontend = FrontendConfig::Orb(OrbFrontendConfig {
-            klt_prediction: crate::system::config::KltPrediction::Enabled {
-                max_level: 1,
-                max_iter: 10,
-            },
-            ..OrbFrontendConfig::default()
-        });
+        orb.flow.prediction = crate::system::config::KltPrediction::Enabled {
+            max_level: 1,
+            max_iter: 10,
+        };
         let system = SlamSystem::build(config, SensorRig::mono(camera(), IMAGE_SIZE)).unwrap();
         assert_eq!(system.predicted_flow_search(true, true), Some((1, 10)));
         assert_eq!(system.predicted_flow_search(true, false), None);
@@ -755,13 +752,10 @@ mod klt_first {
     fn the_flow_pyramid_is_not_capped_while_lost() {
         let mut config = mono();
         let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
-        orb.frontend = FrontendConfig::Orb(OrbFrontendConfig {
-            klt_prediction: crate::system::config::KltPrediction::Enabled {
-                max_level: 1,
-                max_iter: 10,
-            },
-            ..OrbFrontendConfig::default()
-        });
+        orb.flow.prediction = crate::system::config::KltPrediction::Enabled {
+            max_level: 1,
+            max_iter: 10,
+        };
         let mut system = SlamSystem::build(config, SensorRig::mono(camera(), IMAGE_SIZE)).unwrap();
         assert_eq!(system.predicted_flow_search(true, true), Some((1, 10)));
         system.state.lost_since_sec = Some(1.0);
@@ -891,19 +885,30 @@ mod klt_first {
 
 mod windowed_flow {
     use super::*;
-    use crate::system::config::KltFirst;
-    use crate::tracking::optical_flow::LkKernel;
+    use crate::system::config::{FlowConfig, FlowKernel, FlowOnlyFrames, KltFirst, WindowedFlow};
     use crate::tracking::parallax::tests::{frame_seeing_points, map_with_keyframe_at};
 
-    fn windowed(frontend: OrbFrontendConfig) -> SystemConfig {
+    /// `flow` on `WindowedU8` with an 11 px window, its other kernel knobs
+    /// kept.
+    fn windowed(flow: FlowConfig) -> SystemConfig {
         let mut config = config(CameraSelection::Stereo, false, LoopClosingMode::Disabled);
         let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
-        orb.frontend = FrontendConfig::Orb(OrbFrontendConfig {
-            klt_kernel: LkKernel::WindowedU8,
-            klt_window: 11,
-            ..frontend
-        });
+        let kernel = flow.kernel.windowed().unwrap_or_default();
+        orb.flow = FlowConfig {
+            kernel: FlowKernel::WindowedU8(WindowedFlow {
+                window: 11,
+                ..kernel
+            }),
+            ..flow
+        };
         config
+    }
+
+    fn adopting() -> FlowConfig {
+        FlowConfig {
+            adopt_landmarks: true,
+            ..FlowConfig::default()
+        }
     }
 
     fn stereo_rig() -> SensorRig {
@@ -913,8 +918,7 @@ mod windowed_flow {
     /// A stereo system on `WindowedU8` whose tracks follow the 9 landmarks
     /// of keyframe 0.
     fn system() -> SlamSystem {
-        let mut system =
-            SlamSystem::build(windowed(OrbFrontendConfig::default()), stereo_rig()).unwrap();
+        let mut system = SlamSystem::build(windowed(FlowConfig::default()), stereo_rig()).unwrap();
         *system.map.lock().unwrap() = map_with_keyframe_at(Pose3d::IDENTITY);
         system.state.current_keyframe_idx = Some(0);
         system.state.last_keyframe_idx = Some(0);
@@ -947,11 +951,7 @@ mod windowed_flow {
     #[test]
     fn adoption_needs_the_keyframe_as_the_previous_flow_frame() {
         let adopting = |captures: &[u64]| {
-            let frontend = OrbFrontendConfig {
-                adopt_landmarks: true,
-                ..OrbFrontendConfig::default()
-            };
-            let mut system = SlamSystem::build(windowed(frontend), stereo_rig()).unwrap();
+            let mut system = SlamSystem::build(windowed(adopting()), stereo_rig()).unwrap();
             *system.map.lock().unwrap() = map_with_keyframe_at(Pose3d::IDENTITY);
             system.state.last_keyframe_idx = Some(0);
             system.next_frame_idx = 2;
@@ -974,11 +974,7 @@ mod windowed_flow {
         SlamSystem,
         crate::mapping::keyframe_mapping::KeyframeGrowthPlan,
     ) {
-        let frontend = OrbFrontendConfig {
-            adopt_landmarks: true,
-            ..OrbFrontendConfig::default()
-        };
-        let mut config = windowed(frontend);
+        let mut config = windowed(adopting());
         let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
         orb.mapping.keyframe_growth = KeyframeGrowth::Mapping;
         // On a worker: a synchronous one grows on this thread, under the lock
@@ -1027,18 +1023,13 @@ mod windowed_flow {
     /// keyframe, so growth landing later would never be adopted.
     #[test]
     fn worker_growth_with_adoption_needs_the_windowed_kernel() {
-        let mut config = windowed(OrbFrontendConfig::default());
+        let mut config = windowed(FlowConfig::default());
         let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
-        orb.frontend = FrontendConfig::Orb(OrbFrontendConfig {
-            adopt_landmarks: true,
-            klt_kernel: LkKernel::F32,
-            klt_window: 21,
-            ..OrbFrontendConfig::default()
-        });
+        orb.flow = adopting();
         orb.mapping.keyframe_growth = KeyframeGrowth::Mapping;
         assert!(matches!(
             SlamSystem::build(config, stereo_rig()),
-            Err(BuildError::Config(ConfigError::FrontendKnobNeeds {
+            Err(BuildError::Config(ConfigError::FlowKnobNeeds {
                 knob: "adopt_landmarks",
                 ..
             }))
@@ -1073,8 +1064,7 @@ mod windowed_flow {
     /// output still holds the last step's counts.
     #[test]
     fn a_frame_without_tracks_reports_no_flow_step() {
-        let mut system =
-            SlamSystem::build(windowed(OrbFrontendConfig::default()), stereo_rig()).unwrap();
+        let mut system = SlamSystem::build(windowed(FlowConfig::default()), stereo_rig()).unwrap();
         system.set_debug(true);
         system.next_frame_idx = 1;
         assert!(system.tracker.tracks().is_empty());
@@ -1162,14 +1152,7 @@ mod windowed_flow {
     /// its keypoints, once.
     #[test]
     fn a_keyframes_landmarks_are_adopted_on_the_next_frame() {
-        let mut system = SlamSystem::build(
-            windowed(OrbFrontendConfig {
-                adopt_landmarks: true,
-                ..OrbFrontendConfig::default()
-            }),
-            stereo_rig(),
-        )
-        .unwrap();
+        let mut system = SlamSystem::build(windowed(adopting()), stereo_rig()).unwrap();
         *system.map.lock().unwrap() = map_with_keyframe_at(Pose3d::IDENTITY);
         system.state.last_keyframe_idx = Some(0);
         // Frame 1 is being processed, so tracks refer to keyframe 0's frame.
@@ -1210,22 +1193,26 @@ mod windowed_flow {
     fn window_only_flow_tracks_frames_between_keyframes() {
         for flow_pose in [FlowPose::RansacPnp, FlowPose::AnalyticGn { max_iter: 3 }] {
             let mut system = SlamSystem::build(
-                windowed(OrbFrontendConfig {
-                    klt_first: KltFirst::Enabled { min_tracks: 30 },
-                    track_refill: TrackRefill::Enabled {
-                        per_camera: 120,
-                        min_spacing_px: 15.0,
-                        refill_below: 0.8,
-                        border_px: 9,
-                    },
-                    forward_backward: ForwardBackward::Enabled {
-                        max_round_trip_px: 0.6,
-                        max_iter: 4,
-                        every_n_frames: 1,
-                    },
-                    adopt_landmarks: true,
-                    flow_pose,
-                    ..OrbFrontendConfig::default()
+                windowed(FlowConfig {
+                    first: KltFirst::Enabled(FlowOnlyFrames {
+                        min_tracks: 30,
+                        pose: flow_pose,
+                    }),
+                    kernel: FlowKernel::WindowedU8(WindowedFlow {
+                        refill: TrackRefill::Enabled {
+                            per_camera: 120,
+                            min_spacing_px: 15.0,
+                            refill_below: 0.8,
+                            border_px: 9,
+                        },
+                        forward_backward: ForwardBackward::Enabled {
+                            max_round_trip_px: 0.6,
+                            max_iter: 4,
+                            every_n_frames: 1,
+                        },
+                        ..WindowedFlow::default()
+                    }),
+                    ..adopting()
                 }),
                 stereo_rig(),
             )
@@ -1750,18 +1737,23 @@ mod pose_gate {
     /// does not judge it; its ORB frames are still judged.
     #[test]
     fn the_gate_skips_a_lock_free_flow_frame() {
-        use crate::system::config::KltFirst;
-        use crate::tracking::optical_flow::LkKernel;
+        use crate::system::config::{
+            FlowConfig, FlowKernel, FlowOnlyFrames, KltFirst, WindowedFlow,
+        };
         let mut config = config(CameraSelection::Stereo, true, LoopClosingMode::Disabled);
         let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
-        orb.frontend = FrontendConfig::Orb(OrbFrontendConfig {
-            klt_kernel: LkKernel::WindowedU8,
-            klt_window: 11,
-            klt_first: KltFirst::Enabled { min_tracks: 30 },
+        orb.flow = FlowConfig {
+            first: KltFirst::Enabled(FlowOnlyFrames {
+                min_tracks: 30,
+                pose: FlowPose::AnalyticGn { max_iter: 3 },
+            }),
             adopt_landmarks: true,
-            flow_pose: FlowPose::AnalyticGn { max_iter: 3 },
-            ..OrbFrontendConfig::default()
-        });
+            kernel: FlowKernel::WindowedU8(WindowedFlow {
+                window: 11,
+                ..WindowedFlow::default()
+            }),
+            ..FlowConfig::default()
+        };
         orb.tracking_loss.pose_gate = PoseGate::Innovation(InnovationGate {
             mode: InnovationMode::Observe,
         });
@@ -1798,13 +1790,13 @@ mod pose_gate {
     /// as `flow_refused`.
     #[test]
     fn every_deferred_frame_lands_in_one_flow_bucket() {
-        use crate::system::config::KltFirst;
         let mut config = config(CameraSelection::Stereo, true, LoopClosingMode::Disabled);
         let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
-        orb.frontend = FrontendConfig::Orb(OrbFrontendConfig {
-            klt_first: KltFirst::Enabled { min_tracks: 30 },
-            ..OrbFrontendConfig::default()
-        });
+        orb.flow.first =
+            crate::system::config::KltFirst::Enabled(crate::system::config::FlowOnlyFrames {
+                min_tracks: 30,
+                pose: FlowPose::RansacPnp,
+            });
         orb.tracking_loss.grace.min_keyframes_for_grace = 0;
         let mut system = SlamSystem::build(config, stereo_imu_rig()).unwrap();
         let buckets = |system: &SlamSystem| {
@@ -1866,14 +1858,14 @@ mod pose_gate {
     #[test]
     fn a_failed_extraction_after_a_refusal_counts_the_retry_once() {
         use crate::inertial::trust::ImuTrustMode;
-        use crate::system::config::KltFirst;
         let build = || {
             let mut config = config(CameraSelection::Stereo, true, LoopClosingMode::Disabled);
             let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
-            orb.frontend = FrontendConfig::Orb(OrbFrontendConfig {
-                klt_first: KltFirst::Enabled { min_tracks: 30 },
-                ..OrbFrontendConfig::default()
-            });
+            orb.flow.first =
+                crate::system::config::KltFirst::Enabled(crate::system::config::FlowOnlyFrames {
+                    min_tracks: 30,
+                    pose: FlowPose::RansacPnp,
+                });
             orb.tracking.imu_trust = ImuTrustMode::Covariance { search_sigmas: 3.0 };
             orb.tracking_loss.grace.min_keyframes_for_grace = 0;
             SlamSystem::build(config, stereo_imu_rig()).unwrap()

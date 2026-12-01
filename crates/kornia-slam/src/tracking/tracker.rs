@@ -88,7 +88,7 @@ pub(crate) struct Tracker {
     flow_stand_in: Frame,
     /// The seeds of an analytic flow pose, refilled in place.
     flow_seeds: FlowSeeds,
-    /// The rig whose every camera optical flow tracks (`klt_rig:
+    /// The rig whose every camera optical flow tracks (`flow.cameras:
     /// AllCameras`); `None` tracks the primary camera only.
     rig: Option<Arc<RigGeometry>>,
     /// Pyramid caches of rig cameras 1 and up on the full-pyramid kernels.

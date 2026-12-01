@@ -10,6 +10,38 @@ written for users of the `kornia-slam` and `kornia-sensors` crates and the
 
 ## [Unreleased]
 
+**Breaking: optical flow is configured in its own typed `flow` section.** The twelve flat flow fields of
+`frontend: Orb((..))` move to `pipeline: OrbSlam((flow: (..)))`, and a knob that only one LK kernel reads now
+exists only inside that kernel, so the parser refuses what `validate` used to. Flow runs on every frame and
+seeds ORB, so `first: Off` keeps the other knobs. Defaults are unchanged and the default config header is
+byte-identical; a run file that sets a flat field fails with an unknown-field error. No file in `configs/`
+set one.
+
+| Flat field (`frontend: Orb((..))`) | Typed field (`flow: (..)`) |
+| --- | --- |
+| `klt_first: Disabled` | `first: Off` |
+| `klt_first: Enabled(min_tracks: N)` | `first: Enabled((min_tracks: N))` |
+| `flow_pose: P` | `first: Enabled((min_tracks: N, pose: P))` (needs `first`) |
+| `klt_prediction` | `prediction` |
+| `gyro_guess` | `gyro_guess` |
+| `klt_rig: PrimaryOnly \| AllCameras` | `cameras: PrimaryOnly \| AllCameras` |
+| `adopt_landmarks` | `adopt_landmarks` |
+| `klt_kernel: F32` | `kernel: F32` (window 21) |
+| `klt_kernel: FixedPointU8, klt_window: W` | `kernel: FixedPointU8((window: W))` |
+| `klt_kernel: WindowedU8, klt_window: W` | `kernel: WindowedU8((window: W, ..))` |
+| `flow_threads: T` | `kernel: WindowedU8((threads: T))` |
+| `klt_retry: R` | `kernel: WindowedU8((retry: R))` |
+| `forward_backward: F` | `kernel: WindowedU8((forward_backward: F))` |
+| `track_refill: R` | `kernel: WindowedU8((refill: R))` |
+
+Library users: `OrbSlamPipeline` gains `flow: FlowConfig` (`FlowKernel`, `FixedPointFlow`, `WindowedFlow`,
+`FlowOnlyFrames`, `KLT_WINDOW`); `OrbFrontendConfig` keeps `n_keypoints` and `stereo_close_depth`. `KltRig`
+is renamed `FlowCameras`; `KltFirst::Disabled` is `KltFirst::Off` and `Enabled` carries `FlowOnlyFrames`.
+`ConfigError::FrontendKnobNeeds` is `FlowKnobNeeds`, kept for the five rules the types cannot carry
+(threads need `AllCameras` on a rig, `AllCameras` needs a rig, `gyro_guess` needs `prediction` or
+`WindowedU8`, `adopt_landmarks` with `Mapping` growth needs `WindowedU8`, `first` with `AllCameras` needs
+pinhole rig images).
+
 **Anchor keyframes, a re-seed's own window and propagated merges, opt-in (not scored on datasets).** Three
 knobs, each off by default, so default runs are unchanged bit for bit; the config header names one only
 when it is set.

@@ -61,7 +61,7 @@ pub enum KeyframeRules {
 /// once the inertial state is initialized and inside a run the image
 /// already vouched for since the last keyframe (or before a keyframe
 /// inserted while still). The image vote assumes 1 px of keypoint noise and
-/// is not taken on windowed-flow (`klt_first` seed) frames, so a run of
+/// is not taken on windowed-flow (`flow.first` seed) frames, so a run of
 /// those alone is never still.
 /// Without an IMU, `Gate` lets no bound ask through while the image says
 /// still: the heartbeat bounds an IMU edge, and there is none.

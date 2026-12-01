@@ -226,7 +226,7 @@ pub(crate) struct FlowShard {
     /// Each survivor's pixel undistorted in its camera, NaN where the
     /// inversion fails; in the order of `survivors`.
     pub undistorted: Vec<[f32; 2]>,
-    /// Tracks that failed at the first pass's level, for `klt_retry`.
+    /// Tracks that failed at the first pass's level, for `flow.kernel`'s `retry`.
     pub retry: Vec<TrackId>,
     pub spawned: Vec<(usize, [f32; 2])>,
     pub fb_rejects: u32,

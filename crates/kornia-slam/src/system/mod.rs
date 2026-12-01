@@ -21,12 +21,13 @@ mod validation;
 
 pub use build::BuildError;
 pub use config::{
-    CameraSelection, FlowPose, ForwardBackward, FrameVelocity, FrontendConfig, GyroGuess, KltFirst,
-    KltPrediction, KltRetry, KltRig, LocalBaConfig, LoopClosingExecution, LoopClosingMode,
-    LostRelocalization, MAX_ACTIVE_KEYFRAMES, MAX_FLOW_THREADS, MAX_KLT_WINDOW, MappingConfig,
-    OrbFrontendConfig, OrbSlamPipeline, OrbTuning, PipelineDefinition, PoseInertial,
-    PoseInertialMinInliers, SYSTEM_CONFIG_VERSION, SensorSelection, SnapbackFix, StereoCloseDepth,
-    SystemConfig, TrackRefill, TrackingConfig, TrackingLossConfig,
+    CameraSelection, FixedPointFlow, FlowCameras, FlowConfig, FlowKernel, FlowOnlyFrames, FlowPose,
+    ForwardBackward, FrameVelocity, FrontendConfig, GyroGuess, KLT_WINDOW, KltFirst, KltPrediction,
+    KltRetry, LocalBaConfig, LoopClosingExecution, LoopClosingMode, LostRelocalization,
+    MAX_ACTIVE_KEYFRAMES, MAX_FLOW_THREADS, MAX_KLT_WINDOW, MappingConfig, OrbFrontendConfig,
+    OrbSlamPipeline, OrbTuning, PipelineDefinition, PoseInertial, PoseInertialMinInliers,
+    SYSTEM_CONFIG_VERSION, SensorSelection, SnapbackFix, StereoCloseDepth, SystemConfig,
+    TrackRefill, TrackingConfig, TrackingLossConfig, WindowedFlow,
 };
 pub use counters::{RunCounters, SkipKind, StillnessCounters};
 #[cfg(feature = "serde")]
@@ -258,7 +259,7 @@ pub struct SlamSystem {
     /// Extraction time of a deferred frame, kept out of `tracking_duration`.
     deferred_extraction: Duration,
     /// Survivors with a map point a frame needs to be tracked by optical flow
-    /// alone (`klt_first`); `None` extracts ORB on every frame.
+    /// alone (`flow.first`); `None` extracts ORB on every frame.
     klt_min_tracks: Option<usize>,
     flow_counters: FlowCounters,
     counters: RunCounters,
@@ -331,7 +332,7 @@ impl SlamSystem {
             .with_track_refill(flow.refill)
             .with_relocalization_solver(settings.relocalization.solver)
             .with_local_map_rules(settings.tracking.local_map);
-        if flow.rig == KltRig::AllCameras
+        if flow.rig == FlowCameras::AllCameras
             && let Some(geometry) = frontend.rig_geometry()
         {
             tracker = tracker.with_rig_flow(Arc::clone(geometry), flow.threads);
@@ -460,7 +461,7 @@ impl SlamSystem {
     /// Invalid input (including a timestamp not later than the previous
     /// processed frame's), a stereo rig (use [`Self::process_stereo`]) or a
     /// feature-extraction failure; the system state, including image history,
-    /// is then unchanged, except that `klt_kernel: WindowedU8` keeps the
+    /// is then unchanged, except that `flow.kernel: WindowedU8` keeps the
     /// failed image as its previous flow frame and so drops its tracks on the
     /// next call. IMU samples already buffered are kept.
     pub fn process_image(
@@ -706,7 +707,7 @@ impl SlamSystem {
         }
     }
 
-    /// Tallies of optical-flow-first tracking (`klt_first`) so far.
+    /// Tallies of optical-flow-first tracking (`flow.first`) so far.
     pub fn flow_counters(&self) -> FlowCounters {
         let (klt_errors, snap_errors) = self.tracker.flow_errors();
         FlowCounters {
@@ -2777,7 +2778,7 @@ impl SlamSystem {
         self.flow_counters.flow_frames += 1;
         self.flow_counters.flow_seeds += n_seeded as u64;
         self.flow_counters.flow_inliers += estimate.inliers as u64;
-        if self.debug && (self.flow.rig == KltRig::AllCameras || self.rig_flow.is_some()) {
+        if self.debug && (self.flow.rig == FlowCameras::AllCameras || self.rig_flow.is_some()) {
             self.dbg(format!(
                 "[klt-first] frame={idx} tracked seeded={n_seeded} inliers={} secondary={secondary} analytic={}",
                 estimate.inliers,
@@ -2798,7 +2799,7 @@ impl SlamSystem {
         *counter += 1;
     }
 
-    /// The `(max_level, max_iter)` of `klt_prediction` when this frame's
+    /// The `(max_level, max_iter)` of `flow.prediction` when this frame's
     /// pose comes from a trusted inertial prediction; a trusted IMU whose
     /// window held no samples falls back to the visual model, too weak a
     /// start for the shallow search. A lost frame is a coast whose error
@@ -3824,15 +3825,15 @@ fn rig_flow_settings(settings: &SystemSettings) -> RigFlowSettings {
     }
 }
 
-/// The cameras flow tracks: every rig camera under `klt_rig: AllCameras`,
+/// The cameras flow tracks: every rig camera under `cameras: AllCameras`,
 /// the primary otherwise.
 fn rig_flow_cameras(
     rig: &SensorRig,
     frontend: &OrbFrontend,
-    klt_rig: KltRig,
+    cameras: FlowCameras,
 ) -> Vec<RigFlowCamera> {
-    match (klt_rig, frontend.rig_geometry()) {
-        (KltRig::AllCameras, Some(geometry)) => geometry
+    match (cameras, frontend.rig_geometry()) {
+        (FlowCameras::AllCameras, Some(geometry)) => geometry
             .views()
             .enumerate()
             .map(|(camera, view)| RigFlowCamera {
