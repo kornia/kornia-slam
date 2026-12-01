@@ -34,6 +34,8 @@ impl Default for ImuBias {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+// Named RON records written before the rename still say `ImuCalib`.
+#[cfg_attr(feature = "serde", serde(rename = "ImuCalib"))]
 pub struct ImuNoise {
     /// Gyroscope white noise density (rad/s/√Hz).
     pub gyro_noise: f64,
@@ -370,6 +372,17 @@ mod tests {
     use kornia_algebra::Vec9F64;
 
     const EPS: f64 = 1e-8;
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn a_record_named_imu_calib_still_loads() {
+        let noise: ImuNoise = ron::from_str(
+            "ImuCalib(gyro_noise: 0.00017, accel_noise: 0.002, \
+             gyro_bias_noise: 0.000019, accel_bias_noise: 0.003)",
+        )
+        .unwrap();
+        assert_eq!(noise.accel_bias_noise, 0.003);
+    }
 
     fn default_calib() -> ImuNoise {
         // EuRoC V1 sensor parameters
