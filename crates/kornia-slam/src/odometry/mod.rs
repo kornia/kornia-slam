@@ -36,8 +36,11 @@ use frontend::FlowFrontend;
 use state::FrameId;
 use window::{FrameInput, FrameReport, Observation, StereoView, Window};
 
-/// IMU samples kept behind the newest sample, s.
+/// IMU samples kept behind the latest frame, s.
 const IMU_KEEP_SEC: f64 = 1.0;
+/// Most IMU samples queued: 20 s at 1 kHz, so a stream without frames or
+/// one far ahead of them stays bounded.
+const MAX_IMU_SAMPLES: usize = 20_000;
 
 /// Why a frame got no estimate.
 #[derive(Debug, thiserror::Error)]
@@ -258,14 +261,19 @@ impl SlidingWindowOdometry {
         })
     }
 
-    /// Queues IMU samples (body frame, timestamps in s, increasing); keeps
-    /// one second behind the newest sample, so a stream without frames stays
-    /// bounded.
+    /// Queues IMU samples (body frame, timestamps in s, increasing). Keeps
+    /// one second behind the latest frame and at most 20 000 samples; a
+    /// frame whose interval was dropped restarts the window.
     pub fn push_imu(&mut self, samples: &[ImuMeasurement]) {
         self.imu
             .extend(samples.iter().filter(|s| s.timestamp.is_finite()).copied());
-        if let Some(newest) = self.imu.back().map(|s| s.timestamp) {
-            self.prune_imu(newest - IMU_KEEP_SEC);
+        if let Some(last) = self.last {
+            self.prune_imu(last - IMU_KEEP_SEC);
+        }
+        while self.imu.len() > MAX_IMU_SAMPLES {
+            if let Some(sample) = self.imu.pop_front() {
+                self.imu_pruned_to = self.imu_pruned_to.max(sample.timestamp);
+            }
         }
     }
 
@@ -322,13 +330,18 @@ impl SlidingWindowOdometry {
 
     /// The IMU interval from the newest frame to `timestamp_sec` at its
     /// bias; `None` before the first frame. Its `dt` is 0 when samples of
-    /// the interval were pruned.
+    /// the interval were pruned or none arrived after the newest frame
+    /// (`from_measurements` would hold the stale one over the interval).
     fn preintegrate(&mut self, timestamp_sec: f64) -> Option<PreintegratedImu> {
         let (Some(t0), Some((_, state))) = (self.last, self.window.newest()) else {
             return None;
         };
         let bias = state.value().bias;
-        if self.imu_pruned_to > t0 {
+        let arrived = self
+            .imu
+            .iter()
+            .any(|s| s.timestamp > t0 && s.timestamp <= timestamp_sec);
+        if self.imu_pruned_to > t0 || !arrived {
             return Some(PreintegratedImu::new(bias, self.noise));
         }
         Some(PreintegratedImu::from_measurements(

@@ -222,3 +222,37 @@ fn the_corner_count_follows_basalts_grid() {
     assert_eq!(corners_per_frame(size(640, 480), 50), 108);
     assert_eq!(corners_per_frame(size(49, 480), 50), 0);
 }
+
+/// IMU pushed seconds ahead of the frames (a reader that drains each topic
+/// in chunks) keeps the samples the next frames need: no restart.
+#[test]
+fn imu_pushed_ahead_of_the_frames_is_kept() {
+    let walk = StereoWalk::new(3.0, ImuBias::default(), None);
+    let mut odo = estimator(&VioTuning::default());
+    odo.push_imu(&walk.readings);
+    for k in 0..4 {
+        feed(&mut odo, &walk, k).unwrap();
+    }
+    assert_eq!(odo.counters.resets, 0);
+    assert_eq!(odo.window.states.len(), 4);
+}
+
+/// A frame with no IMU sample after the previous frame gets no factor
+/// extrapolated from the last stale reading: it restarts the window.
+#[test]
+fn a_frame_without_a_new_imu_sample_restarts_the_window() {
+    let walk = StereoWalk::new(1.0, ImuBias::default(), None);
+    let mut odo = estimator(&VioTuning::default());
+    let t0 = StereoWalk::time(1);
+    let until_t0: Vec<_> = walk
+        .readings
+        .iter()
+        .filter(|r| r.timestamp <= t0 + 1e-9)
+        .copied()
+        .collect();
+    odo.push_imu(&until_t0);
+    feed(&mut odo, &walk, 1).unwrap();
+    feed(&mut odo, &walk, 2).unwrap();
+    assert_eq!(odo.counters.resets, 1);
+    assert_eq!(odo.window.states.len(), 1);
+}
