@@ -288,21 +288,21 @@ impl SlamSystem {
     /// restricted to the selected sensors. Resources such as the vocabulary
     /// are loaded before any mapping worker starts.
     pub fn build(config: SystemConfig, rig: SensorRig) -> Result<Self, BuildError> {
-        if config.pipeline.orb().is_none() {
+        let Some(orb) = config.orb_config() else {
             return Err(ConfigError::PipelineNotOrbSlam.into());
-        }
+        };
         config.validate()?;
         let rig = config.sensors.select_rig(rig)?;
-        config.validate_flow_threads(&rig)?;
-        config.validate_raw_fisheye(&rig)?;
-        let settings = config.settings(&rig);
+        orb.validate_flow_threads(&rig)?;
+        orb.validate_raw_fisheye(&rig)?;
+        let settings = orb.settings(&rig);
         let frontend = OrbFrontend::new(
-            config.orb_detector(),
+            orb.orb_detector(),
             &rig,
             settings.stereo_baseline_m,
             settings.multi_camera,
         );
-        let loop_closer = config.loop_closer(&rig)?;
+        let loop_closer = orb.loop_closer(&rig)?;
         let rig_flow = match settings.klt_kernel {
             LkKernel::WindowedU8 => Some(RigFlow::new(
                 rig_flow_settings(&settings),

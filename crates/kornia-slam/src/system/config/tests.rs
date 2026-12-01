@@ -12,6 +12,29 @@ use crate::system::ConfigError;
 use crate::system::LoadError;
 use crate::tracking::{KeyframePolicy, KeyframeRules, LocalMapRules, Stillness};
 
+/// The OrbSlam build helpers as the tests call them, on configurations
+/// known to be OrbSlam.
+impl SystemConfig {
+    fn orb_view(&self) -> crate::system::build::OrbConfig<'_> {
+        let Some(orb) = self.orb_config() else {
+            unreachable!()
+        };
+        orb
+    }
+
+    pub(crate) fn settings(&self, rig: &SensorRig) -> crate::system::build::SystemSettings {
+        self.orb_view().settings(rig)
+    }
+
+    pub(crate) fn validate_raw_fisheye(&self, rig: &SensorRig) -> Result<(), ConfigError> {
+        self.orb_view().validate_raw_fisheye(rig)
+    }
+
+    pub(crate) fn orb_detector(&self) -> kornia_imgproc::features::OrbDetector {
+        self.orb_view().orb_detector()
+    }
+}
+
 fn orb_mut(config: &mut SystemConfig) -> &mut OrbSlamPipeline {
     let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline else {
         unreachable!()

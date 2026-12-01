@@ -1,13 +1,10 @@
-use std::borrow::Cow;
-
 use kornia_imgproc::features::OrbDetector;
 use kornia_sensors::SensorRig;
 
 use super::config::{
     CameraSelection, FlowPose, ForwardBackward, FrontendConfig, GyroGuess, KltRetry, KltRig,
     LocalBaConfig, LoopClosingExecution, LoopClosingMode, LostRelocalization, OrbFrontendConfig,
-    OrbSlamPipeline, PipelineDefinition, SensorSelection, SystemConfig, TrackRefill,
-    TrackingConfig,
+    OrbSlamPipeline, SensorSelection, SystemConfig, TrackRefill, TrackingConfig,
 };
 use super::validation::ConfigError;
 use crate::initialization::two_view::TwoViewInitConfig;
@@ -152,12 +149,30 @@ impl LocalBaConfig {
     }
 }
 
+/// An OrbSlam configuration: the selected sensors and the OrbSlam settings,
+/// so no helper below can run on another pipeline.
+#[derive(Clone, Copy)]
+pub(crate) struct OrbConfig<'a> {
+    pub sensors: SensorSelection,
+    pub orb: &'a OrbSlamPipeline,
+}
+
 impl SystemConfig {
+    /// The OrbSlam view of this configuration, `None` for another pipeline.
+    pub(crate) fn orb_config(&self) -> Option<OrbConfig<'_>> {
+        self.pipeline.orb().map(|orb| OrbConfig {
+            sensors: self.sensors,
+            orb,
+        })
+    }
+}
+
+impl OrbConfig<'_> {
     /// System settings for a rig returned by [`SensorSelection::select_rig`].
     ///
     /// Stereo close depth is resolved against the rig's baseline.
     pub(crate) fn settings(&self, rig: &SensorRig) -> SystemSettings {
-        let orb = self.orb();
+        let orb = self.orb;
         let stereo_baseline_m = match self.sensors.cameras {
             CameraSelection::Stereo => rig.rectified_stereo_baseline_m(),
             CameraSelection::Mono | CameraSelection::Rig => None,
@@ -208,7 +223,7 @@ impl SystemConfig {
     /// Checks `frontend.flow_threads` against a rig returned by
     /// [`SensorSelection::select_rig`].
     pub(crate) fn validate_flow_threads(&self, rig: &SensorRig) -> Result<(), ConfigError> {
-        let FrontendConfig::Orb(frontend) = self.orb().frontend;
+        let FrontendConfig::Orb(frontend) = self.orb.frontend;
         let cameras = match self.sensors.cameras {
             CameraSelection::Rig => rig.cameras().len(),
             CameraSelection::Mono | CameraSelection::Stereo => 1,
@@ -220,7 +235,7 @@ impl SystemConfig {
     /// fisheye rig cameras: flowing them reads raw pixels as pinhole pixels.
     /// On the primary alone `klt_first` stays inert on a raw primary.
     pub(crate) fn validate_raw_fisheye(&self, rig: &SensorRig) -> Result<(), ConfigError> {
-        let FrontendConfig::Orb(frontend) = self.orb().frontend;
+        let FrontendConfig::Orb(frontend) = self.orb.frontend;
         let raw = rig.cameras().iter().any(|camera| camera.is_fisheye());
         let flowed = frontend.klt_rig == KltRig::AllCameras;
         if raw && flowed && frontend.klt_first.min_tracks().is_some() {
@@ -234,7 +249,7 @@ impl SystemConfig {
 
     /// Feature extractor settings for the configured frontend.
     pub(crate) fn orb_detector(&self) -> OrbDetector {
-        let FrontendConfig::Orb(frontend) = self.orb().frontend;
+        let FrontendConfig::Orb(frontend) = self.orb.frontend;
         OrbDetector {
             n_keypoints: frontend.n_keypoints,
             ..OrbDetector::default()
@@ -245,7 +260,7 @@ impl SystemConfig {
     /// loop closing is enabled. With the IMU selected, correction waits for
     /// inertial initialization.
     pub(crate) fn loop_closer(&self, rig: &SensorRig) -> Result<Option<LoopCloser>, BuildError> {
-        let orb = self.orb();
+        let orb = self.orb;
         let LoopClosingMode::Enabled {
             vocabulary,
             graph,
@@ -267,16 +282,5 @@ impl SystemConfig {
         };
         let closer = LoopCloser::new(load_vocabulary(vocabulary)?, config, rig.imu.is_some());
         Ok(Some(closer.with_solver(solver)))
-    }
-
-    /// The OrbSlam settings. A Vio pipeline, which [`SlamSystem::build`]
-    /// refuses before any of these helpers runs, reads as the defaults.
-    ///
-    /// [`SlamSystem::build`]: crate::SlamSystem::build
-    fn orb(&self) -> Cow<'_, OrbSlamPipeline> {
-        match &self.pipeline {
-            PipelineDefinition::OrbSlam(orb) => Cow::Borrowed(orb),
-            PipelineDefinition::Vio(_) => Cow::Owned(OrbSlamPipeline::default()),
-        }
     }
 }

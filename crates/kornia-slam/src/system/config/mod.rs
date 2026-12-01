@@ -94,6 +94,7 @@ pub enum PipelineDefinition {
 }
 
 impl PipelineDefinition {
+    /// The OrbSlam settings, `None` for another pipeline.
     pub fn orb(&self) -> Option<&OrbSlamPipeline> {
         match self {
             Self::OrbSlam(orb) => Some(orb),
@@ -101,6 +102,7 @@ impl PipelineDefinition {
         }
     }
 
+    /// The OrbSlam settings to edit, `None` for another pipeline.
     pub fn orb_mut(&mut self) -> Option<&mut OrbSlamPipeline> {
         match self {
             Self::OrbSlam(orb) => Some(orb),
@@ -866,7 +868,7 @@ impl fmt::Display for SystemConfig {
     }
 }
 
-/// One line per optical-flow knob that is not at its default.
+/// The Vio pipeline's header: its version and its one stage.
 fn write_vio(f: &mut fmt::Formatter<'_>, version: u32, vio: &VioPipeline) -> fmt::Result {
     writeln!(f, "Vio pipeline (config version {version})")?;
     write!(
@@ -884,6 +886,7 @@ fn write_vio(f: &mut fmt::Formatter<'_>, version: u32, vio: &VioPipeline) -> fmt
     }
 }
 
+/// One line per optical-flow knob that is not at its default.
 fn write_flow_knobs(f: &mut fmt::Formatter<'_>, frontend: &OrbFrontendConfig) -> fmt::Result {
     let default = OrbFrontendConfig::default();
     if frontend.flow_threads != default.flow_threads {

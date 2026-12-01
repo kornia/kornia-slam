@@ -85,6 +85,7 @@ impl VioSystem {
         self.output.as_ref()
     }
 
+    /// The estimator's run totals.
     pub fn counters(&self) -> &OdometryCounters {
         self.odometry.counters()
     }
