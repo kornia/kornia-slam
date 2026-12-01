@@ -3113,6 +3113,30 @@ mod recovery_after_loss {
         assert!((sigma_rad - 0.750268).abs() < 1e-6, "{sigma_rad}");
     }
 
+    /// The same gap reads the configured coast cap and the rig's gyro limit:
+    /// 8 m/s * 2.5 s and 0.1 rad/s * 2.5 s.
+    #[test]
+    fn an_unbridged_reseed_gap_reads_the_configured_cap_and_the_rigs_gyro_limit() {
+        let mut system = lost_metric_system(7.0, |orb| {
+            orb.tracking_loss.reseed.keep_inertial = true;
+            orb.tracking_loss.reseed.min_seed_points = 10;
+            orb.tracking_loss.reseed.max_coast_speed_mps = 8.0;
+        });
+        if let Some(imu) = system.rig.imu.as_mut() {
+            imu.bias_limits.gyro = 0.1;
+        }
+        let gyro_noise = system.rig.imu_noise().gyro_noise;
+        let KeyframeGap::Reseeded { sigma_m, sigma_rad } = system.unbridged_reseed_gap(12.5) else {
+            unreachable!("a re-seed gap")
+        };
+        assert_eq!(sigma_m, 8.0 * 2.5);
+        let expected = gyro_noise * 2.5f64.sqrt() + 0.1 * 2.5;
+        assert!(
+            (sigma_rad - expected).abs() < 1e-12,
+            "{sigma_rad} {expected}"
+        );
+    }
+
     /// A held seed sits where the camera was last tracked (9.95 s), so its gap
     /// spans from there, not from a coast keyframe inserted at 14 s.
     #[test]
@@ -3436,6 +3460,18 @@ mod recovery_after_loss {
         };
         assert_eq!(reseeded_accel(None), Vec3F64::new(0.4, 0.0, 0.0));
         assert_eq!(reseeded_accel(Some(0.3)), Vec3F64::ZERO);
+        // 0.2 rad/s is kept under the default 0.3 and zeroed under 0.1.
+        let reseeded_gyro = |limit: Option<f64>| {
+            let mut system = kept(7.0);
+            if let (Some(limit), Some(imu)) = (limit, system.rig.imu.as_mut()) {
+                imu.bias_limits.gyro = limit;
+            }
+            system.inertial.bias.gyro = Vec3F64::new(0.0, 0.0, 0.2);
+            system.give_up(&stereo_frame(140), 5.0);
+            system.inertial.bias.gyro
+        };
+        assert_eq!(reseeded_gyro(None), Vec3F64::new(0.0, 0.0, 0.2));
+        assert_eq!(reseeded_gyro(Some(0.1)), Vec3F64::ZERO);
     }
 
     /// The coast was integrated with the bias a reset throws away, so its

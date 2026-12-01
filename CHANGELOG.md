@@ -15,15 +15,18 @@ written for users of the `kornia-slam` and `kornia-sensors` crates and the
 walk over the gap (`bias_noise * sqrt(gap)`) instead of the fixed 0.2 m/s^2 and 0.08 rad/s; the default
 `Fixed` keeps them. For the EuRoC IMU at a 10 s gap the walk is about 21x (accel) and 1300x (gyro) tighter,
 because the constants model the kept estimate's error, not drift. Only `keep_inertial` runs bridge, so
-default runs are unchanged. Library users: `RecoveryConfig` gains `bridge_bias` (`BridgeBias`).
+default runs are unchanged. `ImuRandomWalk` without `reseed.keep_inertial` is refused
+(`BridgeBiasWithoutKeptInertialState`). Library users: `RecoveryConfig` gains `bridge_bias` (`BridgeBias`).
 
 **IMU bias limits travel with the rig calibration.** The largest accelerometer and gyroscope biases a
 re-seed keeps (0.5 m/s^2, 0.3 rad/s) were crate constants; they are now `ImuBiasLimits` on
 `ImuCalibration`, read through `SensorRig::imu_bias_limits()`, and the rig calibration file carries them as
 `imu_bias_limits: Some((accel: .., gyro: ..))` beside `imu_noise`. A file without the field loads the old
 values, so default runs are unchanged; non-finite or non-positive limits are refused
-(`RigCalibrationError::InvalidImuBiasLimits`). Library users: `ImuCalibration` and `RigCalibration` gain a
-field.
+(`RigCalibrationError::InvalidImuBiasLimits`). `--write-rig-calibration` now writes the field, and the
+file is `deny_unknown_fields`, so a binary older than this change refuses a rig file that contains
+`imu_bias_limits`; delete the field to read such a file with an older binary. Library users:
+`ImuCalibration` and `RigCalibration` gain a field.
 
 **Coast speed cap in the run file.** `tracking_loss.reseed.max_coast_speed_mps` (default 4.0, finite and
 positive) replaces the fixed walking speed a coast may imply before a re-seed distrusts it, used by the

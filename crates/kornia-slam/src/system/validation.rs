@@ -9,7 +9,7 @@ use super::config::{
     SYSTEM_CONFIG_VERSION, SensorSelection, SnapbackFix, StereoCloseDepth, SystemConfig,
     TrackRefill, TrackingConfig, TrackingLossConfig, WindowedFlow,
 };
-use super::recovery::{RecoveryConfig, SeedPlacement};
+use super::recovery::{BridgeBias, RecoveryConfig, SeedPlacement};
 use crate::inertial::trust::ImuTrustMode;
 use crate::initialization::two_view::TwoViewInitConfig;
 use crate::loop_closure::{
@@ -78,6 +78,11 @@ pub enum ConfigError {
          state: set tracking_loss.reseed.keep_inertial"
     )]
     OwnWindowWithoutKeptInertialState,
+    #[error(
+        "tracking_loss.reseed.bridge_bias sets the bridge of a re-seed that keeps the inertial \
+         state: set tracking_loss.reseed.keep_inertial"
+    )]
+    BridgeBiasWithoutKeptInertialState,
     #[error(
         "mapping.local_ba.merge PropagateToNewer re-predicts velocities at the factory calibration: \
          it cannot run with mapping.local_ba.online_calibration"
@@ -693,6 +698,9 @@ fn validate_recovery(recovery: &RecoveryConfig, imu: bool) -> Result<(), ConfigE
     }
     if recovery.own_window_keyframes > 0 && !recovery.keep_inertial {
         return Err(ConfigError::OwnWindowWithoutKeptInertialState);
+    }
+    if recovery.bridge_bias != BridgeBias::Fixed && !recovery.keep_inertial {
+        return Err(ConfigError::BridgeBiasWithoutKeptInertialState);
     }
     if recovery.keep_inertial && !imu {
         return Err(ConfigError::InertialKnobWithoutImu(

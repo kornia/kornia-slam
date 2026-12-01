@@ -1512,6 +1512,27 @@ fn a_kept_inertial_state_needs_the_imu_and_a_held_seed_needs_it_kept() {
 /// The own window holds a kept re-seed, so it needs the inertial state
 /// kept, and is bounded so it lifts.
 #[test]
+fn the_bridge_bias_needs_a_kept_inertial_state() {
+    use crate::system::BridgeBias;
+    let with = |keep: bool, bridge_bias| {
+        let mut config = SystemConfig {
+            sensors: sensors(CameraSelection::Stereo, true),
+            ..SystemConfig::default()
+        };
+        let reseed = &mut orb_mut(&mut config).tracking_loss.reseed;
+        reseed.keep_inertial = keep;
+        reseed.bridge_bias = bridge_bias;
+        config.validate()
+    };
+    assert_eq!(with(true, BridgeBias::ImuRandomWalk), Ok(()));
+    assert_eq!(with(false, BridgeBias::Fixed), Ok(()));
+    assert_eq!(
+        with(false, BridgeBias::ImuRandomWalk),
+        Err(ConfigError::BridgeBiasWithoutKeptInertialState)
+    );
+}
+
+#[test]
 fn the_own_window_needs_a_kept_inertial_state_and_at_most_100_keyframes() {
     let with = |keep: bool, own: usize| {
         let mut config = SystemConfig {
