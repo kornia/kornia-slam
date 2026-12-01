@@ -23,6 +23,7 @@ use crate::mapping::ba::outlier_erase::OutlierErase;
 use crate::mapping::global_vi_ba::{OfflineBaConfig, OfflineCalibrationConfig};
 use crate::mapping::map::LocalBaMerge;
 use crate::mapping::{GrowthNeighbours, KeyframeGrowth};
+use crate::odometry::{OdometryImuNoise, VioPipeline};
 use crate::tracking::optical_flow::LkKernel;
 use crate::tracking::pose_estimation::map_projection::ProjectionMatchConfig;
 use crate::tracking::relocalization::RelocalizationSolver;
@@ -120,6 +121,15 @@ pub enum ConfigError {
     RelocalizationWithoutVocabulary(&'static str),
     #[error("frontend.flow_threads {threads} needs 1, {cameras} or {} threads on this rig", cameras + 1)]
     FlowThreadsForRig { threads: usize, cameras: usize },
+    #[error("pipeline {pipeline} needs {needs}")]
+    PipelineNeeds {
+        pipeline: &'static str,
+        needs: &'static str,
+    },
+    #[error("SlamSystem runs the OrbSlam pipeline: build a Vio pipeline with VioSystem")]
+    PipelineNotOrbSlam,
+    #[error("VioSystem runs the Vio pipeline: build an OrbSlam pipeline with SlamSystem")]
+    PipelineNotVio,
 }
 
 impl SystemConfig {
@@ -128,6 +138,7 @@ impl SystemConfig {
         Self::check_version(self.version)?;
         match &self.pipeline {
             PipelineDefinition::OrbSlam(orb) => orb.validate(&self.sensors),
+            PipelineDefinition::Vio(vio) => validate_vio(vio, &self.sensors),
         }
     }
 
@@ -143,6 +154,30 @@ impl SystemConfig {
             })
         }
     }
+}
+
+/// The sliding window tracks a rectified pair and preintegrates the IMU.
+fn validate_vio(vio: &VioPipeline, sensors: &SensorSelection) -> Result<(), ConfigError> {
+    if !sensors.imu {
+        return Err(ConfigError::InertialKnobWithoutImu("pipeline Vio"));
+    }
+    if sensors.cameras != CameraSelection::Stereo {
+        return Err(ConfigError::PipelineNeeds {
+            pipeline: "Vio",
+            needs: "sensors.cameras: Stereo (a rectified pair)",
+        });
+    }
+    if let OdometryImuNoise::Explicit(noise) = vio.imu_noise {
+        for (field, value) in [
+            ("gyro_noise", noise.gyro_noise),
+            ("accel_noise", noise.accel_noise),
+            ("gyro_bias_noise", noise.gyro_bias_noise),
+            ("accel_bias_noise", noise.accel_bias_noise),
+        ] {
+            check(format!("pipeline.Vio.imu_noise.{field}"), value, POSITIVE)?;
+        }
+    }
+    Ok(())
 }
 
 impl OrbSlamPipeline {

@@ -288,6 +288,9 @@ impl SlamSystem {
     /// restricted to the selected sensors. Resources such as the vocabulary
     /// are loaded before any mapping worker starts.
     pub fn build(config: SystemConfig, rig: SensorRig) -> Result<Self, BuildError> {
+        if config.pipeline.orb().is_none() {
+            return Err(ConfigError::PipelineNotOrbSlam.into());
+        }
         config.validate()?;
         let rig = config.sensors.select_rig(rig)?;
         config.validate_flow_threads(&rig)?;

@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use kornia_imgproc::features::OrbDetector;
 use kornia_sensors::SensorRig;
 
@@ -263,8 +265,14 @@ impl SystemConfig {
         Ok(Some(closer.with_solver(solver)))
     }
 
-    fn orb(&self) -> &OrbSlamPipeline {
-        let PipelineDefinition::OrbSlam(orb) = &self.pipeline;
-        orb
+    /// The OrbSlam settings. A Vio pipeline, which [`SlamSystem::build`]
+    /// refuses before any of these helpers runs, reads as the defaults.
+    ///
+    /// [`SlamSystem::build`]: crate::SlamSystem::build
+    fn orb(&self) -> Cow<'_, OrbSlamPipeline> {
+        match &self.pipeline {
+            PipelineDefinition::OrbSlam(orb) => Cow::Borrowed(orb),
+            PipelineDefinition::Vio(_) => Cow::Owned(OrbSlamPipeline::default()),
+        }
     }
 }

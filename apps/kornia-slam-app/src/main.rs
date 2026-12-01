@@ -22,7 +22,7 @@ mod utils;
 use config::RunConfig;
 use kornia_sensors::rig_calibration::RigCalibration;
 use kornia_slam::SlamSystem;
-use kornia_slam::system::{FrontendConfig, PipelineDefinition};
+use kornia_slam::system::FrontendConfig;
 use source::OpenedSource;
 
 #[derive(argh::FromArgs)]
@@ -230,7 +230,9 @@ fn build_system(
     recording: bool,
     tui_active: bool,
 ) -> Result<(SlamSystem, bool), Box<dyn std::error::Error>> {
-    let PipelineDefinition::OrbSlam(orb) = &run.system.pipeline;
+    let Some(orb) = run.system.pipeline.orb() else {
+        return Err(kornia_slam::ConfigError::PipelineNotOrbSlam.into());
+    };
     let vocabulary = orb
         .loop_closing
         .vocabulary()
@@ -349,8 +351,10 @@ fn scored_outputs(
 fn run_offline_ba(run: &RunConfig, args: &OfflineBaArgs) -> Result<(), Box<dyn std::error::Error>> {
     use kornia_slam::mapping::global_vi_ba::offline_visual_inertial_ba;
 
+    let Some(orb) = run.system.pipeline.orb() else {
+        return Err("offline-ba solves an OrbSlam session: the run file's pipeline is Vio".into());
+    };
     let dump = session::read(std::path::Path::new(&args.session))?;
-    let PipelineDefinition::OrbSlam(orb) = &run.system.pipeline;
     let visual = orb.mapping.local_ba.visual_information;
     let result = offline_visual_inertial_ba(&dump, visual, &run.offline_ba)?;
     eprint!("{}", result.report);
