@@ -73,8 +73,10 @@ use crate::loop_closure::{
     KeyframeGap, LoopCloser, LoopClosingContext, LoopClosingOutcome, LoopClosureEvent, LoopTiming,
 };
 use crate::mapping::ba::LocalBaParams;
-use crate::mapping::keyframe_mapping::{self, KeyframeGrowthResult, KeyframeInsertion};
-use crate::mapping::local_mapping::GrowthJob;
+use crate::mapping::keyframe_mapping::{
+    self, KeyframeGrowthPlan, KeyframeGrowthResult, KeyframeInsertion,
+};
+use crate::mapping::local_mapping::{GrowthJob, GrowthSubmission};
 use crate::mapping::map::{
     InertialAlignmentError, Keyframe, LocalBaMergeResult, Map, MapInsertion, MapMutationError,
     MapPoint,
@@ -380,7 +382,13 @@ impl SlamSystem {
     /// Ends the run: a loop solve still in flight, and the loops queued behind it, are written
     /// back now instead of at a frame boundary that will not come. Call it after the last frame;
     /// [`Self::drain_loop_closure_events`] then reports them.
+    ///
+    /// Keyframe growth queued to the mapping worker
+    /// (`mapping.keyframe_growth: Mapping`) is waited for first, so the final
+    /// map holds every keyframe's landmarks. An asynchronous local BA still
+    /// in flight is not waited for.
     pub fn finish(&mut self) {
+        self.flush_growth();
         let context = self.loop_closing_context();
         let Some(loop_closer) = self.loop_closer.as_mut() else {
             return;
@@ -3151,29 +3159,7 @@ impl SlamSystem {
         // captured neighbours, then forward SearchInNeighbors / Fuse, before
         // local BA so BA sees the extra constraints. Mapping owns the sequence
         // and its lock boundaries; the messages stay here.
-        match self.keyframe_growth {
-            KeyframeGrowth::Tracking => {
-                let growth = keyframe_mapping::grow_keyframe(
-                    &self.map,
-                    growth_plan,
-                    &self.camera,
-                    &self.two_view_init_config.match_config,
-                    &self.two_view_init_config.triangulation_config,
-                    self.growth_min_baseline_ratio,
-                );
-                self.report_growth(frame.idx, &growth);
-            }
-            KeyframeGrowth::Mapping => {
-                self.local_mapping.submit_growth(GrowthJob {
-                    plan: growth_plan,
-                    match_config: self.two_view_init_config.match_config,
-                    triangulation_config: self.two_view_init_config.triangulation_config.clone(),
-                    min_baseline_ratio: self.growth_min_baseline_ratio,
-                });
-                // Synchronous mapping has grown it already, in the inline order.
-                self.apply_growth_results();
-            }
-        }
+        self.grow_keyframe(frame.idx, growth_plan);
 
         // Refinement can rotate/scale the world and update gravity. Do it before
         // constructing the BA request so the job and its future snapshot agree.
@@ -3197,6 +3183,56 @@ impl SlamSystem {
         self.refresh_track_positions();
 
         true
+    }
+
+    /// Grows keyframe `frame_idx` under `plan`: queued to the mapping worker
+    /// under [`KeyframeGrowth::Mapping`], else, or when the queue is full or
+    /// the worker has stopped, here.
+    fn grow_keyframe(&mut self, frame_idx: usize, mut plan: KeyframeGrowthPlan) {
+        if self.keyframe_growth == KeyframeGrowth::Mapping {
+            let job = GrowthJob {
+                plan,
+                match_config: self.two_view_init_config.match_config,
+                triangulation_config: self.two_view_init_config.triangulation_config.clone(),
+                min_baseline_ratio: self.growth_min_baseline_ratio,
+            };
+            plan = match self.local_mapping.submit_growth(job) {
+                GrowthSubmission::Accepted => {
+                    // Synchronous mapping has grown it already, in the inline order.
+                    self.apply_growth_results();
+                    return;
+                }
+                GrowthSubmission::Full(job) => job.plan,
+                GrowthSubmission::Stopped(job) => {
+                    // A fault, not solver chatter: always reported. Queued
+                    // growth would never come back and adoption would wait
+                    // for it for the rest of the run.
+                    eprintln!(
+                        "kornia-slam: local-mapping worker stopped; keyframe growth runs on the tracking thread"
+                    );
+                    self.keyframe_growth = KeyframeGrowth::Tracking;
+                    job.plan
+                }
+            };
+            self.growth_done_through = self.growth_done_through.max(Some(frame_idx));
+        }
+        let growth = keyframe_mapping::grow_keyframe(
+            &self.map,
+            plan,
+            &self.camera,
+            &self.two_view_init_config.match_config,
+            &self.two_view_init_config.triangulation_config,
+            self.growth_min_baseline_ratio,
+        );
+        self.report_growth(frame_idx, &growth);
+    }
+
+    /// Waits for the queued keyframe growth and reports it.
+    fn flush_growth(&mut self) {
+        if self.keyframe_growth == KeyframeGrowth::Mapping {
+            self.local_mapping.wait_for_growth();
+            self.apply_growth_results();
+        }
     }
 
     /// Reports the queued growth that has finished. Growth moves no landmark,

@@ -858,6 +858,75 @@ mod windowed_flow {
         assert_eq!(adopting(&[1]), 0);
     }
 
+    /// A system on `keyframe_growth: Mapping` whose flow would adopt keyframe
+    /// 0's 9 landmarks, and the growth plan of keyframe 0.
+    fn growing_on_the_worker() -> (
+        SlamSystem,
+        crate::mapping::keyframe_mapping::KeyframeGrowthPlan,
+    ) {
+        let frontend = OrbFrontendConfig {
+            adopt_landmarks: true,
+            ..OrbFrontendConfig::default()
+        };
+        let mut config = windowed(frontend);
+        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
+        orb.mapping.keyframe_growth = KeyframeGrowth::Mapping;
+        // On a worker: a synchronous one grows on this thread, under the lock
+        // the test holds.
+        orb.mapping.execution = LocalMappingMode::Asynchronous;
+        let mut system = SlamSystem::build(config, stereo_rig()).unwrap();
+        *system.map.lock().unwrap() = map_with_keyframe_at(Pose3d::IDENTITY);
+        system.state.last_keyframe_idx = Some(0);
+        system.next_frame_idx = 2;
+        let image = Image::from_size_val(IMAGE_SIZE, 128u8).unwrap();
+        let mut timings = crate::tracking::timings::TrackingTimings::default();
+        let flow = system.rig_flow.as_mut().unwrap();
+        for capture in [0, 1] {
+            flow.prepare(&[&image], capture, &mut timings).unwrap();
+        }
+        let plan = crate::mapping::keyframe_mapping::prepare_keyframe_growth(
+            &system.map.lock().unwrap(),
+            0,
+            crate::mapping::GrowthNeighbours::RecentTen,
+        );
+        (system, plan)
+    }
+
+    /// A keyframe's landmarks are adopted only once its queued growth is
+    /// back; `finish` waits for it.
+    #[test]
+    fn adoption_waits_for_queued_growth_and_finish_waits_for_it() {
+        let (mut system, plan) = growing_on_the_worker();
+        let map = Arc::clone(&system.map);
+        {
+            let _held = map.lock().unwrap();
+            system.grow_keyframe(0, plan);
+            assert_eq!(system.growth_done_through, None);
+        }
+        system.adopt_landmarks();
+        assert!(system.tracker.tracks().is_empty());
+
+        system.finish();
+
+        assert_eq!(system.growth_done_through, Some(0));
+        system.adopt_landmarks();
+        assert_eq!(system.tracker.tracks().len(), 9);
+    }
+
+    /// A stopped worker would hold adoption forever: growth falls back to
+    /// the tracking thread instead.
+    #[test]
+    fn a_stopped_worker_falls_back_to_growth_on_the_tracking_thread() {
+        let (mut system, plan) = growing_on_the_worker();
+        system.local_mapping.stop_worker_for_test();
+
+        system.grow_keyframe(0, plan);
+
+        assert_eq!(system.keyframe_growth, KeyframeGrowth::Tracking);
+        system.adopt_landmarks();
+        assert_eq!(system.tracker.tracks().len(), 9);
+    }
+
     /// A frame without tracks runs no flow step, so it reports none: the
     /// output still holds the last step's counts.
     #[test]

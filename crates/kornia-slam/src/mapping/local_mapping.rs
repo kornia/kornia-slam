@@ -254,8 +254,9 @@ impl LocalMapping {
     }
 
     /// Grows `job`'s keyframe: inline in synchronous mode, else queued to the
-    /// worker ahead of any BA.
-    pub(crate) fn submit_growth(&self, job: GrowthJob) {
+    /// worker ahead of any BA. A full queue or a stopped worker hands the job
+    /// back.
+    pub(crate) fn submit_growth(&self, job: GrowthJob) -> GrowthSubmission {
         match &self.backend {
             LocalMappingBackend::Synchronous {
                 map,
@@ -268,8 +269,25 @@ impl LocalMapping {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .push(outcome);
+                GrowthSubmission::Accepted
             }
             LocalMappingBackend::Asynchronous { handle, .. } => handle.submit_growth(job),
+        }
+    }
+
+    /// Blocks until no growth job is queued or running; returns at once in
+    /// synchronous mode and once the worker has stopped.
+    pub(crate) fn wait_for_growth(&self) {
+        if let LocalMappingBackend::Asynchronous { handle, .. } = &self.backend {
+            handle.wait_for_growth();
+        }
+    }
+
+    /// Stops the worker as a panic in it would.
+    #[cfg(test)]
+    pub(crate) fn stop_worker_for_test(&self) {
+        if let LocalMappingBackend::Asynchronous { handle, .. } = &self.backend {
+            handle.stop();
         }
     }
 
@@ -329,6 +347,21 @@ impl LocalMapping {
     }
 }
 
+/// Most growth jobs the worker holds queued, and most it runs in a row while
+/// a BA waits: past it tracking grows inline, so a worker slower than the
+/// keyframe rate slows tracking instead of starving BA.
+pub(crate) const MAX_QUEUED_GROWTH: usize = 4;
+
+/// What became of a submitted [`GrowthJob`].
+pub(crate) enum GrowthSubmission {
+    /// Grown inline (synchronous mapping) or queued to the worker.
+    Accepted,
+    /// The queue is full; the caller grows the job.
+    Full(GrowthJob),
+    /// The worker has stopped; the caller grows the job.
+    Stopped(GrowthJob),
+}
+
 /// One keyframe's growth and forward fusion, queued by
 /// [`KeyframeGrowth::Mapping`](crate::mapping::KeyframeGrowth::Mapping).
 pub(crate) struct GrowthJob {
@@ -373,6 +406,8 @@ pub(crate) struct MappingLoad {
     pub busy: bool,
     /// Growth jobs the worker has finished since it started; only grows.
     pub growth_finished: u64,
+    /// `growth_finished` when the worker first took a BA job.
+    pub first_ba_after_growth: Option<u64>,
 }
 
 #[derive(Default)]
@@ -381,10 +416,13 @@ struct PendingState {
     /// FIFO, drained before `latest`, so a keyframe grows before its BA.
     growth: VecDeque<GrowthJob>,
     growth_generation: u64,
-    #[cfg(test)]
     growing: bool,
+    /// Growth jobs run in a row while `latest` waited.
+    growth_while_ba_waits: usize,
     #[cfg(test)]
     growth_finished: u64,
+    #[cfg(test)]
+    first_ba_after_growth: Option<u64>,
     shutdown: bool,
 }
 
@@ -392,6 +430,8 @@ struct PendingState {
 struct PendingJob {
     state: Mutex<PendingState>,
     ready: Condvar,
+    /// Signalled when a growth job finishes or the worker stops.
+    growth_done: Condvar,
 }
 
 struct WorkerExit {
@@ -408,7 +448,9 @@ impl Drop for WorkerExit {
         state.shutdown = true;
         state.latest = None;
         state.growth.clear();
+        state.growing = false;
         self.pending.ready.notify_all();
+        self.pending.growth_done.notify_all();
     }
 }
 
@@ -453,16 +495,27 @@ impl LocalMappingHandle {
                         if state.shutdown {
                             break;
                         }
-                        if let Some(growth) = state.growth.pop_front() {
-                            #[cfg(test)]
-                            {
-                                state.growing = true;
+                        // Growth runs ahead of BA, but not without end while a
+                        // BA waits.
+                        let ba_due = state.latest.is_some()
+                            && (state.growth.is_empty()
+                                || state.growth_while_ba_waits >= MAX_QUEUED_GROWTH);
+                        if !ba_due && let Some(growth) = state.growth.pop_front() {
+                            if state.latest.is_some() {
+                                state.growth_while_ba_waits += 1;
                             }
+                            state.growing = true;
                             Err((growth, state.growth_generation))
                         } else {
                             let Some(job) = state.latest.take() else {
                                 continue;
                             };
+                            state.growth_while_ba_waits = 0;
+                            #[cfg(test)]
+                            {
+                                let finished = state.growth_finished;
+                                state.first_ba_after_growth.get_or_insert(finished);
+                            }
                             Ok(job)
                         }
                     };
@@ -475,16 +528,22 @@ impl LocalMappingHandle {
                                 generation,
                                 ..growth.run(&map, &camera)
                             };
-                            #[cfg(test)]
+                            // Sent before the job counts as done, so a caller
+                            // that waited for it finds its outcome.
+                            let sent = growth_sender.send(outcome).is_ok();
                             {
                                 let mut state = worker_pending
                                     .state
                                     .lock()
                                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                                 state.growing = false;
-                                state.growth_finished += 1;
+                                #[cfg(test)]
+                                {
+                                    state.growth_finished += 1;
+                                }
                             }
-                            if growth_sender.send(outcome).is_err() {
+                            worker_pending.growth_done.notify_all();
+                            if !sent {
                                 break;
                             }
                             continue;
@@ -534,17 +593,46 @@ impl LocalMappingHandle {
         }
     }
 
-    fn submit_growth(&self, job: GrowthJob) {
+    fn submit_growth(&self, job: GrowthJob) -> GrowthSubmission {
         let mut state = self
             .pending
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if state.shutdown {
-            return;
+            return GrowthSubmission::Stopped(job);
+        }
+        if state.growth.len() >= MAX_QUEUED_GROWTH {
+            return GrowthSubmission::Full(job);
         }
         state.growth.push_back(job);
         self.pending.ready.notify_one();
+        GrowthSubmission::Accepted
+    }
+
+    fn wait_for_growth(&self) {
+        let mut state = self
+            .pending
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while (state.growing || !state.growth.is_empty()) && !state.shutdown {
+            state = self
+                .pending
+                .growth_done
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    #[cfg(test)]
+    fn stop(&self) {
+        self.pending
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .shutdown = true;
+        self.pending.ready.notify_all();
     }
 
     fn drain_growth(&self) -> Vec<GrowthOutcome> {
@@ -580,6 +668,7 @@ impl LocalMappingHandle {
         MappingLoad {
             busy: state.growing || !state.growth.is_empty(),
             growth_finished: state.growth_finished,
+            first_ba_after_growth: state.first_ba_after_growth,
         }
     }
 

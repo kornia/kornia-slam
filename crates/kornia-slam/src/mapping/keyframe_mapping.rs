@@ -791,7 +791,9 @@ mod tests {
         use std::time::{Duration, Instant};
 
         use super::*;
-        use crate::mapping::local_mapping::{GrowthJob, GrowthOutcome};
+        use crate::mapping::local_mapping::{
+            GrowthJob, GrowthOutcome, GrowthSubmission, MAX_QUEUED_GROWTH,
+        };
         use crate::mapping::{LocalMapping, LocalMappingMode};
         use crate::tracking::local_map::{LocalMapSelectionConfig, select_local_map_points};
 
@@ -893,7 +895,10 @@ mod tests {
                 camera(),
             );
             insert_and_grow(&synchronous, &ids, |plan| {
-                sync_mapping.submit_growth(job(plan))
+                assert!(matches!(
+                    sync_mapping.submit_growth(job(plan)),
+                    GrowthSubmission::Accepted
+                ));
             });
             assert_eq!(sync_mapping.drain_growth().len(), 3);
             assert_eq!(
@@ -950,7 +955,14 @@ mod tests {
                 })
             };
             let ids: Vec<usize> = (0..50).map(|i| 30 + 10 * i).collect();
-            insert_and_grow(&map, &ids, |plan| mapping.submit_growth(job(plan)));
+            insert_and_grow(&map, &ids, |plan| {
+                // The queue holds `MAX_QUEUED_GROWTH`: wait for a slot.
+                let mut next = job(plan);
+                while let GrowthSubmission::Full(job) = mapping.submit_growth(next) {
+                    next = job;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
             let outcomes = drain_until(&mapping, ids.len());
             done.store(true, std::sync::atomic::Ordering::Relaxed);
             assert!(reader.join().unwrap() > 0);
@@ -997,6 +1009,77 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(1));
             }
             assert!(mapping.drain_growth().is_empty());
+        }
+
+        /// Growth slower than the keyframe rate: the queue stays full and
+        /// hands keyframes back, and a waiting BA runs after at most
+        /// `MAX_QUEUED_GROWTH` growth jobs, not once the stream ends.
+        #[test]
+        fn a_stream_of_growth_still_runs_ba() {
+            let map = Arc::new(Mutex::new(seeded_map()));
+            let mapping =
+                LocalMapping::new(LocalMappingMode::Asynchronous, Arc::clone(&map), camera());
+            let ids: Vec<usize> = (0..20).map(|i| 30 + 10 * i).collect();
+            let mut plans = Vec::new();
+            insert_and_grow(&map, &ids, |plan| plans.push(job(plan)));
+            let mut pending = plans.into_iter();
+            let mut next = pending.next();
+            let mut refused = 0;
+            {
+                let _held = map.lock().unwrap();
+                while let Some(job) = next.take() {
+                    match mapping.submit_growth(job) {
+                        GrowthSubmission::Accepted => next = pending.next(),
+                        GrowthSubmission::Full(job) => {
+                            refused += 1;
+                            next = Some(job);
+                            break;
+                        }
+                        GrowthSubmission::Stopped(_) => panic!("the worker stopped"),
+                    }
+                }
+                assert!(mapping.submit(crate::mapping::KeyframeJob {
+                    imu_initialized: false,
+                    imu_t_bc: None,
+                    gravity_world: kornia_algebra::Vec3F64::ZERO,
+                    local_ba: crate::mapping::ba::LocalBaParams::default(),
+                    tracked_inliers: 0,
+                }));
+            }
+            // Refill whenever a slot frees, until every keyframe is in.
+            while let Some(job) = next.take() {
+                match mapping.submit_growth(job) {
+                    GrowthSubmission::Accepted => next = pending.next(),
+                    GrowthSubmission::Full(job) => next = Some(job),
+                    GrowthSubmission::Stopped(_) => panic!("the worker stopped"),
+                }
+            }
+            mapping.wait_for_growth();
+            assert!(refused > 0);
+            // One job may have started before the BA was submitted.
+            let ba_after = mapping.load().first_ba_after_growth;
+            assert!(
+                ba_after.is_some_and(|n| n <= MAX_QUEUED_GROWTH as u64 + 1),
+                "BA first ran after {ba_after:?} of 20 growth jobs"
+            );
+        }
+
+        /// A stopped worker hands growth back instead of dropping it.
+        #[test]
+        fn a_stopped_worker_hands_growth_back() {
+            let map = Arc::new(Mutex::new(seeded_map()));
+            let mapping =
+                LocalMapping::new(LocalMappingMode::Asynchronous, Arc::clone(&map), camera());
+            let mut plans = Vec::new();
+            insert_and_grow(&map, &[30], |plan| plans.push(job(plan)));
+            mapping.stop_worker_for_test();
+            for job in plans {
+                assert!(matches!(
+                    mapping.submit_growth(job),
+                    GrowthSubmission::Stopped(_)
+                ));
+            }
+            mapping.wait_for_growth();
         }
     }
 }
