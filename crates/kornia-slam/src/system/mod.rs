@@ -45,7 +45,9 @@ use crate::tracking::{
     KeyframeEvidence, KeyframePolicy, TrackingLossRecoveryPolicy, median_parallax_px,
 };
 
-use crate::tracking::flow_tracker::{FlowStepInput, RigFlow, RigFlowCamera, RigFlowSettings};
+use crate::tracking::flow_tracker::{
+    FlowStepInput, RefillCameras, RigFlow, RigFlowCamera, RigFlowSettings,
+};
 use crate::tracking::local_map::{LocalMapRules, select_local_map_points};
 use crate::tracking::motion::{
     InertialPrediction, body_to_world, predict_pose, propagate_keyframe_velocity,
@@ -3625,6 +3627,7 @@ fn rig_flow_settings(settings: &SystemSettings) -> RigFlowSettings {
         forward_backward: flow.forward_backward,
         refill: flow.refill,
         gyro_guess: flow.gyro_guess,
+        refill_cameras: RefillCameras::RoundRobin,
     }
 }
 

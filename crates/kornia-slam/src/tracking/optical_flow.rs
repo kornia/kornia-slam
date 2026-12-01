@@ -20,7 +20,8 @@ use crate::tracking::timings::{TrackingTimings, timed};
 // The `WindowedU8` flow step, public for the zero-allocation test only.
 #[doc(hidden)]
 pub use crate::tracking::flow_tracker::{
-    FlowOutput, FlowSeeds, FlowStepCounts, FlowStepInput, RigFlow, RigFlowCamera, RigFlowSettings,
+    FlowOutput, FlowSeeds, FlowStepCounts, FlowStepInput, RefillCameras, RigFlow, RigFlowCamera,
+    RigFlowSettings,
 };
 
 /// Stable identity for a feature track.
