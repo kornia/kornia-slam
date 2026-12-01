@@ -810,10 +810,77 @@ fn tracking_loss_defaults_reproduce_the_base() {
     assert_eq!(grace.min_imu_confidence_sec, 2.0);
     assert_eq!(grace.keyframe_interval_while_lost_sec, 0.2);
     assert!(!orb.tracking_loss.reseed.relocalize_when_lost);
+    assert_eq!(orb.tracking_loss.reseed.own_window_keyframes, 0);
+    assert_eq!(
+        orb.tracking_loss.keyframes_while_lost,
+        crate::tracking::KeyframesWhileLost::Enabled
+    );
+    let header = SystemConfig::default().to_string();
+    assert!(!header.contains("tracking loss"), "{header}");
+    assert!(!header.contains("keyframes while lost"), "{header}");
+}
+
+#[test]
+fn anchors_while_lost_are_named_in_the_header() {
+    let mut config = SystemConfig::default();
+    orb_mut(&mut config).tracking_loss.keyframes_while_lost =
+        crate::tracking::KeyframesWhileLost::Anchor;
     assert!(
-        !SystemConfig::default()
+        config
             .to_string()
-            .contains("tracking loss")
+            .contains("  keyframes while lost: Anchor\n")
+    );
+}
+
+/// Propagation re-predicts velocities on IMU edges at the factory
+/// calibration: it needs an IMU, and not the online calibration.
+#[test]
+fn a_propagating_merge_needs_an_imu_and_no_online_calibration() {
+    use crate::mapping::ba::online_calibration::{OnlineCalibrationConfig, RotationSlicePrior};
+    use crate::mapping::map::LocalBaMerge;
+    let with = |imu: bool, online_calibration| {
+        let mut config = SystemConfig::default();
+        config.sensors.cameras = CameraSelection::Stereo;
+        config.sensors.imu = imu;
+        let local_ba = &mut orb_mut(&mut config).mapping.local_ba;
+        local_ba.merge = LocalBaMerge::PropagateToNewer;
+        local_ba.online_calibration = online_calibration;
+        config
+    };
+    let off = OnlineCalibrationConfig::default();
+    assert_eq!(with(true, off).validate(), Ok(()));
+    assert_eq!(
+        with(false, off).validate(),
+        Err(ConfigError::InertialKnobWithoutImu(
+            "mapping.local_ba.merge"
+        ))
+    );
+    let calibrated = OnlineCalibrationConfig {
+        camera_rotation: Some(RotationSlicePrior {
+            step_sigma_deg: 0.1,
+            value_sigma_deg: 1.0,
+        }),
+        ..off
+    };
+    assert_eq!(
+        with(true, calibrated).validate(),
+        Err(ConfigError::PropagatedMergeWithOnlineCalibration)
+    );
+}
+
+#[test]
+fn a_propagating_merge_reaches_the_params_and_the_header() {
+    use crate::mapping::map::LocalBaMerge;
+    let mut config = SystemConfig::default();
+    orb_mut(&mut config).mapping.local_ba.merge = LocalBaMerge::PropagateToNewer;
+    assert_eq!(
+        config.settings(&rig()).local_ba.merge,
+        LocalBaMerge::PropagateToNewer
+    );
+    assert!(
+        config
+            .to_string()
+            .contains("  local BA merge: PropagateToNewer\n")
     );
 }
 
@@ -833,6 +900,10 @@ fn local_ba_defaults_reproduce_main() {
     let params = SystemConfig::default().settings(&rig()).local_ba;
     assert_eq!(params, crate::mapping::ba::LocalBaParams::default());
     assert!(!params.newest_marginal);
+    assert_eq!(
+        local_ba.merge,
+        crate::mapping::map::LocalBaMerge::SnapshotOnly
+    );
     let header = SystemConfig::default().to_string();
     assert!(!header.contains("local BA"), "{header}");
 
@@ -1356,6 +1427,39 @@ fn a_kept_inertial_state_needs_the_imu_and_a_held_seed_needs_it_kept() {
             Some(format!("tracking_loss.reseed.{name}"))
         );
     }
+}
+
+/// The own window holds a kept re-seed, so it needs the inertial state
+/// kept, and is bounded so it lifts.
+#[test]
+fn the_own_window_needs_a_kept_inertial_state_and_at_most_100_keyframes() {
+    let with = |keep: bool, own: usize| {
+        let mut config = SystemConfig {
+            sensors: sensors(CameraSelection::Stereo, true),
+            ..SystemConfig::default()
+        };
+        let reseed = &mut orb_mut(&mut config).tracking_loss.reseed;
+        reseed.keep_inertial = keep;
+        reseed.own_window_keyframes = own;
+        config
+    };
+    assert_eq!(with(true, 100).validate(), Ok(()));
+    assert_eq!(
+        with(false, 3).validate(),
+        Err(ConfigError::OwnWindowWithoutKeptInertialState)
+    );
+    assert_eq!(with(true, 2).validate(), Ok(()));
+    for own in [1, 101] {
+        assert_eq!(
+            invalid_setting(&with(true, own)),
+            Some("tracking_loss.reseed.own_window_keyframes".to_string())
+        );
+    }
+    let header = with(true, 3).to_string();
+    assert!(
+        header.contains("(50 cold), own window 3 keyframes\n"),
+        "{header}"
+    );
 }
 
 /// The knob runs only on the frames of a kept re-seed and draws its
@@ -2137,6 +2241,31 @@ mod ron_files {
             Err(LoadError::Parse(error)) => error.code,
             other => panic!("{text}: expected a parse error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn tracking_loss_selects_anchors_and_defaults_to_lost_keyframes() {
+        use crate::tracking::KeyframesWhileLost;
+        assert_eq!(
+            orb(&parse("(version: 1)").unwrap())
+                .tracking_loss
+                .keyframes_while_lost,
+            KeyframesWhileLost::Enabled
+        );
+        let config = parse(
+            "(version: 1, pipeline: OrbSlam((tracking_loss: (keyframes_while_lost: Anchor))))",
+        )
+        .unwrap();
+        assert_eq!(
+            orb(&config).tracking_loss.keyframes_while_lost,
+            KeyframesWhileLost::Anchor
+        );
+        assert!(
+            parse(
+                "(version: 1, pipeline: OrbSlam((tracking_loss: (keyframes_while_lost: Disabled))))"
+            )
+            .is_err()
+        );
     }
 
     /// A file without `keyframes.rules` keeps the default rules, and the

@@ -1342,6 +1342,7 @@ mod pose_inertial_guards {
                 pose_after: Pose3d::IDENTITY,
                 velocity_world: Vec3F64::ZERO,
                 imu_bias: Default::default(),
+                propagated: false,
             }],
             ..Default::default()
         };
@@ -2119,6 +2120,7 @@ mod corrections_while_lost {
                     pose_after: after,
                     velocity_world: Vec3F64::ZERO,
                     imu_bias: ImuBias::default(),
+                    propagated: false,
                 }],
                 ..LocalBaMergeResult::default()
             });
@@ -2144,6 +2146,7 @@ mod corrections_while_lost {
                 pose_after: after,
                 velocity_world: Vec3F64::ZERO,
                 imu_bias: ImuBias::default(),
+                propagated: false,
             }],
             ..LocalBaMergeResult::default()
         };
@@ -4036,6 +4039,7 @@ mod relocalization_while_lost {
                 pose_after: Pose3d::IDENTITY,
                 velocity_world: stale(),
                 imu_bias: Default::default(),
+                propagated: false,
             }],
             ..Default::default()
         }
@@ -4344,5 +4348,230 @@ mod pose_inertial_information {
             n_levels: 8,
         };
         assert_eq!(information_at_octave_2(pyramid), 0.0625);
+    }
+}
+
+mod anchors {
+    use super::*;
+    use crate::tracking::KeyframesWhileLost;
+    use crate::tracking::parallax::tests::{frame_seeing_points, map_with_keyframe_at};
+
+    const ACCEL_X: f64 = 0.3;
+
+    /// A monocular-inertial system tracking against keyframe 0 (inserted at
+    /// t = 0), with an initialized IMU and 2 s of constant-acceleration
+    /// samples buffered.
+    fn system(keyframes_while_lost: KeyframesWhileLost) -> SlamSystem {
+        let mut config = config(CameraSelection::Mono, true, LoopClosingMode::Disabled);
+        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
+        orb.tracking_loss.keyframes_while_lost = keyframes_while_lost;
+        let rig = SensorRig::mono(camera(), IMAGE_SIZE).with_imu(Pose3d::IDENTITY);
+        let mut system = SlamSystem::build(config, rig).unwrap();
+        *system.map.lock().unwrap() = map_with_keyframe_at(Pose3d::IDENTITY);
+        system.state.current_keyframe_idx = Some(0);
+        system.state.last_keyframe_idx = Some(0);
+        system.state.imu_initialized = true;
+        system.inertial.last_keyframe_timestamp_sec = Some(0.0);
+        system.inertial.gravity_world = Vec3F64::ZERO;
+        let samples: Vec<ImuMeasurement> = (0..=400)
+            .map(|i| ImuMeasurement {
+                timestamp: i as f64 * 0.005,
+                gyro: Vec3F64::ZERO,
+                accel: Vec3F64::new(ACCEL_X, 0.0, 0.0),
+            })
+            .collect();
+        system.process_imu(&samples);
+        system
+    }
+
+    fn frame(idx: usize) -> Frame {
+        frame_seeing_points(idx, Pose3d::IDENTITY, &[])
+    }
+
+    fn edges(system: &SlamSystem) -> Vec<(usize, usize, f64, f64)> {
+        let map = system.map.lock().unwrap();
+        map.imu_factors()
+            .iter()
+            .map(|f| (f.prev_kf_idx, f.curr_kf_idx, f.t0, f.t1))
+            .collect()
+    }
+
+    #[test]
+    fn the_config_selects_anchors_and_defaults_to_lost_keyframes() {
+        assert_eq!(
+            TrackingLossConfig::default().keyframes_while_lost,
+            KeyframesWhileLost::Enabled
+        );
+        let system = system(KeyframesWhileLost::Anchor);
+        assert_eq!(system.keyframes_while_lost, KeyframesWhileLost::Anchor);
+    }
+
+    #[test]
+    fn a_lost_keyframe_under_the_default_gets_its_imu_edge_as_before() {
+        let mut system = system(KeyframesWhileLost::Enabled);
+        assert!(system.insert_keyframe(&frame(4), 0.2, 0, &[]));
+        assert_eq!(edges(&system), vec![(0, 4, 0.0, 0.2)]);
+        let anchor = system.map.lock().unwrap().get_keyframe(4).unwrap().anchor;
+        assert!(!anchor);
+        assert_eq!(system.state.last_keyframe_idx, Some(4));
+        assert_eq!(system.inertial.last_keyframe_timestamp_sec, Some(0.2));
+        assert_eq!(system.state.last_anchor_timestamp_sec, None);
+    }
+
+    #[test]
+    fn an_anchor_gets_no_imu_edge_and_leaves_the_imu_chain_at_the_last_tracked_keyframe() {
+        let mut system = system(KeyframesWhileLost::Anchor);
+        assert!(system.insert_anchor(&frame(4), 0.2));
+        let anchor = system.map.lock().unwrap().get_keyframe(4).unwrap().anchor;
+        assert!(anchor);
+        assert!(edges(&system).is_empty());
+        assert_eq!(system.state.current_keyframe_idx, Some(4));
+        assert_eq!(system.state.last_keyframe_idx, Some(0));
+        assert_eq!(system.inertial.last_keyframe_timestamp_sec, Some(0.0));
+        assert_eq!(system.state.last_anchor_timestamp_sec, Some(0.2));
+    }
+
+    #[test]
+    fn the_next_tracked_keyframe_bridges_the_anchor_with_one_imu_edge() {
+        let mut system = system(KeyframesWhileLost::Anchor);
+        assert!(system.insert_anchor(&frame(4), 0.2));
+        assert!(system.insert_keyframe(&frame(8), 0.4, 0, &[]));
+        assert_eq!(edges(&system), vec![(0, 8, 0.0, 0.4)]);
+        let anchor = system.map.lock().unwrap().get_keyframe(8).unwrap().anchor;
+        assert!(!anchor);
+        assert_eq!(system.state.last_keyframe_idx, Some(8));
+    }
+
+    /// Anchors keep the lost-keyframe interval (0.2 s) from the newest one,
+    /// though the last keyframe timestamp stays at the tracked keyframe;
+    /// tracking and a reset clear it.
+    #[test]
+    fn anchors_follow_the_lost_keyframe_interval() {
+        let mut system = system(KeyframesWhileLost::Anchor);
+        assert!(system.keyframe_due_while_lost(0.2));
+        assert!(system.insert_anchor(&frame(4), 0.2));
+        assert!(!system.keyframe_due_while_lost(0.3));
+        assert!(system.keyframe_due_while_lost(0.4));
+        system.state.mark_tracked();
+        assert_eq!(system.state.last_anchor_timestamp_sec, None);
+        system.state.last_anchor_timestamp_sec = Some(1.0);
+        system.state.reset();
+        assert_eq!(system.state.last_anchor_timestamp_sec, None);
+    }
+
+    /// Against an anchor the refresh keeps the coasted velocity and takes the
+    /// last tracked keyframe's bias, whatever the anchor carries.
+    #[test]
+    fn an_anchor_reference_keeps_the_coasted_velocity_and_the_tracked_bias() {
+        let mut system = system(KeyframesWhileLost::Anchor);
+        system.state.velocity_world = Vec3F64::new(1.0, 0.0, 0.0);
+        assert!(system.insert_anchor(&frame(4), 0.2));
+        system.map.lock().unwrap().edit_keyframes_for_test(|_, kf| {
+            if kf.frame.idx == 4 {
+                kf.velocity_world = Vec3F64::new(-5.0, 0.0, 0.0);
+                kf.imu_bias.accel = Vec3F64::new(1.0, 0.0, 0.0);
+            }
+        });
+        system.inertial.bias.accel = Vec3F64::new(2.0, 0.0, 0.0);
+        system.refresh_reference_inertial_state();
+        assert_eq!(system.state.velocity_world, Vec3F64::new(1.0, 0.0, 0.0));
+        assert_eq!(system.inertial.bias.accel, Vec3F64::ZERO);
+    }
+}
+
+mod own_window {
+    use super::*;
+    use crate::tracking::parallax::tests::frame_seeing_points;
+
+    /// A stereo-inertial system under a 3-keyframe own window over a map
+    /// of keyframes 0, 2 and 100, the IMU initialized, still bootstrapping.
+    fn system(own_window_keyframes: usize) -> SlamSystem {
+        let mut config = config(CameraSelection::Stereo, true, LoopClosingMode::Disabled);
+        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
+        orb.tracking_loss.reseed.keep_inertial = true;
+        orb.tracking_loss.reseed.own_window_keyframes = own_window_keyframes;
+        let mut system = SlamSystem::build(config, stereo_imu_rig()).unwrap();
+        let mut map = Map::new();
+        for idx in [0, 2, 100] {
+            map.insert_keyframe(Keyframe::from_frame(frame(idx)))
+                .unwrap();
+        }
+        *system.map.lock().unwrap() = map;
+        system.state.imu_initialized = true;
+        system
+    }
+
+    fn frame(idx: usize) -> Frame {
+        frame_seeing_points(idx, Pose3d::IDENTITY, &[])
+    }
+
+    fn window(system: &SlamSystem) -> Option<usize> {
+        system.tracker.local_map_config().window_start_kf
+    }
+
+    #[test]
+    fn a_cold_start_or_the_default_opens_no_window() {
+        let mut cold = system(3);
+        cold.state.imu_initialized = false;
+        cold.finish_bootstrap(100, 100, 10.0);
+        assert_eq!(window(&cold), None);
+        let mut default = system(0);
+        default.finish_bootstrap(100, 100, 10.0);
+        assert_eq!(window(&default), None);
+        assert_eq!(default.own_window, None);
+    }
+
+    /// The seed is the first of the window's keyframes; the third lifts it.
+    #[test]
+    fn the_window_lifts_at_n_keyframes() {
+        let mut system = system(3);
+        system.finish_bootstrap(100, 100, 10.0);
+        assert_eq!(window(&system), Some(100));
+        assert!(system.insert_keyframe(&frame(101), 10.1, 0, &[]));
+        assert_eq!(window(&system), Some(100));
+        assert!(system.insert_keyframe(&frame(102), 10.2, 0, &[]));
+        assert_eq!(window(&system), None);
+        assert_eq!(system.own_window, None);
+    }
+
+    /// The search lifts the window so a candidate from an older segment can
+    /// be found; finding none puts it back.
+    #[test]
+    fn a_failed_relocalization_restores_the_own_window() {
+        let vocabulary = saved_vocabulary("own-window");
+        let mut config = config(
+            CameraSelection::Stereo,
+            true,
+            LoopClosingMode::Enabled {
+                vocabulary: vocabulary.0.clone(),
+                graph: LoopGraphSettings::default(),
+                execution: LoopClosingExecution::default(),
+            },
+        );
+        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
+        orb.tracking_loss.reseed.keep_inertial = true;
+        orb.tracking_loss.reseed.own_window_keyframes = 3;
+        let mut system = SlamSystem::build(config, stereo_imu_rig()).unwrap();
+        let mut map = Map::new();
+        for idx in [0, 2, 100] {
+            map.insert_keyframe(Keyframe::from_frame(frame(idx)))
+                .unwrap();
+        }
+        *system.map.lock().unwrap() = map;
+        system.state.imu_initialized = true;
+        system.finish_bootstrap(100, 100, 10.0);
+        assert_eq!(window(&system), Some(100));
+        assert!(!system.relocalize_with(&frame(105), 10.5, true));
+        assert_eq!(window(&system), Some(100));
+    }
+
+    #[test]
+    fn a_lost_relocalization_into_an_older_segment_lifts_the_own_window() {
+        let mut system = system(3);
+        system.finish_bootstrap(100, 100, 10.0);
+        assert_eq!(window(&system), Some(100));
+        system.adopt_relocalized_pose(Pose3d::IDENTITY, 2, 10.5, true);
+        assert_eq!(window(&system), None);
+        assert_eq!(system.own_window, None);
     }
 }

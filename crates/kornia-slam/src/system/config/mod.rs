@@ -13,13 +13,16 @@ use crate::mapping::ba::online_calibration::OnlineCalibrationConfig;
 use crate::mapping::ba::outlier_erase::OutlierErase;
 use crate::mapping::ba::visual_information::VisualInformation;
 use crate::mapping::ba::{LargeWindow, LocalBaParams};
+use crate::mapping::map::LocalBaMerge;
 use crate::mapping::{GrowthNeighbours, KeyframeGrowth, LocalMappingMode};
 pub use crate::tracking::flow_config::{ForwardBackward, GyroGuess, KltRetry, TrackRefill};
 use crate::tracking::optical_flow::LkKernel;
 use crate::tracking::pose_estimation::map_projection::{KeyframeObservations, MapProjectionConfig};
 use crate::tracking::pose_gate::PoseGate;
 use crate::tracking::relocalization::RelocalizationSolver;
-use crate::tracking::{KeyframePolicy, KeyframeRules, LocalMapRules, TrackingLossRecoveryPolicy};
+use crate::tracking::{
+    KeyframePolicy, KeyframeRules, KeyframesWhileLost, LocalMapRules, TrackingLossRecoveryPolicy,
+};
 
 use super::recovery::RecoveryConfig;
 use super::stillness::{HEARTBEAT_SETTLED_SEC, HEARTBEAT_UNSETTLED_SEC};
@@ -300,6 +303,8 @@ impl StereoCloseDepth {
 pub struct TrackingLossConfig {
     /// How long tracking coasts before the map is reset.
     pub grace: TrackingLossRecoveryPolicy,
+    /// What a keyframe inserted while coasting is to the map.
+    pub keyframes_while_lost: KeyframesWhileLost,
     /// How the map is re-seeded after a give-up.
     pub reseed: RecoveryConfig,
     /// Whether a tracked pose that disagrees with the inertial prediction is
@@ -468,6 +473,8 @@ pub struct LocalBaConfig {
     /// initialization, full inertial BA and loop-closure BA keep the factory
     /// calibration, while the map is written back under the estimate.
     pub online_calibration: OnlineCalibrationConfig,
+    /// Whether a merge also corrects the keyframes inserted during the solve.
+    pub merge: LocalBaMerge,
 }
 
 /// Cap of `mapping.local_ba.active_keyframes`: the reduced system is
@@ -486,6 +493,7 @@ impl Default for LocalBaConfig {
             boundary: params.boundary,
             large_window: params.large_window,
             online_calibration: params.online_calibration,
+            merge: params.merge,
         }
     }
 }
@@ -693,11 +701,18 @@ impl fmt::Display for SystemConfig {
                 grace.keyframe_interval_while_lost_sec,
             )?;
         }
+        if orb.tracking_loss.keyframes_while_lost != KeyframesWhileLost::default() {
+            writeln!(
+                f,
+                "  keyframes while lost: {:?}",
+                orb.tracking_loss.keyframes_while_lost
+            )?;
+        }
         let reseed = &orb.tracking_loss.reseed;
         if *reseed != RecoveryConfig::default() {
             writeln!(
                 f,
-                "  re-seed: inertial state {}, seed {:?}, {} stereo points ({} cold){}",
+                "  re-seed: inertial state {}, seed {:?}, {} stereo points ({} cold){}{}",
                 if reseed.keep_inertial {
                     "kept"
                 } else {
@@ -710,6 +725,11 @@ impl fmt::Display for SystemConfig {
                     ", relocalizes when lost"
                 } else {
                     ""
+                },
+                if reseed.own_window_keyframes > 0 {
+                    format!(", own window {} keyframes", reseed.own_window_keyframes)
+                } else {
+                    String::new()
                 },
             )?;
         }
@@ -780,6 +800,9 @@ impl fmt::Display for SystemConfig {
         }
         if ba.large_window != LargeWindow::default() {
             writeln!(f, "  local BA large window: {:?}", ba.large_window)?;
+        }
+        if ba.merge != LocalBaMerge::default() {
+            writeln!(f, "  local BA merge: {:?}", ba.merge)?;
         }
         if ba.online_calibration.is_enabled() {
             writeln!(

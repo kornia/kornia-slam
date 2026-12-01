@@ -218,6 +218,7 @@ pub enum MapProjectionRejectReason {
 pub struct MapProjectionEstimator<D: Descriptor = RBrief> {
     config: MapProjectionConfig<D>,
     local_map_rules: LocalMapRules,
+    window_start_kf: Option<usize>,
 }
 
 impl<D: Descriptor> MapProjectionEstimator<D> {
@@ -225,6 +226,7 @@ impl<D: Descriptor> MapProjectionEstimator<D> {
         Self {
             config,
             local_map_rules: LocalMapRules::default(),
+            window_start_kf: None,
         }
     }
 
@@ -236,11 +238,17 @@ impl<D: Descriptor> MapProjectionEstimator<D> {
         self.local_map_rules = rules;
     }
 
+    /// Restricts the local map to keyframes at or after `window_start_kf`.
+    pub(crate) fn set_window_start(&mut self, window_start_kf: Option<usize>) {
+        self.window_start_kf = window_start_kf;
+    }
+
     /// The one local-map selection every caller uses, so the visibility count
     /// sees what the search searched.
     pub(crate) fn local_map_config(&self) -> LocalMapSelectionConfig {
         LocalMapSelectionConfig {
             rules: self.local_map_rules,
+            window_start_kf: self.window_start_kf,
             ..LocalMapSelectionConfig::default()
         }
     }
