@@ -174,6 +174,7 @@ For an OAK-D this is the device's factory calibration (readable once via the dep
 # EuRoC stereo + IMU with loop closing, scored against ground truth:
 cargo run --release -p kornia-slam-app -- \
     --config configs/euroc-stereo-imu-loop.ron --trajectory-out traj.txt
+pip install -r scripts/eval/requirements.txt   # once: evo and its dependencies
 python scripts/eval/evaluate.py /path/to/MH_01_easy traj.txt
 
 # Offline MCAP stereo (raw OAK-D recording + calibration):

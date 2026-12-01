@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -46,6 +47,15 @@ class EvaluateTest(SequenceCase):
         self.assertEqual(out['n_assoc'], N)
         self.assertEqual(out['sim3_scale'], 1.0)
         self.assertEqual(out['pose'], 'body')
+        self.assertEqual(out['total_frames'], N)
+
+    def test_the_hilti_layout_without_mav0_scores(self):
+        mav0 = os.path.join(self.seq, 'mav0')
+        for name in os.listdir(mav0):
+            shutil.move(os.path.join(mav0, name), self.seq)
+        os.rmdir(mav0)
+        out = evaluate(self.seq, self.tum(synth.moved(self.gt, R0, T0)))
+        self.assertEqual(out['ate_se3_rmse'], 0.0)
         self.assertEqual(out['total_frames'], N)
 
     def test_scaled_copy_is_zero_only_under_sim3(self):

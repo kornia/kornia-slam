@@ -49,7 +49,9 @@ tar -xzf $NAME.tar.gz
 
 # stereo + IMU on an EuRoC sequence, scored against ground truth
 ./$NAME/kornia-slam euroc --data /path/to/MH_01_easy --stereo --imu --trajectory-out traj.txt
-python scripts/eval/evaluate.py /path/to/MH_01_easy traj.txt
+# the scorer lives in the repository (not in the archive):
+#   git clone https://github.com/kornia/kornia-slam && pip install -r kornia-slam/scripts/eval/requirements.txt
+python kornia-slam/scripts/eval/evaluate.py /path/to/MH_01_easy traj.txt
 ```
 
 The archive holds the binary, `README.md`, `CHANGELOG.md` and `LICENSE`.
@@ -90,6 +92,7 @@ cargo run --release -p kornia-slam-app -- --config configs/euroc.ron
 
 # stereo + IMU with loop closing, scored against ground truth
 cargo run --release -p kornia-slam-app -- --config configs/euroc-stereo-imu-loop.ron --trajectory-out traj.txt
+pip install -r scripts/eval/requirements.txt   # once: evo and its dependencies
 python scripts/eval/evaluate.py /path/to/MH_01_easy traj.txt
 ```
 

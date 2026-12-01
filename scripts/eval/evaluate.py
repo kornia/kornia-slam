@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """evaluate.py SEQ TRAJ [options]: score one TUM trajectory against ground truth.
 
-SEQ is a sequence in the EuRoC layout. Ground truth is the first of
-mav0/state_groundtruth_estimate0/data.csv and mav0/mocap0/data.csv that exists (the app's order).
+SEQ is a sequence in the EuRoC layout, or the Hilti layout with the same folders at its root
+(no mav0/). Ground truth is the first of state_groundtruth_estimate0/data.csv and
+mocap0/data.csv that exists (the app's order).
 evo does the association, the Umeyama alignment and the APE.
 
 Output: one JSON line with
@@ -34,7 +35,7 @@ import numpy as np
 from evo.core import metrics, sync
 from evo.core.trajectory import PoseTrajectory3D
 
-GT_FILES = ('mav0/state_groundtruth_estimate0/data.csv', 'mav0/mocap0/data.csv')
+GT_FILES = ('state_groundtruth_estimate0/data.csv', 'mocap0/data.csv')
 
 
 class BadInput(SystemExit):
@@ -63,8 +64,14 @@ def read_ts(path):
     return [int(r[0]) for r in csv_rows(path) if not r[0].startswith('#')]
 
 
+def sensors(seq):
+    """The sensor folder root: SEQ/mav0 for EuRoC, SEQ itself for the Hilti layout."""
+    mav0 = os.path.join(seq, 'mav0')
+    return mav0 if os.path.isdir(mav0) else seq
+
+
 def load_gt(seq):
-    paths = [os.path.join(seq, p) for p in GT_FILES]
+    paths = [os.path.join(sensors(seq), p) for p in GT_FILES]
     path = next((p for p in paths if os.path.exists(p)), None)
     if path is None:
         fail(f'no ground truth: neither {paths[0]} nor {paths[1]}')
@@ -75,8 +82,8 @@ def load_gt(seq):
 
 
 def frame_count(seq):
-    cam0 = read_ts(os.path.join(seq, 'mav0/cam0/data.csv'))
-    cam1_csv = os.path.join(seq, 'mav0/cam1/data.csv')
+    cam0 = read_ts(os.path.join(sensors(seq), 'cam0/data.csv'))
+    cam1_csv = os.path.join(sensors(seq), 'cam1/data.csv')
     if not os.path.exists(cam1_csv):
         return len(cam0)
     right = set(read_ts(cam1_csv))
@@ -163,7 +170,7 @@ def rpe(est, gt, delta, tol=0.025):
 
 def to_cam0_body(seq, traj):
     """Rotates a cam0 trajectory into the body frame by R_BS of cam0/sensor.yaml (lever arm not modelled)."""
-    txt = '\n'.join(lines(os.path.join(seq, 'mav0/cam0/sensor.yaml')))
+    txt = '\n'.join(lines(os.path.join(sensors(seq), 'cam0/sensor.yaml')))
     vals = [float(x) for x in re.search(r'T_BS:.*?data:\s*\[([^\]]*)\]', txt, re.S).group(1).replace('\n', ' ').split(',')]
     r_bs = np.array(vals).reshape(4, 4)[:3, :3]
     poses = [np.block([[p[:3, :3] @ r_bs.T, p[:3, 3:4]], [np.zeros((1, 3)), np.ones((1, 1))]]) for p in traj.poses_se3]
