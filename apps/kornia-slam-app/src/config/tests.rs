@@ -151,7 +151,7 @@ fn system_settings_are_validated() {
     ));
 }
 
-/// R078: only Euroc, Mcap and Oakd rectify a raw pair; elsewhere a
+/// Only Euroc, Mcap and Oakd rectify a raw pair; elsewhere a
 /// non-default `rectification` would be ignored silently.
 #[test]
 fn rectification_is_refused_where_no_pair_is_rectified() {

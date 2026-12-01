@@ -411,8 +411,8 @@ fn command_name(args: &Args) -> &'static str {
     }
 }
 
-/// `offline-ba` runs no online pass, so the flags that only shape one are
-/// refused rather than ignored.
+/// `offline-ba` and `session-slice` run no online pass, so the flags that
+/// only shape one are refused rather than ignored.
 fn refuse_online_flags(args: &Args) -> Result<(), String> {
     let given = [
         ("--session-out", args.session_out.is_some()),
@@ -459,7 +459,7 @@ mod cli_tests {
         assert_eq!(args.eval_out, "out");
     }
 
-    /// R072: a trusted inertial coast is scored without any flag, and
+    /// A trusted inertial coast is scored without any flag, and
     /// `--trajectory-exclude-coasted` leaves it out.
     #[test]
     fn a_trusted_inertial_coast_is_scored_by_default() {
@@ -484,7 +484,7 @@ mod cli_tests {
         std::fs::remove_file(path).unwrap();
     }
 
-    /// R077: `session-slice` reads no run file, so it needs no --config;
+    /// `session-slice` reads no run file, so it needs no --config;
     /// an online run still does.
     #[test]
     fn session_slice_needs_no_run_file() {

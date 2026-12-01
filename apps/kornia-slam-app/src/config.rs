@@ -155,7 +155,7 @@ impl RunConfig {
         run.source
             .validate(run.system.sensors)
             .map_err(Invalid::Source)?;
-        // Ignored there, so a set value would mislead (R078).
+        // Ignored there, so a set value would mislead.
         if run.rectification != Rectification::default() && !run.source.rectifies_stereo() {
             return Err(Invalid::Source(
                 "`rectification` applies only to sources that rectify a raw stereo pair \

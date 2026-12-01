@@ -16,7 +16,7 @@ from collections import defaultdict
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('scores')
-    ap.add_argument('--key', default='traj.txt', help='scored file, e.g. kornia_slam_raw.csv@nearest')
+    ap.add_argument('--key', default='traj.txt', help='scored file, e.g. traj.txt or traj_smoothed.txt@crop')
     ap.add_argument('--metric', default='ate_se3_rmse')
     a = ap.parse_args()
     values = defaultdict(list)

@@ -127,8 +127,9 @@ pub fn write_report(path: &Path, report: &OfflineBaReport) -> Result<(), Error> 
 }
 
 /// The keyframes of `dump` stamped in `from_sec..=to_sec`, the landmarks
-/// they observe, and the IMU samples from the keyframe before the span to
-/// its end, so the first kept keyframe keeps its IMU edge.
+/// they observe, and the IMU samples from the stamp of the keyframe before
+/// the span (dropped from the slice) to its end. The first kept keyframe
+/// has no IMU edge to an earlier one.
 pub fn slice(dump: &SessionDump, from_sec: f64, to_sec: f64) -> SessionDump {
     let in_span = |t: f64| t >= from_sec && t <= to_sec;
     let keyframes: Vec<_> = dump
