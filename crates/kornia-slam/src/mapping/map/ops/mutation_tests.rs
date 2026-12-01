@@ -162,10 +162,10 @@ fn merge_map_points_rejects_invalid_or_culled_inputs() {
     assert_map_consistent(&map);
 }
 
-// ── Scale-invariance state (T1: deterministic, cross-checked vs ORB-SLAM3
+// ── Scale-invariance state (deterministic, cross-checked vs ORB-SLAM3
 //    formulas; ORB-SLAM3 itself not needed since these are closed-form). ──
 
-/// T1b: after `update_map_point_geometry`,
+/// After `update_map_point_geometry`,
 ///   max_distance == dist_to_ref_kf * scaleFactor^reference_octave
 ///   max_distance / min_distance == scaleFactor^(n_levels - 1)
 #[test]
@@ -210,7 +210,7 @@ fn scale_geometry_follows_the_map_pyramid() {
     assert!((mp.min_distance - 2.5).abs() < 1e-9);
 }
 
-/// T1c: mean viewing direction is the average of unit (point - cam_center)
+/// Mean viewing direction is the average of unit (point - cam_center)
 /// over observing keyframes; ‖normal‖ <= 1, and for a single forward-facing
 /// observation it's exactly (point - cam_center) normalized.
 #[test]
@@ -680,9 +680,9 @@ fn merge_picks_the_better_supported_survivor() {
     assert_map_consistent(&map);
 }
 
-// ── review findings R1–R4 ────────────────────────────────────────────
+// ── reference and link edge cases ────────────────────────────────────
 
-/// R1: unlinking an observation that is not the reference must leave the
+/// Unlinking an observation that is not the reference must leave the
 /// reference keyframe and its octave alone.
 #[test]
 fn unlinking_a_non_reference_observation_keeps_the_reference() {
@@ -711,7 +711,7 @@ fn unlinking_a_non_reference_observation_keeps_the_reference() {
     assert_map_consistent(&map);
 }
 
-/// R1: removing the reference itself promotes the smallest remaining
+/// Removing the reference itself promotes the smallest remaining
 /// (keyframe, feature) and adopts its octave.
 #[test]
 fn unlinking_the_reference_promotes_the_smallest_remaining() {
@@ -801,7 +801,7 @@ fn an_adopted_reference_measures_from_its_own_rig_camera() {
     );
 }
 
-/// R2: a duplicate directed IMU edge inside one request rejects the batch,
+/// A duplicate directed IMU edge inside one request rejects the batch,
 /// leaving nothing behind — it would otherwise double-count integrated
 /// duration in the initialization readiness gate.
 #[test]
@@ -839,7 +839,7 @@ fn a_duplicate_imu_edge_within_one_batch_is_refused() {
     );
 }
 
-/// R3: proposing the same link twice in one request is a no-op, not a
+/// Proposing the same link twice in one request is a no-op, not a
 /// conflict — including a seed's implicit reference restated explicitly.
 #[test]
 fn identical_claims_within_a_batch_are_noops() {
@@ -887,7 +887,7 @@ fn identical_claims_within_a_batch_are_noops() {
     assert!(matches!(err, MapMutationError::FeatureOccupied { .. }));
 }
 
-/// R4: a feature with a descriptor but no keypoint carries no image
+/// A feature with a descriptor but no keypoint carries no image
 /// measurement, so it cannot anchor an observation.
 #[test]
 fn a_feature_without_a_keypoint_is_refused() {
@@ -924,7 +924,7 @@ fn a_feature_without_a_keypoint_is_refused() {
     assert!(map.get_keyframe(1).is_none());
 }
 
-/// R4: absent octave data keeps its existing fallback to 0.
+/// Absent octave data keeps its existing fallback to 0.
 #[test]
 fn a_valid_feature_without_octave_data_keeps_the_fallback() {
     let mut map = Map::new();
