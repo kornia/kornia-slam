@@ -10,6 +10,12 @@ written for users of the `kornia-slam` and `kornia-sensors` crates and the
 
 ## [Unreleased]
 
+**Coast speed cap in the run file.** `tracking_loss.reseed.max_coast_speed_mps` (default 4.0, finite and
+positive) replaces the fixed walking speed a coast may imply before a re-seed distrusts it, used by the
+runaway check, the coast plausibility test and an unbridged re-seed's position bound. A car or a fast
+drone sets its own; the default is the old constant, so default runs are unchanged. The re-seed header
+line names it only off 4.0. Library users: `RecoveryConfig` gains `max_coast_speed_mps`.
+
 **Breaking: optical flow is configured in its own typed `flow` section.** The twelve flat flow fields of
 `frontend: Orb((..))` move to `pipeline: OrbSlam((flow: (..)))`, and a knob that only one LK kernel reads now
 exists only inside that kernel, so the parser refuses what `validate` used to. Flow runs on every frame and

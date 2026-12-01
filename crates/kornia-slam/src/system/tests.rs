@@ -2501,6 +2501,27 @@ mod recovery_after_loss {
         assert!(system.state.bridge_anchor.is_some());
     }
 
+    /// A 3.3 m coast over the same 0.55 s is 6 m/s: past the walking default,
+    /// within a platform's configured cap, for the gap and the runaway window.
+    #[test]
+    fn the_coast_speed_cap_is_the_configured_one() {
+        let capped = |max_coast_speed_mps| {
+            let mut system = lost_metric_system(4.3, |orb| {
+                orb.tracking_loss.reseed.keep_inertial = true;
+                orb.tracking_loss.reseed.min_seed_points = 10;
+                orb.tracking_loss.reseed.max_coast_speed_mps = max_coast_speed_mps;
+            });
+            system.runaway.record(3.0, Vec3F64::ZERO);
+            system.runaway.record(13.0, Vec3F64::new(60.0, 0.0, 0.0));
+            let runaway = system.runaway.runaway();
+            system.runaway.clear();
+            system.give_up(&stereo_frame(140), 0.5);
+            (runaway, system.state.pose_world_to_cam)
+        };
+        assert_eq!(capped(4.0), (true, centred_at(1.0)));
+        assert_eq!(capped(8.0), (false, centred_at(4.3)));
+    }
+
     #[test]
     fn a_runaway_coast_seeds_at_the_last_tracked_pose_at_rest_without_a_bridge() {
         let mut system = kept(-8.1e57);
@@ -3033,7 +3054,10 @@ mod recovery_after_loss {
         let KeyframeGap::Reseeded { sigma_m, sigma_rad } = system.unbridged_reseed_gap(12.5) else {
             unreachable!("a re-seed gap")
         };
-        assert_eq!(sigma_m, recovery::MAX_COAST_SPEED_MPS * 2.5);
+        assert_eq!(
+            sigma_m,
+            recovery::RecoveryConfig::default().max_coast_speed_mps * 2.5
+        );
         let expected = gyro_noise * 2.5f64.sqrt() + recovery::MAX_GYRO_BIAS * 2.5;
         assert!(
             (sigma_rad - expected).abs() < 1e-12,
@@ -3056,7 +3080,8 @@ mod recovery_after_loss {
 
         let gap_sec = 15.0 - 9.95;
         assert!(
-            (sigma_m - recovery::MAX_COAST_SPEED_MPS * gap_sec).abs() < 1e-9,
+            (sigma_m - recovery::RecoveryConfig::default().max_coast_speed_mps * gap_sec).abs()
+                < 1e-9,
             "{sigma_m}"
         );
         assert!((sigma_m - 20.2).abs() < 1e-9);

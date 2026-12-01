@@ -714,6 +714,11 @@ fn validate_recovery(recovery: &RecoveryConfig, imu: bool) -> Result<(), ConfigE
         at("own_window_keyframes"),
         recovery.own_window_keyframes as f64,
         OWN_WINDOW_KEYFRAMES,
+    )?;
+    check(
+        at("max_coast_speed_mps"),
+        recovery.max_coast_speed_mps,
+        POSITIVE,
     )
 }
 

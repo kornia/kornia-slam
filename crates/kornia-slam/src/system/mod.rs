@@ -357,7 +357,7 @@ impl SlamSystem {
             relocalization: settings.relocalization,
             runaway: RunawayDetector::new(
                 recovery::RUNAWAY_WINDOW_SEC,
-                recovery::MAX_COAST_SPEED_MPS,
+                settings.recovery.max_coast_speed_mps,
             ),
             tilt: TiltMonitor::default(),
             recovery_world_epoch,
@@ -2337,7 +2337,7 @@ impl SlamSystem {
                 &before,
                 &coasted,
                 coast_sec,
-                recovery::MAX_COAST_SPEED_MPS,
+                self.recovery.max_coast_speed_mps,
             );
         if !plausible {
             self.runaway.clear();
@@ -2524,7 +2524,7 @@ impl SlamSystem {
         let gap_sec = since_sec.map_or(0.0, |t| (timestamp_sec - t).max(0.0));
         let gyro_noise = self.rig.imu_noise().gyro_noise;
         KeyframeGap::Reseeded {
-            sigma_m: recovery::MAX_COAST_SPEED_MPS * gap_sec,
+            sigma_m: self.recovery.max_coast_speed_mps * gap_sec,
             sigma_rad: (gyro_noise * gap_sec.sqrt() + recovery::MAX_GYRO_BIAS * gap_sec)
                 .max(self.reseed_level_rad),
         }

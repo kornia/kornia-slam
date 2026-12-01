@@ -44,6 +44,10 @@ pub struct RecoveryConfig {
     /// Atlas map when lost). `0` is off; otherwise in `[2, 100]` (the seed
     /// is the first of the `N`), and needs `keep_inertial`.
     pub own_window_keyframes: usize,
+    /// Fastest average speed, m/s, a coast may imply and still be trusted,
+    /// over the gap and over the runaway window: a platform speed (a walker
+    /// does not hold 4 m/s; a car or a fast drone does).
+    pub max_coast_speed_mps: f64,
 }
 
 /// A re-seeded segment's own window: its first keyframe and how many
@@ -63,6 +67,7 @@ impl Default for RecoveryConfig {
             min_cold_start_points: crate::initialization::bootstrap::MIN_STEREO_POINTS,
             seed: SeedPlacement::CoastedIfPlausible,
             own_window_keyframes: 0,
+            max_coast_speed_mps: 4.0,
         }
     }
 }
@@ -80,9 +85,6 @@ pub enum SeedPlacement {
     Held,
 }
 
-/// Fastest average speed, m/s, a coast may imply and still be trusted; a
-/// walker does not hold 4 m/s.
-pub(crate) const MAX_COAST_SPEED_MPS: f64 = 4.0;
 /// Seconds of trajectory the runaway speed is averaged over.
 pub(crate) const RUNAWAY_WINDOW_SEC: f64 = 10.0;
 /// Most camera centres the runaway check holds: 10 s at 100 Hz. A faster

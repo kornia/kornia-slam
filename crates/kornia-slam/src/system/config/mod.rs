@@ -796,7 +796,7 @@ impl fmt::Display for SystemConfig {
         if *reseed != RecoveryConfig::default() {
             writeln!(
                 f,
-                "  re-seed: inertial state {}, seed {:?}, {} stereo points ({} cold){}{}",
+                "  re-seed: inertial state {}, seed {:?}, {} stereo points ({} cold){}{}{}",
                 if reseed.keep_inertial {
                     "kept"
                 } else {
@@ -812,6 +812,11 @@ impl fmt::Display for SystemConfig {
                 },
                 if reseed.own_window_keyframes > 0 {
                     format!(", own window {} keyframes", reseed.own_window_keyframes)
+                } else {
+                    String::new()
+                },
+                if reseed.max_coast_speed_mps != RecoveryConfig::default().max_coast_speed_mps {
+                    format!(", coast at most {} m/s", reseed.max_coast_speed_mps)
                 } else {
                     String::new()
                 },

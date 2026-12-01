@@ -847,6 +847,7 @@ fn tracking_loss_defaults_reproduce_the_base() {
     assert_eq!(grace.keyframe_interval_while_lost_sec, 0.2);
     assert!(!orb.tracking_loss.reseed.relocalize_when_lost);
     assert_eq!(orb.tracking_loss.reseed.own_window_keyframes, 0);
+    assert_eq!(orb.tracking_loss.reseed.max_coast_speed_mps, 4.0);
     assert_eq!(
         orb.tracking_loss.keyframes_while_lost,
         crate::tracking::KeyframesWhileLost::Enabled
@@ -854,6 +855,36 @@ fn tracking_loss_defaults_reproduce_the_base() {
     let header = SystemConfig::default().to_string();
     assert!(!header.contains("tracking loss"), "{header}");
     assert!(!header.contains("keyframes while lost"), "{header}");
+}
+
+/// The coast speed cap is a platform speed: any finite positive one, named
+/// in the header only off the walking default.
+#[test]
+fn the_coast_speed_cap_is_checked_and_named_off_its_default() {
+    let mut config = SystemConfig {
+        sensors: sensors(CameraSelection::Stereo, true),
+        ..SystemConfig::default()
+    };
+    for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        orb_mut(&mut config)
+            .tracking_loss
+            .reseed
+            .max_coast_speed_mps = bad;
+        assert_eq!(
+            invalid_setting(&config).as_deref(),
+            Some("tracking_loss.reseed.max_coast_speed_mps"),
+            "{bad}"
+        );
+    }
+    orb_mut(&mut config)
+        .tracking_loss
+        .reseed
+        .max_coast_speed_mps = 12.5;
+    assert_eq!(config.validate(), Ok(()));
+    assert!(
+        config.to_string().contains(", coast at most 12.5 m/s\n"),
+        "{config}"
+    );
 }
 
 #[test]
