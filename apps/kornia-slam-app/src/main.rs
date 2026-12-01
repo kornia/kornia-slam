@@ -30,15 +30,34 @@ struct Args {
     #[argh(option)]
     config: String,
 
-    /// after the run, align the trajectory to ground truth and report
-    /// ATE/RPE/drift (writes kornia_slam_raw.csv and kornia_slam_aligned.csv);
-    /// needs a source with ground truth (EuRoC, Hilti)
+    /// after the run, align the scored frames' body positions (as
+    /// --trajectory-out has them) to ground truth and report ATE/RPE/drift
+    /// (writes kornia_slam_raw.csv and kornia_slam_aligned.csv); needs a
+    /// source with ground truth (EuRoC, Hilti)
     #[argh(switch)]
     evaluate: bool,
 
     /// directory for the evaluation CSVs (created if missing; default: current dir)
     #[argh(option, default = "String::from(\".\")")]
     eval_out: String,
+
+    /// write `timestamp_ns tx ty tz qx qy qz qw` per scored frame to this
+    /// file: the body (IMU) pose in the world when the rig has an IMU, else
+    /// the camera pose (the LaMAria/TUM estimate layout). Scored are the
+    /// tracked frames, the trusted frames coasted on the IMU and the re-seed
+    /// frames carried on it
+    #[argh(option)]
+    trajectory_out: Option<String>,
+
+    /// score only the tracked frames: leave the inertial coasts and re-seed
+    /// frames out of --trajectory-out, --trajectory-smoothed and --evaluate
+    #[argh(switch)]
+    trajectory_exclude_coasted: bool,
+
+    /// like --trajectory-out, written at shutdown with each frame re-anchored
+    /// to its reference keyframe's final pose (ORB-SLAM3's SaveTrajectoryEuRoC)
+    #[argh(option)]
+    trajectory_smoothed: Option<String>,
 
     /// spawn a Rerun viewer and stream to it (requires `--features viz`)
     #[argh(switch)]
@@ -144,12 +163,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|gt| run::Evaluation::new(gt, std::path::PathBuf::from(&args.eval_out)));
     #[cfg(feature = "viz")]
     let rerun = spawn_rerun(&args, &system)?;
+    let scored = scored_outputs(&args, system.rig().camera_to_body())?;
     let mut outputs = open_outputs(
         &args,
         tui_active,
         n_frames_hint,
         session_recorder,
         evaluation,
+        scored,
     )?;
     #[cfg(feature = "viz")]
     {
@@ -228,6 +249,7 @@ fn open_outputs(
     n_frames_hint: Option<usize>,
     session: Option<session::SessionRecorder>,
     evaluation: Option<run::Evaluation>,
+    scored: run::ScoredOutputs,
 ) -> Result<run::RunOutputs, Box<dyn std::error::Error>> {
     let tui = if tui_active {
         let (term, guard) = tui::setup_terminal(std::path::Path::new("tui_stderr.log"))?;
@@ -243,7 +265,36 @@ fn open_outputs(
         args.session_out.clone().unwrap_or_default(),
         evaluation,
         n_frames_hint,
+        scored,
     ))
+}
+
+/// The scored-frame writers the flags ask for, created before the run so a
+/// path that cannot be written fails first; `camera_to_body` is `T_BC`.
+fn scored_outputs(
+    args: &Args,
+    camera_to_body: Option<kornia_3d::pose::Pose3d>,
+) -> Result<run::ScoredOutputs, Box<dyn std::error::Error>> {
+    let writer = args
+        .trajectory_out
+        .as_deref()
+        .map(|path| {
+            trajectory::TrajectoryWriter::create(std::path::Path::new(path), camera_to_body)
+                .map_err(|error| format!("--trajectory-out {path}: {error}"))
+        })
+        .transpose()?;
+    let smoothed = args.trajectory_smoothed.as_ref().map(|path| {
+        (
+            kornia_slam::trajectory::KeyframeAnchoredTrajectory::default(),
+            std::path::PathBuf::from(path),
+        )
+    });
+    Ok(run::ScoredOutputs {
+        include_coasted: !args.trajectory_exclude_coasted,
+        camera_to_body,
+        writer,
+        smoothed,
+    })
 }
 
 /// `offline-ba`: one global VI-BA over a recorded session, with the run
@@ -282,6 +333,12 @@ fn refuse_online_flags(args: &Args) -> Result<(), String> {
         ("--evaluate", args.evaluate),
         ("--eval-out", args.eval_out != "."),
         ("--debug", args.debug),
+        ("--trajectory-out", args.trajectory_out.is_some()),
+        (
+            "--trajectory-exclude-coasted",
+            args.trajectory_exclude_coasted,
+        ),
+        ("--trajectory-smoothed", args.trajectory_smoothed.is_some()),
         (
             "--write-rig-calibration",
             args.write_rig_calibration.is_some(),
@@ -315,6 +372,31 @@ mod cli_tests {
         let args = parse(&["--config", "r.ron", "--evaluate", "--eval-out", "out"]).unwrap();
         assert!(args.evaluate);
         assert_eq!(args.eval_out, "out");
+    }
+
+    /// R072: a trusted inertial coast is scored without any flag, and
+    /// `--trajectory-exclude-coasted` leaves it out.
+    #[test]
+    fn a_trusted_inertial_coast_is_scored_by_default() {
+        let path = std::env::temp_dir().join(format!("coast-{}.txt", std::process::id()));
+        let path = path.to_str().unwrap();
+        let coast = Some(kornia_slam::system::SkipKind::Coasting {
+            inertial: true,
+            trusted: true,
+        });
+        let scores_coast = |flags: &[&str]| {
+            let mut all = vec!["--config", "r.ron", "--trajectory-out", path];
+            all.extend_from_slice(flags);
+            let scored = scored_outputs(&parse(&all).unwrap(), None).unwrap();
+            run::writes_scored_pose(
+                kornia_slam::TrackingStatus::Skipped,
+                coast,
+                scored.include_coasted,
+            )
+        };
+        assert!(scores_coast(&[]));
+        assert!(!scores_coast(&["--trajectory-exclude-coasted"]));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -366,6 +448,9 @@ mod cli_tests {
             &["--evaluate"],
             &["--eval-out", "out"],
             &["--debug"],
+            &["--trajectory-out", "t.txt"],
+            &["--trajectory-exclude-coasted"],
+            &["--trajectory-smoothed", "s.txt"],
         ] {
             let error = with(flags).unwrap_err();
             assert!(error.contains(flags[0]), "{error}");

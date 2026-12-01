@@ -22,8 +22,10 @@ Output: one JSON line with
 
 Formats:
   tum    : rows "t x y z qx qy qz qw" (space or comma; t in s or ns, autodetected; # lines skipped).
-  kornia : the app's kornia_slam_raw.csv "idx,x,y,z" (camera centres, position only). Needs --log, the
-           app's stderr: row i takes the cam0 timestamp of the frame named by the i-th status line.
+  kornia : kornia_slam_raw.csv "idx,x,y,z" of an app from before --trajectory-out (camera centres of
+           every frame, position only). Needs --log, the app's stderr: row i takes the cam0 timestamp
+           of the frame named by the i-th status line. Newer apps write body positions of scored
+           frames only, which this format cannot place in time: score their TUM file.
 """
 import argparse
 import csv

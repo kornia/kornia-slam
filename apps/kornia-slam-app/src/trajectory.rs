@@ -11,6 +11,7 @@ pub struct TrajectoryWriter {
     out: std::io::BufWriter<std::fs::File>,
     /// `T_CB`; `None` writes the camera pose.
     body_to_camera: Option<Pose3d>,
+    written: usize,
     /// Rows refused for a non-finite pose.
     non_finite: usize,
 }
@@ -25,6 +26,7 @@ impl TrajectoryWriter {
         Ok(Self {
             out: std::io::BufWriter::new(std::fs::File::create(path)?),
             body_to_camera: camera_to_body.map(|t_bc| t_bc.inverse()),
+            written: 0,
             non_finite: 0,
         })
     }
@@ -42,7 +44,12 @@ impl TrajectoryWriter {
         }
         let pose = world_from_frame(pose_world_to_cam, self.body_to_camera.as_ref());
         writeln!(self.out, "{}", format_line(timestamp_ns, &pose))?;
+        self.written += 1;
         Ok(true)
+    }
+
+    pub fn written(&self) -> usize {
+        self.written
     }
 
     /// Rows refused for a non-finite pose.

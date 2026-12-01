@@ -4,12 +4,16 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use kornia_3d::pose::Pose3d;
 use kornia_algebra::Vec3F64;
-use kornia_slam::{LoopClosureEvent, ProcessError, SlamSystem, TrackingResult};
+use kornia_slam::system::SkipKind;
+use kornia_slam::trajectory::KeyframeAnchoredTrajectory;
+use kornia_slam::{LoopClosureEvent, ProcessError, SlamSystem, TrackingResult, TrackingStatus};
 
 use crate::datasets::euroc::GroundTruthPose;
 use crate::evaluation::{self, associate_gt};
 use crate::source::{FrameItem, FrameSource};
+use crate::trajectory::{TrajectoryWriter, is_finite_pose, world_from_frame};
 use crate::utils::trajectory_point_from_pose;
 use crate::{session, tui};
 
@@ -32,6 +36,73 @@ pub struct RunOutputs {
     evaluation: Option<Evaluation>,
     n_frames_hint: Option<usize>,
     trajectory: Vec<[f32; 3]>,
+    scored: ScoredOutputs,
+}
+
+/// Where the scored frames go: `--trajectory-out`, `--trajectory-smoothed`
+/// and `--evaluate` all see the same frames, as body poses.
+#[derive(Default)]
+pub struct ScoredOutputs {
+    /// Whether the trusted inertial coasts and re-seed frames are scored;
+    /// off under `--trajectory-exclude-coasted`.
+    pub include_coasted: bool,
+    /// `T_BC`; `None` without an IMU, when the camera pose is scored.
+    pub camera_to_body: Option<Pose3d>,
+    pub writer: Option<TrajectoryWriter>,
+    /// `--trajectory-smoothed`: the frames and where they go at shutdown.
+    pub smoothed: Option<(KeyframeAnchoredTrajectory, PathBuf)>,
+}
+
+impl RunOutputs {
+    /// Feeds one scored frame to the trajectory writers and the evaluation.
+    fn score(
+        &mut self,
+        system: &SlamSystem,
+        timestamp_sec: f64,
+        timestamp_ns: i64,
+        pose_world_to_cam: &Pose3d,
+    ) -> std::io::Result<()> {
+        let scored = &mut self.scored;
+        if let Some(writer) = scored.writer.as_mut() {
+            writer.write(timestamp_ns, pose_world_to_cam)?;
+        }
+        if let Some(evaluation) = self.evaluation.as_mut() {
+            let body_to_camera = scored.camera_to_body.map(|t_bc| t_bc.inverse());
+            let body = world_from_frame(pose_world_to_cam, body_to_camera.as_ref());
+            evaluation.push(timestamp_sec, &body);
+        }
+        if let Some((smoothed, _)) = scored.smoothed.as_mut()
+            && is_finite_pose(pose_world_to_cam)
+        {
+            smoothed.record(
+                timestamp_ns,
+                pose_world_to_cam,
+                system.current_keyframe_idx(),
+                |kf| system.keyframe_pose(kf),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Whether a frame is scored: every tracked frame, plus the trusted inertial
+/// coasts and the re-seed frames carried on the IMU when coasted frames are
+/// included. A bootstrap skip holds the pose from before the loss and a
+/// visual or runaway coast has no metric motion, so neither is ever scored.
+pub fn writes_scored_pose(
+    status: TrackingStatus,
+    skip: Option<SkipKind>,
+    include_coasted: bool,
+) -> bool {
+    status != TrackingStatus::Skipped
+        || (include_coasted
+            && matches!(
+                skip,
+                Some(SkipKind::Coasting {
+                    inertial: true,
+                    trusted: true
+                }) | Some(SkipKind::Reseeding)
+            ))
 }
 
 /// `--rerun-stream`: the viewer and the camera it draws.
@@ -48,6 +119,7 @@ impl RunOutputs {
         session_path: String,
         evaluation: Option<Evaluation>,
         n_frames_hint: Option<usize>,
+        scored: ScoredOutputs,
     ) -> Self {
         Self {
             tui,
@@ -58,6 +130,7 @@ impl RunOutputs {
             evaluation,
             n_frames_hint,
             trajectory: Vec::new(),
+            scored,
         }
     }
 }
@@ -77,6 +150,19 @@ impl Evaluation {
             out_dir,
             est_positions: Vec::new(),
             gt_positions: Vec::new(),
+        }
+    }
+
+    /// Pairs the body pose `T_wb` at `timestamp_sec` with the nearest
+    /// ground-truth pose; a diverged pose is left out (R073).
+    fn push(&mut self, timestamp_sec: f64, world_from_body: &Pose3d) {
+        if !is_finite_pose(world_from_body) {
+            return;
+        }
+        if let Some(gt) = associate_gt(timestamp_sec, &self.ground_truth) {
+            let gt_position = Vec3F64::new(gt.tx, gt.ty, gt.tz);
+            self.est_positions.push(world_from_body.translation);
+            self.gt_positions.push(gt_position);
         }
     }
 }
@@ -201,17 +287,15 @@ fn step(
     let traj_pt = trajectory_point_from_pose(&result.pose_world_to_cam);
     outputs.trajectory.push(traj_pt);
 
-    // Evaluation pairs each estimate with the nearest ground-truth pose.
-    if let Some(evaluation) = outputs.evaluation.as_mut()
-        && let Some(gt) = associate_gt(timestamp_sec, &evaluation.ground_truth)
-    {
-        let gt_position = Vec3F64::new(gt.tx, gt.ty, gt.tz);
-        evaluation.est_positions.push(Vec3F64::new(
-            traj_pt[0] as f64,
-            traj_pt[1] as f64,
-            traj_pt[2] as f64,
-        ));
-        evaluation.gt_positions.push(gt_position);
+    if writes_scored_pose(result.status, result.skip, outputs.scored.include_coasted) {
+        // Live sources have no integer stamp of their own.
+        let timestamp_ns = timestamp_ns.unwrap_or_else(|| (timestamp_sec * 1e9).round() as i64);
+        outputs.score(
+            system,
+            timestamp_sec,
+            timestamp_ns,
+            &result.pose_world_to_cam,
+        )?;
     }
     #[cfg(feature = "viz")]
     if let Some(viewer) = outputs.rerun.as_ref() {
@@ -318,6 +402,7 @@ pub fn finish(
         );
     }
     print_counters(system, klt_first);
+    finish_trajectories(outputs.scored, system)?;
     if let Some(evaluation) = outputs.evaluation {
         evaluation::report(
             &evaluation.est_positions,
@@ -327,6 +412,34 @@ pub fn finish(
     }
     if let Some(error) = session_failed {
         return Err(error.into());
+    }
+    Ok(())
+}
+
+/// Flushes `--trajectory-out` and writes `--trajectory-smoothed` at the
+/// keyframes' final poses, each with its `[summary]` line.
+fn finish_trajectories(scored: ScoredOutputs, system: &SlamSystem) -> std::io::Result<()> {
+    if let Some(writer) = scored.writer {
+        eprintln!(
+            "[summary] trajectory poses_written={} poses_non_finite={}",
+            writer.written(),
+            writer.non_finite()
+        );
+        writer.finish()?;
+    }
+    if let Some((smoothed, path)) = scored.smoothed {
+        let (poses, unanchored) = smoothed.final_poses(|kf| system.keyframe_pose(kf));
+        let mut writer = TrajectoryWriter::create(&path, scored.camera_to_body)?;
+        for (timestamp_ns, pose_world_to_cam) in &poses {
+            writer.write(*timestamp_ns, pose_world_to_cam)?;
+        }
+        eprintln!(
+            "[summary] trajectory_smoothed frames={} unanchored={unanchored} unrecorded={} poses_non_finite={}",
+            poses.len(),
+            smoothed.unrecorded(),
+            writer.non_finite()
+        );
+        writer.finish()?;
     }
     Ok(())
 }
@@ -533,6 +646,62 @@ fn flow_summary(c: &kornia_slam::system::FlowCounters) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only tracked frames, trusted inertial coasts and IMU-carried re-seed
+    /// frames are scored, the last two only while coasts are included.
+    #[test]
+    fn only_tracked_frames_and_trusted_inertial_coasts_are_scored() {
+        use TrackingStatus::{KeyframeAccepted, Skipped, Tracked};
+        let coast = |inertial, trusted| Some(SkipKind::Coasting { inertial, trusted });
+        for include in [true, false] {
+            assert!(writes_scored_pose(Tracked, None, include));
+            assert!(writes_scored_pose(KeyframeAccepted, None, include));
+            assert_eq!(
+                writes_scored_pose(Skipped, coast(true, true), include),
+                include
+            );
+            assert_eq!(
+                writes_scored_pose(Skipped, Some(SkipKind::Reseeding), include),
+                include
+            );
+            assert!(!writes_scored_pose(Skipped, coast(true, false), include));
+            assert!(!writes_scored_pose(Skipped, coast(false, true), include));
+            assert!(!writes_scored_pose(
+                Skipped,
+                Some(SkipKind::Bootstrap),
+                include
+            ));
+            assert!(!writes_scored_pose(Skipped, None, include));
+        }
+    }
+
+    /// R073: a non-finite pose never reaches the evaluation.
+    #[test]
+    fn a_non_finite_pose_is_not_evaluated() {
+        let gt = GroundTruthPose {
+            timestamp_sec: 0.0,
+            tx: 0.0,
+            ty: 0.0,
+            tz: 0.0,
+            qw: 1.0,
+            qx: 0.0,
+            qy: 0.0,
+            qz: 0.0,
+        };
+        let mut evaluation = Evaluation::new(vec![gt], PathBuf::new());
+        let finite = Pose3d::new(
+            kornia_algebra::Mat3F64::IDENTITY,
+            Vec3F64::new(1.0, 0.0, 0.0),
+        );
+        let nan = Pose3d::new(
+            kornia_algebra::Mat3F64::IDENTITY,
+            Vec3F64::new(f64::NAN, 0.0, 0.0),
+        );
+        evaluation.push(0.0, &finite);
+        evaluation.push(0.0, &nan);
+        assert_eq!(evaluation.est_positions, vec![finite.translation]);
+        assert_eq!(evaluation.gt_positions.len(), 1);
+    }
 
     /// A run ended by an input error still writes its session, then returns
     /// that error.

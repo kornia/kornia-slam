@@ -204,6 +204,14 @@ class ScoreTest(SequenceCase):
             write(os.path.join(d, 'invalid'), 'header mismatch\n')
         return d
 
+    def test_a_run_without_err_log_scores_from_the_trajectory_file(self):
+        d = self.run_dir()
+        os.remove(os.path.join(d, 'err.log'))
+        r = score.one(d)
+        self.assertEqual(r['status'], 'ok')
+        self.assertEqual(r['traj.txt']['n_assoc'], N)
+        self.assertEqual(r['traj.txt']['ate_se3_rmse'], 0.0)
+
     def test_not_done(self):
         self.assertEqual(score.one(self.run_dir(done=False))['status'], 'not done')
 
@@ -216,17 +224,9 @@ class ScoreTest(SequenceCase):
         self.assertEqual((r['arm'], r['seq'], r['start'], r['rep'], r['rc']), ('main', 'seq', 0, 1, 0))
         self.assertEqual(r['traj.txt']['ate_se3_rmse'], 0.0)
         self.assertIn('rpe10', r['traj.txt'])
-        self.assertEqual(r['kornia_slam_raw.csv']['n_assoc'], N)
-        self.assertEqual(r['kornia_slam_raw.csv@nearest']['pose'], 'camera_centre')
+        self.assertNotIn('kornia_slam_raw.csv', r, 'the --evaluate CSV is not scored')
         self.assertNotIn('traj_smoothed.txt', r)
         json.dumps(r)
-
-    def test_nearest_key_uses_nearest_ground_truth(self):
-        late = os.path.join(self.dir, 'late')
-        synth.make_sequence(late, N, gt_offset_ns=20_000_000)
-        r = score.one(self.run_dir(seq=late))
-        self.assertEqual(r['kornia_slam_raw.csv']['n_assoc'], 0)
-        self.assertEqual(r['kornia_slam_raw.csv@nearest']['n_assoc'], N)
 
     def test_nonzero_rc_is_failed(self):
         r = score.one(self.run_dir(rc=124))
@@ -239,7 +239,6 @@ class ScoreTest(SequenceCase):
         r = score.one(d)
         self.assertEqual(r['status'], 'ok')
         self.assertIn('no poses', r['traj.txt']['error'])
-        self.assertEqual(r['kornia_slam_raw.csv']['n_assoc'], N)
 
     def test_malformed_directories_are_errors(self):
         no_meta = os.path.join(self.dir, 'runs', 'no_meta')
@@ -270,7 +269,6 @@ class ScoreTest(SequenceCase):
         synth.write_tum(os.path.join(ref, 'f_run.txt'), self.ts[10:50], self.gt[10:50])
         r = score.one(d, crop_to=os.path.join(self.dir, 'ref', '{seq}', 'f_run.txt'))
         self.assertEqual(r['traj.txt@crop']['n_est'], 40)
-        self.assertEqual(r['kornia_slam_raw.csv@crop']['n_est'], 40)
         self.assertEqual(r['traj.txt']['n_est'], N)
 
     def test_crop_to_reads_seconds(self):
