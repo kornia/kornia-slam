@@ -28,7 +28,7 @@ use graph::{
 };
 pub use odometry_gate::{DriftModel, LoopOdometryGate, LoopTemporalConsistency};
 use odometry_gate::{LoopCorrection, TemporalDecision};
-pub use pose_graph::{InertialPgoContext, PgoConfig, PgoError, PgoResult, optimize_pose_graph};
+pub use pose_graph::{InertialPgoContext, PgoConfig, PgoError, PgoResult};
 pub use verification::{
     LoopVerificationConfig, LoopVerificationReject, VerifiedLoopEdge, verify_loop_candidate,
 };

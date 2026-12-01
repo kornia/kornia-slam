@@ -307,7 +307,7 @@ impl PoseGraph {
     fn solve(&self, new_loop: &Edge) -> Result<(Vec<Pose3d>, SolveReport), PoseGraphError> {
         // The f32 residual `t_b - R_b R_a^T t_a` cancels at the scale of the camera centres, so a
         // robust solve runs about node 0's centre: `T_b W (T_a W)^-1 = T_b T_a^-1`, and the gravity
-        // retraction commutes with a translation. Least squares keeps `optimize_pose_graph`'s.
+        // retraction commutes with a translation. Least squares keeps the unshifted poses.
         let origin = self
             .config
             .loop_cauchy_scale
@@ -319,7 +319,7 @@ impl PoseGraph {
             .map(|node| origin.map_or(node.pose, |origin| about(&node.pose, origin)))
             .collect();
         // Odometry then loops: the f32 normal equations then sum in the order
-        // `optimize_pose_graph` uses, which LM's accept path is sensitive to.
+        // the pre-graph snapshot solver used, which LM's accept path is sensitive to.
         let edges: Vec<InformationEdge> = self
             .edges()
             .map(|edge| self.information_edge(edge))
@@ -375,8 +375,7 @@ impl PoseGraph {
         let rotation = match (self.config.manifold, cauchy_scale) {
             // Every node keeps `R·g`, so a robust edge's weight would see the roll and pitch of its
             // measurement that no state can meet: it compares only the twist about gravity, in
-            // camera `from` (the residual's frame). Least squares keeps the full block, which is
-            // `optimize_pose_graph`'s.
+            // camera `from` (the residual's frame). Least squares keeps the full block.
             (GraphManifold::Gravity(gravity), Some(_)) => {
                 let up = self.nodes[edge.from.0].pose.rotation * gravity.normalize();
                 Mat3F64::from_cols(up * up.x, up * up.y, up * up.z)
