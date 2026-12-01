@@ -27,6 +27,34 @@ pub struct LocalMapSelectionConfig {
     pub min_covis_weight: usize,
     /// Below this many selected landmarks, fall back to the whole active map.
     pub min_selected_before_fallback: usize,
+    /// Which keyframes the selection admits.
+    pub rules: LocalMapRules,
+}
+
+/// How tracking picks its local keyframes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum LocalMapRules {
+    /// The reference keyframe plus the 10 most-voted keyframes.
+    #[default]
+    Kornia,
+    /// ORB-SLAM3's inertial `Tracking::UpdateLocalKeyFrames`
+    /// (`Tracking.cc:3457-3606`), without children and parent: this map has
+    /// no spanning tree. Tracking then takes the most-voted keyframe as its
+    /// reference. Costs up to 2 x 80 covisibility scans per tracked frame
+    /// (one per local keyframe, in the refine and in the visibility count),
+    /// against none for `Kornia` once points are tracked.
+    OrbSlam3,
+}
+
+/// One local-map selection.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalMapSelection {
+    /// Indices of the selected map points, ascending.
+    pub points: Vec<usize>,
+    /// The most-voted keyframe; `None` without votes or under
+    /// [`LocalMapRules::Kornia`].
+    pub most_voted_keyframe: Option<usize>,
 }
 
 impl Default for LocalMapSelectionConfig {
@@ -36,14 +64,109 @@ impl Default for LocalMapSelectionConfig {
             max_covis_neighbors: 10,
             min_covis_weight: 15,
             min_selected_before_fallback: 4,
+            rules: LocalMapRules::Kornia,
         }
     }
 }
 
-/// Builds the local map for tracking: indices of non-culled map points
-/// observed by the current keyframe, the keyframes owning the tracked points,
-/// and their covisibility neighbors.
+/// Builds the local map for tracking: the rules pick keyframes and points,
+/// whole-map fallback included.
 pub fn select_local_map_points<D: Descriptor>(
+    map: &Map<D>,
+    tracked_matches: &[(usize, usize)],
+    current_keyframe: Option<&Keyframe<D>>,
+    config: LocalMapSelectionConfig,
+) -> LocalMapSelection {
+    match config.rules {
+        LocalMapRules::Kornia => LocalMapSelection {
+            points: select_voted_points(map, tracked_matches, current_keyframe, config),
+            most_voted_keyframe: None,
+        },
+        LocalMapRules::OrbSlam3 => {
+            select_orb_slam3_points(map, tracked_matches, current_keyframe, config)
+        }
+    }
+}
+
+/// ORB-SLAM3's local keyframes stop growing past 80 (`Tracking.cc:3535`).
+const ORB_SLAM3_MAX_LOCAL_KEYFRAMES: usize = 80;
+/// Best covisible keyframes each local keyframe offers one neighbour from.
+const ORB_SLAM3_NEIGHBOUR_CANDIDATES: usize = 10;
+/// ORB-SLAM3 links keyframes sharing at least 15 landmarks
+/// (`KeyFrame::UpdateConnections`).
+const ORB_SLAM3_MIN_COVISIBILITY_WEIGHT: usize = 15;
+/// The most recent keyframes added for the IMU (`Tracking.cc:3585-3600`).
+const ORB_SLAM3_TEMPORAL_KEYFRAMES: usize = 20;
+
+/// ORB-SLAM3's inertial `UpdateLocalKeyFrames` (`Tracking.cc:3457-3606`):
+/// every keyframe a tracked point votes for, each one's first new best
+/// covisible neighbour, then the most recent keyframes. Children and parent
+/// are left out: this map has no spanning tree. The neighbour pass visits at
+/// most [`ORB_SLAM3_MAX_LOCAL_KEYFRAMES`] keyframes, one covisibility scan
+/// each.
+fn select_orb_slam3_points<D: Descriptor>(
+    map: &Map<D>,
+    tracked_matches: &[(usize, usize)],
+    current_keyframe: Option<&Keyframe<D>>,
+    config: LocalMapSelectionConfig,
+) -> LocalMapSelection {
+    let mut votes: HashMap<usize, usize> = HashMap::new();
+    for &(mp_idx, _) in tracked_matches {
+        if let Some(mp) = map.map_points().get(mp_idx).filter(|mp| !mp.culled) {
+            for obs_kf in mp.observer_keyframes() {
+                *votes.entry(obs_kf).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut voted: Vec<(usize, usize)> = votes
+        .into_iter()
+        .filter(|&(kf_idx, _)| map.get_keyframe(kf_idx).is_some())
+        .collect();
+    voted.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+    let most_voted_keyframe = voted.first().map(|&(kf_idx, _)| kf_idx);
+
+    let mut local: Vec<usize> = voted.into_iter().map(|(kf_idx, _)| kf_idx).collect();
+    if local.is_empty()
+        && let Some(kf) = current_keyframe
+    {
+        local.push(kf.frame.idx);
+    }
+    let mut admitted: HashSet<usize> = local.iter().copied().collect();
+    for i in 0..local.len().min(ORB_SLAM3_MAX_LOCAL_KEYFRAMES) {
+        if local.len() > ORB_SLAM3_MAX_LOCAL_KEYFRAMES {
+            break;
+        }
+        let neighbour = map
+            .covisible_keyframes_min_weight(local[i], ORB_SLAM3_MIN_COVISIBILITY_WEIGHT)
+            .into_iter()
+            .take(ORB_SLAM3_NEIGHBOUR_CANDIDATES)
+            .map(|(kf_idx, _)| kf_idx)
+            .find(|kf_idx| !admitted.contains(kf_idx));
+        if let Some(neighbour) = neighbour {
+            admitted.insert(neighbour);
+            local.push(neighbour);
+        }
+    }
+    if local.len() < ORB_SLAM3_MAX_LOCAL_KEYFRAMES {
+        for kf in map
+            .keyframes()
+            .iter()
+            .rev()
+            .take(ORB_SLAM3_TEMPORAL_KEYFRAMES)
+        {
+            admitted.insert(kf.frame.idx);
+        }
+    }
+
+    LocalMapSelection {
+        points: points_of_keyframes(map, tracked_matches, &admitted, config),
+        most_voted_keyframe,
+    }
+}
+
+/// Indices of non-culled map points observed by the current keyframe, the
+/// keyframes owning the tracked points, and their covisibility neighbors.
+fn select_voted_points<D: Descriptor>(
     map: &Map<D>,
     tracked_matches: &[(usize, usize)],
     current_keyframe: Option<&Keyframe<D>>,
@@ -88,6 +211,18 @@ pub fn select_local_map_points<D: Descriptor>(
         local_kf_indices.insert(kf_idx);
     }
 
+    points_of_keyframes(map, tracked_matches, &local_kf_indices, config)
+}
+
+/// The non-culled points that `local_kf_indices` hold or `tracked_matches`
+/// name, ascending; every active point when fewer than
+/// `min_selected_before_fallback` remain.
+fn points_of_keyframes<D: Descriptor>(
+    map: &Map<D>,
+    tracked_matches: &[(usize, usize)],
+    local_kf_indices: &HashSet<usize>,
+    config: LocalMapSelectionConfig,
+) -> Vec<usize> {
     let mut mp_indices: HashSet<usize> = HashSet::new();
     for &(mp_idx, _) in tracked_matches {
         if mp_idx < map.map_points().len() {
@@ -192,6 +327,78 @@ mod tests {
     use super::*;
     use crate::mapping::map::tests::test_frame;
     use crate::mapping::map::{LandmarkSeed, ObservationKey};
+
+    /// Keyframes `0..n`, 40 features each: keyframe `k` seeds landmarks
+    /// `20k..20k+20` from features `0..20` and links features `20..40` to
+    /// keyframe `k - 1`'s, so neighbours share 20 landmarks.
+    fn chain_map(n: usize) -> Map {
+        let mut map = Map::new();
+        for k in 0..n {
+            map.insert_keyframe(Keyframe::from_frame(test_frame(k, vec![[0u8; 32]; 40])))
+                .unwrap();
+            if k > 0 {
+                for f in 0..20 {
+                    map.link_observation(k, 20 + f, (k - 1) * 20 + f).unwrap();
+                }
+            }
+            for f in 0..20 {
+                map.insert_landmark(LandmarkSeed {
+                    position: kornia_algebra::Vec3F64::new(f as f64 * 0.1, k as f64 * 0.1, 5.0),
+                    color: [0; 3],
+                    reference: ObservationKey {
+                        keyframe_idx: k,
+                        feature_idx: f,
+                    },
+                })
+                .unwrap();
+            }
+        }
+        map
+    }
+
+    /// Captured on the selection before `LocalMapRules` existed: the
+    /// reference, the 10 most-voted keyframes and the tracked points; with
+    /// no votes, the reference's covisibility neighbours.
+    #[test]
+    fn the_default_rules_select_what_main_selects() {
+        let map = chain_map(30);
+        let tracked: Vec<(usize, usize)> = (0..20).map(|i| (i, i)).collect();
+        let select = |tracked: &[(usize, usize)]| {
+            let selection = select_local_map_points(
+                &map,
+                tracked,
+                map.get_keyframe(29),
+                LocalMapSelectionConfig::default(),
+            );
+            assert_eq!(selection.most_voted_keyframe, None);
+            selection.points
+        };
+        let voted: Vec<usize> = (0..40).chain(560..600).collect();
+        assert_eq!(select(&tracked), voted);
+        let unvoted: Vec<usize> = (540..600).collect();
+        assert_eq!(select(&[]), unvoted);
+    }
+
+    /// Tracked points of keyframe 0 vote for keyframes 1 and 0 (ties go to
+    /// the newer); keyframe 1 adds its first new neighbour 2, keyframe 0 has
+    /// none left; then the 20 newest keyframes 10..=29 join.
+    #[test]
+    fn orb_slam3_local_keyframes_add_temporal_and_one_neighbour_each() {
+        let map = chain_map(30);
+        let tracked: Vec<(usize, usize)> = (0..20).map(|i| (i, i)).collect();
+        let selection = select_local_map_points(
+            &map,
+            &tracked,
+            map.get_keyframe(29),
+            LocalMapSelectionConfig {
+                rules: LocalMapRules::OrbSlam3,
+                ..LocalMapSelectionConfig::default()
+            },
+        );
+        assert_eq!(selection.most_voted_keyframe, Some(1));
+        let expected: Vec<usize> = (0..60).chain(180..600).collect();
+        assert_eq!(selection.points, expected);
+    }
 
     #[test]
     fn raw_fisheye_frustum_counts_wide_points() {

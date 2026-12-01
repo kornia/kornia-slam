@@ -514,6 +514,107 @@ mod keyframe_evidence {
         assert!(system.keyframe_due(&orb, None, 0.2));
     }
 
+    /// ORB-SLAM3 counts a stereo observation twice (`MapPoint.cc:162-165`),
+    /// so a landmark seen by two stereo keyframes passes the 3-observation
+    /// floor of a map with more than two keyframes.
+    #[test]
+    fn a_stereo_observation_counts_twice_toward_the_reference_points() {
+        use crate::mapping::map::{LandmarkSeed, ObservationKey};
+        use crate::tracking::KeyframeRules;
+        let points: Vec<Vec3F64> = (0..9)
+            .map(|i| Vec3F64::new((i % 3) as f64 * 0.5 - 0.5, (i / 3) as f64 * 0.4 - 0.4, 4.0))
+            .collect();
+        let stereo = |idx: usize| {
+            let mut frame = frame_seeing_points(idx, Pose3d::IDENTITY, &points);
+            frame.depth = vec![4.0; points.len()];
+            frame
+        };
+        let mut map = Map::new();
+        map.insert_keyframe(Keyframe::from_frame(stereo(0)))
+            .unwrap();
+        for (i, &position) in points.iter().enumerate() {
+            map.insert_landmark(LandmarkSeed {
+                position,
+                color: [0; 3],
+                reference: ObservationKey {
+                    keyframe_idx: 0,
+                    feature_idx: i,
+                },
+            })
+            .unwrap();
+        }
+        map.insert_keyframe(Keyframe::from_frame(stereo(1)))
+            .unwrap();
+        for i in 0..points.len() {
+            map.link_observation(1, i, i).unwrap();
+        }
+        map.insert_keyframe(Keyframe::from_frame(frame_seeing_points(
+            2,
+            Pose3d::IDENTITY,
+            &[],
+        )))
+        .unwrap();
+
+        let mut system = SlamSystem::build(mono(), SensorRig::mono(camera(), IMAGE_SIZE)).unwrap();
+        let frame = frame_seeing_points(3, Pose3d::IDENTITY, &[]);
+        let unchanged = KeyframeEvidence::default();
+        *system.map.lock().unwrap() = map;
+        system.state.current_keyframe_idx = Some(0);
+        assert_eq!(
+            system.with_orb_slam3_evidence(unchanged, &frame, Some(&[])),
+            unchanged,
+            "the default rules read nothing"
+        );
+        system.keyframe_policy.rules = KeyframeRules::OrbSlam3 { max_frames: 20 };
+        let evidence = system.with_orb_slam3_evidence(unchanged, &frame, Some(&[]));
+        assert_eq!(evidence.ref_points_min_obs, 9);
+        assert_eq!(evidence.map_keyframes, 3);
+    }
+
+    /// `mono_inertial` comes from the capture: a stereo-inertial system shown
+    /// a depth-free frame (a flow stand-in) is still not monocular.
+    #[test]
+    fn a_stereo_inertial_capture_is_not_mono_inertial_on_a_depth_free_frame() {
+        let config = config(CameraSelection::Stereo, true, LoopClosingMode::Disabled);
+        let mut system = SlamSystem::build(config, stereo_imu_rig()).unwrap();
+        system.keyframe_policy.rules = crate::tracking::KeyframeRules::OrbSlam3 { max_frames: 20 };
+        let frame = frame_seeing_points(3, Pose3d::IDENTITY, &[]);
+        let evidence = system.with_orb_slam3_evidence(KeyframeEvidence::default(), &frame, None);
+        assert!(!evidence.mono_inertial);
+    }
+
+    /// The relocalization cooldown counts from the evidence's capture index:
+    /// a windowed flow stand-in keeps a stale `idx`.
+    #[test]
+    fn the_relocalization_cooldown_counts_from_the_capture_index() {
+        let mut system = SlamSystem::build(mono(), SensorRig::mono(camera(), IMAGE_SIZE)).unwrap();
+        system.keyframe_policy.rules = crate::tracking::KeyframeRules::OrbSlam3 { max_frames: 20 };
+        system.estimator.last_relocalization_frame = Some(10);
+        let stand_in = frame_seeing_points(0, Pose3d::IDENTITY, &[]);
+        let evidence = KeyframeEvidence {
+            curr_idx: 30,
+            ..KeyframeEvidence::default()
+        };
+        let evidence = system.with_orb_slam3_evidence(evidence, &stand_in, None);
+        assert_eq!(evidence.frames_since_reloc, Some(20));
+    }
+
+    /// Close stereo points (`Tracking.cc:3106-3127`): six of nine keypoints
+    /// lie closer than the close depth; matches on two of them, one far one
+    /// and one outside the frame count two tracked and four not.
+    #[test]
+    fn the_close_point_counts_split_tracked_from_untracked() {
+        let points: Vec<Vec3F64> = (0..9)
+            .map(|i| Vec3F64::new((i % 3) as f64 * 0.5 - 0.5, (i / 3) as f64 * 0.4 - 0.4, 4.0))
+            .collect();
+        let mut frame = frame_seeing_points(3, Pose3d::IDENTITY, &points);
+        frame.depth = vec![4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 10.0, 10.0, 10.0];
+        let mut system = SlamSystem::build(mono(), SensorRig::mono(camera(), IMAGE_SIZE)).unwrap();
+        system.stereo_close_depth = Some(5.0);
+        let matches = [(0, 0), (1, 1), (2, 7), (3, 99)];
+        assert_eq!(system.close_point_counts(&frame, &matches), (2, 4));
+    }
+
     /// A parked camera earns no keyframe from the motion policy; the time
     /// bound still forces one, measured from the last keyframe's timestamp.
     #[test]
@@ -532,6 +633,7 @@ mod keyframe_evidence {
             tracked_inliers: 80,
             n_ref_map_points: 100,
             median_parallax_px: Some(0.3),
+            ..KeyframeEvidence::default()
         };
         assert!(!system.keyframe_policy.should_insert_with(&parked));
         assert!(!system.keyframe_due(&parked, None, 10.49));
@@ -1120,11 +1222,19 @@ mod pose_inertial_guards {
         map_with_keyframe_seeing,
     };
     use crate::tracking::pose_estimation::Estimate;
+    use crate::tracking::pose_estimation::map_projection::KeyframeObservations;
 
     /// A monocular-inertial system solving every tracked frame from its last
     /// keyframe 0 (t = 0), with 2 s of IMU at rest and the debug log on.
     fn system() -> SlamSystem {
-        let config = config(CameraSelection::Mono, true, LoopClosingMode::Disabled);
+        system_from(config(
+            CameraSelection::Mono,
+            true,
+            LoopClosingMode::Disabled,
+        ))
+    }
+
+    fn system_from(config: SystemConfig) -> SlamSystem {
         let rig = mono_rig().with_imu(Pose3d::IDENTITY);
         let mut system = SlamSystem::build(config, rig).unwrap();
         system.tracking_config.pose_inertial = PoseInertial::LastKeyframe;
@@ -1165,6 +1275,8 @@ mod pose_inertial_guards {
             pose: Pose3d::IDENTITY,
             matches: (0..points.len()).map(|i| (i, i)).collect(),
             inliers: points.len(),
+            most_voted_keyframe: None,
+            withheld: Vec::new(),
         };
         system.drain_debug_messages();
         let kept = match system.refine_pose_inertial(&frame, &mut estimate, t - 0.05, t) {
@@ -1179,6 +1291,101 @@ mod pose_inertial_guards {
             .into_iter()
             .find(|m| m.starts_with("[pose_inertial]"));
         (line.is_some(), kept, line)
+    }
+
+    /// [`system`] with `pose_inertial: Off` and `snapback_fix` set or not.
+    fn snapback(fix: SnapbackFix) -> SlamSystem {
+        let mut system = system();
+        system.tracking_config.pose_inertial = PoseInertial::Off;
+        system.tracking_config.snapback_fix = fix;
+        system
+    }
+
+    /// A local-BA write-back that corrected keyframe 0.
+    fn write_back(system: &mut SlamSystem) {
+        let result = crate::mapping::map::LocalBaMergeResult {
+            keyframe_corrections: vec![crate::mapping::map::KeyframeBaCorrection {
+                kf_idx: 0,
+                pose_before: Pose3d::IDENTITY,
+                pose_after: Pose3d::IDENTITY,
+                velocity_world: Vec3F64::ZERO,
+                imu_bias: Default::default(),
+            }],
+            ..Default::default()
+        };
+        system.apply_local_mapping_result(0, &result);
+    }
+
+    #[test]
+    fn snapback_fix_off_never_runs_a_pose_inertial_solve() {
+        let mut system = snapback(SnapbackFix::Off);
+        write_back(&mut system);
+        assert!(!system.estimator.anchor_next_frame);
+        assert_eq!(system.pose_inertial_mode(), PoseInertial::Off);
+        assert!(!solved(&mut system, 10, 0.5));
+    }
+
+    /// `Tracking.cc:2982-2991`: the first frame after a write-back is solved
+    /// from the corrected keyframe held fixed.
+    #[test]
+    fn the_first_tracked_frame_after_a_write_back_is_solved_from_the_keyframe() {
+        let mut system = snapback(SnapbackFix::AnchorNextFrame);
+        assert!(!solved(&mut system, 10, 0.5), "no write-back yet");
+        write_back(&mut system);
+        assert_eq!(system.pose_inertial_mode(), PoseInertial::LastKeyframe);
+        let (ran, _, line) = refine_logged(&mut system, 11, 0.55);
+        assert!(ran);
+        assert!(line.is_some_and(|l| l.contains("anchor=kf")));
+    }
+
+    /// [`snapback`] over 40 well-spread points, so the solve keeps the frame.
+    fn snapback_tracking(fix: SnapbackFix) -> SlamSystem {
+        let points: Vec<Vec3F64> = (0..40)
+            .map(|i| {
+                Vec3F64::new(
+                    (i % 8) as f64 * 0.3 - 1.05,
+                    (i / 8) as f64 * 0.25 - 0.5,
+                    4.0,
+                )
+            })
+            .collect();
+        let mut system = snapback(fix);
+        system.camera = parallax_camera();
+        *system.map.lock().unwrap() = map_with_keyframe_seeing(Pose3d::IDENTITY, points);
+        system.inertial.gravity_world = Vec3F64::ZERO;
+        system
+    }
+
+    #[test]
+    fn the_flag_clears_after_one_solve() {
+        let mut system = snapback_tracking(SnapbackFix::AnchorNextFrame);
+        write_back(&mut system);
+        assert_eq!(refine(&mut system, 10, 0.5), (true, true));
+        assert!(!system.estimator.anchor_next_frame);
+        assert_eq!(system.pose_inertial_mode(), PoseInertial::Off);
+        assert!(!solved(&mut system, 11, 0.55));
+    }
+
+    /// A rejected candidate is not a tracked frame: it leaves the anchor to
+    /// the next frame.
+    #[test]
+    fn a_rejected_solve_keeps_the_pending_anchor() {
+        let mut system = snapback(SnapbackFix::AnchorNextFrame);
+        write_back(&mut system);
+        assert_eq!(refine(&mut system, 10, 0.5), (true, false));
+        assert!(system.estimator.anchor_next_frame);
+        assert_eq!(system.pose_inertial_mode(), PoseInertial::LastKeyframe);
+    }
+
+    /// A write-back of the old map is not the new map's: a reset drops the
+    /// pending anchor before any frame of the next map is solved.
+    #[test]
+    fn a_reset_clears_the_pending_anchor() {
+        let mut system = snapback(SnapbackFix::AnchorNextFrame);
+        write_back(&mut system);
+        system.reset_tracking();
+        assert!(!system.estimator.anchor_next_frame);
+        assert_eq!(system.pose_inertial_mode(), PoseInertial::Off);
     }
 
     /// A solve that keeps fewer than `min_inliers` fails the frame, as
@@ -1228,6 +1435,55 @@ mod pose_inertial_guards {
         assert_eq!(with(PoseInertialMinInliers::WithPrediction), (true, 0));
     }
 
+    /// [`an_accepted_solve_keeps_only_its_inlier_matches`] under `observations`:
+    /// what the solve leaves in `withheld`.
+    fn withheld_after_a_solve(observations: KeyframeObservations) -> Vec<(usize, usize)> {
+        let points: Vec<Vec3F64> = (0..40)
+            .map(|i| {
+                Vec3F64::new(
+                    (i % 8) as f64 * 0.3 - 1.05,
+                    (i / 8) as f64 * 0.25 - 0.5,
+                    4.0,
+                )
+            })
+            .collect();
+        let mut config = config(CameraSelection::Mono, true, LoopClosingMode::Disabled);
+        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
+        orb.mapping.keyframe_observations = observations;
+        let mut system = system_from(config);
+        system.camera = parallax_camera();
+        *system.map.lock().unwrap() = map_with_keyframe_seeing(Pose3d::IDENTITY, points.clone());
+        system.inertial.gravity_world = Vec3F64::ZERO;
+        let frame = frame_seeing_points(10, Pose3d::IDENTITY, &points);
+        let mut matches: Vec<(usize, usize)> = (0..points.len()).map(|i| (i, i)).collect();
+        matches[0] = (0, 1);
+        matches[1] = (1, 0);
+        let mut estimate = Estimate {
+            pose: Pose3d::IDENTITY,
+            matches,
+            inliers: points.len(),
+            most_voted_keyframe: None,
+            withheld: Vec::new(),
+        };
+        let commit = system
+            .refine_pose_inertial(&frame, &mut estimate, 0.45, 0.5)
+            .unwrap();
+        assert!(commit.is_some());
+        assert_eq!(estimate.matches.len(), 38);
+        estimate.withheld
+    }
+
+    /// Under `PnpInliersClaimed` the solve's outliers stay claimed, as the
+    /// PnP gate's do, so stereo seeding does not duplicate their landmarks.
+    #[test]
+    fn a_pose_inertial_outlier_stays_claimed_under_pnp_inliers_claimed() {
+        assert_eq!(
+            withheld_after_a_solve(KeyframeObservations::PnpInliersClaimed),
+            vec![(0, 1), (1, 0)]
+        );
+        assert!(withheld_after_a_solve(KeyframeObservations::AllMatches).is_empty());
+    }
+
     /// The solve's outliers leave the frame's matches, as ORB-SLAM3 drops
     /// them: two swapped matches are not kept as associations.
     #[test]
@@ -1253,6 +1509,8 @@ mod pose_inertial_guards {
             pose: Pose3d::IDENTITY,
             matches,
             inliers: points.len(),
+            most_voted_keyframe: None,
+            withheld: Vec::new(),
         };
         let commit = system
             .refine_pose_inertial(&frame, &mut estimate, 0.45, 0.5)
@@ -3484,6 +3742,134 @@ mod stillness {
     }
 }
 
+mod frame_velocity {
+    use super::*;
+    use crate::tracking::parallax::tests::map_with_keyframe_at;
+
+    const ACCEL_X: f64 = 0.3;
+    const V_KF_X: f64 = 1.0;
+
+    fn v_kf() -> Vec3F64 {
+        Vec3F64::new(V_KF_X, 0.0, 0.0)
+    }
+
+    /// A monocular-inertial system tracking against keyframe 0 (t = 0) at
+    /// `v_kf()`, with an initialized IMU, no gravity and 2 s of
+    /// constant-acceleration samples buffered.
+    fn propagating(frame_velocity: FrameVelocity) -> SlamSystem {
+        let config = config(CameraSelection::Mono, true, LoopClosingMode::Disabled);
+        let rig = SensorRig::mono(camera(), IMAGE_SIZE).with_imu(Pose3d::IDENTITY);
+        let mut system = SlamSystem::build(config, rig).unwrap();
+        system.tracking_config.frame_velocity = frame_velocity;
+        let mut map = map_with_keyframe_at(Pose3d::IDENTITY);
+        map.edit_keyframes_for_test(|_, kf| kf.velocity_world = v_kf());
+        *system.map.lock().unwrap() = map;
+        system.state.current_keyframe_idx = Some(0);
+        system.state.last_keyframe_idx = Some(0);
+        system.state.imu_initialized = true;
+        system.inertial.last_keyframe_timestamp_sec = Some(0.0);
+        system.inertial.gravity_world = Vec3F64::ZERO;
+        let samples: Vec<ImuMeasurement> = (0..=400)
+            .map(|i| ImuMeasurement {
+                timestamp: i as f64 * 0.005,
+                gyro: Vec3F64::ZERO,
+                accel: Vec3F64::new(ACCEL_X, 0.0, 0.0),
+            })
+            .collect();
+        system.process_imu(&samples);
+        system
+    }
+
+    /// The velocity the refresh leaves before a prediction from `t_prev`; a
+    /// prediction then overwrites it, as on a real frame.
+    fn refreshed_velocity(system: &mut SlamSystem, t_prev: f64) -> Vec3F64 {
+        system.state.last_frame_timestamp_sec = t_prev;
+        system.refresh_reference_inertial_state();
+        let v = system.state.velocity_world;
+        system.predict_frame_pose(Pose3d::IDENTITY, t_prev, t_prev + 0.05);
+        v
+    }
+
+    /// With the knob on, the frame velocity is the keyframe's propagated to
+    /// the previous frame, `v_kf + a (t_prev - t_kf)`.
+    #[test]
+    fn the_frame_velocity_is_propagated_from_the_keyframe_to_the_previous_frame() {
+        let mut system = propagating(FrameVelocity::PropagatedFromKeyframe);
+        for k in 1..=6 {
+            let t_prev = k as f64 * 0.05;
+            let v = refreshed_velocity(&mut system, t_prev);
+            let expected = V_KF_X + ACCEL_X * t_prev;
+            assert!(
+                (v.x - expected).abs() < 1e-9,
+                "frame {k}: {v:?} vs {expected}"
+            );
+            assert!(v.y.abs() < 1e-12 && v.z.abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn the_knob_off_resets_the_frame_velocity_to_the_keyframes() {
+        let mut system = propagating(FrameVelocity::KeyframeVelocity);
+        for k in 1..=6 {
+            assert_eq!(refreshed_velocity(&mut system, k as f64 * 0.05), v_kf());
+        }
+    }
+
+    /// The knob is read only with `pose_inertial: Off` and a reference that is
+    /// the last keyframe; otherwise the result is the knob-off one, bit for bit.
+    #[test]
+    fn a_pose_inertial_mode_or_an_older_reference_keeps_the_keyframe_velocity() {
+        let mut orbslam3 = propagating(FrameVelocity::PropagatedFromKeyframe);
+        orbslam3.tracking_config.pose_inertial = PoseInertial::OrbSlam3;
+        assert_eq!(refreshed_velocity(&mut orbslam3, 0.2), v_kf());
+
+        let older_reference = |frame_velocity| {
+            let mut system = propagating(frame_velocity);
+            system.state.last_keyframe_idx = Some(8);
+            refreshed_velocity(&mut system, 0.5)
+        };
+        let on = older_reference(FrameVelocity::PropagatedFromKeyframe);
+        assert_eq!(on, older_reference(FrameVelocity::KeyframeVelocity));
+        assert_eq!(on, v_kf());
+    }
+
+    /// Samples before the keyframe are pruned every frame; the window starts
+    /// at the keyframe, so the result is unchanged.
+    #[test]
+    fn the_propagation_survives_pruning_before_the_keyframe() {
+        let mut system = propagating(FrameVelocity::PropagatedFromKeyframe);
+        let t_kf = 0.1;
+        system.inertial.last_keyframe_timestamp_sec = Some(t_kf);
+        system.prune_imu_before(t_kf);
+        for k in 1..=6 {
+            let t_prev = t_kf + k as f64 * 0.05;
+            let v = refreshed_velocity(&mut system, t_prev);
+            let expected = V_KF_X + ACCEL_X * (t_prev - t_kf);
+            assert!(
+                (v.x - expected).abs() < 1e-9,
+                "frame {k}: {v:?} vs {expected}"
+            );
+        }
+    }
+
+    /// The propagation integrates with the keyframe's bias, not the one left
+    /// in the inertial state.
+    #[test]
+    fn the_propagation_uses_the_keyframes_bias() {
+        let mut system = propagating(FrameVelocity::PropagatedFromKeyframe);
+        let accel_bias = 0.1;
+        system.map.lock().unwrap().edit_keyframes_for_test(|_, kf| {
+            kf.imu_bias.accel = Vec3F64::new(accel_bias, 0.0, 0.0)
+        });
+        system.inertial.bias.accel = Vec3F64::new(2.0, 0.0, 0.0);
+        let t_prev = 0.3;
+        let v = refreshed_velocity(&mut system, t_prev);
+        let expected = V_KF_X + (ACCEL_X - accel_bias) * t_prev;
+        assert!((v.x - expected).abs() < 1e-9, "{v:?} vs {expected}");
+        assert_eq!(system.inertial.bias.accel.x, accel_bias);
+    }
+}
+
 mod relocalization_while_lost {
     use super::*;
     use crate::tracking::parallax::tests::{frame_seeing_points, map_with_keyframe_at};
@@ -3539,6 +3925,33 @@ mod relocalization_while_lost {
         system.refresh_reference_inertial_state();
         assert_eq!(system.state.velocity_world, propagated());
         assert_eq!(system.inertial.bias.accel, Vec3F64::new(0.5, 0.0, 0.0));
+    }
+
+    /// ORB-SLAM3 predicts from `mpLastKeyFrame` whatever its reference: an
+    /// older most-voted reference takes the last keyframe's velocity and
+    /// bias, not its own stale ones nor the coasted velocity.
+    #[test]
+    fn a_most_voted_reference_takes_the_last_keyframes_velocity_and_bias() {
+        let mut system = system(|system| {
+            system.tracking_config.local_map = crate::tracking::LocalMapRules::OrbSlam3
+        });
+        system.refresh_reference_inertial_state();
+        assert_eq!(system.state.velocity_world, Vec3F64::new(2.0, 0.0, 0.0));
+        assert_eq!(system.inertial.bias.accel, Vec3F64::new(0.5, 0.0, 0.0));
+    }
+
+    /// A write-back correcting an older most-voted reference moves the pose
+    /// only, as the relocalized reference's does.
+    #[test]
+    fn a_correction_of_a_most_voted_reference_leaves_the_coasted_velocity() {
+        let bits = |v: Vec3F64| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
+        let mut system = system(|system| {
+            system.tracking_config.local_map = crate::tracking::LocalMapRules::OrbSlam3
+        });
+        let pose_before = system.state.pose_world_to_cam;
+        system.apply_local_mapping_result(0, &stale_correction());
+        assert_eq!(bits(system.state.velocity_world), bits(propagated()));
+        assert_eq!(system.state.pose_world_to_cam, pose_before);
     }
 
     /// Without the knob the reference's state is copied, as before.

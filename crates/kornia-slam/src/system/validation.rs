@@ -2,11 +2,11 @@ use kornia_imgproc::features::OrbMatchConfig;
 use kornia_sensors::SensorRig;
 
 use super::config::{
-    CameraSelection, FlowPose, ForwardBackward, FrontendConfig, GyroGuess, KltFirst, KltRetry,
-    KltRig, LocalBaConfig, LoopClosingMode, LostRelocalization, MAX_ACTIVE_KEYFRAMES,
+    CameraSelection, FlowPose, ForwardBackward, FrameVelocity, FrontendConfig, GyroGuess, KltFirst,
+    KltRetry, KltRig, LocalBaConfig, LoopClosingMode, LostRelocalization, MAX_ACTIVE_KEYFRAMES,
     MAX_FLOW_THREADS, MAX_KLT_WINDOW, OrbFrontendConfig, OrbSlamPipeline, OrbTuning,
     PipelineDefinition, PoseInertial, PoseInertialMinInliers, SYSTEM_CONFIG_VERSION,
-    SensorSelection, StereoCloseDepth, SystemConfig, TrackRefill, TrackingConfig,
+    SensorSelection, SnapbackFix, StereoCloseDepth, SystemConfig, TrackRefill, TrackingConfig,
     TrackingLossConfig,
 };
 use super::recovery::{RecoveryConfig, SeedPlacement};
@@ -22,10 +22,10 @@ use crate::mapping::ba::marginalization::BoundaryPrior;
 use crate::mapping::ba::online_calibration::OnlineCalibrationConfig;
 use crate::mapping::ba::outlier_erase::OutlierErase;
 use crate::mapping::global_vi_ba::{OfflineBaConfig, OfflineCalibrationConfig};
-use crate::tracking::KeyframePolicy;
 use crate::tracking::optical_flow::LkKernel;
 use crate::tracking::pose_estimation::map_projection::ProjectionMatchConfig;
 use crate::tracking::relocalization::RelocalizationSolver;
+use crate::tracking::{KeyframePolicy, KeyframeRules, LocalMapRules};
 
 /// A system configuration that cannot be built or does not fit its source.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -79,12 +79,27 @@ pub enum ConfigError {
     )]
     PoseInertialMinInliersWithoutSolve,
     #[error(
+        "tracking.snapback_fix AnchorNextFrame is part of tracking.pose_inertial: set one of them"
+    )]
+    SnapbackFixWithPoseInertial,
+    #[error(
+        "tracking.frame_velocity PropagatedFromKeyframe has no effect with tracking.pose_inertial: \
+         the pose-inertial solve carries its own velocity; set one of them"
+    )]
+    FrameVelocityWithPoseInertial,
+    #[error(
         "tracking.pose_inertial needs descriptors on every frame it can reject, but with \
          frontend.klt_first, klt_kernel WindowedU8 and flow_pose AnalyticGn a flow frame has \
          none (the pose gate does not judge these frames either): set flow_pose RansacPnp or \
          pose_inertial Off"
     )]
     PoseInertialWithLockFreeFlow,
+    #[error(
+        "tracking.snapback_fix AnchorNextFrame runs a pose-inertial solve, which needs descriptors \
+         on every frame it can reject, but with frontend.klt_first, klt_kernel WindowedU8 and \
+         flow_pose AnalyticGn a flow frame has none: set flow_pose RansacPnp or snapback_fix Off"
+    )]
+    SnapbackFixWithLockFreeFlow,
     #[error("frontend.{knob} needs {needs}")]
     FrontendKnobNeeds {
         knob: &'static str,
@@ -356,9 +371,27 @@ fn validate_keyframes(policy: &KeyframePolicy, imu: bool) -> Result<(), ConfigEr
     if let Some(secs) = policy.max_interval_sec {
         check("keyframes.max_interval_sec", secs, POSITIVE)?;
     }
+    if let KeyframeRules::OrbSlam3 { max_frames } = policy.rules {
+        check(
+            "keyframes.rules.max_frames",
+            max_frames as f64,
+            AT_LEAST_ONE,
+        )?;
+        // The rules are ORB-SLAM3's inertial branches: without an IMU the
+        // 0.5 s bound `c3` would apply to a visual-only run.
+        if !imu {
+            return Err(ConfigError::InertialKnobWithoutImu("keyframes.rules"));
+        }
+    }
     // IMU samples are kept until the next keyframe: a parked rig with no
     // bound would buffer them, and grow the next IMU edge, without limit.
-    if imu && max == usize::MAX && policy.max_interval_sec.is_none() {
+    // ORB-SLAM3's rules bound it themselves (0.5 s, 0.25 s before
+    // initialization).
+    if imu
+        && policy.rules == KeyframeRules::Kornia
+        && max == usize::MAX
+        && policy.max_interval_sec.is_none()
+    {
         return Err(ConfigError::UnboundedInertialKeyframes);
     }
     Ok(())
@@ -528,6 +561,27 @@ fn validate_estimator(tracking: &TrackingConfig, imu: bool) -> Result<(), Config
         if tracking.imu_trust != ImuTrustMode::TimeSinceInit {
             return Err(ConfigError::InertialKnobWithoutImu("tracking.imu_trust"));
         }
+        if tracking.frame_velocity != FrameVelocity::KeyframeVelocity {
+            return Err(ConfigError::InertialKnobWithoutImu(
+                "tracking.frame_velocity",
+            ));
+        }
+        // The 20 temporal keyframes are ORB-SLAM3's for IMU sensors
+        // (`Tracking.cc:3585`).
+        if tracking.local_map != LocalMapRules::Kornia {
+            return Err(ConfigError::InertialKnobWithoutImu("tracking.local_map"));
+        }
+        if tracking.snapback_fix != SnapbackFix::Off {
+            return Err(ConfigError::InertialKnobWithoutImu("tracking.snapback_fix"));
+        }
+    }
+    if tracking.snapback_fix != SnapbackFix::Off && tracking.pose_inertial != PoseInertial::Off {
+        return Err(ConfigError::SnapbackFixWithPoseInertial);
+    }
+    if tracking.frame_velocity != FrameVelocity::KeyframeVelocity
+        && tracking.pose_inertial != PoseInertial::Off
+    {
+        return Err(ConfigError::FrameVelocityWithPoseInertial);
     }
     if tracking.pose_inertial_min_inliers != PoseInertialMinInliers::Visual
         && tracking.pose_inertial == PoseInertial::Off
@@ -549,6 +603,9 @@ fn validate_lock_free_flow(
         && matches!(frontend.flow_pose, FlowPose::AnalyticGn { .. });
     if lock_free && tracking.pose_inertial != PoseInertial::Off {
         return Err(ConfigError::PoseInertialWithLockFreeFlow);
+    }
+    if lock_free && tracking.snapback_fix != SnapbackFix::Off {
+        return Err(ConfigError::SnapbackFixWithLockFreeFlow);
     }
     Ok(())
 }

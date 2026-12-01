@@ -164,7 +164,10 @@ impl SystemConfig {
         let tuning = &orb.tuning;
         SystemSettings {
             two_view_init: tuning.initialization.clone(),
-            map_projection: tuning.map_projection.clone(),
+            map_projection: MapProjectionConfig {
+                keyframe_observations: orb.mapping.keyframe_observations,
+                ..tuning.map_projection.clone()
+            },
             keyframe_policy: orb.keyframes,
             tracking_loss_grace: orb.tracking_loss.grace,
             recovery: orb.tracking_loss.reseed,

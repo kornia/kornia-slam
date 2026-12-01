@@ -15,10 +15,10 @@ use crate::mapping::ba::visual_information::VisualInformation;
 use crate::mapping::ba::{LargeWindow, LocalBaParams};
 use crate::mapping::{GrowthNeighbours, KeyframeGrowth, LocalMappingMode};
 use crate::tracking::optical_flow::LkKernel;
-use crate::tracking::pose_estimation::map_projection::MapProjectionConfig;
+use crate::tracking::pose_estimation::map_projection::{KeyframeObservations, MapProjectionConfig};
 use crate::tracking::pose_gate::PoseGate;
 use crate::tracking::relocalization::RelocalizationSolver;
-use crate::tracking::{KeyframePolicy, TrackingLossRecoveryPolicy};
+use crate::tracking::{KeyframePolicy, KeyframeRules, LocalMapRules, TrackingLossRecoveryPolicy};
 
 use super::recovery::RecoveryConfig;
 use super::stillness::{HEARTBEAT_SETTLED_SEC, HEARTBEAT_UNSETTLED_SEC};
@@ -398,6 +398,41 @@ pub struct TrackingConfig {
     pub imu_trust: ImuTrustMode,
     /// The inlier count a pose-inertial solve must keep for its frame to track.
     pub pose_inertial_min_inliers: PoseInertialMinInliers,
+    /// How tracking picks its local keyframes and reference.
+    pub local_map: LocalMapRules,
+    /// The velocity a frame's prediction starts from.
+    pub frame_velocity: FrameVelocity,
+    /// What follows a local-BA write-back under `pose_inertial: Off`.
+    pub snapback_fix: SnapbackFix,
+}
+
+/// What follows a local-BA write-back that moved the reference keyframe.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum SnapbackFix {
+    /// Nothing: the next frame is tracked as any other.
+    #[default]
+    Off,
+    /// On the first frame after a write-back, a `LastKeyframe` pose-inertial
+    /// solve anchored at the corrected keyframe (`Tracking.cc:2982-2991`).
+    /// Needs an IMU and `pose_inertial: Off`.
+    AnchorNextFrame,
+}
+
+/// The velocity a frame's prediction starts from when the reference is the
+/// last keyframe. Read only with [`PoseInertial::Off`]; the pose-inertial
+/// modes carry their own frame state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum FrameVelocity {
+    /// The keyframe's velocity, at the keyframe's timestamp, every frame.
+    #[default]
+    KeyframeVelocity,
+    /// The keyframe's velocity propagated on the IMU over `[t_kf, t_prev]`
+    /// with the keyframe's bias, so a one-frame prediction from the previous
+    /// frame starts at that frame's velocity (ORB-SLAM3 `Tracking.cc:1746-1758`).
+    /// Needs an IMU.
+    PropagatedFromKeyframe,
 }
 
 /// A pose-inertial solve per frame (the idea of PR #195, credit Astik):
@@ -448,6 +483,8 @@ pub struct MappingConfig {
     /// the new keyframe, from which a keyframe pair grows map points in that
     /// camera; `0.0` is off.
     pub growth_min_baseline_ratio: f64,
+    /// Which tracked matches a new keyframe links; `AllMatches` by default.
+    pub keyframe_observations: KeyframeObservations,
 }
 
 /// The local BA / VI-BA window and its solve. The defaults are the
@@ -680,6 +717,18 @@ impl fmt::Display for SystemConfig {
             Some(secs) => writeln!(f, ", at most {secs} s apart")?,
             None => writeln!(f)?,
         }
+        if k.rules != KeyframeRules::Kornia {
+            writeln!(f, "  keyframe rules: {:?}", k.rules)?;
+        }
+        if orb.tracking.local_map != LocalMapRules::Kornia {
+            writeln!(f, "  local map: {:?}", orb.tracking.local_map)?;
+        }
+        if orb.tracking.frame_velocity != FrameVelocity::KeyframeVelocity {
+            writeln!(f, "  frame velocity: {:?}", orb.tracking.frame_velocity)?;
+        }
+        if orb.tracking.snapback_fix != SnapbackFix::Off {
+            writeln!(f, "  snapback fix: {:?}", orb.tracking.snapback_fix)?;
+        }
         if k.stillness.observes() {
             writeln!(
                 f,
@@ -762,6 +811,13 @@ impl fmt::Display for SystemConfig {
                 f,
                 "  growth: pairs under baseline/depth {} skipped",
                 orb.mapping.growth_min_baseline_ratio
+            )?;
+        }
+        if orb.mapping.keyframe_observations != KeyframeObservations::AllMatches {
+            writeln!(
+                f,
+                "  keyframe observations: {:?}",
+                orb.mapping.keyframe_observations
             )?;
         }
         let ba = &orb.mapping.local_ba;

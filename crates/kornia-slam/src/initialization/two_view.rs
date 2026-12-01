@@ -187,6 +187,8 @@ pub fn try_initialize_two_view<D: Descriptor>(
             pose,
             matches,
             inliers,
+            most_voted_keyframe: None,
+            withheld: Vec::new(),
         },
         points3d: result.points3d,
         inlier_indices: result.inlier_indices,
