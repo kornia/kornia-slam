@@ -1107,6 +1107,7 @@ impl SlamSystem {
         let min_points = if self.state.reseeding() {
             keyframe.velocity_world = self.state.velocity_world;
             keyframe.imu_bias = self.inertial.bias;
+            keyframe.segment_start = true;
             self.recovery.min_seed_points
         } else {
             self.recovery.min_cold_start_points
