@@ -22,7 +22,7 @@ pub fn print_counters(system: &SlamSystem, klt_first: bool) {
     if counters.stillness != Default::default() {
         eprintln!("{}", stillness_summary(&counters.stillness));
     }
-    // Only with klt_first, so default runs print what they printed before.
+    // Only with flow.first, so default runs print what they printed before.
     if klt_first {
         eprintln!("{}", flow_summary(&system.flow_counters()));
     }
@@ -84,7 +84,7 @@ fn stillness_summary(c: &kornia_slam::system::StillnessCounters) -> String {
     )
 }
 
-/// The `[summary] flow` line of a `klt_first` run.
+/// The `[summary] flow` line of a `flow.first` run.
 fn flow_summary(c: &kornia_slam::system::FlowCounters) -> String {
     format!(
         "[summary] flow flow_frames={} flow_keyframe_due={} flow_refused={} flow_unavailable={} \

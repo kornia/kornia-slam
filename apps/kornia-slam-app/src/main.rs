@@ -23,7 +23,6 @@ mod vio;
 use config::RunConfig;
 use kornia_sensors::rig_calibration::RigCalibration;
 use kornia_slam::SlamSystem;
-use kornia_slam::system::FrontendConfig;
 use source::OpenedSource;
 
 #[derive(argh::FromArgs)]
@@ -245,7 +244,7 @@ fn open_session(
 }
 
 /// The system the run file describes, with the startup lines it prints;
-/// also whether `klt_first` is on, for the flow summary.
+/// also whether `flow.first` is on, for the flow summary.
 fn build_system(
     run: RunConfig,
     rig: kornia_sensors::SensorRig,
@@ -260,8 +259,7 @@ fn build_system(
         .loop_closing
         .vocabulary()
         .map(std::path::Path::to_path_buf);
-    let FrontendConfig::Orb(frontend) = orb.frontend;
-    let klt_first = frontend.klt_first.min_tracks().is_some();
+    let klt_first = orb.flow.first.min_tracks().is_some();
     let mut system = SlamSystem::build(run.system, rig).map_err(|e| e.to_string())?;
     system.set_debug(debug);
     if recording {

@@ -264,6 +264,7 @@ fn sensor_rig(
         .collect();
     let imu = imu.then(|| ImuCalibration {
         noise: dataset.calibration.imu_noise,
+        bias_limits: Default::default(),
         camera_to_body: cameras[primary].camera_to_body,
     });
     rig_from_body_extrinsics(&extrinsics, primary, imu)

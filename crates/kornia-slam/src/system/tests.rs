@@ -699,7 +699,7 @@ mod keyframe_evidence {
 
 mod klt_first {
     use super::*;
-    use crate::system::config::KltFirst;
+    use crate::system::config::{FlowOnlyFrames, KltFirst};
 
     /// A synchronous stereo system tracking by optical flow first.
     fn stereo_klt_first(min_tracks: usize) -> SlamSystem {
@@ -714,9 +714,9 @@ mod klt_first {
         let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline else {
             unreachable!()
         };
-        orb.frontend = FrontendConfig::Orb(OrbFrontendConfig {
-            klt_first: KltFirst::Enabled { min_tracks },
-            ..OrbFrontendConfig::default()
+        orb.flow.first = KltFirst::Enabled(FlowOnlyFrames {
+            min_tracks,
+            pose: FlowPose::RansacPnp,
         });
         orb.keyframes.stillness = stillness;
         SlamSystem::build(
@@ -783,13 +783,10 @@ mod klt_first {
         let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline else {
             unreachable!()
         };
-        orb.frontend = FrontendConfig::Orb(OrbFrontendConfig {
-            klt_prediction: crate::system::config::KltPrediction::Enabled {
-                max_level: 1,
-                max_iter: 10,
-            },
-            ..OrbFrontendConfig::default()
-        });
+        orb.flow.prediction = crate::system::config::KltPrediction::Enabled {
+            max_level: 1,
+            max_iter: 10,
+        };
         let system = SlamSystem::build(config, SensorRig::mono(camera(), IMAGE_SIZE)).unwrap();
         assert_eq!(system.predicted_flow_search(true, true), Some((1, 10)));
         assert_eq!(system.predicted_flow_search(true, false), None);
@@ -804,13 +801,10 @@ mod klt_first {
         let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline else {
             unreachable!()
         };
-        orb.frontend = FrontendConfig::Orb(OrbFrontendConfig {
-            klt_prediction: crate::system::config::KltPrediction::Enabled {
-                max_level: 1,
-                max_iter: 10,
-            },
-            ..OrbFrontendConfig::default()
-        });
+        orb.flow.prediction = crate::system::config::KltPrediction::Enabled {
+            max_level: 1,
+            max_iter: 10,
+        };
         let mut system = SlamSystem::build(config, SensorRig::mono(camera(), IMAGE_SIZE)).unwrap();
         assert_eq!(system.predicted_flow_search(true, true), Some((1, 10)));
         system.state.lost_since_sec = Some(1.0);
@@ -940,21 +934,32 @@ mod klt_first {
 
 mod windowed_flow {
     use super::*;
-    use crate::system::config::KltFirst;
-    use crate::tracking::optical_flow::LkKernel;
+    use crate::system::config::{FlowConfig, FlowKernel, FlowOnlyFrames, KltFirst, WindowedFlow};
     use crate::tracking::parallax::tests::{frame_seeing_points, map_with_keyframe_at};
 
-    fn windowed(frontend: OrbFrontendConfig) -> SystemConfig {
+    /// `flow` on `WindowedU8` with an 11 px window, its other kernel knobs
+    /// kept.
+    fn windowed(flow: FlowConfig) -> SystemConfig {
         let mut config = config(CameraSelection::Stereo, false, LoopClosingMode::Disabled);
         let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline else {
             unreachable!()
         };
-        orb.frontend = FrontendConfig::Orb(OrbFrontendConfig {
-            klt_kernel: LkKernel::WindowedU8,
-            klt_window: 11,
-            ..frontend
-        });
+        let kernel = flow.kernel.windowed().unwrap_or_default();
+        orb.flow = FlowConfig {
+            kernel: FlowKernel::WindowedU8(WindowedFlow {
+                window: 11,
+                ..kernel
+            }),
+            ..flow
+        };
         config
+    }
+
+    fn adopting() -> FlowConfig {
+        FlowConfig {
+            adopt_landmarks: true,
+            ..FlowConfig::default()
+        }
     }
 
     fn stereo_rig() -> SensorRig {
@@ -964,8 +969,7 @@ mod windowed_flow {
     /// A stereo system on `WindowedU8` whose tracks follow the 9 landmarks
     /// of keyframe 0.
     fn system() -> SlamSystem {
-        let mut system =
-            SlamSystem::build(windowed(OrbFrontendConfig::default()), stereo_rig()).unwrap();
+        let mut system = SlamSystem::build(windowed(FlowConfig::default()), stereo_rig()).unwrap();
         *system.map.lock().unwrap() = map_with_keyframe_at(Pose3d::IDENTITY);
         system.state.current_keyframe_idx = Some(0);
         system.state.last_keyframe_idx = Some(0);
@@ -998,11 +1002,7 @@ mod windowed_flow {
     #[test]
     fn adoption_needs_the_keyframe_as_the_previous_flow_frame() {
         let adopting = |captures: &[u64]| {
-            let frontend = OrbFrontendConfig {
-                adopt_landmarks: true,
-                ..OrbFrontendConfig::default()
-            };
-            let mut system = SlamSystem::build(windowed(frontend), stereo_rig()).unwrap();
+            let mut system = SlamSystem::build(windowed(adopting()), stereo_rig()).unwrap();
             *system.map.lock().unwrap() = map_with_keyframe_at(Pose3d::IDENTITY);
             system.state.last_keyframe_idx = Some(0);
             system.next_frame_idx = 2;
@@ -1025,11 +1025,7 @@ mod windowed_flow {
         SlamSystem,
         crate::mapping::keyframe_mapping::KeyframeGrowthPlan,
     ) {
-        let frontend = OrbFrontendConfig {
-            adopt_landmarks: true,
-            ..OrbFrontendConfig::default()
-        };
-        let mut config = windowed(frontend);
+        let mut config = windowed(adopting());
         let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline else {
             unreachable!()
         };
@@ -1080,20 +1076,15 @@ mod windowed_flow {
     /// keyframe, so growth landing later would never be adopted.
     #[test]
     fn worker_growth_with_adoption_needs_the_windowed_kernel() {
-        let mut config = windowed(OrbFrontendConfig::default());
+        let mut config = windowed(FlowConfig::default());
         let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline else {
             unreachable!()
         };
-        orb.frontend = FrontendConfig::Orb(OrbFrontendConfig {
-            adopt_landmarks: true,
-            klt_kernel: LkKernel::F32,
-            klt_window: 21,
-            ..OrbFrontendConfig::default()
-        });
+        orb.flow = adopting();
         orb.mapping.keyframe_growth = KeyframeGrowth::Mapping;
         assert!(matches!(
             SlamSystem::build(config, stereo_rig()),
-            Err(BuildError::Config(ConfigError::FrontendKnobNeeds {
+            Err(BuildError::Config(ConfigError::FlowKnobNeeds {
                 knob: "adopt_landmarks",
                 ..
             }))
@@ -1128,8 +1119,7 @@ mod windowed_flow {
     /// output still holds the last step's counts.
     #[test]
     fn a_frame_without_tracks_reports_no_flow_step() {
-        let mut system =
-            SlamSystem::build(windowed(OrbFrontendConfig::default()), stereo_rig()).unwrap();
+        let mut system = SlamSystem::build(windowed(FlowConfig::default()), stereo_rig()).unwrap();
         system.set_debug(true);
         system.next_frame_idx = 1;
         assert!(system.tracker.tracks().is_empty());
@@ -1217,14 +1207,7 @@ mod windowed_flow {
     /// its keypoints, once.
     #[test]
     fn a_keyframes_landmarks_are_adopted_on_the_next_frame() {
-        let mut system = SlamSystem::build(
-            windowed(OrbFrontendConfig {
-                adopt_landmarks: true,
-                ..OrbFrontendConfig::default()
-            }),
-            stereo_rig(),
-        )
-        .unwrap();
+        let mut system = SlamSystem::build(windowed(adopting()), stereo_rig()).unwrap();
         *system.map.lock().unwrap() = map_with_keyframe_at(Pose3d::IDENTITY);
         system.state.last_keyframe_idx = Some(0);
         // Frame 1 is being processed, so tracks refer to keyframe 0's frame.
@@ -1265,22 +1248,26 @@ mod windowed_flow {
     fn window_only_flow_tracks_frames_between_keyframes() {
         for flow_pose in [FlowPose::RansacPnp, FlowPose::AnalyticGn { max_iter: 3 }] {
             let mut system = SlamSystem::build(
-                windowed(OrbFrontendConfig {
-                    klt_first: KltFirst::Enabled { min_tracks: 30 },
-                    track_refill: TrackRefill::Enabled {
-                        per_camera: 120,
-                        min_spacing_px: 15.0,
-                        refill_below: 0.8,
-                        border_px: 9,
-                    },
-                    forward_backward: ForwardBackward::Enabled {
-                        max_round_trip_px: 0.6,
-                        max_iter: 4,
-                        every_n_frames: 1,
-                    },
-                    adopt_landmarks: true,
-                    flow_pose,
-                    ..OrbFrontendConfig::default()
+                windowed(FlowConfig {
+                    first: KltFirst::Enabled(FlowOnlyFrames {
+                        min_tracks: 30,
+                        pose: flow_pose,
+                    }),
+                    kernel: FlowKernel::WindowedU8(WindowedFlow {
+                        refill: TrackRefill::Enabled {
+                            per_camera: 120,
+                            min_spacing_px: 15.0,
+                            refill_below: 0.8,
+                            border_px: 9,
+                        },
+                        forward_backward: ForwardBackward::Enabled {
+                            max_round_trip_px: 0.6,
+                            max_iter: 4,
+                            every_n_frames: 1,
+                        },
+                        ..WindowedFlow::default()
+                    }),
+                    ..adopting()
                 }),
                 stereo_rig(),
             )
@@ -1811,20 +1798,25 @@ mod pose_gate {
     /// does not judge it; its ORB frames are still judged.
     #[test]
     fn the_gate_skips_a_lock_free_flow_frame() {
-        use crate::system::config::KltFirst;
-        use crate::tracking::optical_flow::LkKernel;
+        use crate::system::config::{
+            FlowConfig, FlowKernel, FlowOnlyFrames, KltFirst, WindowedFlow,
+        };
         let mut config = config(CameraSelection::Stereo, true, LoopClosingMode::Disabled);
         let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline else {
             unreachable!()
         };
-        orb.frontend = FrontendConfig::Orb(OrbFrontendConfig {
-            klt_kernel: LkKernel::WindowedU8,
-            klt_window: 11,
-            klt_first: KltFirst::Enabled { min_tracks: 30 },
+        orb.flow = FlowConfig {
+            first: KltFirst::Enabled(FlowOnlyFrames {
+                min_tracks: 30,
+                pose: FlowPose::AnalyticGn { max_iter: 3 },
+            }),
             adopt_landmarks: true,
-            flow_pose: FlowPose::AnalyticGn { max_iter: 3 },
-            ..OrbFrontendConfig::default()
-        });
+            kernel: FlowKernel::WindowedU8(WindowedFlow {
+                window: 11,
+                ..WindowedFlow::default()
+            }),
+            ..FlowConfig::default()
+        };
         orb.tracking_loss.pose_gate = PoseGate::Innovation(InnovationGate {
             mode: InnovationMode::Observe,
         });
@@ -1861,15 +1853,15 @@ mod pose_gate {
     /// as `flow_refused`.
     #[test]
     fn every_deferred_frame_lands_in_one_flow_bucket() {
-        use crate::system::config::KltFirst;
         let mut config = config(CameraSelection::Stereo, true, LoopClosingMode::Disabled);
         let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline else {
             unreachable!()
         };
-        orb.frontend = FrontendConfig::Orb(OrbFrontendConfig {
-            klt_first: KltFirst::Enabled { min_tracks: 30 },
-            ..OrbFrontendConfig::default()
-        });
+        orb.flow.first =
+            crate::system::config::KltFirst::Enabled(crate::system::config::FlowOnlyFrames {
+                min_tracks: 30,
+                pose: FlowPose::RansacPnp,
+            });
         orb.tracking_loss.grace.min_keyframes_for_grace = 0;
         let mut system = SlamSystem::build(config, stereo_imu_rig()).unwrap();
         let buckets = |system: &SlamSystem| {
@@ -1931,16 +1923,16 @@ mod pose_gate {
     #[test]
     fn a_failed_extraction_after_a_refusal_counts_the_retry_once() {
         use crate::inertial::trust::ImuTrustMode;
-        use crate::system::config::KltFirst;
         let build = || {
             let mut config = config(CameraSelection::Stereo, true, LoopClosingMode::Disabled);
             let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline else {
                 unreachable!()
             };
-            orb.frontend = FrontendConfig::Orb(OrbFrontendConfig {
-                klt_first: KltFirst::Enabled { min_tracks: 30 },
-                ..OrbFrontendConfig::default()
-            });
+            orb.flow.first =
+                crate::system::config::KltFirst::Enabled(crate::system::config::FlowOnlyFrames {
+                    min_tracks: 30,
+                    pose: FlowPose::RansacPnp,
+                });
             orb.tracking.imu_trust = ImuTrustMode::Covariance { search_sigmas: 3.0 };
             orb.tracking_loss.grace.min_keyframes_for_grace = 0;
             SlamSystem::build(config, stereo_imu_rig()).unwrap()
@@ -2578,6 +2570,27 @@ mod recovery_after_loss {
         assert!(system.state.bridge_anchor.is_some());
     }
 
+    /// A 3.3 m coast over the same 0.55 s is 6 m/s: past the walking default,
+    /// within a platform's configured cap, for the gap and the runaway window.
+    #[test]
+    fn the_coast_speed_cap_is_the_configured_one() {
+        let capped = |max_coast_speed_mps| {
+            let mut system = lost_metric_system(4.3, |orb| {
+                orb.tracking_loss.reseed.keep_inertial = true;
+                orb.tracking_loss.reseed.min_seed_points = 10;
+                orb.tracking_loss.reseed.max_coast_speed_mps = max_coast_speed_mps;
+            });
+            system.runaway.record(3.0, Vec3F64::ZERO);
+            system.runaway.record(13.0, Vec3F64::new(60.0, 0.0, 0.0));
+            let runaway = system.runaway.runaway();
+            system.runaway.clear();
+            system.give_up(&stereo_frame(140), 0.5);
+            (runaway, system.state.pose_world_to_cam)
+        };
+        assert_eq!(capped(4.0), (true, centred_at(1.0)));
+        assert_eq!(capped(8.0), (false, centred_at(4.3)));
+    }
+
     #[test]
     fn a_runaway_coast_seeds_at_the_last_tracked_pose_at_rest_without_a_bridge() {
         let mut system = kept(-8.1e57);
@@ -3091,12 +3104,58 @@ mod recovery_after_loss {
         covariance[(6, 7)] = 3.0;
         covariance[(7, 6)] = 3.0;
 
-        let KeyframeGap::Reseeded { sigma_m, sigma_rad } = bridge_gap(&covariance, 0.0) else {
+        let KeyframeGap::Reseeded { sigma_m, sigma_rad } = bridge_gap(
+            &covariance,
+            0.0,
+            recovery::BRIDGE_ACCEL_BIAS_SIGMA,
+            recovery::BRIDGE_GYRO_BIAS_SIGMA,
+        ) else {
             unreachable!("a re-seed gap")
         };
 
         assert!((sigma_m - 7f64.sqrt()).abs() < 1e-12, "{sigma_m}");
         assert!((sigma_rad - 2.0).abs() < 1e-12, "{sigma_rad}");
+    }
+
+    /// `Fixed` keeps the constants whatever the IMU; `ImuRandomWalk` reads the
+    /// rig's bias random walk over the gap, sigma * sqrt(4 s) = 2 sigma.
+    #[test]
+    fn the_bridge_bias_follows_the_imu_only_under_the_random_walk() {
+        use recovery::BridgeBias;
+        let imu = |accel_bias_noise, gyro_bias_noise| kornia_sensors::imu::ImuCalib {
+            gyro_noise: 1.6968e-4,
+            accel_noise: 2.0e-3,
+            gyro_bias_noise,
+            accel_bias_noise,
+        };
+        let (quiet, noisy) = (imu(3.0e-3, 2.0e-5), imu(3.0e-2, 2.0e-4));
+        let gap = |bias: BridgeBias, noise| {
+            let (accel, gyro) = bias.sigmas(&noise, 4.0);
+            let KeyframeGap::Reseeded { sigma_m, sigma_rad } =
+                bridge_gap(&Mat9F64::zeros(), 4.0, accel, gyro)
+            else {
+                unreachable!("a re-seed gap")
+            };
+            (sigma_m, sigma_rad)
+        };
+        let close = |(m, r): (f64, f64), (em, er): (f64, f64)| {
+            assert!((m - em).abs() < 1e-12 && (r - er).abs() < 1e-12, "{m} {r}");
+        };
+        let velocity = recovery::BRIDGE_VELOCITY_SIGMA_MPS * 4.0;
+        for noise in [quiet, noisy] {
+            close(
+                gap(BridgeBias::Fixed, noise),
+                (velocity + 0.5 * 0.2 * 16.0, 0.08 * 4.0),
+            );
+        }
+        close(
+            gap(BridgeBias::ImuRandomWalk, quiet),
+            (velocity + 0.5 * 6.0e-3 * 16.0, 4.0e-5 * 4.0),
+        );
+        close(
+            gap(BridgeBias::ImuRandomWalk, noisy),
+            (velocity + 0.5 * 6.0e-2 * 16.0, 4.0e-4 * 4.0),
+        );
     }
 
     /// An unbridged re-seed is placed to within the coast speed over the time
@@ -3110,13 +3169,41 @@ mod recovery_after_loss {
         let KeyframeGap::Reseeded { sigma_m, sigma_rad } = system.unbridged_reseed_gap(12.5) else {
             unreachable!("a re-seed gap")
         };
-        assert_eq!(sigma_m, recovery::MAX_COAST_SPEED_MPS * 2.5);
-        let expected = gyro_noise * 2.5f64.sqrt() + recovery::MAX_GYRO_BIAS * 2.5;
+        assert_eq!(
+            sigma_m,
+            recovery::RecoveryConfig::default().max_coast_speed_mps * 2.5
+        );
+        let expected =
+            gyro_noise * 2.5f64.sqrt() + kornia_sensors::ImuBiasLimits::default().gyro * 2.5;
         assert!(
             (sigma_rad - expected).abs() < 1e-12,
             "{sigma_rad} {expected}"
         );
         assert!((sigma_rad - 0.750268).abs() < 1e-6, "{sigma_rad}");
+    }
+
+    /// The same gap reads the configured coast cap and the rig's gyro limit:
+    /// 8 m/s * 2.5 s and 0.1 rad/s * 2.5 s.
+    #[test]
+    fn an_unbridged_reseed_gap_reads_the_configured_cap_and_the_rigs_gyro_limit() {
+        let mut system = lost_metric_system(7.0, |orb| {
+            orb.tracking_loss.reseed.keep_inertial = true;
+            orb.tracking_loss.reseed.min_seed_points = 10;
+            orb.tracking_loss.reseed.max_coast_speed_mps = 8.0;
+        });
+        if let Some(imu) = system.rig.imu.as_mut() {
+            imu.bias_limits.gyro = 0.1;
+        }
+        let gyro_noise = system.rig.imu_noise().gyro_noise;
+        let KeyframeGap::Reseeded { sigma_m, sigma_rad } = system.unbridged_reseed_gap(12.5) else {
+            unreachable!("a re-seed gap")
+        };
+        assert_eq!(sigma_m, 8.0 * 2.5);
+        let expected = gyro_noise * 2.5f64.sqrt() + 0.1 * 2.5;
+        assert!(
+            (sigma_rad - expected).abs() < 1e-12,
+            "{sigma_rad} {expected}"
+        );
     }
 
     /// A held seed sits where the camera was last tracked (9.95 s), so its gap
@@ -3133,12 +3220,14 @@ mod recovery_after_loss {
 
         let gap_sec = 15.0 - 9.95;
         assert!(
-            (sigma_m - recovery::MAX_COAST_SPEED_MPS * gap_sec).abs() < 1e-9,
+            (sigma_m - recovery::RecoveryConfig::default().max_coast_speed_mps * gap_sec).abs()
+                < 1e-9,
             "{sigma_m}"
         );
         assert!((sigma_m - 20.2).abs() < 1e-9);
         let gyro_noise = system.rig.imu_noise().gyro_noise;
-        let rotation = gyro_noise * gap_sec.sqrt() + recovery::MAX_GYRO_BIAS * gap_sec;
+        let rotation =
+            gyro_noise * gap_sec.sqrt() + kornia_sensors::ImuBiasLimits::default().gyro * gap_sec;
         assert!((sigma_rad - rotation).abs() < 1e-12, "{sigma_rad}");
     }
 
@@ -3423,6 +3512,35 @@ mod recovery_after_loss {
 
         assert_eq!(system.inertial.bias.accel, Vec3F64::ZERO);
         assert_eq!(system.inertial.bias.gyro, Vec3F64::new(0.01, 0.0, 0.0));
+    }
+
+    /// The envelope is the IMU's, from the rig calibration: 0.4 m/s^2 is
+    /// kept under the default 0.5 and zeroed under a rig limit of 0.3.
+    #[test]
+    fn the_bias_envelope_is_the_rigs() {
+        let reseeded_accel = |limit: Option<f64>| {
+            let mut system = kept(7.0);
+            if let (Some(limit), Some(imu)) = (limit, system.rig.imu.as_mut()) {
+                imu.bias_limits.accel = limit;
+            }
+            system.inertial.bias.accel = Vec3F64::new(0.4, 0.0, 0.0);
+            system.give_up(&stereo_frame(140), 5.0);
+            system.inertial.bias.accel
+        };
+        assert_eq!(reseeded_accel(None), Vec3F64::new(0.4, 0.0, 0.0));
+        assert_eq!(reseeded_accel(Some(0.3)), Vec3F64::ZERO);
+        // 0.2 rad/s is kept under the default 0.3 and zeroed under 0.1.
+        let reseeded_gyro = |limit: Option<f64>| {
+            let mut system = kept(7.0);
+            if let (Some(limit), Some(imu)) = (limit, system.rig.imu.as_mut()) {
+                imu.bias_limits.gyro = limit;
+            }
+            system.inertial.bias.gyro = Vec3F64::new(0.0, 0.0, 0.2);
+            system.give_up(&stereo_frame(140), 5.0);
+            system.inertial.bias.gyro
+        };
+        assert_eq!(reseeded_gyro(None), Vec3F64::new(0.0, 0.0, 0.2));
+        assert_eq!(reseeded_gyro(Some(0.1)), Vec3F64::ZERO);
     }
 
     /// The coast was integrated with the bias a reset throws away, so its

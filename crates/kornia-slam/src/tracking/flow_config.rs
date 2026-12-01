@@ -1,4 +1,4 @@
-//! Knobs of the `WindowedU8` flow step, shared by the tracking config and
+//! Knobs of the `WindowedU8` flow step, shared by the flow config and
 //! the flow tracker.
 
 /// The search for `WindowedU8` tracks that failed at the first level.
@@ -54,6 +54,6 @@ pub enum GyroGuess {
     Off,
     /// The previous ray rotated by the preintegrated gyro rotation. The
     /// full-pyramid kernels read it on the trusted predicted search only, so
-    /// they need `klt_prediction`.
+    /// they need `flow.prediction`.
     RotatedRay,
 }
