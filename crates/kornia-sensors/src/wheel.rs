@@ -27,6 +27,8 @@ pub enum WheelError {
     InvalidNoise,
     #[error("wheel kinematics parameters are not usable")]
     InvalidKinematics,
+    #[error("no wheel rates are known to integrate with yet")]
+    NoRates,
 }
 
 /// What the wheel encoders report, `[left, right]`.
@@ -286,8 +288,9 @@ fn se2_exp([a, b, w]: [f64; 3]) -> ([f64; 3], Mat3F64) {
 /// arc of constant twist: tick readings give the mean wheel rates over the
 /// interval exactly, angular-velocity readings are averaged (trapezoidal).
 /// To preintegrate consecutive keyframe intervals, read [`Self::motion`] and
-/// call [`Self::restart`]; the next interval starts at the last measurement,
-/// so composing the pieces gives the whole.
+/// call [`Self::restart`]; the next interval starts where the last one
+/// ended, so composing the pieces gives the whole. [`Self::integrate_until`]
+/// ends an interval between two measurements.
 #[derive(Debug, Clone)]
 pub struct WheelPreintegration<K = DifferentialDrive> {
     kinematics: K,
@@ -295,6 +298,10 @@ pub struct WheelPreintegration<K = DifferentialDrive> {
     motion: PlanarMotion,
     dt: f64,
     last: Option<WheelMeasurement>,
+    /// Time past `last` already integrated by [`Self::integrate_until`].
+    split: Option<f64>,
+    /// Rates of the last integrated measurement interval.
+    last_rates: Option<[f64; 2]>,
 }
 
 impl<K: WheelKinematics> WheelPreintegration<K> {
@@ -312,6 +319,8 @@ impl<K: WheelKinematics> WheelPreintegration<K> {
             motion: PlanarMotion::IDENTITY,
             dt: 0.0,
             last: None,
+            split: None,
+            last_rates: None,
         })
     }
 
@@ -325,13 +334,19 @@ impl<K: WheelKinematics> WheelPreintegration<K> {
         self.dt
     }
 
-    /// The last integrated measurement, where the next interval starts.
+    /// The last integrated measurement.
     pub fn last(&self) -> Option<&WheelMeasurement> {
         self.last.as_ref()
     }
 
-    /// Clears the accumulated motion, keeping the last measurement as the
-    /// new start.
+    /// The time integrated up to, seconds: the last measurement's, or a later
+    /// [`Self::integrate_until`] stamp. The next interval starts there.
+    pub fn integrated_until(&self) -> Option<f64> {
+        self.split.or(self.last.map(|m| m.timestamp))
+    }
+
+    /// Clears the accumulated motion; the next interval starts at
+    /// [`Self::integrated_until`].
     pub fn restart(&mut self) {
         self.motion = PlanarMotion::IDENTITY;
         self.dt = 0.0;
@@ -366,16 +381,97 @@ impl<K: WheelKinematics> WheelPreintegration<K> {
         if dt == 0.0 {
             return Err(WheelError::Duplicate(measurement.timestamp));
         }
-        let rates = match (last.reading, measurement.reading) {
+        let from = self.split.unwrap_or(last.timestamp);
+        if measurement.timestamp <= from {
+            return Err(WheelError::OutOfOrder {
+                timestamp: measurement.timestamp,
+                last: from,
+            });
+        }
+        let rates = self.rates(&last, measurement)?;
+        self.advance(rates, measurement.timestamp - from)?;
+        self.last = Some(*measurement);
+        self.split = None;
+        self.last_rates = Some(rates);
+        Ok(())
+    }
+
+    /// Integrates up to `stamp`, between the last measurement and `next`, at
+    /// the constant twist of that measurement interval: exact for ticks, which
+    /// give its mean rates. Without `next` the last interval's rates are held.
+    /// A later [`Self::integrate`] of `next` integrates the rest, so the split
+    /// interval composes to the unsplit one.
+    ///
+    /// # Errors
+    ///
+    /// A non-finite `stamp`, a `stamp` before [`Self::integrated_until`], a
+    /// `next` that is invalid, non-finite, not after `stamp` or of the other
+    /// reading kind, or no rates to hold, leaves the state unchanged.
+    pub fn integrate_until(
+        &mut self,
+        stamp: f64,
+        next: Option<&WheelMeasurement>,
+    ) -> Result<(), WheelError> {
+        if !stamp.is_finite() {
+            return Err(WheelError::NonFinite);
+        }
+        let (Some(last), Some(from)) = (self.last, self.integrated_until()) else {
+            return Err(WheelError::NoRates);
+        };
+        if stamp < from {
+            return Err(WheelError::OutOfOrder {
+                timestamp: stamp,
+                last: from,
+            });
+        }
+        if stamp == from {
+            return Ok(());
+        }
+        let rates = match next {
+            Some(next) => {
+                if !next.valid {
+                    return Err(WheelError::Invalid);
+                }
+                if !is_finite(next) {
+                    return Err(WheelError::NonFinite);
+                }
+                if next.timestamp <= stamp {
+                    return Err(WheelError::OutOfOrder {
+                        timestamp: next.timestamp,
+                        last: stamp,
+                    });
+                }
+                self.rates(&last, next)?
+            }
+            None => self.last_rates.ok_or(WheelError::NoRates)?,
+        };
+        self.advance(rates, stamp - from)?;
+        self.split = Some(stamp);
+        Ok(())
+    }
+
+    /// Mean wheel rates from `last` to `next`, which is later.
+    fn rates(
+        &self,
+        last: &WheelMeasurement,
+        next: &WheelMeasurement,
+    ) -> Result<[f64; 2], WheelError> {
+        match (last.reading, next.reading) {
             (WheelReading::Ticks(from), WheelReading::Ticks(to)) => {
                 let delta = [to[0].wrapping_sub(from[0]), to[1].wrapping_sub(from[1])];
-                self.kinematics.wheel_rates_from_ticks(delta, dt)
+                Ok(self
+                    .kinematics
+                    .wheel_rates_from_ticks(delta, next.timestamp - last.timestamp))
             }
             (WheelReading::AngularVelocity(from), WheelReading::AngularVelocity(to)) => {
-                [0.5 * (from[0] + to[0]), 0.5 * (from[1] + to[1])]
+                Ok([0.5 * (from[0] + to[0]), 0.5 * (from[1] + to[1])])
             }
-            _ => return Err(WheelError::MixedReadings),
-        };
+            _ => Err(WheelError::MixedReadings),
+        }
+    }
+
+    /// Composes `dt` seconds at constant `rates` onto the motion.
+    fn advance(&mut self, rates: [f64; 2], dt: f64) -> Result<(), WheelError> {
         let step = self.interval_motion(rates, dt);
         let motion = self.motion.compose(&step);
         if !(motion.delta.iter().all(|v| v.is_finite()) && motion.covariance.is_finite()) {
@@ -383,7 +479,6 @@ impl<K: WheelKinematics> WheelPreintegration<K> {
         }
         self.motion = motion;
         self.dt += dt;
-        self.last = Some(*measurement);
         Ok(())
     }
 
@@ -459,6 +554,46 @@ mod tests {
             pre.integrate(&m).unwrap();
         }
         pre
+    }
+
+    /// Two keyframe intervals split between samples compose to the unsplit
+    /// whole, and each ends at its stamp: a turn at 10 Hz in ticks.
+    #[test]
+    fn integrate_until_splits_an_interval_at_the_stamp() {
+        let samples: Vec<_> = (0..=10)
+            .map(|i| WheelMeasurement::ticks(i as f64 * 0.1, [i * 40, i * 60]))
+            .collect();
+        let mut whole = WheelPreintegration::new(DRIVE, WheelNoise::default()).unwrap();
+        samples.iter().for_each(|m| whole.integrate(m).unwrap());
+
+        let mut split = WheelPreintegration::new(DRIVE, WheelNoise::default()).unwrap();
+        let mut pieces = Vec::new();
+        for m in &samples[..6] {
+            split.integrate(m).unwrap();
+        }
+        split.integrate_until(0.53, Some(&samples[6])).unwrap();
+        assert_eq!(split.integrated_until(), Some(0.53));
+        pieces.push(*split.motion());
+        split.restart();
+        split.integrate_until(0.57, Some(&samples[6])).unwrap();
+        for m in &samples[6..] {
+            split.integrate(m).unwrap();
+        }
+        pieces.push(*split.motion());
+        assert!((split.dt() - 0.47).abs() < 1e-12);
+        let composed = pieces[0].compose(&pieces[1]);
+        assert_delta(composed.delta, whole.motion().delta, 1e-12);
+        assert_matrix_near(composed.covariance, whole.motion().covariance, 1e-3);
+
+        // Held rates past the newest sample, then nothing to hold before any.
+        split.integrate_until(1.05, None).unwrap();
+        assert_eq!(split.integrated_until(), Some(1.05));
+        let mut empty = WheelPreintegration::new(DRIVE, WheelNoise::default()).unwrap();
+        assert_eq!(empty.integrate_until(0.1, None), Err(WheelError::NoRates));
+        assert!(matches!(
+            split.integrate_until(1.0, None),
+            Err(WheelError::OutOfOrder { .. })
+        ));
     }
 
     fn assert_delta(got: [f64; 3], want: [f64; 3], tol: f64) {

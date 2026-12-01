@@ -66,6 +66,18 @@ is renamed `FlowCameras`; `KltFirst::Disabled` is `KltFirst::Off` and `Enabled` 
 `WindowedU8`, `adopt_landmarks` with `Mapping` growth needs `WindowedU8`, `first` with `AllCameras` needs
 pinhole rig images).
 
+**Wheel odometry reaches local VI-BA (unit-tested only).** `SlamSystem::process_wheel(&[WheelMeasurement])`
+buffers encoder samples; with `rig.wheels` set, each pair of consecutive keyframes they cover becomes a
+`WheelOdomFactor` built from `kornia_sensors::wheel::WheelPreintegration`, and local visual-inertial BA adds
+it with a Huber kernel (chi² 12.59). Each factor spans the keyframe stamps exactly: the sample interval around
+a stamp is split there (`WheelPreintegration::integrate_until`, new), or the last rates are held to it when no
+later sample has arrived. An interval with more than 0.5 s between samples, or from the newest sample to the
+keyframe, gets no factor. The seed keyframes start the chain; a tracking reset, a re-seed or a relocalization
+jump breaks it, and an anchor keyframe leaves it open, as each does the IMU edge. The covariance is handed to
+the factor in start-frame axes and rotated once, inside the factor. Without wheels nothing changes. No source
+in the CLI produces wheel samples yet. `KeyframeJob` gains `wheel_factors`, `BuildError` gains `Wheel`, and
+`WheelError` gains `NoRates`.
+
 **Anchor keyframes, a re-seed's own window and propagated merges, opt-in (not scored on datasets).** Three
 knobs, each off by default, so default runs are unchanged bit for bit; the config header names one only
 when it is set.
