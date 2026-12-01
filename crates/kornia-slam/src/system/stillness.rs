@@ -296,7 +296,7 @@ impl SlamSystem {
         let start = self.stillness.sync(last);
         if let Some((idx, t)) = last {
             match start {
-                RunStart::Started => self.dbg(format!("[still] run kf={idx} t={t:.3} started")),
+                RunStart::Started => debug_line!(self, "[still] run kf={idx} t={t:.3} started"),
                 RunStart::Carried => {
                     let ref_t = self
                         .stillness
@@ -304,9 +304,10 @@ impl SlamSystem {
                         .as_ref()
                         .and_then(StillRun::reference_sec)
                         .unwrap_or(f64::NAN);
-                    self.dbg(format!(
+                    debug_line!(
+                        self,
                         "[still] run kf={idx} t={t:.3} carried ref_t={ref_t:.3}"
-                    ));
+                    );
                 }
                 RunStart::Unchanged => {}
             }
@@ -374,12 +375,13 @@ impl SlamSystem {
                 .run
                 .as_ref()
                 .map_or("none".to_string(), |r| format!("{:?}", r.vote()));
-            self.dbg(format!(
+            debug_line!(
+                self,
                 "[still] frame={frame_idx} t={timestamp_sec:.3} still={} by={} q={q:.3} \
                  pairs={pairs} bound={bound:.3} imu={imu}",
                 u8::from(verdict.still()),
                 verdict.voucher.map_or("-", Voter::name),
-            ));
+            );
         }
         verdict
     }
@@ -454,7 +456,7 @@ impl SlamSystem {
 
     fn note_still_ask(&mut self, frame_idx: usize, outcome: AskOutcome) {
         if self.stillness.note_ask(frame_idx, outcome) {
-            self.dbg(format!("[still] frame={frame_idx} ask={}", outcome.name()));
+            debug_line!(self, "[still] frame={frame_idx} ask={}", outcome.name());
         }
     }
 }
