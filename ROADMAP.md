@@ -38,6 +38,8 @@ Themes derived from ongoing studies of industrial and egocentric deployments. Th
 - [ ] Explore [Atlas](https://github.com/kornia/kornia-slam/issues/59), a manifold-native estimation and factor-graph foundation, as
       the base for BA, VI-BA and pose-graph optimization
 - [ ] Split `SlamSystem` into tracking, mapping, inertial, and loop-closing subsystems
+- [x] Sliding-window stereo-inertial odometry as its own pipeline, `pipeline: Vio(..)` beside
+      `OrbSlam(..)` (`kornia_slam::odometry`); not yet scored on datasets
 
 ## Tooling and integrations
 

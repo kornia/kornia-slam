@@ -5,8 +5,7 @@ use kornia_sensors::wheel::WheelError;
 use super::config::{
     CameraSelection, FlowCameras, FlowConfig, FlowPose, ForwardBackward, FrontendConfig, GyroGuess,
     KltRetry, LocalBaConfig, LoopClosingExecution, LoopClosingMode, LostRelocalization,
-    OrbSlamPipeline, PipelineDefinition, SensorSelection, SystemConfig, TrackRefill,
-    TrackingConfig,
+    OrbSlamPipeline, SensorSelection, SystemConfig, TrackRefill, TrackingConfig,
 };
 use super::validation::ConfigError;
 use crate::initialization::two_view::TwoViewInitConfig;
@@ -14,6 +13,7 @@ use crate::loop_closure::place_recognition::{VocabularyLoadError, load_vocabular
 use crate::loop_closure::{LoopCloser, LoopClosingConfig, LoopSolver};
 use crate::mapping::ba::LocalBaParams;
 use crate::mapping::{GrowthNeighbours, KeyframeGrowth, LocalMappingMode};
+use crate::odometry::OdometryError;
 use crate::tracking::flow_pool::FlowPoolError;
 use crate::tracking::optical_flow::LkKernel;
 use crate::tracking::pose_estimation::map_projection::MapProjectionConfig;
@@ -22,7 +22,8 @@ use crate::tracking::pose_gate::PoseGate;
 use super::recovery::RecoveryConfig;
 use crate::tracking::{KeyframePolicy, KeyframesWhileLost, TrackingLossRecoveryPolicy};
 
-/// A [`SlamSystem`](crate::SlamSystem) that cannot be built from its
+/// A [`SlamSystem`](crate::SlamSystem) or
+/// [`VioSystem`](crate::odometry::VioSystem) that cannot be built from its
 /// configuration and rig.
 #[derive(Debug, thiserror::Error)]
 pub enum BuildError {
@@ -34,6 +35,8 @@ pub enum BuildError {
     LoopWorker(#[from] std::io::Error),
     #[error(transparent)]
     FlowPool(#[from] FlowPoolError),
+    #[error(transparent)]
+    Odometry(#[from] OdometryError),
     #[error("wheels: {0}")]
     Wheel(#[from] WheelError),
 }
@@ -149,12 +152,30 @@ impl LocalBaConfig {
     }
 }
 
+/// An OrbSlam configuration: the selected sensors and the OrbSlam settings,
+/// so no helper below can run on another pipeline.
+#[derive(Clone, Copy)]
+pub(crate) struct OrbConfig<'a> {
+    pub sensors: SensorSelection,
+    pub orb: &'a OrbSlamPipeline,
+}
+
 impl SystemConfig {
+    /// The OrbSlam view of this configuration, `None` for another pipeline.
+    pub(crate) fn orb_config(&self) -> Option<OrbConfig<'_>> {
+        self.pipeline.orb().map(|orb| OrbConfig {
+            sensors: self.sensors,
+            orb,
+        })
+    }
+}
+
+impl OrbConfig<'_> {
     /// System settings for a rig returned by [`SensorSelection::select_rig`].
     ///
     /// Stereo close depth is resolved against the rig's baseline.
     pub(crate) fn settings(&self, rig: &SensorRig) -> SystemSettings {
-        let orb = self.orb();
+        let orb = self.orb;
         let stereo_baseline_m = match self.sensors.cameras {
             CameraSelection::Stereo => rig.rectified_stereo_baseline_m(),
             CameraSelection::Mono | CameraSelection::Rig => None,
@@ -210,14 +231,14 @@ impl SystemConfig {
             CameraSelection::Rig => rig.cameras().len(),
             CameraSelection::Mono | CameraSelection::Stereo => 1,
         };
-        self.orb().flow.validate_threads(cameras)
+        self.orb.flow.validate_threads(cameras)
     }
 
     /// Rejects `flow.first` with `cameras: AllCameras` on raw fisheye rig
     /// cameras: flowing them reads raw pixels as pinhole pixels. On the
     /// primary alone `first` stays inert on a raw primary.
     pub(crate) fn validate_raw_fisheye(&self, rig: &SensorRig) -> Result<(), ConfigError> {
-        let flow = &self.orb().flow;
+        let flow = &self.orb.flow;
         let raw = rig.cameras().iter().any(|camera| camera.is_fisheye());
         let flowed = flow.cameras == FlowCameras::AllCameras;
         if raw && flowed && flow.first.min_tracks().is_some() {
@@ -231,7 +252,7 @@ impl SystemConfig {
 
     /// Feature extractor settings for the configured frontend.
     pub(crate) fn orb_detector(&self) -> OrbDetector {
-        let FrontendConfig::Orb(frontend) = self.orb().frontend;
+        let FrontendConfig::Orb(frontend) = self.orb.frontend;
         OrbDetector {
             n_keypoints: frontend.n_keypoints,
             ..OrbDetector::default()
@@ -242,7 +263,7 @@ impl SystemConfig {
     /// loop closing is enabled. With the IMU selected, correction waits for
     /// inertial initialization.
     pub(crate) fn loop_closer(&self, rig: &SensorRig) -> Result<Option<LoopCloser>, BuildError> {
-        let orb = self.orb();
+        let orb = self.orb;
         let LoopClosingMode::Enabled {
             vocabulary,
             graph,
@@ -264,10 +285,5 @@ impl SystemConfig {
         };
         let closer = LoopCloser::new(load_vocabulary(vocabulary)?, config, rig.imu.is_some());
         Ok(Some(closer.with_solver(solver)))
-    }
-
-    fn orb(&self) -> &OrbSlamPipeline {
-        let PipelineDefinition::OrbSlam(orb) = &self.pipeline;
-        orb
     }
 }

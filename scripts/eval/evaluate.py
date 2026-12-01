@@ -118,8 +118,14 @@ def load_kornia(seq, path, log):
 
 def load_tum(path):
     rows = []
+    segments = 1
     for line in lines(path):
         line = line.strip()
+        # kornia-slam's Vio pipeline marks each restart from the origin; the
+        # segments share no frame, so one alignment over them is meaningless.
+        if re.fullmatch(r'# segment \d+', line):
+            segments += 1
+            continue
         if not line or line.startswith('#'):
             continue
         row = line.replace(',', ' ').split()[:8]
@@ -128,6 +134,9 @@ def load_tum(path):
         rows.append([float(x) for x in row])
     if not rows:
         fail(f'{path}: no poses')
+    if segments > 1:
+        fail(f'{path}: {segments} segments (the estimator restarted from the origin); '
+             'only a single-segment trajectory is scored')
     a = np.array(rows)
     a = a[np.argsort(a[:, 0])]
     t = a[:, 0] * (1e-9 if a[0, 0] > 1e12 else 1.0)

@@ -2,7 +2,8 @@
 //! smoother over the rectified stereo pair.
 //!
 //! [`SlidingWindowOdometry`] owns its IMU queue, a two-camera flow frontend
-//! and the window, and reads nothing but its inputs.
+//! and the window, and reads nothing but its inputs. [`VioSystem`] runs it
+//! as the `pipeline: Vio(..)` of a system configuration.
 
 mod config;
 mod frontend;
@@ -15,11 +16,13 @@ mod solve;
 mod state;
 #[cfg(test)]
 mod synthetic;
+mod system;
 #[cfg(test)]
 mod tests;
 mod window;
 
 pub use config::{OdometryImuNoise, VioPipeline, VioTuning, VisualJacobians, corners_per_frame};
+pub use system::{VioError, VioSystem};
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};

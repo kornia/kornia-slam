@@ -51,10 +51,28 @@ fn config(cameras: CameraSelection, imu: bool, loop_closing: LoopClosingMode) ->
         sensors: SensorSelection { cameras, imu },
         ..SystemConfig::default()
     };
-    let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
+    let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline else {
+        unreachable!()
+    };
     orb.mapping.execution = LocalMappingMode::Synchronous;
     orb.loop_closing = loop_closing;
     config
+}
+
+#[test]
+fn slam_system_refuses_a_vio_pipeline() {
+    let config = SystemConfig {
+        sensors: SensorSelection {
+            cameras: CameraSelection::Stereo,
+            imu: true,
+        },
+        pipeline: PipelineDefinition::Vio(Default::default()),
+        ..SystemConfig::default()
+    };
+    assert!(matches!(
+        SlamSystem::build(config, stereo_imu_rig()),
+        Err(BuildError::Config(ConfigError::PipelineNotOrbSlam))
+    ));
 }
 
 fn mono() -> SystemConfig {
@@ -414,7 +432,9 @@ mod keyframe_evidence {
     /// tracked at `tracked` after the last keyframe 0.
     fn system_tracked_at(min_parallax_px: Option<f64>, tracked: Pose3d) -> SlamSystem {
         let mut config = mono();
-        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
+        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline else {
+            unreachable!()
+        };
         orb.keyframes.min_parallax_px = min_parallax_px;
         let mut system = SlamSystem::build(config, SensorRig::mono(camera(), IMAGE_SIZE)).unwrap();
         let mut map = map_with_keyframe_at(Pose3d::IDENTITY);
@@ -649,7 +669,9 @@ mod keyframe_evidence {
     #[test]
     fn the_time_bound_forces_a_keyframe_on_a_parked_camera() {
         let mut config = mono();
-        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
+        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline else {
+            unreachable!()
+        };
         orb.keyframes.max_frames_between = usize::MAX;
         orb.keyframes.min_parallax_px = Some(10.0);
         orb.keyframes.max_interval_sec = Some(0.5);
@@ -689,7 +711,9 @@ mod klt_first {
         stillness: crate::tracking::Stillness,
     ) -> SlamSystem {
         let mut config = config(CameraSelection::Stereo, false, LoopClosingMode::Disabled);
-        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
+        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline else {
+            unreachable!()
+        };
         orb.flow.first = KltFirst::Enabled(FlowOnlyFrames {
             min_tracks,
             pose: FlowPose::RansacPnp,
@@ -756,7 +780,9 @@ mod klt_first {
     #[test]
     fn the_predicted_search_needs_an_inertial_prediction() {
         let mut config = mono();
-        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
+        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline else {
+            unreachable!()
+        };
         orb.flow.prediction = crate::system::config::KltPrediction::Enabled {
             max_level: 1,
             max_iter: 10,
@@ -772,7 +798,9 @@ mod klt_first {
     #[test]
     fn the_flow_pyramid_is_not_capped_while_lost() {
         let mut config = mono();
-        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
+        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline else {
+            unreachable!()
+        };
         orb.flow.prediction = crate::system::config::KltPrediction::Enabled {
             max_level: 1,
             max_iter: 10,
@@ -913,7 +941,9 @@ mod windowed_flow {
     /// kept.
     fn windowed(flow: FlowConfig) -> SystemConfig {
         let mut config = config(CameraSelection::Stereo, false, LoopClosingMode::Disabled);
-        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
+        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline else {
+            unreachable!()
+        };
         let kernel = flow.kernel.windowed().unwrap_or_default();
         orb.flow = FlowConfig {
             kernel: FlowKernel::WindowedU8(WindowedFlow {
@@ -996,7 +1026,9 @@ mod windowed_flow {
         crate::mapping::keyframe_mapping::KeyframeGrowthPlan,
     ) {
         let mut config = windowed(adopting());
-        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
+        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline else {
+            unreachable!()
+        };
         orb.mapping.keyframe_growth = KeyframeGrowth::Mapping;
         // On a worker: a synchronous one grows on this thread, under the lock
         // the test holds.
@@ -1045,7 +1077,9 @@ mod windowed_flow {
     #[test]
     fn worker_growth_with_adoption_needs_the_windowed_kernel() {
         let mut config = windowed(FlowConfig::default());
-        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
+        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline else {
+            unreachable!()
+        };
         orb.flow = adopting();
         orb.mapping.keyframe_growth = KeyframeGrowth::Mapping;
         assert!(matches!(
@@ -1497,7 +1531,9 @@ mod pose_inertial_guards {
             })
             .collect();
         let mut config = config(CameraSelection::Mono, true, LoopClosingMode::Disabled);
-        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
+        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline else {
+            unreachable!()
+        };
         orb.mapping.keyframe_observations = observations;
         let mut system = system_from(config);
         system.camera = parallax_camera();
@@ -1609,7 +1645,9 @@ mod pose_gate {
     /// gate, over frames of a camera sliding sideways one pixel a frame.
     fn sliding_stereo_inertial(min_inliers_with_prediction: usize) -> SlamSystem {
         let mut config = config(CameraSelection::Stereo, true, LoopClosingMode::Disabled);
-        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
+        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline else {
+            unreachable!()
+        };
         orb.tracking_loss.pose_gate = PoseGate::Innovation(InnovationGate {
             mode: InnovationMode::Reject,
         });
@@ -1709,7 +1747,9 @@ mod pose_gate {
     fn the_default_gate_changes_nothing_without_an_imu() {
         let build = |gate: PoseGate| {
             let mut config = config(CameraSelection::Stereo, false, LoopClosingMode::Disabled);
-            let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
+            let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline else {
+                unreachable!()
+            };
             orb.tracking_loss.pose_gate = gate;
             SlamSystem::build(
                 config,
@@ -1762,7 +1802,9 @@ mod pose_gate {
             FlowConfig, FlowKernel, FlowOnlyFrames, KltFirst, WindowedFlow,
         };
         let mut config = config(CameraSelection::Stereo, true, LoopClosingMode::Disabled);
-        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
+        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline else {
+            unreachable!()
+        };
         orb.flow = FlowConfig {
             first: KltFirst::Enabled(FlowOnlyFrames {
                 min_tracks: 30,
@@ -1812,7 +1854,9 @@ mod pose_gate {
     #[test]
     fn every_deferred_frame_lands_in_one_flow_bucket() {
         let mut config = config(CameraSelection::Stereo, true, LoopClosingMode::Disabled);
-        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
+        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline else {
+            unreachable!()
+        };
         orb.flow.first =
             crate::system::config::KltFirst::Enabled(crate::system::config::FlowOnlyFrames {
                 min_tracks: 30,
@@ -1881,7 +1925,9 @@ mod pose_gate {
         use crate::inertial::trust::ImuTrustMode;
         let build = || {
             let mut config = config(CameraSelection::Stereo, true, LoopClosingMode::Disabled);
-            let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
+            let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline else {
+                unreachable!()
+            };
             orb.flow.first =
                 crate::system::config::KltFirst::Enabled(crate::system::config::FlowOnlyFrames {
                     min_tracks: 30,
@@ -2261,7 +2307,9 @@ mod recovery_after_loss {
         configure: impl FnOnce(&mut OrbSlamPipeline),
     ) -> SlamSystem {
         let mut config = config(cameras, true, LoopClosingMode::Disabled);
-        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
+        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline else {
+            unreachable!()
+        };
         configure(orb);
         let mut system = SlamSystem::build(config, stereo_imu_rig()).unwrap();
         system.state.mode = SystemMode::Tracking;
@@ -3708,7 +3756,9 @@ mod stillness {
 
     fn system(stillness: Stillness) -> SlamSystem {
         let mut config = config(CameraSelection::Stereo, true, LoopClosingMode::Disabled);
-        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
+        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline else {
+            unreachable!()
+        };
         orb.keyframes.stillness = stillness;
         let mut system = SlamSystem::build(config, stereo_imu_rig()).unwrap();
         *system.map.lock().unwrap() = map_with_keyframe_seeing(Pose3d::IDENTITY, grid());
@@ -4572,7 +4622,9 @@ mod anchors {
     /// samples buffered.
     fn system(keyframes_while_lost: KeyframesWhileLost) -> SlamSystem {
         let mut config = config(CameraSelection::Mono, true, LoopClosingMode::Disabled);
-        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
+        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline else {
+            unreachable!()
+        };
         orb.tracking_loss.keyframes_while_lost = keyframes_while_lost;
         let rig = SensorRig::mono(camera(), IMAGE_SIZE).with_imu(Pose3d::IDENTITY);
         let mut system = SlamSystem::build(config, rig).unwrap();
@@ -4696,7 +4748,9 @@ mod own_window {
     /// of keyframes 0, 2 and 100, the IMU initialized, still bootstrapping.
     fn system(own_window_keyframes: usize) -> SlamSystem {
         let mut config = config(CameraSelection::Stereo, true, LoopClosingMode::Disabled);
-        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
+        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline else {
+            unreachable!()
+        };
         orb.tracking_loss.reseed.keep_inertial = true;
         orb.tracking_loss.reseed.own_window_keyframes = own_window_keyframes;
         let mut system = SlamSystem::build(config, stereo_imu_rig()).unwrap();
@@ -4757,7 +4811,9 @@ mod own_window {
                 execution: LoopClosingExecution::default(),
             },
         );
-        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
+        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline else {
+            unreachable!()
+        };
         orb.tracking_loss.reseed.keep_inertial = true;
         orb.tracking_loss.reseed.own_window_keyframes = 3;
         let mut system = SlamSystem::build(config, stereo_imu_rig()).unwrap();

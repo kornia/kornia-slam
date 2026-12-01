@@ -4,6 +4,7 @@ mod estimator;
 mod frontend;
 mod linearize;
 mod marginalize;
+mod system;
 mod window;
 
 use std::collections::BTreeMap;

@@ -15,6 +15,7 @@ use crate::mapping::ba::visual_information::VisualInformation;
 use crate::mapping::ba::{LargeWindow, LocalBaParams};
 use crate::mapping::map::LocalBaMerge;
 use crate::mapping::{GrowthNeighbours, KeyframeGrowth, LocalMappingMode};
+use crate::odometry::{OdometryImuNoise, VioPipeline};
 pub use crate::tracking::flow_config::{ForwardBackward, GyroGuess, KltRetry, TrackRefill};
 use crate::tracking::optical_flow::LkKernel;
 use crate::tracking::pose_estimation::map_projection::{KeyframeObservations, MapProjectionConfig};
@@ -81,8 +82,33 @@ pub enum CameraSelection {
 /// Graph family and its stage settings.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+// Built once per run; boxing `OrbSlam` would change every caller that
+// constructs or matches it.
+#[allow(clippy::large_enum_variant)]
 pub enum PipelineDefinition {
     OrbSlam(OrbSlamPipeline),
+    /// Sliding-window visual-inertial odometry on a rectified stereo pair and
+    /// the IMU, run by [`VioSystem`](crate::odometry::VioSystem): no map and
+    /// no loop closing.
+    Vio(VioPipeline),
+}
+
+impl PipelineDefinition {
+    /// The OrbSlam settings, `None` for another pipeline.
+    pub fn orb(&self) -> Option<&OrbSlamPipeline> {
+        match self {
+            Self::OrbSlam(orb) => Some(orb),
+            Self::Vio(_) => None,
+        }
+    }
+
+    /// The OrbSlam settings to edit, `None` for another pipeline.
+    pub fn orb_mut(&mut self) -> Option<&mut OrbSlamPipeline> {
+        match self {
+            Self::OrbSlam(orb) => Some(orb),
+            Self::Vio(_) => None,
+        }
+    }
 }
 
 impl Default for PipelineDefinition {
@@ -689,8 +715,8 @@ impl SystemConfig {
     /// `base_dir`, usually the directory of the file the configuration came
     /// from. Absolute paths are kept.
     pub fn resolve_paths(&mut self, base_dir: &Path) {
-        let PipelineDefinition::OrbSlam(orb) = &mut self.pipeline;
-        if let LoopClosingMode::Enabled { vocabulary, .. } = &mut orb.loop_closing
+        if let Some(orb) = self.pipeline.orb_mut()
+            && let LoopClosingMode::Enabled { vocabulary, .. } = &mut orb.loop_closing
             && vocabulary.is_relative()
         {
             *vocabulary = base_dir.join(&*vocabulary);
@@ -712,7 +738,10 @@ pub struct OrbTuning {
 /// One line per enabled stage with its resolved settings.
 impl fmt::Display for SystemConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let PipelineDefinition::OrbSlam(orb) = &self.pipeline;
+        let orb = match &self.pipeline {
+            PipelineDefinition::OrbSlam(orb) => orb,
+            PipelineDefinition::Vio(vio) => return write_vio(f, self.version, vio),
+        };
         let FrontendConfig::Orb(frontend) = orb.frontend;
         writeln!(f, "OrbSlam pipeline (config version {})", self.version)?;
         writeln!(f, "  frontend: ORB, {} keypoints", frontend.n_keypoints)?;
@@ -930,6 +959,24 @@ impl fmt::Display for SystemConfig {
             }
         }
         Ok(())
+    }
+}
+
+/// The Vio pipeline's header: its version and its one stage.
+fn write_vio(f: &mut fmt::Formatter<'_>, version: u32, vio: &VioPipeline) -> fmt::Result {
+    writeln!(f, "Vio pipeline (config version {version})")?;
+    write!(
+        f,
+        "  sliding window: rectified stereo pair and IMU, visual Jacobians {:?}, IMU noise ",
+        vio.visual_jacobians
+    )?;
+    match vio.imu_noise {
+        OdometryImuNoise::Rig => writeln!(f, "from the rig"),
+        OdometryImuNoise::Explicit(n) => writeln!(
+            f,
+            "gyro {} accel {} gyro walk {} accel walk {}",
+            n.gyro_noise, n.accel_noise, n.gyro_bias_noise, n.accel_bias_noise
+        ),
     }
 }
 

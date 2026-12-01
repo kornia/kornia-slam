@@ -12,8 +12,33 @@ use crate::system::ConfigError;
 use crate::system::LoadError;
 use crate::tracking::{KeyframePolicy, KeyframeRules, LocalMapRules, Stillness};
 
+/// The OrbSlam build helpers as the tests call them, on configurations
+/// known to be OrbSlam.
+impl SystemConfig {
+    fn orb_view(&self) -> crate::system::build::OrbConfig<'_> {
+        let Some(orb) = self.orb_config() else {
+            unreachable!()
+        };
+        orb
+    }
+
+    pub(crate) fn settings(&self, rig: &SensorRig) -> crate::system::build::SystemSettings {
+        self.orb_view().settings(rig)
+    }
+
+    pub(crate) fn validate_raw_fisheye(&self, rig: &SensorRig) -> Result<(), ConfigError> {
+        self.orb_view().validate_raw_fisheye(rig)
+    }
+
+    pub(crate) fn orb_detector(&self) -> kornia_imgproc::features::OrbDetector {
+        self.orb_view().orb_detector()
+    }
+}
+
 fn orb_mut(config: &mut SystemConfig) -> &mut OrbSlamPipeline {
-    let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
+    let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline else {
+        unreachable!()
+    };
     orb
 }
 
@@ -119,6 +144,79 @@ fn display_describes_the_pipeline() {
     ] {
         assert_eq!(config.to_string(), expected);
     }
+}
+
+#[test]
+fn default_pipeline_is_orb_slam() {
+    assert!(matches!(
+        PipelineDefinition::default(),
+        PipelineDefinition::OrbSlam(_)
+    ));
+    assert_eq!(
+        SystemConfig::default().to_string(),
+        "OrbSlam pipeline (config version 1)
+  frontend: ORB, 1000 keypoints
+  tracking
+  keyframes: every 3..=8 frames, ref ratio 0.6
+  local mapping: asynchronous
+"
+    );
+}
+
+fn vio(sensors: SensorSelection, vio: VioPipeline) -> SystemConfig {
+    SystemConfig {
+        sensors,
+        pipeline: PipelineDefinition::Vio(vio),
+        ..SystemConfig::default()
+    }
+}
+
+#[test]
+fn a_vio_pipeline_needs_the_imu_and_a_rectified_pair() {
+    let stereo_imu = sensors(CameraSelection::Stereo, true);
+    assert!(vio(stereo_imu, VioPipeline::default()).validate().is_ok());
+    assert!(matches!(
+        vio(
+            sensors(CameraSelection::Stereo, false),
+            VioPipeline::default()
+        )
+        .validate(),
+        Err(ConfigError::InertialKnobWithoutImu(_))
+    ));
+    for cameras in [CameraSelection::Mono, CameraSelection::Rig] {
+        assert!(matches!(
+            vio(sensors(cameras, true), VioPipeline::default()).validate(),
+            Err(ConfigError::PipelineNeeds { .. })
+        ));
+    }
+    let explicit = VioPipeline {
+        imu_noise: OdometryImuNoise::Explicit(kornia_sensors::imu::ImuCalib {
+            gyro_noise: 0.0,
+            accel_noise: 2.0e-3,
+            gyro_bias_noise: 1.9e-5,
+            accel_bias_noise: 3.0e-3,
+        }),
+        ..VioPipeline::default()
+    };
+    assert!(matches!(
+        vio(stereo_imu, explicit).validate(),
+        Err(ConfigError::InvalidSetting { .. })
+    ));
+}
+
+#[test]
+fn a_vio_pipeline_names_itself_in_the_header() {
+    let text = vio(
+        sensors(CameraSelection::Stereo, true),
+        VioPipeline::default(),
+    )
+    .to_string();
+    assert_eq!(
+        text,
+        "Vio pipeline (config version 1)
+  sliding window: rectified stereo pair and IMU, visual Jacobians FirstEstimate, IMU noise from the rig
+"
+    );
 }
 
 /// Every window-only flow knob on, at the values the flow tests use.
@@ -838,7 +936,9 @@ fn orb_slam3_keyframe_rules_need_an_imu_and_a_frame_count() {
 
 #[test]
 fn tracking_loss_defaults_reproduce_the_base() {
-    let PipelineDefinition::OrbSlam(orb) = SystemConfig::default().pipeline;
+    let PipelineDefinition::OrbSlam(orb) = SystemConfig::default().pipeline else {
+        unreachable!()
+    };
     let grace = orb.tracking_loss.grace;
     assert_eq!(grace.min_keyframes_for_grace, 10);
     assert_eq!(grace.timeout_imu_sec, 5.0);
@@ -1366,7 +1466,9 @@ fn the_outlier_erase_is_named_in_the_header_and_range_checked() {
 #[test]
 fn relocalization_defaults_reproduce_the_base() {
     use crate::tracking::relocalization::{RelocalizationConfig, RelocalizationSolver};
-    let PipelineDefinition::OrbSlam(orb) = SystemConfig::default().pipeline;
+    let PipelineDefinition::OrbSlam(orb) = SystemConfig::default().pipeline else {
+        unreachable!()
+    };
     let relocalization = orb.tracking_loss.relocalization;
     assert!(!relocalization.while_lost);
     assert_eq!(relocalization.solver, RelocalizationSolver::PrimaryEpnp);
@@ -1431,7 +1533,9 @@ fn the_relocalization_jump_bound_must_be_positive() {
 #[test]
 fn keyframes_stillness_defaults_to_off() {
     assert_eq!(KeyframePolicy::default().stillness, Stillness::Off);
-    let PipelineDefinition::OrbSlam(orb) = SystemConfig::default().pipeline;
+    let PipelineDefinition::OrbSlam(orb) = SystemConfig::default().pipeline else {
+        unreachable!()
+    };
     assert_eq!(orb.keyframes.stillness, Stillness::Off);
     let header = SystemConfig::default().to_string();
     assert!(!header.contains("stillness"), "{header}");
@@ -1668,7 +1772,9 @@ fn the_covariance_imu_trust_needs_the_imu_and_a_positive_sigma_count() {
                 if setting == "tracking.imu_trust.search_sigmas"
         ));
     }
-    let PipelineDefinition::OrbSlam(orb) = SystemConfig::default().pipeline;
+    let PipelineDefinition::OrbSlam(orb) = SystemConfig::default().pipeline else {
+        unreachable!()
+    };
     assert_eq!(orb.tracking.imu_trust, ImuTrustMode::TimeSinceInit);
 }
 
@@ -1725,7 +1831,9 @@ fn the_pose_inertial_solve_needs_the_imu_and_its_bar_needs_the_solve() {
 #[test]
 fn the_default_gate_rejects() {
     use crate::tracking::pose_gate::{InnovationGate, InnovationMode, PoseGate};
-    let PipelineDefinition::OrbSlam(orb) = SystemConfig::default().pipeline;
+    let PipelineDefinition::OrbSlam(orb) = SystemConfig::default().pipeline else {
+        unreachable!()
+    };
     assert_eq!(
         orb.tracking_loss.pose_gate,
         PoseGate::Innovation(InnovationGate {
@@ -2074,7 +2182,9 @@ mod runtime_settings {
     }
 
     fn orb_keyframes(config: &SystemConfig) -> KeyframePolicy {
-        let PipelineDefinition::OrbSlam(orb) = &config.pipeline;
+        let PipelineDefinition::OrbSlam(orb) = &config.pipeline else {
+            unreachable!()
+        };
         orb.keyframes
     }
 
@@ -2329,7 +2439,9 @@ mod ron_files {
     "#;
 
     fn orb(config: &SystemConfig) -> &OrbSlamPipeline {
-        let PipelineDefinition::OrbSlam(orb) = &config.pipeline;
+        let PipelineDefinition::OrbSlam(orb) = &config.pipeline else {
+            unreachable!()
+        };
         orb
     }
 

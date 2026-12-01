@@ -19,10 +19,10 @@ mod summary;
 mod trajectory;
 mod tui;
 mod utils;
+mod vio;
 use config::RunConfig;
 use kornia_sensors::rig_calibration::RigCalibration;
 use kornia_slam::SlamSystem;
-use kornia_slam::system::PipelineDefinition;
 use source::OpenedSource;
 
 #[derive(argh::FromArgs)]
@@ -61,6 +61,13 @@ struct Args {
     /// to its reference keyframe's final pose (ORB-SLAM3's SaveTrajectoryEuRoC)
     #[argh(option)]
     trajectory_smoothed: Option<String>,
+
+    /// like --trajectory-out, each line followed by the state and its
+    /// counts: `vx vy vz bgx bgy bgz bax bay baz landmarks obs_left
+    /// obs_right rows_left rows_right keyframe segment`; needs
+    /// `pipeline: Vio(..)`
+    #[argh(option)]
+    vio_states: Option<String>,
 
     /// spawn a Rerun viewer and stream to it (requires `--features viz`)
     #[argh(switch)]
@@ -160,16 +167,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         refuse_online_flags(&args)?;
         return run_offline_ba(&run, offline);
     }
-    // Created now: a path that cannot be written fails before the run.
-    let session_recorder = args
-        .session_out
-        .as_deref()
-        .map(|path| {
-            session::SessionRecorder::create(std::path::Path::new(path))
-                .map_err(|error| format!("--session-out {path}: {error}"))
-        })
-        .transpose()?;
-    if !tui_active {
+    let session_recorder = open_session(&args, &run)?;
+    // Vio never starts the terminal UI, so its header always prints.
+    let print_header = !tui_active || run.system.pipeline.orb().is_none();
+    if print_header {
         eprint!("{}", run.system);
     }
 
@@ -188,8 +189,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let rig = run.apply_rig_calibration(source.rig())?;
-    if !tui_active && let Some(summary) = summary {
+    if print_header && let Some(summary) = summary {
         eprintln!("{summary}");
+    }
+    if run.system.pipeline.orb().is_none() {
+        return vio::run(&args, run.system, rig, source.as_mut());
     }
     let n_frames_hint = source.n_frames_hint();
     let recording = session_recorder.is_some();
@@ -221,6 +225,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     run::finish(report, &mut system, outputs, klt_first)
 }
 
+/// The `--session-out` recorder, created now so a path that cannot be
+/// written fails before the run; the flags the run file's pipeline does not
+/// take are refused first, so a refused run truncates no file.
+fn open_session(
+    args: &Args,
+    run: &RunConfig,
+) -> Result<Option<session::SessionRecorder>, Box<dyn std::error::Error>> {
+    vio::refuse_pipeline_flags(args, &run.system.pipeline)?;
+    Ok(args
+        .session_out
+        .as_deref()
+        .map(|path| {
+            session::SessionRecorder::create(std::path::Path::new(path))
+                .map_err(|error| format!("--session-out {path}: {error}"))
+        })
+        .transpose()?)
+}
+
 /// The system the run file describes, with the startup lines it prints;
 /// also whether `flow.first` is on, for the flow summary.
 fn build_system(
@@ -230,7 +252,9 @@ fn build_system(
     recording: bool,
     tui_active: bool,
 ) -> Result<(SlamSystem, bool), Box<dyn std::error::Error>> {
-    let PipelineDefinition::OrbSlam(orb) = &run.system.pipeline;
+    let Some(orb) = run.system.pipeline.orb() else {
+        return Err(kornia_slam::ConfigError::PipelineNotOrbSlam.into());
+    };
     let vocabulary = orb
         .loop_closing
         .vocabulary()
@@ -348,8 +372,10 @@ fn scored_outputs(
 fn run_offline_ba(run: &RunConfig, args: &OfflineBaArgs) -> Result<(), Box<dyn std::error::Error>> {
     use kornia_slam::mapping::global_vi_ba::offline_visual_inertial_ba;
 
+    let Some(orb) = run.system.pipeline.orb() else {
+        return Err("offline-ba solves an OrbSlam session: the run file's pipeline is Vio".into());
+    };
     let dump = session::read(std::path::Path::new(&args.session))?;
-    let PipelineDefinition::OrbSlam(orb) = &run.system.pipeline;
     let visual = orb.mapping.local_ba.visual_information;
     let result = offline_visual_inertial_ba(&dump, visual, &run.offline_ba)?;
     eprint!("{}", result.report);
@@ -424,6 +450,7 @@ fn refuse_online_flags(args: &Args) -> Result<(), String> {
             args.trajectory_exclude_coasted,
         ),
         ("--trajectory-smoothed", args.trajectory_smoothed.is_some()),
+        ("--vio-states", args.vio_states.is_some()),
         ("--pace-timestamps", args.pace_timestamps),
         (
             "--write-rig-calibration",
@@ -444,6 +471,38 @@ mod cli_tests {
 
     fn parse(args: &[&str]) -> Result<Args, argh::EarlyExit> {
         Args::from_args(&["kornia-slam"], args)
+    }
+
+    /// A Vio run file refuses `--session-out` before the file is created,
+    /// so an existing session survives.
+    #[test]
+    fn a_refused_vio_run_keeps_an_existing_session_file() {
+        let dir = std::env::temp_dir().join(format!("vio-session-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let run_file = dir.join("run.ron");
+        let session = dir.join("old.cbor");
+        std::fs::write(
+            &run_file,
+            r#"(
+                source: Euroc((data: "d")),
+                system: (version: 1, sensors: (cameras: Stereo, imu: true), pipeline: Vio(())),
+            )"#,
+        )
+        .unwrap();
+        std::fs::write(&session, b"keep").unwrap();
+        let args = parse(&[
+            "--config",
+            run_file.to_str().unwrap(),
+            "--session-out",
+            session.to_str().unwrap(),
+        ])
+        .unwrap();
+        let run = RunConfig::from_ron_file(&run_file).unwrap();
+        let refused = open_session(&args, &run).is_err();
+        let kept = std::fs::read(&session).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(refused);
+        assert_eq!(kept, b"keep");
     }
 
     #[test]

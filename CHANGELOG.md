@@ -10,6 +10,24 @@ written for users of the `kornia-slam` and `kornia-sensors` crates and the
 
 ## [Unreleased]
 
+**Stereo-inertial VIO as its own pipeline (not scored on datasets).** `pipeline: Vio(..)` runs the
+sliding-window odometry of `kornia_slam::odometry` (a Basalt-style fixed-lag smoother) on a rectified stereo
+pair and the IMU, beside `OrbSlam(..)`; it builds no map and closes no loops. Default runs are unchanged: the
+default pipeline is still `OrbSlam` and its config header text is the same.
+- `VioSystem::build(config, rig)` runs it; `SlamSystem::build` refuses a Vio pipeline
+  (`ConfigError::PipelineNotOrbSlam`) and `VioSystem::build` an OrbSlam one (`PipelineNotVio`). The Vio
+  pipeline needs `sensors: (cameras: Stereo, imu: true)`. `VioPipeline` sets the IMU noise (`Rig` or
+  `Explicit`) and where the visual Jacobians are evaluated (`FirstEstimate`, the default, `Current` or
+  `BasaltHybrid`).
+- `PipelineDefinition::{orb, orb_mut}` give the OrbSlam settings without a pattern that a new variant breaks.
+- CLI: a Vio run file writes `--trajectory-out` with a `# segment N` line each time the window restarts from
+  the origin. The segments share no frame: `scripts/eval` refuses a trajectory with more than one segment
+  (generic TUM readers skip the line), and `[summary] vio segments=N` says how many a run had.
+  `--vio-states` adds velocity, biases, counts and the segment. `[summary] vio` lines report the
+  estimator's counters. `--evaluate`,
+  `--trajectory-smoothed`, `--trajectory-exclude-coasted`, `--session-out` and `--rerun-stream` read OrbSlam
+  state and are refused under Vio.
+
 **Opt-in bridge bias from the IMU's random walk (not scored on datasets).**
 `tracking_loss.reseed.bridge_bias: ImuRandomWalk` makes a bridged re-seed's gap add the rig's bias random
 walk over the gap (`bias_noise * sqrt(gap)`) instead of the fixed 0.2 m/s^2 and 0.08 rad/s; the default

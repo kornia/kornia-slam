@@ -106,6 +106,23 @@ class EvaluateTest(SequenceCase):
         self.assertEqual(e.exception.code, 2)
         self.assertIn('no poses', e.exception.reason)
 
+    def test_an_ordinary_comment_is_not_a_restart(self):
+        path = self.tum(self.gt)
+        with open(path) as f:
+            rows = f.read().splitlines()
+        write(path, '\n'.join(['# segments: 1'] + rows) + '\n')
+        evaluate(self.seq, path)
+
+    def test_tum_with_a_restart_exits_2(self):
+        path = self.tum(self.gt)
+        with open(path) as f:
+            rows = f.read().splitlines()
+        write(path, '\n'.join(rows[:N // 2] + ['# segment 1'] + rows[N // 2:]) + '\n')
+        with self.assertRaises(SystemExit) as e:
+            evaluate(self.seq, path)
+        self.assertEqual(e.exception.code, 2)
+        self.assertIn('2 segments', e.exception.reason)
+
     def test_tum_short_row_exits_2(self):
         path = os.path.join(self.dir, 'traj.txt')
         write(path, f'{self.ts[0]} 0 0 0 0 0 0\n')
@@ -252,6 +269,15 @@ class ScoreTest(SequenceCase):
         r = score.one(d)
         self.assertEqual(r['status'], 'ok')
         self.assertIn('no poses', r['traj.txt']['error'])
+
+    def test_a_restarted_run_gets_an_error_entry(self):
+        d = self.run_dir()
+        path = os.path.join(d, 'traj.txt')
+        with open(path) as f:
+            rows = f.read().splitlines()
+        write(path, '\n'.join(rows[:5] + ['# segment 1'] + rows[5:]) + '\n')
+        r = score.one(d)
+        self.assertIn('2 segments', r['traj.txt']['error'])
 
     def test_malformed_directories_are_errors(self):
         no_meta = os.path.join(self.dir, 'runs', 'no_meta')

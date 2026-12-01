@@ -24,7 +24,9 @@ fn source_error(text: &str) -> String {
 }
 
 fn vocabulary(run: &RunConfig) -> Option<&Path> {
-    let PipelineDefinition::OrbSlam(orb) = &run.system.pipeline;
+    let PipelineDefinition::OrbSlam(orb) = &run.system.pipeline else {
+        unreachable!()
+    };
     orb.loop_closing.vocabulary()
 }
 
@@ -66,6 +68,32 @@ fn an_omitted_system_runs_the_default_pipeline() {
         run.system.to_ron_string().unwrap(),
         SystemConfig::default().to_ron_string().unwrap()
     );
+}
+
+#[test]
+fn a_run_file_selects_the_vio_pipeline() {
+    let run = parse(
+        r#"(
+            source: Euroc((data: "d")),
+            system: (
+                version: 1,
+                sensors: (cameras: Stereo, imu: true),
+                pipeline: Vio((visual_jacobians: BasaltHybrid)),
+            ),
+        )"#,
+    )
+    .unwrap();
+    let PipelineDefinition::Vio(vio) = run.system.pipeline else {
+        panic!("expected Vio, got {:?}", run.system.pipeline);
+    };
+    assert_eq!(
+        vio.visual_jacobians,
+        kornia_slam::odometry::VisualJacobians::BasaltHybrid
+    );
+    assert!(matches!(
+        parse(r#"(source: Euroc((data: "d")), system: (version: 1, pipeline: Vio(())))"#).err(),
+        Some(Invalid::System(ConfigError::InertialKnobWithoutImu(_)))
+    ));
 }
 
 #[test]

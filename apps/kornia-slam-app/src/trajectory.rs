@@ -1,5 +1,7 @@
 //! Per-frame trajectory file in the LaMAria/TUM layout:
-//! `timestamp_ns tx ty tz qx qy qz qw`, one line per scored frame.
+//! `timestamp_ns tx ty tz qx qy qz qw`, one line per scored frame. An
+//! estimator that restarts from the origin (`pipeline: Vio`) marks each new
+//! segment with a `# segment N` comment line.
 
 use std::io::Write;
 use std::path::Path;
@@ -14,6 +16,8 @@ pub struct TrajectoryWriter {
     written: usize,
     /// Rows refused for a non-finite pose.
     non_finite: usize,
+    /// The segment of the rows written last.
+    segment: u32,
 }
 
 impl TrajectoryWriter {
@@ -28,6 +32,7 @@ impl TrajectoryWriter {
             body_to_camera: camera_to_body.map(|t_bc| t_bc.inverse()),
             written: 0,
             non_finite: 0,
+            segment: 0,
         })
     }
 
@@ -39,6 +44,7 @@ impl TrajectoryWriter {
             body_to_camera: camera_to_body.map(|t_bc| t_bc.inverse()),
             written: 0,
             non_finite: 0,
+            segment: 0,
         })
     }
 
@@ -49,14 +55,35 @@ impl TrajectoryWriter {
         timestamp_ns: i64,
         pose_world_to_cam: &Pose3d,
     ) -> std::io::Result<bool> {
+        self.write_with(timestamp_ns, pose_world_to_cam, "")
+    }
+
+    /// [`Self::write`] with `columns` appended to the line as given.
+    pub fn write_with(
+        &mut self,
+        timestamp_ns: i64,
+        pose_world_to_cam: &Pose3d,
+        columns: &str,
+    ) -> std::io::Result<bool> {
         if !is_finite_pose(pose_world_to_cam) {
             self.non_finite += 1;
             return Ok(false);
         }
         let pose = world_from_frame(pose_world_to_cam, self.body_to_camera.as_ref());
-        writeln!(self.out, "{}", format_line(timestamp_ns, &pose))?;
+        writeln!(self.out, "{}{columns}", format_line(timestamp_ns, &pose))?;
         self.written += 1;
         Ok(true)
+    }
+
+    /// Writes `# segment N` when `segment` differs from the last rows'. The
+    /// segments share no frame; generic TUM readers skip the line, so
+    /// `scripts/eval` refuses a file with more than one segment.
+    pub fn segment(&mut self, segment: u32) -> std::io::Result<()> {
+        if segment != self.segment {
+            writeln!(self.out, "# segment {segment}")?;
+            self.segment = segment;
+        }
+        Ok(())
     }
 
     pub fn written(&self) -> usize {
@@ -155,6 +182,42 @@ mod tests {
         let row = lines(&path).remove(0);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
         assert!(row.starts_with("1403636579763555584 "), "{row}");
+    }
+
+    /// A restart is marked once, before its first row; a run that never
+    /// restarts stays plain TUM.
+    #[test]
+    fn a_new_segment_is_marked_once_before_its_rows() {
+        let path = temp_path("segment");
+        let mut writer = TrajectoryWriter::create(&path, None).unwrap();
+        for (ns, segment) in [(0, 0), (1, 0), (2, 1), (3, 1), (4, 3)] {
+            writer.segment(segment).unwrap();
+            writer.write(ns, &translation(1.0)).unwrap();
+        }
+        assert_eq!(writer.written(), 5);
+        writer.finish().unwrap();
+        let rows = lines(&path);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        let firsts: Vec<&str> = rows
+            .iter()
+            .map(|row| row.split(' ').next().unwrap())
+            .collect();
+        assert_eq!(firsts, ["0", "1", "#", "2", "3", "#", "4"]);
+        assert_eq!(rows[2], "# segment 1");
+        assert_eq!(rows[5], "# segment 3");
+    }
+
+    /// Extra columns follow the pose on the same line.
+    #[test]
+    fn columns_follow_the_pose() {
+        let path = temp_path("columns");
+        let mut writer = TrajectoryWriter::create(&path, None).unwrap();
+        writer.write_with(5, &translation(1.0), " 7 8").unwrap();
+        writer.finish().unwrap();
+        let row = lines(&path).remove(0);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        let pose = world_from_frame(&translation(1.0), None);
+        assert_eq!(row, format!("{} 7 8", format_line(5, &pose)));
     }
 
     /// The body pose: `T_wb = T_wc * T_cb`.
