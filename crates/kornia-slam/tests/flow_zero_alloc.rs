@@ -12,7 +12,8 @@ use kornia_image::{Image, ImageSize};
 use kornia_slam::system::{ForwardBackward, GyroGuess, KltRetry, TrackRefill};
 use kornia_slam::tracking::TrackingTimings;
 use kornia_slam::tracking::optical_flow::{
-    FlowOutput, FlowSeeds, FlowStepInput, RigFlow, RigFlowCamera, RigFlowSettings, TrackSet,
+    FlowOutput, FlowSeeds, FlowStepInput, RefillCameras, RigFlow, RigFlowCamera, RigFlowSettings,
+    TrackSet,
 };
 
 /// Counts allocations on every thread while `COUNTING` is set.
@@ -111,6 +112,7 @@ fn settings(threads: usize) -> RigFlowSettings {
         },
         refill: TrackRefill::Off,
         gyro_guess: GyroGuess::Off,
+        refill_cameras: RefillCameras::RoundRobin,
     }
 }
 

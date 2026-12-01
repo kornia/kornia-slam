@@ -5,6 +5,7 @@
 //! the estimated part. The system coordinates writeback to the tracker.
 
 pub mod initialization;
+pub(crate) mod nav_state;
 mod schedule;
 pub(crate) mod still;
 pub mod trust;

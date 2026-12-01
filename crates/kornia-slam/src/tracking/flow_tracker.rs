@@ -18,7 +18,8 @@ use kornia_imgproc::optical_flow_pyr_lk::{
 
 use crate::Frame;
 use crate::mapping::Map;
-use crate::system::{ForwardBackward, GyroGuess, KltRetry, MAX_KLT_WINDOW, TrackRefill};
+use crate::system::MAX_KLT_WINDOW;
+use crate::tracking::flow_config::{ForwardBackward, GyroGuess, KltRetry, TrackRefill};
 use crate::tracking::flow_pool::{FlowFrames, FlowPool, FlowPoolError};
 use crate::tracking::optical_flow::{
     FlowSurvivor, KltTracker, SurvivorFilterConfig, Track, TrackId, TrackSet,
@@ -539,6 +540,17 @@ pub struct RigFlowCamera {
     pub camera_from_primary: Option<Pose3d>,
 }
 
+/// Which camera a frame's refill detects in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RefillCameras {
+    /// One camera per frame, in turn.
+    #[default]
+    RoundRobin,
+    /// Camera 0 every frame: the other cameras get their tracks by
+    /// `RigFlow::track_across` (the sliding-window odometry's stereo link).
+    PrimaryOnly,
+}
+
 /// The frontend knobs a [`RigFlow`] step reads.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RigFlowSettings {
@@ -556,6 +568,7 @@ pub struct RigFlowSettings {
     pub forward_backward: ForwardBackward,
     pub refill: TrackRefill,
     pub gyro_guess: GyroGuess,
+    pub refill_cameras: RefillCameras,
 }
 
 /// What the tracking core knows about a frame before its flow step.
@@ -621,6 +634,9 @@ pub struct RigFlow {
     keyframe: Vec<LkFrame>,
     /// Template a landmark is adopted with.
     adopted: LkTemplate,
+    /// Level-0 and coarse templates of [`Self::track_across`].
+    across: LkTemplate,
+    across_coarse: LkTemplate,
 }
 
 impl RigFlow {
@@ -665,6 +681,8 @@ impl RigFlow {
             output: FlowOutput::default(),
             keyframe: Vec::new(),
             adopted: LkTemplate::default(),
+            across: LkTemplate::default(),
+            across_coarse: LkTemplate::default(),
         })
     }
 
@@ -725,6 +743,87 @@ impl RigFlow {
             &SurvivorFilterConfig::default(),
         )
         .then_some(result.pixel)
+    }
+
+    /// New corners in `camera`'s current frame with no track to avoid, for
+    /// a track set that is empty: [`Self::step`] refills only after flow.
+    pub(crate) fn seed(&mut self, camera: usize) -> Result<&[(usize, [f32; 2])], FlowPoolError> {
+        let frames = self.frames.as_ref().ok_or(FlowPoolError::FrameShared)?;
+        let guess = &mut self.guess;
+        guess.refill_camera = Some(camera);
+        guess.refill_shard = 0;
+        guess.refill_occupied.clear();
+        let shard = &mut self.shards[0];
+        shard.spawned.clear();
+        shard.refill(&frames.current, guess, &mut ShardTimings::default());
+        guess.refill_camera = None;
+        Ok(&self.shards[0].spawned)
+    }
+
+    /// Where `pixel` of camera `from`'s current frame is in camera `to`'s
+    /// current frame: its template tracked coarse to fine from `start` (as
+    /// the forward solve), kept when it passes the survivor filter with
+    /// `max_move_px` in place of the temporal movement cap (a stereo link
+    /// moves by its disparity) and its round trip back lands within the
+    /// forward-backward bound (as `keep`).
+    pub(crate) fn track_across(
+        &mut self,
+        from: usize,
+        to: usize,
+        pixel: [f32; 2],
+        start: [f32; 2],
+        max_move_px: f32,
+    ) -> Option<[f32; 2]> {
+        let (max_level, max_iter) = self.settings.unpredicted;
+        self.build_coarse(max_level).ok()?;
+        let frames = self.frames.as_ref()?;
+        let (source, target) = (frames.current.get(from)?, frames.current.get(to)?);
+        let window = self.settings.window;
+        let epsilon = self.settings.epsilon;
+        if !extract_template(source, pixel, 0, window, &mut self.across) {
+            return None;
+        }
+        let mut guess = start;
+        let levels = max_level.min(source.levels().min(target.levels()).saturating_sub(1));
+        for level in (1..=levels).rev() {
+            if !extract_template(source, pixel, level, window, &mut self.across_coarse) {
+                continue;
+            }
+            let coarse = track_template(&self.across_coarse, target, guess, max_iter, epsilon);
+            if coarse.status {
+                guess = coarse.pixel;
+            }
+        }
+        let result = track_template(&self.across, target, guess, max_iter, epsilon);
+        let size = target.plane().size();
+        if !KltTracker::accepts(
+            &Track::at(pixel),
+            u8::from(result.status),
+            result.error,
+            result.pixel,
+            [size.width as f32, size.height as f32],
+            &SurvivorFilterConfig {
+                max_movement_px: max_move_px,
+                ..SurvivorFilterConfig::default()
+            },
+        ) {
+            return None;
+        }
+        if let ForwardBackward::Enabled {
+            max_round_trip_px,
+            max_iter,
+            ..
+        } = self.settings.forward_backward
+        {
+            if !extract_template(target, result.pixel, 0, window, &mut self.across) {
+                return None;
+            }
+            let back = track_template(&self.across, source, pixel, max_iter, epsilon);
+            if !back.status || distance(back.pixel, pixel) > max_round_trip_px {
+                return None;
+            }
+        }
+        Some(result.pixel)
     }
 
     pub fn threads(&self) -> usize {
@@ -889,7 +988,10 @@ impl RigFlow {
         else {
             return;
         };
-        let camera = (frame_idx % self.cameras().max(1) as u64) as usize;
+        let camera = match self.settings.refill_cameras {
+            RefillCameras::RoundRobin => (frame_idx % self.cameras().max(1) as u64) as usize,
+            RefillCameras::PrimaryOnly => 0,
+        };
         let Some(model) = self.guess.cameras.get(camera) else {
             return;
         };
@@ -1222,6 +1324,7 @@ mod tests {
             forward_backward: ForwardBackward::Off,
             refill: refill(),
             gyro_guess,
+            refill_cameras: RefillCameras::RoundRobin,
         };
         let camera = RigFlowCamera {
             camera: pinhole(),
@@ -1308,6 +1411,85 @@ mod tests {
             RigFlow::new(window, vec![camera()]),
             Err(FlowPoolError::Window(_))
         ));
+    }
+
+    /// `RoundRobin`, the default and what the ORB-SLAM pipeline sets,
+    /// picks camera `frame % cameras` as before `RefillCameras` existed;
+    /// `PrimaryOnly` picks camera 0 every frame.
+    #[test]
+    fn refill_cycles_the_cameras_by_default() {
+        assert_eq!(RefillCameras::default(), RefillCameras::RoundRobin);
+        let camera = || RigFlowCamera {
+            camera: pinhole(),
+            camera_from_primary: None,
+        };
+        let tracks = TrackSet::new();
+        for (refill_cameras, expected) in [
+            (RefillCameras::RoundRobin, [0, 1, 2, 0, 1, 2]),
+            (RefillCameras::PrimaryOnly, [0; 6]),
+        ] {
+            let settings = RigFlowSettings {
+                refill_cameras,
+                ..rig_flow(GyroGuess::Off).settings
+            };
+            let mut flow = RigFlow::new(settings, vec![camera(), camera(), camera()]).unwrap();
+            for (frame, camera) in expected.into_iter().enumerate() {
+                flow.plan_refill(&tracks, frame as u64);
+                assert_eq!(flow.guess.refill_camera, Some(camera), "{refill_cameras:?}");
+            }
+        }
+    }
+
+    /// Camera 1 sees camera 0's image shifted 3 px to the right: a pixel
+    /// of camera 0 is found 3 px further right in camera 1, through the
+    /// coarse levels and the round trip.
+    #[test]
+    fn track_across_finds_a_pixel_in_the_other_camera() {
+        let camera = || RigFlowCamera {
+            camera: pinhole(),
+            camera_from_primary: None,
+        };
+        let settings = RigFlowSettings {
+            unpredicted: (2, 20),
+            forward_backward: ForwardBackward::Enabled {
+                max_round_trip_px: 0.5,
+                max_iter: 20,
+                every_n_frames: 1,
+            },
+            ..rig_flow(GyroGuess::Off).settings
+        };
+        let mut flow = RigFlow::new(settings, vec![camera(), camera()]).unwrap();
+        let mut timings = TrackingTimings::default();
+        flow.prepare(&[&textured(0.0), &textured(3.0)], 0, &mut timings)
+            .unwrap();
+        let pixel = [100.0, 80.0];
+        let found = flow.track_across(0, 1, pixel, pixel, 60.0).unwrap();
+        assert!((found[0] - 103.0).abs() < 0.1, "{found:?}");
+        assert!((found[1] - 80.0).abs() < 0.1, "{found:?}");
+        assert!(flow.track_across(0, 2, pixel, pixel, 60.0).is_none());
+    }
+
+    /// A stereo link may move further than a temporal track: camera 1 sees
+    /// camera 0's image 70 px to the right, past the 60 px temporal cap.
+    #[test]
+    fn track_across_accepts_a_disparity_past_the_temporal_cap() {
+        let camera = || RigFlowCamera {
+            camera: pinhole(),
+            camera_from_primary: None,
+        };
+        let settings = RigFlowSettings {
+            unpredicted: (3, 30),
+            ..rig_flow(GyroGuess::Off).settings
+        };
+        let mut flow = RigFlow::new(settings, vec![camera(), camera()]).unwrap();
+        let mut timings = TrackingTimings::default();
+        flow.prepare(&[&textured(0.0), &textured(70.0)], 0, &mut timings)
+            .unwrap();
+        let pixel = [60.0, 80.0];
+        let found = flow
+            .track_across(0, 1, pixel, [125.0, 80.0], 100.0)
+            .unwrap();
+        assert!((found[0] - 130.0).abs() < 0.1, "{found:?}");
     }
 
     /// Refill detects on the current frame, so the occupied pixels are

@@ -2,6 +2,7 @@
 //! the keyframe and loss-recovery policies, relocalization, and the parallax
 //! measure the keyframe policy can key off.
 
+pub(crate) mod flow_config;
 pub(crate) mod flow_pool;
 pub(crate) mod flow_tracker;
 pub mod local_map;
