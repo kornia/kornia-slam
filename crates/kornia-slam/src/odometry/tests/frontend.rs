@@ -70,7 +70,13 @@ fn views() -> [StereoView; 2] {
 }
 
 fn frontend() -> FlowFrontend {
-    FlowFrontend::new(&VioTuning::default(), &views()).unwrap()
+    let tuning = VioTuning::default();
+    let size = ImageSize {
+        width: W,
+        height: H,
+    };
+    let corners = crate::odometry::corners_per_frame(size, tuning.detection_grid_px);
+    FlowFrontend::new(&tuning, &views(), corners).unwrap()
 }
 
 fn pairs(obs: &[Observation]) -> Vec<(Observation, Observation)> {

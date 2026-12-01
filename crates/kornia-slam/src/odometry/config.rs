@@ -1,5 +1,6 @@
 //! The VIO pipeline's RON settings and the estimator's constants.
 
+use kornia_image::ImageSize;
 use kornia_sensors::imu::ImuCalib;
 
 /// The sliding-window VIO's settings. `tuning` is set from Rust only.
@@ -43,6 +44,14 @@ pub enum OdometryImuNoise {
     #[default]
     Rig,
     Explicit(ImuCalib),
+}
+
+/// Corners per camera-0 refill for an image of `size`: one per whole
+/// `grid_px` cell, as Basalt's `detectKeypoints` lays its grid
+/// (`keypoints.cpp:169-173`, one point per cell).
+pub fn corners_per_frame(size: ImageSize, grid_px: usize) -> usize {
+    let grid = grid_px.max(1);
+    (size.width / grid) * (size.height / grid)
 }
 
 /// The estimator's constants, Basalt's EuRoC values (`basalt/src/utils/
@@ -92,9 +101,9 @@ pub struct VioTuning {
     pub max_round_trip_px: f32,
     /// Stereo row gate as a fraction of `fy` (`optical_flow_epipolar_error`).
     pub row_gate_fy_fraction: f64,
-    /// Corners per camera-0 refill: 752×480 over 50 px cells
-    /// (`optical_flow_detection_grid_size`).
-    pub corners_per_frame: usize,
+    /// Side of the detection grid's cells, px: one corner per cell
+    /// (`optical_flow_detection_grid_size`), see [`corners_per_frame`].
+    pub detection_grid_px: usize,
     pub corner_spacing_px: f32,
     /// KLT pyramid levels below level 0 and iterations per level
     /// (`optical_flow_levels`, `optical_flow_max_iterations`).
@@ -128,7 +137,7 @@ impl Default for VioTuning {
             initial_accel_bias_sigma: 0.1,
             max_round_trip_px: 0.2,
             row_gate_fy_fraction: 0.005,
-            corners_per_frame: 144,
+            detection_grid_px: 50,
             corner_spacing_px: 40.0,
             klt_levels: 3,
             klt_iterations: 5,

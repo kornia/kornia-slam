@@ -19,7 +19,7 @@ mod synthetic;
 mod tests;
 mod window;
 
-pub use config::{OdometryImuNoise, VioPipeline, VioTuning, VisualJacobians};
+pub use config::{OdometryImuNoise, VioPipeline, VioTuning, VisualJacobians, corners_per_frame};
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -231,7 +231,8 @@ impl SlidingWindowOdometry {
             visual_jacobians: config.visual_jacobians,
             ..config.tuning
         };
-        Self::from_views(&tuning, [view(left), view(right)], t_bc, noise).map(Some)
+        let corners = corners_per_frame(left.size, tuning.detection_grid_px);
+        Self::from_views(&tuning, [view(left), view(right)], t_bc, noise, corners).map(Some)
     }
 
     fn from_views(
@@ -239,6 +240,7 @@ impl SlidingWindowOdometry {
         cameras: [StereoView; 2],
         t_bc: Pose3d,
         noise: ImuCalib,
+        corners: usize,
     ) -> Result<Self, OdometryError> {
         let gravity = Vec3F64::new(0.0, 0.0, -GRAVITY_MAGNITUDE);
         Ok(Self {
@@ -246,7 +248,7 @@ impl SlidingWindowOdometry {
             t_bc,
             imu: VecDeque::new(),
             imu_pruned_to: f64::NEG_INFINITY,
-            frontend: FlowFrontend::new(tuning, &cameras)?,
+            frontend: FlowFrontend::new(tuning, &cameras, corners)?,
             window: Window::new(tuning, cameras, t_bc, gravity),
             last: None,
             segment: 0,

@@ -8,17 +8,31 @@ use kornia_sensors::imu::{ImuBias, PreintegratedImu};
 use super::window::datasheet;
 use crate::odometry::SlidingWindowOdometry;
 use crate::odometry::config::VioTuning;
+use crate::odometry::corners_per_frame;
 use crate::odometry::keyframes::{KeyframeCounts, plan_marginalization};
 use crate::odometry::linearize::{Order, VarKind};
 use crate::odometry::marginalize::{Fate, marginalize_system};
 use crate::odometry::state::FrameId;
-use crate::odometry::synthetic::{StereoWalk, camera_to_body, gravity, stereo_views};
+use crate::odometry::synthetic::{
+    HEIGHT, StereoWalk, WIDTH, camera_to_body, gravity, stereo_views,
+};
 use crate::odometry::window::{FrameInput, Window};
 use crate::solver::dense_system::DenseSystem;
 
 fn estimator(tuning: &VioTuning) -> SlidingWindowOdometry {
-    SlidingWindowOdometry::from_views(tuning, stereo_views(), camera_to_body(), datasheet())
-        .unwrap()
+    let size = kornia_image::ImageSize {
+        width: WIDTH as usize,
+        height: HEIGHT as usize,
+    };
+    let corners = corners_per_frame(size, tuning.detection_grid_px);
+    SlidingWindowOdometry::from_views(
+        tuning,
+        stereo_views(),
+        camera_to_body(),
+        datasheet(),
+        corners,
+    )
+    .unwrap()
 }
 
 /// Frame `k` of `walk` through the estimator's window step.
@@ -198,4 +212,13 @@ fn a_non_finite_prior_information_is_not_finite() {
     assert!(window.is_finite());
     window.prior.h[(3, 4)] = f64::NAN;
     assert!(!window.is_finite());
+}
+
+/// Basalt's grid on EuRoC's 752×480: 15 · 9 whole 50 px cells.
+#[test]
+fn the_corner_count_follows_basalts_grid() {
+    let size = |width, height| kornia_image::ImageSize { width, height };
+    assert_eq!(corners_per_frame(size(752, 480), 50), 135);
+    assert_eq!(corners_per_frame(size(640, 480), 50), 108);
+    assert_eq!(corners_per_frame(size(49, 480), 50), 0);
 }

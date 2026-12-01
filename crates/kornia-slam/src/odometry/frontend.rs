@@ -44,7 +44,7 @@ pub(crate) struct FlowFrontend {
 }
 
 /// The flow settings of Basalt's frame-to-frame optical flow.
-fn settings(tuning: &VioTuning) -> RigFlowSettings {
+fn settings(tuning: &VioTuning, corners: usize) -> RigFlowSettings {
     let default = kornia_imgproc::optical_flow_pyr_lk::PyrLKParams::default();
     let search = (tuning.klt_levels, tuning.klt_iterations);
     RigFlowSettings {
@@ -60,7 +60,7 @@ fn settings(tuning: &VioTuning) -> RigFlowSettings {
             every_n_frames: 1,
         },
         refill: TrackRefill::Enabled {
-            per_camera: tuning.corners_per_frame,
+            per_camera: corners,
             min_spacing_px: tuning.corner_spacing_px,
             refill_below: 1.0,
             border_px: 10,
@@ -74,9 +74,10 @@ impl FlowFrontend {
     pub(crate) fn new(
         tuning: &VioTuning,
         cameras: &[StereoView; 2],
+        corners: usize,
     ) -> Result<Self, FlowPoolError> {
         let flow = RigFlow::new(
-            settings(tuning),
+            settings(tuning, corners),
             vec![
                 RigFlowCamera {
                     camera: cameras[0].camera.clone(),
