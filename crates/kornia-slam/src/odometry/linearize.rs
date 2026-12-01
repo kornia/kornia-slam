@@ -117,6 +117,7 @@ pub(crate) enum Rows<'a> {
 /// [`VisualJacobians`] says. A row whose poses are one variable (host and
 /// stereo rows) has no pose columns. Returns `None` when the host is not in
 /// the order.
+#[cfg(test)]
 pub(crate) fn landmark_rows(
     window: &Window,
     lm: &Landmark,
