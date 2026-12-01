@@ -1250,6 +1250,7 @@ impl SlamSystem {
         // The map is already metric (stereo baseline), but gravity, velocities,
         // and the gyro bias still need the inertial init before IMU prediction
         // can run; the solve there keeps scale fixed at 1.
+        self.chain_wheel_keyframe(None, curr_idx, timestamp_sec);
         self.finish_bootstrap(curr_idx, curr_idx, timestamp_sec);
         self.prune_imu_before(timestamp_sec);
 
@@ -1398,6 +1399,10 @@ impl SlamSystem {
             &self.state.pose_world_to_cam,
         ));
 
+        if let Some(prev_ts) = self.inertial.bootstrap_timestamp_sec {
+            self.chain_wheel_keyframe(None, prev_idx, prev_ts);
+        }
+        self.chain_wheel_keyframe(Some(prev_idx), curr_idx, timestamp_sec);
         self.finish_bootstrap(prev_idx, curr_idx, timestamp_sec);
 
         self.frame_result(TrackingStatus::KeyframeAccepted)
@@ -2407,9 +2412,21 @@ impl SlamSystem {
         // No refinement re-aligns the world after a re-seed.
         self.inertial.schedule.close();
         self.map.lock().unwrap().note_reset();
+        if let Some(wheel) = &mut self.wheel {
+            wheel.reset_map();
+        }
         self.state
             .reset_after_loss_keeping_inertial(seed, velocity_world, anchor);
         true
+    }
+
+    /// Ends the open wheel interval at keyframe `idx` and starts the next; a
+    /// factor joins it to `previous` when the interval started there.
+    fn chain_wheel_keyframe(&mut self, previous: Option<usize>, idx: usize, timestamp_sec: f64) {
+        if let Some(wheel) = &mut self.wheel {
+            let interval = wheel.keyframe(previous, idx, timestamp_sec);
+            self.dbg(format!("[wheel] frame={idx} {interval:?}"));
+        }
     }
 
     /// [`SystemState::reset`], counted on the map: local mapping starts the
@@ -3405,7 +3422,10 @@ impl SlamSystem {
 
         // An edge across a relocalization jump would hold the jump rigid: this
         // keyframe starts the next edge instead. An anchor gets none.
-        let chained_from = (!anchor && self.state.relocalization_jump.is_none())
+        let chained_from = self
+            .state
+            .relocalization_jump
+            .is_none()
             .then_some(self.state.last_keyframe_idx)
             .flatten();
         let imu_edge = match (
@@ -3443,9 +3463,10 @@ impl SlamSystem {
             ));
             return false;
         }
-        if let Some(wheel) = &mut self.wheel {
-            let interval = wheel.keyframe(chained_from, frame.idx, timestamp_sec);
-            self.dbg(format!("[wheel] frame={} {interval:?}", frame.idx));
+        // An anchor leaves the wheel interval open, as it leaves the IMU edge
+        // to the next tracked keyframe.
+        if !anchor {
+            self.chain_wheel_keyframe(chained_from, frame.idx, timestamp_sec);
         }
         if self.stereo_close_depth.is_some() && is_stereo {
             self.dbg(format!(

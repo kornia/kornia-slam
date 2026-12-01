@@ -792,6 +792,51 @@ mod tests {
         assert_eq!(default.ba_params(), LocalBaParams::default());
     }
 
+    /// An inertial job's wheel factors reach local VI-BA: one claiming 1 m
+    /// between the two newest keyframes, 0.2 m apart, changes the solve.
+    #[test]
+    fn an_inertial_job_solves_with_its_wheel_factors() {
+        use crate::mapping::ba::tests::cruise_map;
+        use kornia_3d::pose::Pose3d;
+        use kornia_algebra::Mat3F64;
+        use kornia_factors::wheel_odometry::{WheelOdomFactor, WheelOdomMeasurement};
+        use kornia_sensors::wheel::PlanarMotion;
+        let gravity = Vec3F64::new(0.0, 9.81, 0.0);
+        let ids: Vec<usize> = cruise_map(gravity, Vec3F64::ZERO, 5)
+            .keyframes()
+            .iter()
+            .map(|kf| kf.frame.idx)
+            .collect();
+        let solved = |wheel_factors: Vec<WheelOdomFactor>| {
+            let map = Arc::new(Mutex::new(cruise_map(gravity, Vec3F64::ZERO, 5)));
+            let mapping = LocalMapping::new(
+                LocalMappingMode::Synchronous,
+                Arc::clone(&map),
+                test_camera(),
+            );
+            assert!(mapping.submit(KeyframeJob {
+                imu_initialized: true,
+                gravity_world: gravity,
+                wheel_factors,
+                ..visual_job()
+            }));
+            map.lock().unwrap().state_fingerprint_for_test()
+        };
+        let motion = PlanarMotion {
+            delta: [1.0, 0.0, 0.0],
+            covariance: Mat3F64::from_diagonal(Vec3F64::new(1e-4, 1e-4, 1e-4)),
+        };
+        let factor = WheelOdomFactor::new(
+            ids[3],
+            ids[4],
+            WheelOdomMeasurement::new(motion),
+            Pose3d::IDENTITY,
+            Pose3d::IDENTITY,
+            None,
+        );
+        assert_ne!(solved(vec![factor]), solved(Vec::new()));
+    }
+
     #[test]
     fn parses_local_mapping_modes_and_aliases() {
         assert_eq!(

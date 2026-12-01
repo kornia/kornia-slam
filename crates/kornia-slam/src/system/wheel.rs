@@ -9,8 +9,11 @@ use kornia_sensors::rig::WheelCalibration;
 use kornia_sensors::wheel::{PlanarMotion, WheelError, WheelMeasurement, WheelPreintegration};
 
 /// Longest time, seconds, an interval may go without a wheel sample: between
-/// two samples, or between a keyframe and the sample nearest it.
+/// two samples, or from the newest sample to a keyframe past it.
 pub(crate) const MAX_GAP_SEC: f64 = 0.5;
+/// Huber threshold of a wheel factor: the 95 % chi² quantile at 6 DOF, so a
+/// slipping or lifted wheel does not pull the window quadratically.
+const WHEEL_HUBER_CHI2: f64 = 12.59;
 /// Samples held ahead of the next keyframe; the oldest are dropped beyond it,
 /// and the gap check then refuses the interval they belonged to.
 const MAX_PENDING_SAMPLES: usize = 4096;
@@ -32,10 +35,9 @@ pub(crate) enum WheelInterval {
 #[derive(Debug, Clone, Copy)]
 struct IntervalStart {
     keyframe_idx: usize,
-    keyframe_sec: f64,
-    /// The sample the interval is integrated from; `None` when none had
-    /// arrived by the keyframe.
-    sample_sec: Option<f64>,
+    /// The integration reached the keyframe's stamp, so the interval starts
+    /// exactly there.
+    aligned: bool,
 }
 
 pub(crate) struct WheelOdometry {
@@ -77,10 +79,10 @@ impl WheelOdometry {
         idx: usize,
         stamp_sec: f64,
     ) -> WheelInterval {
-        self.integrate_through(stamp_sec);
+        let aligned = self.integrate_to(stamp_sec);
         let outcome = match self.start {
             Some(start) if previous == Some(start.keyframe_idx) => {
-                if self.covers(start, stamp_sec) {
+                if self.covers(start, aligned) {
                     self.hold(interval_factor(
                         start.keyframe_idx,
                         idx,
@@ -96,8 +98,7 @@ impl WheelOdometry {
         };
         self.restart(Some(IntervalStart {
             keyframe_idx: idx,
-            keyframe_sec: stamp_sec,
-            sample_sec: self.preintegration.last().map(|s| s.timestamp),
+            aligned,
         }));
         outcome
     }
@@ -116,7 +117,11 @@ impl WheelOdometry {
         self.restart(None);
     }
 
-    fn integrate_through(&mut self, stamp_sec: f64) {
+    /// Integrates the samples up to `stamp_sec`, then the sample interval
+    /// around it up to the stamp, which the next interval finishes: the
+    /// factor then spans the keyframe stamps, not the samples beside them.
+    /// Returns whether the integration reached the stamp.
+    fn integrate_to(&mut self, stamp_sec: f64) -> bool {
         while let Some(sample) = self.pending.front().copied() {
             if sample.timestamp > stamp_sec {
                 break;
@@ -128,21 +133,29 @@ impl WheelOdometry {
             if self.preintegration.integrate(&sample).is_ok()
                 && let Some(previous) = previous
             {
-                self.largest_gap_sec = self.largest_gap_sec.max(sample.timestamp - previous);
+                self.note_gap(sample.timestamp - previous);
             }
         }
-    }
-
-    fn covers(&self, start: IntervalStart, stamp_sec: f64) -> bool {
-        let (Some(from), Some(to)) = (
-            start.sample_sec,
-            self.preintegration.last().map(|s| s.timestamp),
-        ) else {
+        let Some(last) = self.preintegration.last().map(|s| s.timestamp) else {
             return false;
         };
-        self.preintegration.dt() > 0.0
-            && start.keyframe_sec - from <= MAX_GAP_SEC
-            && stamp_sec - to <= MAX_GAP_SEC
+        // With no sample past the stamp yet, the last rates are held to it.
+        let next = self.pending.front().copied();
+        self.note_gap(next.map_or(stamp_sec, |s| s.timestamp) - last);
+        self.preintegration
+            .integrate_until(stamp_sec, next.as_ref())
+            .is_ok()
+            && self.preintegration.integrated_until() == Some(stamp_sec)
+    }
+
+    fn note_gap(&mut self, gap_sec: f64) {
+        self.largest_gap_sec = self.largest_gap_sec.max(gap_sec);
+    }
+
+    fn covers(&self, start: IntervalStart, end_aligned: bool) -> bool {
+        start.aligned
+            && end_aligned
+            && self.preintegration.dt() > 0.0
             && self.largest_gap_sec <= MAX_GAP_SEC
     }
 
@@ -177,7 +190,7 @@ fn interval_factor(
         WheelOdomMeasurement::new(*motion),
         base_to_camera,
         base_to_camera,
-        None,
+        Some(WHEEL_HUBER_CHI2),
     )
 }
 
@@ -220,6 +233,20 @@ mod tests {
         assert!((info[(0, 0)] - 1e2).abs() < 1e-9 * 1e2, "{}", info[(0, 0)]);
         assert!((info[(1, 1)] - 1e4).abs() < 1e-9 * 1e4, "{}", info[(1, 1)]);
         assert!((info[(5, 5)] - 1e3).abs() < 1e-9 * 1e3, "{}", info[(5, 5)]);
+    }
+
+    #[test]
+    fn a_factor_spans_the_keyframe_stamps_not_the_samples_around_them() {
+        // 10 Hz at 1 m/s: the samples around the stamps are 1 and 9 cm off.
+        let mut wheel = odometry();
+        let samples: Vec<_> = (0..=10)
+            .map(|i| WheelMeasurement::angular_velocity(i as f64 * 0.1, [20.0, 20.0]))
+            .collect();
+        wheel.push(&samples);
+        wheel.keyframe(None, 0, 0.01);
+        assert_eq!(wheel.keyframe(Some(0), 1, 0.59), WheelInterval::Factor);
+        let dx = wheel.recent_factors(1)[0].measurement.motion.delta[0];
+        assert!((dx - 0.58).abs() < 1e-9, "{dx}");
     }
 
     #[test]

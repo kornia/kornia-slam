@@ -4666,3 +4666,117 @@ mod own_window {
         assert_eq!(system.own_window, None);
     }
 }
+
+mod wheel_chain {
+    use super::*;
+    use crate::loop_closure::KeyframeGap;
+    use crate::tracking::parallax::tests::{frame_seeing_points, map_with_keyframe_at};
+    use kornia_sensors::wheel::{DifferentialDrive, WheelMeasurement};
+
+    const DRIVE: DifferentialDrive = DifferentialDrive {
+        wheel_radius: 0.05,
+        track_width: 0.3,
+        ticks_per_revolution: 1000.0,
+    };
+
+    /// 2 s of wheel samples at 100 Hz driving 1 m/s straight ahead.
+    fn wheel_samples() -> Vec<WheelMeasurement> {
+        let rate = 1.0 / DRIVE.wheel_radius;
+        (0..=200)
+            .map(|i| WheelMeasurement::angular_velocity(i as f64 * 0.01, [rate, rate]))
+            .collect()
+    }
+
+    /// A wheeled monocular-inertial system tracking against keyframe 0 at
+    /// t = 0, which starts the wheel chain, with 2 s of IMU at rest and of
+    /// wheel samples buffered.
+    fn system() -> SlamSystem {
+        let config = config(CameraSelection::Mono, true, LoopClosingMode::Disabled);
+        let rig = SensorRig::mono(camera(), IMAGE_SIZE)
+            .with_imu(Pose3d::IDENTITY)
+            .with_wheels(Pose3d::IDENTITY, DRIVE);
+        let mut system = SlamSystem::build(config, rig).unwrap();
+        *system.map.lock().unwrap() = map_with_keyframe_at(Pose3d::IDENTITY);
+        system.state.current_keyframe_idx = Some(0);
+        system.state.last_keyframe_idx = Some(0);
+        system.state.imu_initialized = true;
+        system.inertial.last_keyframe_timestamp_sec = Some(0.0);
+        system.inertial.gravity_world = Vec3F64::ZERO;
+        let imu: Vec<ImuMeasurement> = (0..=400)
+            .map(|i| ImuMeasurement {
+                timestamp: i as f64 * 0.005,
+                gyro: Vec3F64::ZERO,
+                accel: Vec3F64::ZERO,
+            })
+            .collect();
+        system.process_imu(&imu);
+        system.process_wheel(&wheel_samples());
+        system.chain_wheel_keyframe(None, 0, 0.0);
+        system
+    }
+
+    fn frame(idx: usize) -> Frame {
+        frame_seeing_points(idx, Pose3d::IDENTITY, &[])
+    }
+
+    fn factors(system: &SlamSystem) -> Vec<(usize, usize)> {
+        let job = system.keyframe_job(true, 0);
+        job.wheel_factors
+            .iter()
+            .map(|f| (f.from_idx, f.to_idx))
+            .collect()
+    }
+
+    #[test]
+    fn two_tracked_keyframes_give_one_wheel_factor_and_a_reset_drops_it() {
+        let mut system = system();
+        assert!(system.insert_keyframe(&frame(4), 0.2, 0, &[]));
+        assert_eq!(factors(&system), [(0, 4)]);
+        system.reset_tracking();
+        assert!(factors(&system).is_empty());
+    }
+
+    #[test]
+    fn a_relocalization_jump_breaks_the_wheel_chain() {
+        let mut system = system();
+        system.state.relocalization_jump = Some(KeyframeGap::Reseeded {
+            sigma_m: 1.0,
+            sigma_rad: 0.1,
+        });
+        assert!(system.insert_keyframe(&frame(4), 0.2, 0, &[]));
+        assert!(factors(&system).is_empty());
+    }
+
+    #[test]
+    fn an_anchor_keeps_the_wheel_chain_like_the_imu_edge() {
+        let mut system = system();
+        assert!(system.insert_anchor(&frame(4), 0.2));
+        assert!(system.insert_keyframe(&frame(8), 0.4, 0, &[]));
+        assert_eq!(factors(&system), [(0, 8)]);
+    }
+
+    /// The seed keyframe starts the chain, so the first tracked keyframe
+    /// after it gets a factor.
+    #[test]
+    fn a_stereo_seed_starts_the_wheel_chain() {
+        let config = config(CameraSelection::Stereo, true, LoopClosingMode::Disabled);
+        let rig = stereo_imu_rig().with_wheels(Pose3d::IDENTITY, DRIVE);
+        let mut system = SlamSystem::build(config, rig).unwrap();
+        system.process_wheel(&wheel_samples());
+        let points: Vec<Vec3F64> = (0..60)
+            .map(|i| {
+                Vec3F64::new(
+                    (i % 10) as f64 * 0.1 - 0.45,
+                    (i / 10) as f64 * 0.1 - 0.25,
+                    2.0,
+                )
+            })
+            .collect();
+        let mut seed = frame_seeing_points(0, Pose3d::IDENTITY, &points);
+        seed.depth = vec![2.0; points.len()];
+        let booted = system.bootstrap_step(seed, 0.0);
+        assert_eq!(booted.status, TrackingStatus::KeyframeAccepted);
+        assert!(system.insert_keyframe(&frame(4), 0.2, 0, &[]));
+        assert_eq!(factors(&system), [(0, 4)]);
+    }
+}
