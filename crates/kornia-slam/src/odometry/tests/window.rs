@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 
 use kornia_3d::pose::Pose3d;
 use kornia_algebra::{Mat3F64, SO3F64, Vec3F64};
-use kornia_sensors::imu::{ImuBias, ImuCalib, PreintegratedImu};
+use kornia_sensors::imu::{ImuBias, ImuNoise, PreintegratedImu};
 
 use super::super::synthetic::Gauss;
 use super::Ledger;
@@ -25,8 +25,8 @@ fn biased() -> ImuBias {
     }
 }
 
-pub(super) fn datasheet() -> ImuCalib {
-    ImuCalib {
+pub(super) fn datasheet() -> ImuNoise {
+    ImuNoise {
         gyro_noise: 1.6968e-4,
         accel_noise: 2.0e-3,
         gyro_bias_noise: 1.9393e-5,

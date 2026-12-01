@@ -1,7 +1,7 @@
 //! Fixed calibration of a camera rig with optional IMU and wheel odometry,
 //! independent of any estimated state.
 
-use crate::imu::ImuCalib;
+use crate::imu::ImuNoise;
 use crate::wheel::{DifferentialDrive, WheelNoise};
 use kornia_3d::camera::{Camera, CameraModel, PinholeCamera, Ray};
 use kornia_3d::pose::Pose3d;
@@ -234,7 +234,7 @@ impl SensorRig {
 
     /// Noise parameters to preintegrate with; the defaults for a rig without IMU
     /// calibration.
-    pub fn imu_noise(&self) -> ImuCalib {
+    pub fn imu_noise(&self) -> ImuNoise {
         self.imu
             .as_ref()
             .map_or_else(default_imu_noise, |imu| imu.noise)
@@ -274,7 +274,7 @@ fn check_rigid(pose: &Pose3d, camera: usize) -> Result<(), RigError> {
 /// to the camera.
 #[derive(Debug, Clone, Copy)]
 pub struct ImuCalibration {
-    pub noise: ImuCalib,
+    pub noise: ImuNoise,
     pub bias_limits: ImuBiasLimits,
     /// Camera-to-body transform `T_BC`: `X_body = T_BC * X_camera`.
     /// The body frame is the frame of the supplied IMU measurements.
@@ -349,8 +349,8 @@ impl WheelCalibration {
 }
 
 /// EuRoC MAV ADIS16448 noise densities and random walks (`imu0/sensor.yaml`).
-fn default_imu_noise() -> ImuCalib {
-    ImuCalib {
+fn default_imu_noise() -> ImuNoise {
+    ImuNoise {
         gyro_noise: 1.6968e-4,
         accel_noise: 2.0e-3,
         gyro_bias_noise: 1.9393e-5,

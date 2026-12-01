@@ -3,7 +3,7 @@
 
 use kornia_3d::pose::Pose3d;
 use kornia_algebra::Vec3F64;
-use kornia_sensors::imu::ImuCalib;
+use kornia_sensors::imu::ImuNoise;
 
 use crate::pose_conversion::rigid;
 
@@ -87,7 +87,7 @@ pub enum BridgeBias {
 
 impl BridgeBias {
     /// `(accel m/s^2, gyro rad/s)` bias sigmas over `gap_sec`.
-    pub(crate) fn sigmas(self, noise: &ImuCalib, gap_sec: f64) -> (f64, f64) {
+    pub(crate) fn sigmas(self, noise: &ImuNoise, gap_sec: f64) -> (f64, f64) {
         match self {
             Self::Fixed => (BRIDGE_ACCEL_BIAS_SIGMA, BRIDGE_GYRO_BIAS_SIGMA),
             Self::ImuRandomWalk => {
@@ -215,9 +215,9 @@ pub(crate) fn coast_is_plausible(
 /// `noise` with every density scaled so the preintegrated covariance, and the
 /// bias walk, grow by `covariance_scale`. Kept in the edge's calibration, the
 /// inflation survives re-preintegration.
-pub(crate) fn inflated_noise(noise: ImuCalib, covariance_scale: f64) -> ImuCalib {
+pub(crate) fn inflated_noise(noise: ImuNoise, covariance_scale: f64) -> ImuNoise {
     let k = covariance_scale.max(1.0).sqrt();
-    ImuCalib {
+    ImuNoise {
         gyro_noise: noise.gyro_noise * k,
         accel_noise: noise.accel_noise * k,
         gyro_bias_noise: noise.gyro_bias_noise * k,
@@ -341,7 +341,7 @@ pub(crate) mod tests {
 
     #[test]
     fn inflated_noise_scales_the_preintegrated_covariance() {
-        let noise = ImuCalib {
+        let noise = ImuNoise {
             gyro_noise: 1e-3,
             accel_noise: 1e-2,
             gyro_bias_noise: 1e-5,

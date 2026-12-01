@@ -24,7 +24,7 @@ use std::collections::VecDeque;
 use crate::mapping::Map;
 use crate::mapping::map::{ImuFactor, InertialAlignmentError};
 use kornia_algebra::Vec3F64;
-use kornia_sensors::imu::{GRAVITY_MAGNITUDE, ImuBias, ImuCalib, ImuMeasurement, PreintegratedImu};
+use kornia_sensors::imu::{GRAVITY_MAGNITUDE, ImuBias, ImuMeasurement, ImuNoise, PreintegratedImu};
 
 /// Longest span of IMU samples kept while no keyframe prunes them, well beyond
 /// the gap between keyframes. Also how far ahead of the latest image a sample
@@ -119,7 +119,7 @@ impl InertialState {
     /// free to drop them from the buffer.
     pub(crate) fn preintegrate_window(
         &self,
-        noise: ImuCalib,
+        noise: ImuNoise,
         t0: f64,
         t1: f64,
     ) -> (PreintegratedImu, Vec<ImuMeasurement>) {
@@ -159,7 +159,7 @@ impl InertialState {
     /// repropagation, or `None` when the window holds no time.
     pub(crate) fn keyframe_edge(
         &self,
-        noise: ImuCalib,
+        noise: ImuNoise,
         prev_kf_idx: usize,
         curr_kf_idx: usize,
         t0: f64,
@@ -226,10 +226,10 @@ pub(crate) struct AppliedInitialization {
 mod tests {
     use super::{ImuInitResult, InertialAlignmentError, InertialState, MAX_BUFFERED_SEC, Map};
     use kornia_algebra::Vec3F64;
-    use kornia_sensors::imu::{ImuBias, ImuCalib, ImuMeasurement};
+    use kornia_sensors::imu::{ImuBias, ImuMeasurement, ImuNoise};
 
-    fn noise() -> ImuCalib {
-        ImuCalib {
+    fn noise() -> ImuNoise {
+        ImuNoise {
             gyro_noise: 1e-4,
             accel_noise: 1e-3,
             gyro_bias_noise: 1e-5,

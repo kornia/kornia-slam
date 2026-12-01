@@ -5,7 +5,7 @@
 use kornia_3d::camera::PinholeCamera;
 use kornia_3d::pose::Pose3d;
 use kornia_algebra::{Mat3F64, SO3F64, Vec3F64};
-use kornia_sensors::imu::{GRAVITY_MAGNITUDE, ImuBias, ImuCalib, ImuMeasurement};
+use kornia_sensors::imu::{GRAVITY_MAGNITUDE, ImuBias, ImuMeasurement, ImuNoise};
 
 use super::state::FrameId;
 use super::window::{Observation, StereoView};
@@ -82,7 +82,7 @@ pub(crate) struct StereoWalk {
 impl StereoWalk {
     /// `seconds` of the walk at 1 kHz with constant biases; readings with
     /// white noise at `noise` when given.
-    pub(crate) fn new(seconds: f64, bias: ImuBias, noise: Option<(ImuCalib, u64)>) -> Self {
+    pub(crate) fn new(seconds: f64, bias: ImuBias, noise: Option<(ImuNoise, u64)>) -> Self {
         let walk = HeadWalk {
             origin: Vec3F64::ZERO,
             accel_bias: bias.accel,

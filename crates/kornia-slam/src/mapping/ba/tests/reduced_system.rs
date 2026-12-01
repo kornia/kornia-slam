@@ -3,14 +3,14 @@ use faer::prelude::Solve;
 use kornia_algebra::Mat3F64;
 use kornia_factors::inertial::stationary::StationaryFactor;
 use kornia_factors::wheel_odometry::WheelOdomMeasurement;
-use kornia_sensors::imu::{ImuCalib, ImuMeasurement};
+use kornia_sensors::imu::{ImuMeasurement, ImuNoise};
 use kornia_sensors::wheel::PlanarMotion;
 
 const EDGE_S: f64 = 0.2;
 const IMU_HZ: f64 = 200.0;
 
-fn calib() -> ImuCalib {
-    ImuCalib {
+fn calib() -> ImuNoise {
+    ImuNoise {
         gyro_noise: 1.2e-4,
         accel_noise: 1.9e-3,
         gyro_bias_noise: 2e-6,

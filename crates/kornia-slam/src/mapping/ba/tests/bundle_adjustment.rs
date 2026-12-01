@@ -4,7 +4,7 @@ use crate::mapping::map::{
     ImuFactor, KeyframeBaCorrection, LandmarkSeed, MapInsertion, ObservationKey,
 };
 use kornia_algebra::{Mat3F64, SO3F64};
-use kornia_sensors::imu::{ImuBias, ImuCalib, ImuMeasurement, PreintegratedImu};
+use kornia_sensors::imu::{ImuBias, ImuMeasurement, ImuNoise, PreintegratedImu};
 
 const KF_IDS: [usize; 5] = [80, 10, 90, 30, 120];
 
@@ -265,7 +265,7 @@ fn refused_initial_ba_writeback_is_an_error_and_leaves_the_map_unchanged() {
 }
 
 fn imu_edge(prev: usize, curr: usize) -> ImuFactor {
-    let calib = ImuCalib {
+    let calib = ImuNoise {
         gyro_noise: 1e-4,
         accel_noise: 1e-3,
         gyro_bias_noise: 1e-5,
@@ -664,7 +664,7 @@ fn merged_fingerprint(map: &Map, update: BaUpdate) -> u64 {
 /// two-sample [`imu_edge`] is so stiff that the undamped system at the
 /// solution is not positive definite, which leaves no newest marginal.
 fn sampled_imu_edge(prev: usize, curr: usize) -> ImuFactor {
-    let calib = ImuCalib {
+    let calib = ImuNoise {
         gyro_noise: 1.2e-4,
         accel_noise: 1.9e-3,
         gyro_bias_noise: 2e-6,
@@ -1575,7 +1575,7 @@ fn cruise_keyframe_of(id: usize, points: &[Vec3F64], features: usize) -> Keyfram
 /// whose true extrinsic is the factory one (identity) turned by the primary
 /// rotation offset `theta`: `T_bc = Exp(−θ)`.
 fn cruise_edge(k: usize, gravity: Vec3F64, theta: Vec3F64) -> ImuFactor {
-    let calib = ImuCalib {
+    let calib = ImuNoise {
         gyro_noise: 1.7e-4,
         accel_noise: 2e-3,
         gyro_bias_noise: 2e-5,

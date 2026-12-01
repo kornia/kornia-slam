@@ -113,12 +113,12 @@ mod tests {
     use super::{InertialPrediction, predict_pose};
     use kornia_3d::pose::Pose3d;
     use kornia_algebra::{SO3F64, Vec3F64};
-    use kornia_sensors::imu::{ImuBias, ImuCalib, PreintegratedImu};
+    use kornia_sensors::imu::{ImuBias, ImuNoise, PreintegratedImu};
 
     fn preintegration(dt: f64) -> PreintegratedImu {
         let mut preintegrated = PreintegratedImu::new(
             ImuBias::default(),
-            ImuCalib {
+            ImuNoise {
                 gyro_noise: 1e-4,
                 accel_noise: 1e-3,
                 gyro_bias_noise: 1e-5,

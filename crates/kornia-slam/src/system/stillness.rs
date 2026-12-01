@@ -12,7 +12,7 @@
 //! inertial schedule settled, 0.5 s before), so each heartbeat keyframe keeps
 //! an ordinary IMU edge.
 
-use kornia_sensors::imu::ImuCalib;
+use kornia_sensors::imu::ImuNoise;
 
 use super::SlamSystem;
 use super::counters::StillnessCounters;
@@ -155,7 +155,7 @@ impl StillnessState {
     fn advance_imu(
         &mut self,
         samples: &[kornia_sensors::imu::ImuMeasurement],
-        calib: &ImuCalib,
+        calib: &ImuNoise,
         view: Option<GyroView>,
     ) -> Option<String> {
         let run = self.run.as_mut()?;

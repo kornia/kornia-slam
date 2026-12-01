@@ -2018,9 +2018,9 @@ mod pose_gate {
         use crate::tracking::parallax::tests::frame_seeing_points;
         use kornia_factors::inertial::NavState;
         use kornia_factors::inertial::preintegration::propagate_state_covariance;
-        use kornia_sensors::imu::{ImuBias, ImuCalib, PreintegratedImu};
+        use kornia_sensors::imu::{ImuBias, ImuNoise, PreintegratedImu};
 
-        let calib = |scale: f64| ImuCalib {
+        let calib = |scale: f64| ImuNoise {
             gyro_noise: 1.7e-4 * scale,
             accel_noise: 2e-3 * scale,
             gyro_bias_noise: 1.9e-5,
@@ -3122,7 +3122,7 @@ mod recovery_after_loss {
     #[test]
     fn the_bridge_bias_follows_the_imu_only_under_the_random_walk() {
         use recovery::BridgeBias;
-        let imu = |accel_bias_noise, gyro_bias_noise| kornia_sensors::imu::ImuCalib {
+        let imu = |accel_bias_noise, gyro_bias_noise| kornia_sensors::imu::ImuNoise {
             gyro_noise: 1.6968e-4,
             accel_noise: 2.0e-3,
             gyro_bias_noise,

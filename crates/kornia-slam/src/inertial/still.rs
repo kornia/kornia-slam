@@ -11,7 +11,7 @@
 //! `Unknown`: not moving, but not vouching for rest either.
 
 use kornia_algebra::Vec3F64;
-use kornia_sensors::imu::{ImuCalib, ImuMeasurement};
+use kornia_sensors::imu::{ImuMeasurement, ImuNoise};
 
 use super::ImuWindowStats;
 
@@ -86,7 +86,7 @@ impl ChunkMean {
     /// Per-axis sample variance `max(density² · rate, measured)`, over `n` for
     /// the mean. `quiet` when both measured variances sit inside the 99.9 %
     /// band of the model's (3(n-1) degrees of freedom, normal approximation).
-    fn new(stats: &ImuWindowStats, calib: &ImuCalib, rate_hz: f64) -> Self {
+    fn new(stats: &ImuWindowStats, calib: &ImuNoise, rate_hz: f64) -> Self {
         let n = stats.samples as f64;
         let band = 1.0 + Z_999 * (2.0 / (3.0 * (n - 1.0))).sqrt();
         let axis_var = |rms_dev: f64, density: f64| {
@@ -245,7 +245,7 @@ impl StillRun {
     pub(crate) fn advance(
         &mut self,
         samples: &[ImuMeasurement],
-        calib: &ImuCalib,
+        calib: &ImuNoise,
         view: Option<GyroView>,
     ) {
         let Some(newest) = samples.last().map(|m| m.timestamp) else {
@@ -326,7 +326,7 @@ impl StillRun {
 
 /// A chunk's means and sample rate, or `None` when it has too few samples or
 /// a hole (a gap over [`HOLE_PERIODS`] sample periods, the start gap included).
-fn judge_chunk(chunk: &[ImuMeasurement], from: f64, calib: &ImuCalib) -> Option<(ChunkMean, f64)> {
+fn judge_chunk(chunk: &[ImuMeasurement], from: f64, calib: &ImuNoise) -> Option<(ChunkMean, f64)> {
     if chunk.len() < MIN_CHUNK_SAMPLES {
         return None;
     }
@@ -348,8 +348,8 @@ mod tests {
     const GRAVITY: f64 = 9.81;
 
     /// EuRoC's ADIS16448 densities.
-    fn calib() -> ImuCalib {
-        ImuCalib {
+    fn calib() -> ImuNoise {
+        ImuNoise {
             gyro_noise: 1.6968e-4,
             accel_noise: 2.0e-3,
             gyro_bias_noise: 1.9393e-5,

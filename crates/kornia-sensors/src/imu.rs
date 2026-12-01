@@ -34,7 +34,7 @@ impl Default for ImuBias {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
-pub struct ImuCalib {
+pub struct ImuNoise {
     /// Gyroscope white noise density (rad/s/√Hz).
     pub gyro_noise: f64,
     /// Accelerometer white noise density (m/s²/√Hz).
@@ -70,7 +70,7 @@ pub struct PreintegratedImu {
     /// Bias estimate used during integration.
     pub bias: ImuBias,
     /// Sensor noise parameters.
-    pub calib: ImuCalib,
+    pub calib: ImuNoise,
     /// 9×9 covariance in tangent space [rot, vel, pos].
     pub covariance: Mat9F64,
     /// 6×6 bias covariance [bias_gyro, bias_accel].
@@ -89,7 +89,7 @@ pub struct PreintegratedImu {
 }
 
 impl PreintegratedImu {
-    pub fn new(bias: ImuBias, calib: ImuCalib) -> Self {
+    pub fn new(bias: ImuBias, calib: ImuNoise) -> Self {
         Self {
             delta_rotation: Mat3F64::IDENTITY,
             delta_velocity: Vec3F64::ZERO,
@@ -143,7 +143,7 @@ impl PreintegratedImu {
     /// tell apart from real signal, so it keeps pushing bias to explain it.
     pub fn from_measurements(
         bias: ImuBias,
-        calib: ImuCalib,
+        calib: ImuNoise,
         samples: &[ImuMeasurement],
         t0: f64,
         t1: f64,
@@ -371,9 +371,9 @@ mod tests {
 
     const EPS: f64 = 1e-8;
 
-    fn default_calib() -> ImuCalib {
+    fn default_calib() -> ImuNoise {
         // EuRoC V1 sensor parameters
-        ImuCalib {
+        ImuNoise {
             gyro_noise: 1.6968e-4,
             accel_noise: 2.0e-3,
             gyro_bias_noise: 1.9393e-5,
@@ -575,7 +575,7 @@ mod tests {
     #[test]
     fn covariance_matches_linearized_noise_propagation() {
         let dt = 0.01;
-        let calib = ImuCalib {
+        let calib = ImuNoise {
             gyro_noise: 0.05,
             accel_noise: 0.02,
             ..default_calib()

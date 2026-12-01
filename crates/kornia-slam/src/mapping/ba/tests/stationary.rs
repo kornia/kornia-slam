@@ -2,7 +2,7 @@ use super::*;
 use kornia_3d::ransac::{HuberKernel, RobustKernel};
 use kornia_algebra::{Mat3F64, SE3F64, SO3F64};
 use kornia_factors::inertial::stationary::{StationaryFactor, StationaryGyro};
-use kornia_sensors::imu::{ImuCalib, ImuMeasurement};
+use kornia_sensors::imu::{ImuMeasurement, ImuNoise};
 
 fn camera() -> PinholeCamera {
     PinholeCamera {
@@ -17,8 +17,8 @@ fn camera() -> PinholeCamera {
     }
 }
 
-fn calib() -> ImuCalib {
-    ImuCalib {
+fn calib() -> ImuNoise {
+    ImuNoise {
         gyro_noise: 1.7e-4,
         accel_noise: 2e-3,
         gyro_bias_noise: 2e-5,

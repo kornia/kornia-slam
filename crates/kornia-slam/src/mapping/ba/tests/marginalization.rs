@@ -1,7 +1,7 @@
 use super::*;
 use faer::prelude::Solve;
 use kornia_3d::pose::Pose3d;
-use kornia_sensors::imu::{ImuBias, ImuCalib, ImuMeasurement, PreintegratedImu};
+use kornia_sensors::imu::{ImuBias, ImuMeasurement, ImuNoise, PreintegratedImu};
 
 const EDGE_S: f64 = 0.2;
 const IMU_HZ: f64 = 200.0;
@@ -42,8 +42,8 @@ fn retract(kf: &ViBaKeyframe, d: &[f64]) -> ViBaKeyframe {
 
 /// Noise densities large enough that the 90-DOF batch stays well
 /// conditioned for a 1e-9 comparison.
-fn calib() -> ImuCalib {
-    ImuCalib {
+fn calib() -> ImuNoise {
+    ImuNoise {
         gyro_noise: 1e-2,
         accel_noise: 2e-2,
         gyro_bias_noise: 1e-3,
