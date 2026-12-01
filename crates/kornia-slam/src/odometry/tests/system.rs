@@ -100,3 +100,22 @@ fn a_refused_pair_never_reaches_the_estimator() {
     ));
     assert_eq!(system.counters().frames, 1);
 }
+
+#[test]
+fn a_pair_off_the_calibrated_resolution_is_refused() {
+    let Ok(mut system) = VioSystem::build(vio_config(), stereo_imu_rig()) else {
+        unreachable!()
+    };
+    let half = black(ImageSize {
+        width: SIZE.width / 2,
+        height: SIZE.height / 2,
+    });
+    assert!(matches!(
+        system.process_stereo(1.0, &half, &half),
+        Err(VioError::Input(ProcessError::RigSizeMismatch {
+            camera: 0,
+            ..
+        }))
+    ));
+    assert_eq!(system.counters().frames, 0);
+}

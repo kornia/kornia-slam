@@ -14,7 +14,9 @@ pub enum VioError {
     /// The pair was refused before the estimator saw it; nothing changed.
     #[error(transparent)]
     Input(#[from] ProcessError),
-    /// The estimator saw the pair and restarts its window from the next one.
+    /// The estimator saw the pair and gave no estimate. A window error
+    /// restarts the window at the next pair; a flow-frontend error keeps it,
+    /// and the next pair preintegrates from the last estimated one.
     #[error(transparent)]
     Odometry(#[from] OdometryError),
 }
@@ -64,8 +66,9 @@ impl VioSystem {
     ///
     /// # Errors
     ///
-    /// [`VioError::Input`] for a pair that is empty, of mismatched sizes or
-    /// not later than the previous pair; the estimator is untouched.
+    /// [`VioError::Input`] for a pair that is empty, of mismatched sizes, off
+    /// the rig's calibrated resolution or not later than the previous pair;
+    /// the estimator is untouched.
     /// [`VioError::Odometry`] when the estimator gave no estimate for it.
     pub fn process_stereo(
         &mut self,
@@ -74,6 +77,16 @@ impl VioSystem {
         right: &Image<u8, 1>,
     ) -> Result<OdometryOutput, VioError> {
         validate_stereo_pair(timestamp_sec, self.last_pair_sec, left, right)?;
+        // The intrinsics and the row gate are in calibrated pixels.
+        let calibrated = self.rig.primary().size;
+        if left.size() != calibrated {
+            return Err(ProcessError::RigSizeMismatch {
+                camera: 0,
+                image: left.size(),
+                calibrated,
+            }
+            .into());
+        }
         self.last_pair_sec = Some(timestamp_sec);
         let output = self.odometry.process_pair(timestamp_sec, left, right);
         self.output = output.as_ref().ok().copied();
