@@ -1,7 +1,7 @@
 //! The `pipeline: Vio(..)` run: the source's stereo pairs and IMU through
 //! [`VioSystem`], its poses to `--trajectory-out` and `--vio-states`.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use kornia_sensors::SensorRig;
 use kornia_slam::odometry::{OdometryOutput, VioError, VioSystem};
@@ -33,6 +33,8 @@ struct VioReport {
     frames_dropped_late: usize,
     /// Segments with an estimate: one more than the last segment number.
     segments: u32,
+    /// An error that ended the loop; returned after the summary and flush.
+    error: Option<Error>,
 }
 
 /// Runs the Vio pipeline over `source` and prints its `[summary]` lines.
@@ -62,9 +64,36 @@ pub fn run(
             .map(|path| open("--vio-states", path))
             .transpose()?,
     };
-    let mut pacer = args.pace_timestamps.then(TimestampPacer::default);
+    let mut report = run_loop(source, &mut system, &mut outputs, args.pace_timestamps);
+    let finished = finish(&system, outputs, &report);
+    match report.error.take() {
+        Some(error) => Err(error),
+        None => finished,
+    }
+}
+
+/// Feeds every pair of `source` to `system`; an error ends the loop into
+/// the report. Unpaced, at most 30 pairs per second are processed, as in
+/// the OrbSlam run; under `--pace-timestamps` each waits for its source time.
+fn run_loop(
+    source: &mut dyn FrameSource,
+    system: &mut VioSystem,
+    outputs: &mut VioOutputs,
+    pace_timestamps: bool,
+) -> VioReport {
+    let target_dt = Duration::from_secs_f64(1.0 / 30.0);
+    let mut last_pair_walltime = Instant::now();
+    let mut pacer = pace_timestamps.then(TimestampPacer::default);
     let mut report = VioReport::default();
-    while let Some(item) = source.next_frame()? {
+    loop {
+        let item = match source.next_frame() {
+            Ok(Some(item)) => item,
+            Ok(None) => break,
+            Err(error) => {
+                report.error = Some(error.into());
+                break;
+            }
+        };
         if let Some(pacer) = pacer.as_mut() {
             std::thread::sleep(pacer.delay(item.timestamp_sec, Instant::now()));
             if !pacer.admit(item.timestamp_sec, Instant::now()) {
@@ -73,10 +102,19 @@ pub fn run(
                 report.frames_dropped_late += 1;
                 continue;
             }
+        } else {
+            let elapsed = last_pair_walltime.elapsed();
+            if elapsed < target_dt {
+                std::thread::sleep(target_dt - elapsed);
+            }
+            last_pair_walltime = Instant::now();
         }
-        step(item, &mut system, &mut outputs, &mut report)?;
+        if let Err(error) = step(item, system, outputs, &mut report) {
+            report.error = Some(error);
+            break;
+        }
     }
-    finish(&system, outputs, &report)
+    report
 }
 
 /// One pair: estimate it, print its status line and write its rows. An
@@ -226,11 +264,142 @@ pub fn refuse_pipeline_flags(args: &Args, pipeline: &PipelineDefinition) -> Resu
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+
+    use kornia_3d::camera::PinholeCamera;
     use kornia_3d::pose::Pose3d;
     use kornia_algebra::Vec3F64;
-    use kornia_sensors::imu::ImuBias;
+    use kornia_image::{Image, ImageSize};
+    use kornia_sensors::imu::{ImuBias, ImuMeasurement};
+    use kornia_slam::odometry::VioPipeline;
+    use kornia_slam::{CameraSelection, SensorSelection};
 
     use super::*;
+    use crate::source::SourceError;
+
+    const SIZE: ImageSize = ImageSize {
+        width: 376,
+        height: 240,
+    };
+
+    fn rig() -> SensorRig {
+        let camera = PinholeCamera {
+            fx: 435.0,
+            fy: 435.0,
+            cx: 188.0,
+            cy: 120.0,
+            k1: 0.0,
+            k2: 0.0,
+            p1: 0.0,
+            p2: 0.0,
+        };
+        SensorRig::rectified_stereo(camera, SIZE, 0.11).with_imu(Pose3d::IDENTITY)
+    }
+
+    fn system() -> VioSystem {
+        let config = SystemConfig {
+            sensors: SensorSelection {
+                cameras: CameraSelection::Stereo,
+                imu: true,
+            },
+            pipeline: PipelineDefinition::Vio(VioPipeline::default()),
+            ..SystemConfig::default()
+        };
+        VioSystem::build(config, rig()).unwrap()
+    }
+
+    /// A still pair at `t` with gravity samples every 5 ms over `imu` (s).
+    fn pair(idx: usize, t: f64, imu: std::ops::Range<f64>) -> FrameItem {
+        let black = Image::from_size_val(SIZE, 0u8).unwrap();
+        let n = ((imu.end - imu.start) / 0.005).round() as usize;
+        let imu_samples = (1..=n)
+            .map(|k| ImuMeasurement {
+                timestamp: imu.start + k as f64 * 0.005,
+                gyro: Vec3F64::ZERO,
+                accel: Vec3F64::new(0.0, 0.0, 9.81),
+            })
+            .collect();
+        FrameItem {
+            idx,
+            timestamp_sec: t,
+            timestamp_ns: None,
+            image: black.clone(),
+            right_image: Some(black),
+            rig_images: Vec::new(),
+            imu_samples,
+        }
+    }
+
+    struct Stream(VecDeque<Result<FrameItem, SourceError>>);
+
+    impl FrameSource for Stream {
+        fn rig(&self) -> SensorRig {
+            rig()
+        }
+
+        fn n_frames_hint(&self) -> Option<usize> {
+            None
+        }
+
+        fn next_frame(&mut self) -> Result<Option<FrameItem>, SourceError> {
+            self.0.pop_front().transpose()
+        }
+    }
+
+    fn temp_file(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("vio-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("t.tum")
+    }
+
+    /// The third pair has no IMU interval, so the window restarts and the
+    /// trajectory marks the new segment before its row.
+    #[test]
+    fn a_restart_in_the_stream_writes_a_segment_line() {
+        let path = temp_file("segment");
+        let mut stream = Stream(VecDeque::from([
+            Ok(pair(0, 1.0, 0.9..1.0)),
+            Ok(pair(1, 1.05, 1.0..1.05)),
+            Ok(pair(2, 1.10, 1.10..1.10)),
+        ]));
+        let mut system = system();
+        let mut outputs = VioOutputs {
+            trajectory: Some(TrajectoryWriter::create(&path, None).unwrap()),
+            states: None,
+        };
+        let report = run_loop(&mut stream, &mut system, &mut outputs, false);
+        outputs.trajectory.take().unwrap().finish().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        assert!(report.error.is_none());
+        assert_eq!(report.processed, 3, "{text}");
+        assert_eq!(report.segments, 2, "{text}");
+        let firsts: Vec<&str> = text.lines().map(|l| l.split(' ').next().unwrap()).collect();
+        assert_eq!(
+            firsts,
+            ["1000000000", "1050000000", "#", "1100000000"],
+            "{text}"
+        );
+        assert!(text.contains("# segment 1\n"), "{text}");
+    }
+
+    /// A source error ends the loop into the report, so the caller still
+    /// prints the summary and flushes the writers before returning it.
+    #[test]
+    fn a_source_error_mid_run_ends_into_the_report() {
+        let mut stream = Stream(VecDeque::from([
+            Ok(pair(0, 1.0, 0.9..1.0)),
+            Err(SourceError::other("disk gone")),
+            Ok(pair(1, 1.05, 1.0..1.05)),
+        ]));
+        let mut outputs = VioOutputs {
+            trajectory: None,
+            states: None,
+        };
+        let report = run_loop(&mut stream, &mut system(), &mut outputs, false);
+        assert_eq!(report.processed, 1);
+        assert!(report.error.unwrap().to_string().contains("disk gone"));
+    }
 
     #[test]
     fn the_state_columns_end_with_the_segment() {
