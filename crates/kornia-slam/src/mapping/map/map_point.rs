@@ -121,21 +121,14 @@ impl<D: Descriptor> MapPoint<D> {
         true
     }
 
-    /// Drops every link from `keyframe_idx`, returning the first removed
-    /// record. Like [`MapPoint::add_observation`], leaves finalization to the
-    /// caller.
-    pub(crate) fn remove_observation(
-        &mut self,
-        keyframe_idx: usize,
-    ) -> Option<LandmarkObservation<D>> {
-        let at = self
-            .observations
-            .iter()
-            .position(|o| o.key.keyframe_idx == keyframe_idx)?;
-        let first = self.observations.remove(at);
+    /// Drops every link from `keyframe_idx`, one per rig camera, returning
+    /// how many. Like [`MapPoint::add_observation`], leaves finalization to
+    /// the caller.
+    pub(crate) fn remove_observation(&mut self, keyframe_idx: usize) -> usize {
+        let before = self.observations.len();
         self.observations
             .retain(|o| o.key.keyframe_idx != keyframe_idx);
-        Some(first)
+        before - self.observations.len()
     }
 
     /// Drops the link of one feature, returning the removed record.
@@ -333,9 +326,8 @@ mod tests {
         mp.finalize_descriptor();
         assert_eq!(mp.descriptor, d4);
 
-        let removed = mp.remove_observation(1).expect("link exists");
+        assert_eq!(mp.remove_observation(1), 1);
         mp.finalize_descriptor();
-        assert_eq!(removed.descriptor, d4);
         assert_eq!(mp.observations().len(), 3);
         assert!(!mp.is_observed_by(1));
         assert_eq!(mp.descriptor, d8, "representative moved after removal");
@@ -352,15 +344,15 @@ mod tests {
         assert!(mp.remove_feature_observation(key(0, 7)).is_some());
         assert!(mp.is_observed_in(0, 0) && !mp.is_observed_in(0, 1));
         mp.add_observation(key(0, 7), 1, RBrief([2u8; 32]));
-        assert!(mp.remove_observation(0).is_some());
+        assert_eq!(mp.remove_observation(0), 2);
         assert!(mp.observations().is_empty());
     }
 
     #[test]
-    fn removing_an_absent_keyframe_is_none() {
+    fn removing_an_absent_keyframe_removes_nothing() {
         let mut mp = point();
         mp.add_observation(key(0, 0), 0, RBrief([1u8; 32]));
-        assert!(mp.remove_observation(42).is_none());
+        assert_eq!(mp.remove_observation(42), 0);
         assert_eq!(mp.observations().len(), 1);
     }
 
