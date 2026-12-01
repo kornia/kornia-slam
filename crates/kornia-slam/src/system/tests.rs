@@ -204,6 +204,27 @@ fn disabled_imu_input_is_ignored() {
 }
 
 #[test]
+fn wheel_input_is_ignored_without_wheels() {
+    use kornia_sensors::wheel::{DifferentialDrive, WheelMeasurement};
+    let samples = [
+        WheelMeasurement::ticks(0.0, [0, 0]),
+        WheelMeasurement::ticks(0.01, [1, 1]),
+    ];
+    let mut plain = SlamSystem::build(mono(), mono_rig()).unwrap();
+    plain.process_wheel(&samples);
+    assert!(plain.wheel.is_none());
+    assert!(plain.keyframe_job(true, 0).wheel_factors.is_empty());
+
+    let drive = DifferentialDrive {
+        wheel_radius: 0.05,
+        track_width: 0.3,
+        ticks_per_revolution: 1000.0,
+    };
+    let wheeled = SlamSystem::build(mono(), mono_rig().with_wheels(Pose3d::IDENTITY, drive));
+    assert!(wheeled.unwrap().wheel.is_some());
+}
+
+#[test]
 fn stereo_input_without_a_right_image_changes_nothing() {
     let stereo = config(CameraSelection::Stereo, true, LoopClosingMode::Disabled);
     let mut system = SlamSystem::build(stereo, stereo_imu_rig()).unwrap();

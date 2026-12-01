@@ -10,6 +10,15 @@ written for users of the `kornia-slam` and `kornia-sensors` crates and the
 
 ## [Unreleased]
 
+**Wheel odometry reaches local VI-BA (unit-tested only).** `SlamSystem::process_wheel(&[WheelMeasurement])`
+buffers encoder samples; with `rig.wheels` set, each pair of consecutive keyframes they cover becomes a
+`WheelOdomFactor` built from `kornia_sensors::wheel::WheelPreintegration`, and local visual-inertial BA adds
+it. An interval with more than 0.5 s between samples, or between a keyframe and its nearest sample, gets no
+factor; a tracking reset, an anchor keyframe or a relocalization jump breaks the chain as it does the IMU edge.
+The covariance is handed to the factor in start-frame axes and rotated once, inside the factor. Without
+wheels nothing changes. No source in the CLI produces wheel samples yet. `KeyframeJob` gains
+`wheel_factors` and `BuildError` gains `Wheel`.
+
 **Anchor keyframes, a re-seed's own window and propagated merges, opt-in (not scored on datasets).** Three
 knobs, each off by default, so default runs are unchanged bit for bit; the config header names one only
 when it is set.
