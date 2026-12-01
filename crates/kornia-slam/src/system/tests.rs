@@ -3035,12 +3035,58 @@ mod recovery_after_loss {
         covariance[(6, 7)] = 3.0;
         covariance[(7, 6)] = 3.0;
 
-        let KeyframeGap::Reseeded { sigma_m, sigma_rad } = bridge_gap(&covariance, 0.0) else {
+        let KeyframeGap::Reseeded { sigma_m, sigma_rad } = bridge_gap(
+            &covariance,
+            0.0,
+            recovery::BRIDGE_ACCEL_BIAS_SIGMA,
+            recovery::BRIDGE_GYRO_BIAS_SIGMA,
+        ) else {
             unreachable!("a re-seed gap")
         };
 
         assert!((sigma_m - 7f64.sqrt()).abs() < 1e-12, "{sigma_m}");
         assert!((sigma_rad - 2.0).abs() < 1e-12, "{sigma_rad}");
+    }
+
+    /// `Fixed` keeps the constants whatever the IMU; `ImuRandomWalk` reads the
+    /// rig's bias random walk over the gap, sigma * sqrt(4 s) = 2 sigma.
+    #[test]
+    fn the_bridge_bias_follows_the_imu_only_under_the_random_walk() {
+        use recovery::BridgeBias;
+        let imu = |accel_bias_noise, gyro_bias_noise| kornia_sensors::imu::ImuCalib {
+            gyro_noise: 1.6968e-4,
+            accel_noise: 2.0e-3,
+            gyro_bias_noise,
+            accel_bias_noise,
+        };
+        let (quiet, noisy) = (imu(3.0e-3, 2.0e-5), imu(3.0e-2, 2.0e-4));
+        let gap = |bias: BridgeBias, noise| {
+            let (accel, gyro) = bias.sigmas(&noise, 4.0);
+            let KeyframeGap::Reseeded { sigma_m, sigma_rad } =
+                bridge_gap(&Mat9F64::zeros(), 4.0, accel, gyro)
+            else {
+                unreachable!("a re-seed gap")
+            };
+            (sigma_m, sigma_rad)
+        };
+        let close = |(m, r): (f64, f64), (em, er): (f64, f64)| {
+            assert!((m - em).abs() < 1e-12 && (r - er).abs() < 1e-12, "{m} {r}");
+        };
+        let velocity = recovery::BRIDGE_VELOCITY_SIGMA_MPS * 4.0;
+        for noise in [quiet, noisy] {
+            close(
+                gap(BridgeBias::Fixed, noise),
+                (velocity + 0.5 * 0.2 * 16.0, 0.08 * 4.0),
+            );
+        }
+        close(
+            gap(BridgeBias::ImuRandomWalk, quiet),
+            (velocity + 0.5 * 6.0e-3 * 16.0, 4.0e-5 * 4.0),
+        );
+        close(
+            gap(BridgeBias::ImuRandomWalk, noisy),
+            (velocity + 0.5 * 6.0e-2 * 16.0, 4.0e-4 * 4.0),
+        );
     }
 
     /// An unbridged re-seed is placed to within the coast speed over the time

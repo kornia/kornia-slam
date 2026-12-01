@@ -48,6 +48,8 @@ pub struct RecoveryConfig {
     /// over the gap and over the runaway window: a platform speed (a walker
     /// does not hold 4 m/s; a car or a fast drone does).
     pub max_coast_speed_mps: f64,
+    /// The bias error a bridge edge adds over the gap.
+    pub bridge_bias: BridgeBias,
 }
 
 /// A re-seeded segment's own window: its first keyframe and how many
@@ -68,6 +70,34 @@ impl Default for RecoveryConfig {
             seed: SeedPlacement::CoastedIfPlausible,
             own_window_keyframes: 0,
             max_coast_speed_mps: 4.0,
+            bridge_bias: BridgeBias::Fixed,
+        }
+    }
+}
+
+/// One-sigma bias error a bridge is integrated at.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum BridgeBias {
+    /// 0.2 m/s^2 and 0.08 rad/s, EuRoC's ground-truth bias bounds: the error
+    /// of the kept estimate, not drift over the gap.
+    #[default]
+    Fixed,
+    /// The rig's bias random walk over the gap, `bias_noise * sqrt(gap)`:
+    /// drift alone, about 21x (accel) and 1300x (gyro) tighter than `Fixed`
+    /// for the EuRoC IMU at 10 s. Not scored on datasets.
+    ImuRandomWalk,
+}
+
+impl BridgeBias {
+    /// `(accel m/s^2, gyro rad/s)` bias sigmas over `gap_sec`.
+    pub(crate) fn sigmas(self, noise: &ImuCalib, gap_sec: f64) -> (f64, f64) {
+        match self {
+            Self::Fixed => (BRIDGE_ACCEL_BIAS_SIGMA, BRIDGE_GYRO_BIAS_SIGMA),
+            Self::ImuRandomWalk => {
+                let root = gap_sec.max(0.0).sqrt();
+                (noise.accel_bias_noise * root, noise.gyro_bias_noise * root)
+            }
         }
     }
 }

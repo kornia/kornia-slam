@@ -888,6 +888,19 @@ fn the_coast_speed_cap_is_checked_and_named_off_its_default() {
 }
 
 #[test]
+fn the_bridge_bias_defaults_to_the_fixed_sigmas_and_is_named_off_them() {
+    use crate::system::BridgeBias;
+    let mut config = SystemConfig::default();
+    let reseed = &mut orb_mut(&mut config).tracking_loss.reseed;
+    assert_eq!(reseed.bridge_bias, BridgeBias::Fixed);
+    reseed.bridge_bias = BridgeBias::ImuRandomWalk;
+    assert!(
+        config.to_string().contains(", bridge bias ImuRandomWalk\n"),
+        "{config}"
+    );
+}
+
+#[test]
 fn anchors_while_lost_are_named_in_the_header() {
     let mut config = SystemConfig::default();
     orb_mut(&mut config).tracking_loss.keyframes_while_lost =

@@ -34,7 +34,7 @@ pub use counters::{RunCounters, SkipKind, StillnessCounters};
 pub use file::LoadError;
 pub use flow_counters::FlowCounters;
 pub use input::ProcessError;
-pub use recovery::{RecoveryConfig, SeedPlacement};
+pub use recovery::{BridgeBias, RecoveryConfig, SeedPlacement};
 pub use state::{TrackingResult, TrackingStatus};
 pub use validation::ConfigError;
 
@@ -2491,9 +2491,16 @@ impl SlamSystem {
             anchor.timestamp_sec,
             timestamp_sec,
         )?;
+        let gap_sec = timestamp_sec - anchor.timestamp_sec;
+        let (accel_bias_sigma, gyro_bias_sigma) = self
+            .recovery
+            .bridge_bias
+            .sigmas(&self.rig.imu_noise(), gap_sec);
         let gap = bridge_gap(
             &edge.preintegrated.covariance,
-            timestamp_sec - anchor.timestamp_sec,
+            gap_sec,
+            accel_bias_sigma,
+            gyro_bias_sigma,
         );
         let published = self.map.lock().unwrap().apply_insertion(MapInsertion {
             imu_factors: vec![edge],
@@ -3730,7 +3737,12 @@ impl SlamSystem {
 /// largest axis. Each adds what the covariance leaves out: the position, the
 /// anchor velocity error over the gap and half the accel bias error over its
 /// square; the rotation, the gyro bias error over the gap.
-fn bridge_gap(covariance: &Mat9F64, gap_sec: f64) -> KeyframeGap {
+fn bridge_gap(
+    covariance: &Mat9F64,
+    gap_sec: f64,
+    accel_bias_sigma: f64,
+    gyro_bias_sigma: f64,
+) -> KeyframeGap {
     let sigma = |base: usize| {
         covariance
             .fixed_view::<3, 3>(base, base)
@@ -3740,11 +3752,11 @@ fn bridge_gap(covariance: &Mat9F64, gap_sec: f64) -> KeyframeGap {
             .max(0.0)
             .sqrt()
     };
-    let anchor_m = recovery::BRIDGE_VELOCITY_SIGMA_MPS * gap_sec
-        + 0.5 * recovery::BRIDGE_ACCEL_BIAS_SIGMA * gap_sec * gap_sec;
+    let anchor_m =
+        recovery::BRIDGE_VELOCITY_SIGMA_MPS * gap_sec + 0.5 * accel_bias_sigma * gap_sec * gap_sec;
     KeyframeGap::Reseeded {
         sigma_m: sigma(6) + anchor_m,
-        sigma_rad: sigma(0) + recovery::BRIDGE_GYRO_BIAS_SIGMA * gap_sec,
+        sigma_rad: sigma(0) + gyro_bias_sigma * gap_sec,
     }
 }
 

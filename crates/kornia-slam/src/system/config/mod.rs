@@ -24,7 +24,7 @@ use crate::tracking::{
     KeyframePolicy, KeyframeRules, KeyframesWhileLost, LocalMapRules, TrackingLossRecoveryPolicy,
 };
 
-use super::recovery::RecoveryConfig;
+use super::recovery::{BridgeBias, RecoveryConfig};
 use super::stillness::{HEARTBEAT_SETTLED_SEC, HEARTBEAT_UNSETTLED_SEC};
 
 /// Schema version of [`SystemConfig`] this crate reads and writes.
@@ -796,7 +796,7 @@ impl fmt::Display for SystemConfig {
         if *reseed != RecoveryConfig::default() {
             writeln!(
                 f,
-                "  re-seed: inertial state {}, seed {:?}, {} stereo points ({} cold){}{}{}",
+                "  re-seed: inertial state {}, seed {:?}, {} stereo points ({} cold){}{}{}{}",
                 if reseed.keep_inertial {
                     "kept"
                 } else {
@@ -817,6 +817,11 @@ impl fmt::Display for SystemConfig {
                 },
                 if reseed.max_coast_speed_mps != RecoveryConfig::default().max_coast_speed_mps {
                     format!(", coast at most {} m/s", reseed.max_coast_speed_mps)
+                } else {
+                    String::new()
+                },
+                if reseed.bridge_bias != BridgeBias::default() {
+                    format!(", bridge bias {:?}", reseed.bridge_bias)
                 } else {
                     String::new()
                 },

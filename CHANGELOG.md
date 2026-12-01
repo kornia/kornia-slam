@@ -10,6 +10,13 @@ written for users of the `kornia-slam` and `kornia-sensors` crates and the
 
 ## [Unreleased]
 
+**Opt-in bridge bias from the IMU's random walk (not scored on datasets).**
+`tracking_loss.reseed.bridge_bias: ImuRandomWalk` makes a bridged re-seed's gap add the rig's bias random
+walk over the gap (`bias_noise * sqrt(gap)`) instead of the fixed 0.2 m/s^2 and 0.08 rad/s; the default
+`Fixed` keeps them. For the EuRoC IMU at a 10 s gap the walk is about 21x (accel) and 1300x (gyro) tighter,
+because the constants model the kept estimate's error, not drift. Only `keep_inertial` runs bridge, so
+default runs are unchanged. Library users: `RecoveryConfig` gains `bridge_bias` (`BridgeBias`).
+
 **IMU bias limits travel with the rig calibration.** The largest accelerometer and gyroscope biases a
 re-seed keeps (0.5 m/s^2, 0.3 rad/s) were crate constants; they are now `ImuBiasLimits` on
 `ImuCalibration`, read through `SensorRig::imu_bias_limits()`, and the rig calibration file carries them as
