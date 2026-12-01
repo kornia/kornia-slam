@@ -143,7 +143,8 @@ pub enum GrowthNeighbours {
     /// ORB-SLAM3's lists: `CreateNewMapPoints` (best covisible, then the
     /// previous-keyframe chain) and `SearchInNeighbors` (best covisible, their
     /// best 20, then temporal keyframes); `LocalMapping.cc:388-407, 714-763`.
-    /// `covisible` is 10 (30 monocular).
+    /// `covisible` is 10 (30 monocular). Fusion visits up to about
+    /// `covisible · 21` neighbours under one map lock, which tracking waits on.
     OrbSlam3 { covisible: usize },
 }
 

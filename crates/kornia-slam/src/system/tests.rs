@@ -1015,6 +1015,16 @@ mod windowed_flow {
         assert_eq!(system.tracker.tracks().len(), 9);
     }
 
+    /// A bootstrap keyframe queues no growth: its seed landmarks are adopted
+    /// on the next frame.
+    #[test]
+    fn a_bootstrap_keyframe_is_adopted_without_queued_growth() {
+        let (mut system, _plan) = growing_on_the_worker();
+        system.finish_bootstrap(0, 0, 0.0);
+        system.adopt_landmarks();
+        assert_eq!(system.tracker.tracks().len(), 9);
+    }
+
     /// A stopped worker would hold adoption forever: growth falls back to
     /// the tracking thread instead.
     #[test]

@@ -1338,6 +1338,8 @@ impl SlamSystem {
     /// the camera-to-body extrinsic is known, since it relates IMU deltas to
     /// camera poses; otherwise tracking is visual-only.
     fn finish_bootstrap(&mut self, first_kf_idx: usize, kf_idx: usize, timestamp_sec: f64) {
+        // A seed queues no growth: its landmarks exist once it is published.
+        self.growth_done_through = self.growth_done_through.max(Some(kf_idx));
         if self.recovery.relocalize_when_lost {
             self.segments.begin(first_kf_idx);
         }
