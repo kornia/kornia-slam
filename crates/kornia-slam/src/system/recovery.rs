@@ -41,8 +41,8 @@ pub struct RecoveryConfig {
     pub seed: SeedPlacement,
     /// With `N > 0`, a re-seeded segment tracks and grows only against its
     /// own keyframes until it holds `N` of them (ORB-SLAM3 starts a new
-    /// Atlas map when lost). `0` is off; at most 100, and needs
-    /// `keep_inertial`.
+    /// Atlas map when lost). `0` is off; otherwise in `[2, 100]` (the seed
+    /// is the first of the `N`), and needs `keep_inertial`.
     pub own_window_keyframes: usize,
 }
 

@@ -21,6 +21,7 @@ use crate::mapping::ba::marginalization::BoundaryPrior;
 use crate::mapping::ba::online_calibration::OnlineCalibrationConfig;
 use crate::mapping::ba::outlier_erase::OutlierErase;
 use crate::mapping::global_vi_ba::{OfflineBaConfig, OfflineCalibrationConfig};
+use crate::mapping::map::LocalBaMerge;
 use crate::mapping::{GrowthNeighbours, KeyframeGrowth};
 use crate::tracking::optical_flow::LkKernel;
 use crate::tracking::pose_estimation::map_projection::ProjectionMatchConfig;
@@ -78,6 +79,11 @@ pub enum ConfigError {
          state: set tracking_loss.reseed.keep_inertial"
     )]
     OwnWindowWithoutKeptInertialState,
+    #[error(
+        "mapping.local_ba.merge PropagateToNewer re-predicts velocities at the factory calibration: \
+         it cannot run with mapping.local_ba.online_calibration"
+    )]
+    PropagatedMergeWithOnlineCalibration,
     #[error(
         "tracking.pose_inertial_min_inliers WithPrediction has no effect with tracking.pose_inertial \
          Off: it is the bar after the pose-inertial solve"
@@ -191,6 +197,17 @@ impl OrbSlamPipeline {
             return Err(ConfigError::InertialKnobWithoutImu(
                 "mapping.local_ba.online_calibration",
             ));
+        }
+        // Propagation follows IMU edges; a visual-only map has none to carry along.
+        if self.mapping.local_ba.merge != LocalBaMerge::SnapshotOnly {
+            if !sensors.imu {
+                return Err(ConfigError::InertialKnobWithoutImu(
+                    "mapping.local_ba.merge",
+                ));
+            }
+            if self.mapping.local_ba.online_calibration.is_enabled() {
+                return Err(ConfigError::PropagatedMergeWithOnlineCalibration);
+            }
         }
         validate_loop_closing(&self.loop_closing, sensors)?;
         validate_tracking_loss(&self.tracking_loss)?;
@@ -1023,7 +1040,10 @@ const AT_LEAST_ONE: Requirement = Requirement("finite and >= 1", |v| v >= 1.0);
 const ACTIVE_KEYFRAMES: Requirement = Requirement("in [1, 100]", |v| {
     (1.0..=MAX_ACTIVE_KEYFRAMES as f64).contains(&v)
 });
-const OWN_WINDOW_KEYFRAMES: Requirement = Requirement("in [0, 100]", |v| v <= 100.0);
+// 1 would open no window: the seed already holds one keyframe.
+const OWN_WINDOW_KEYFRAMES: Requirement = Requirement("0 or in [2, 100]", |v| {
+    v == 0.0 || (2.0..=100.0).contains(&v)
+});
 const UNIT_INTERVAL: Requirement = Requirement("in [0, 1]", |v| (0.0..=1.0).contains(&v));
 const OPEN_UNIT: Requirement = Requirement("in (0, 1)", |v| v > 0.0 && v < 1.0);
 const OPEN_UNIT_UPPER: Requirement = Requirement("in (0, 1]", |v| v > 0.0 && v <= 1.0);

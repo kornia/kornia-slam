@@ -832,6 +832,42 @@ fn anchors_while_lost_are_named_in_the_header() {
     );
 }
 
+/// Propagation re-predicts velocities on IMU edges at the factory
+/// calibration: it needs an IMU, and not the online calibration.
+#[test]
+fn a_propagating_merge_needs_an_imu_and_no_online_calibration() {
+    use crate::mapping::ba::online_calibration::{OnlineCalibrationConfig, RotationSlicePrior};
+    use crate::mapping::map::LocalBaMerge;
+    let with = |imu: bool, online_calibration| {
+        let mut config = SystemConfig::default();
+        config.sensors.cameras = CameraSelection::Stereo;
+        config.sensors.imu = imu;
+        let local_ba = &mut orb_mut(&mut config).mapping.local_ba;
+        local_ba.merge = LocalBaMerge::PropagateToNewer;
+        local_ba.online_calibration = online_calibration;
+        config
+    };
+    let off = OnlineCalibrationConfig::default();
+    assert_eq!(with(true, off).validate(), Ok(()));
+    assert_eq!(
+        with(false, off).validate(),
+        Err(ConfigError::InertialKnobWithoutImu(
+            "mapping.local_ba.merge"
+        ))
+    );
+    let calibrated = OnlineCalibrationConfig {
+        camera_rotation: Some(RotationSlicePrior {
+            step_sigma_deg: 0.1,
+            value_sigma_deg: 1.0,
+        }),
+        ..off
+    };
+    assert_eq!(
+        with(true, calibrated).validate(),
+        Err(ConfigError::PropagatedMergeWithOnlineCalibration)
+    );
+}
+
 #[test]
 fn a_propagating_merge_reaches_the_params_and_the_header() {
     use crate::mapping::map::LocalBaMerge;
@@ -1412,10 +1448,13 @@ fn the_own_window_needs_a_kept_inertial_state_and_at_most_100_keyframes() {
         with(false, 3).validate(),
         Err(ConfigError::OwnWindowWithoutKeptInertialState)
     );
-    assert_eq!(
-        invalid_setting(&with(true, 101)),
-        Some("tracking_loss.reseed.own_window_keyframes".to_string())
-    );
+    assert_eq!(with(true, 2).validate(), Ok(()));
+    for own in [1, 101] {
+        assert_eq!(
+            invalid_setting(&with(true, own)),
+            Some("tracking_loss.reseed.own_window_keyframes".to_string())
+        );
+    }
     let header = with(true, 3).to_string();
     assert!(
         header.contains("(50 cold), own window 3 keyframes\n"),
