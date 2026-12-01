@@ -1134,6 +1134,7 @@ mod tests {
                     gravity_world: kornia_algebra::Vec3F64::ZERO,
                     local_ba: crate::mapping::ba::LocalBaParams::default(),
                     tracked_inliers: 0,
+                    wheel_factors: Vec::new(),
                 }));
             }
             // Refill whenever a slot frees, until every keyframe is in.
