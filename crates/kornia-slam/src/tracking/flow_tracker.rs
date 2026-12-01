@@ -762,14 +762,17 @@ impl RigFlow {
 
     /// Where `pixel` of camera `from`'s current frame is in camera `to`'s
     /// current frame: its template tracked coarse to fine from `start` (as
-    /// the forward solve), kept when it passes the survivor filter and its
-    /// round trip back lands within the forward-backward bound (as `keep`).
+    /// the forward solve), kept when it passes the survivor filter with
+    /// `max_move_px` in place of the temporal movement cap (a stereo link
+    /// moves by its disparity) and its round trip back lands within the
+    /// forward-backward bound (as `keep`).
     pub(crate) fn track_across(
         &mut self,
         from: usize,
         to: usize,
         pixel: [f32; 2],
         start: [f32; 2],
+        max_move_px: f32,
     ) -> Option<[f32; 2]> {
         let (max_level, max_iter) = self.settings.unpredicted;
         self.build_coarse(max_level).ok()?;
@@ -799,7 +802,10 @@ impl RigFlow {
             result.error,
             result.pixel,
             [size.width as f32, size.height as f32],
-            &SurvivorFilterConfig::default(),
+            &SurvivorFilterConfig {
+                max_movement_px: max_move_px,
+                ..SurvivorFilterConfig::default()
+            },
         ) {
             return None;
         }
@@ -1407,9 +1413,31 @@ mod tests {
         ));
     }
 
+    /// `RoundRobin`, the default and what the ORB-SLAM pipeline sets,
+    /// picks camera `frame % cameras` as before `RefillCameras` existed;
+    /// `PrimaryOnly` picks camera 0 every frame.
     #[test]
     fn refill_cycles_the_cameras_by_default() {
         assert_eq!(RefillCameras::default(), RefillCameras::RoundRobin);
+        let camera = || RigFlowCamera {
+            camera: pinhole(),
+            camera_from_primary: None,
+        };
+        let tracks = TrackSet::new();
+        for (refill_cameras, expected) in [
+            (RefillCameras::RoundRobin, [0, 1, 2, 0, 1, 2]),
+            (RefillCameras::PrimaryOnly, [0; 6]),
+        ] {
+            let settings = RigFlowSettings {
+                refill_cameras,
+                ..rig_flow(GyroGuess::Off).settings
+            };
+            let mut flow = RigFlow::new(settings, vec![camera(), camera(), camera()]).unwrap();
+            for (frame, camera) in expected.into_iter().enumerate() {
+                flow.plan_refill(&tracks, frame as u64);
+                assert_eq!(flow.guess.refill_camera, Some(camera), "{refill_cameras:?}");
+            }
+        }
     }
 
     /// Camera 1 sees camera 0's image shifted 3 px to the right: a pixel
@@ -1435,10 +1463,33 @@ mod tests {
         flow.prepare(&[&textured(0.0), &textured(3.0)], 0, &mut timings)
             .unwrap();
         let pixel = [100.0, 80.0];
-        let found = flow.track_across(0, 1, pixel, pixel).unwrap();
+        let found = flow.track_across(0, 1, pixel, pixel, 60.0).unwrap();
         assert!((found[0] - 103.0).abs() < 0.1, "{found:?}");
         assert!((found[1] - 80.0).abs() < 0.1, "{found:?}");
-        assert!(flow.track_across(0, 2, pixel, pixel).is_none());
+        assert!(flow.track_across(0, 2, pixel, pixel, 60.0).is_none());
+    }
+
+    /// A stereo link may move further than a temporal track: camera 1 sees
+    /// camera 0's image 70 px to the right, past the 60 px temporal cap.
+    #[test]
+    fn track_across_accepts_a_disparity_past_the_temporal_cap() {
+        let camera = || RigFlowCamera {
+            camera: pinhole(),
+            camera_from_primary: None,
+        };
+        let settings = RigFlowSettings {
+            unpredicted: (3, 30),
+            ..rig_flow(GyroGuess::Off).settings
+        };
+        let mut flow = RigFlow::new(settings, vec![camera(), camera()]).unwrap();
+        let mut timings = TrackingTimings::default();
+        flow.prepare(&[&textured(0.0), &textured(70.0)], 0, &mut timings)
+            .unwrap();
+        let pixel = [60.0, 80.0];
+        let found = flow
+            .track_across(0, 1, pixel, [125.0, 80.0], 100.0)
+            .unwrap();
+        assert!((found[0] - 130.0).abs() < 0.1, "{found:?}");
     }
 
     /// Refill detects on the current frame, so the occupied pixels are

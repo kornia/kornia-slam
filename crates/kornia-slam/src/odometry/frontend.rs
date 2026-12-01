@@ -37,6 +37,8 @@ pub(crate) struct FlowFrontend {
     /// Left track of each right track.
     partner: BTreeMap<u64, u64>,
     row_gate_px: f64,
+    /// Largest stereo disparity a landmark may have, `fx · b · ρ_max`, px.
+    max_disparity_px: f32,
     frame_idx: u64,
     timings: TrackingTimings,
     observations: Vec<Observation>,
@@ -94,6 +96,9 @@ impl FlowFrontend {
             tracks: TrackSet::with_flow_threads(1, 2).with_monotonic_ids(),
             partner: BTreeMap::new(),
             row_gate_px: tuning.row_gate_fy_fraction * cameras[0].camera.fy,
+            max_disparity_px: (cameras[0].camera.fx
+                * cameras[1].camera_from_primary.translation.length()
+                * tuning.max_inverse_distance) as f32,
             frame_idx: 0,
             timings: TrackingTimings::default(),
             observations: Vec::new(),
@@ -116,8 +121,15 @@ impl FlowFrontend {
     ) -> Result<&[Observation], OdometryError> {
         let frame_idx = self.frame_idx;
         self.frame_idx += 1;
-        self.flow
-            .prepare(&[left, right], frame_idx, &mut self.timings)?;
+        if let Err(error) = self
+            .flow
+            .prepare(&[left, right], frame_idx, &mut self.timings)
+        {
+            // The next pair would track from itself: keep no association.
+            self.tracks.clear();
+            self.partner.clear();
+            return Err(error.into());
+        }
         let mut spawned: Vec<[f32; 2]> = Vec::new();
         if !self.tracks.is_empty() {
             let input = FlowStepInput {
@@ -178,9 +190,24 @@ impl FlowFrontend {
                     .map(|(_, p)| *p),
             );
         }
+        // Left tracks without a right partner (an earlier link failed) are
+        // linked again with the new ones.
+        let linked: std::collections::BTreeSet<u64> = self.partner.values().copied().collect();
+        let mut unlinked: Vec<(u64, [f32; 2])> = self
+            .tracks
+            .tracks()
+            .iter()
+            .filter(|t| t.camera() == 0 && !linked.contains(&t.id().as_u64()))
+            .map(|t| (t.id().as_u64(), t.pixel()))
+            .collect();
         for pixel in spawned {
-            let left_id = self.tracks.spawn_on(pixel, 0).as_u64();
-            match self.flow.track_across(0, 1, pixel, pixel) {
+            unlinked.push((self.tracks.spawn_on(pixel, 0).as_u64(), pixel));
+        }
+        for (left_id, pixel) in unlinked {
+            match self
+                .flow
+                .track_across(0, 1, pixel, pixel, self.max_disparity_px)
+            {
                 Some(right) if f64::from((right[1] - pixel[1]).abs()) <= self.row_gate_px => {
                     let right_id = self.tracks.spawn_on(right, 1).as_u64();
                     self.partner.insert(right_id, left_id);

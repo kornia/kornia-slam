@@ -197,3 +197,55 @@ fn the_frontend_is_deterministic() {
     };
     assert_eq!(run(), run());
 }
+
+/// Left tracks whose right link failed (occluded) are linked again once
+/// the right image clears.
+#[test]
+fn a_failed_stereo_link_is_retried() {
+    let mut f = frontend();
+    let in_patch = |o: &Observation| {
+        (212.0..388.0).contains(&o.pixel[0]) && (112.0..288.0).contains(&o.pixel[1])
+    };
+    let first = f
+        .process(
+            &image(0.0, 0.0, None),
+            &image(-12.0, 0.0, Some((200, 100, 200))),
+            None,
+        )
+        .unwrap()
+        .to_vec();
+    assert_eq!(pairs(&first).iter().filter(|(l, _)| in_patch(l)).count(), 0);
+    let next = f
+        .process(&image(1.0, 0.0, None), &image(-11.0, 0.0, None), None)
+        .unwrap()
+        .to_vec();
+    let relinked = pairs(&next).iter().filter(|(l, _)| in_patch(l)).count();
+    assert!(relinked >= 5, "{relinked} links into the cleared patch");
+}
+
+/// A pair that cannot be prepared drops every track, so the next pair
+/// starts from fresh corners and no landmark id carries over.
+#[test]
+fn a_failed_preparation_starts_fresh_tracks() {
+    let mut f = frontend();
+    let before = f
+        .process(&image(0.0, 0.0, None), &image(-12.0, 0.0, None), None)
+        .unwrap()
+        .to_vec();
+    let tiny = Image::<u8, 1>::new(
+        ImageSize {
+            width: 4,
+            height: 4,
+        },
+        vec![0; 16],
+    )
+    .unwrap();
+    assert!(f.process(&tiny, &tiny, None).is_err());
+    let after = f
+        .process(&image(0.0, 0.0, None), &image(-12.0, 0.0, None), None)
+        .unwrap()
+        .to_vec();
+    let newest = before.iter().map(|o| o.landmark).max().unwrap();
+    assert!(!after.is_empty());
+    assert!(after.iter().all(|o| o.landmark > newest));
+}
