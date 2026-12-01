@@ -2244,3 +2244,32 @@ fn a_propagating_merge_leaves_the_stored_prior_bit_equal() {
     assert_eq!(carried_ids, [5, 6]);
     assert_eq!(propagating, snapshot_only);
 }
+
+/// Ids need not grow with insertion: after a snapshot of the fixture's
+/// `[80, 10, 90, 30, 120]`, a keyframe 70 inserted during the solve is the
+/// newer one, and 120, inserted last, is the correction it takes.
+#[test]
+fn a_propagating_merge_follows_insertion_order_not_ids() {
+    let mut map = fixture();
+    let params = LocalBaParams {
+        merge: LocalBaMerge::PropagateToNewer,
+        ..LocalBaParams::default()
+    };
+    let update = run_local_ba_with(map.ba_snapshot(&local_window(&map)), &camera(), &params);
+    map.insert_keyframe(Keyframe::from_frame(test_frame(70, vec![[0; 32]; 14])))
+        .unwrap();
+    map.apply_insertion(MapInsertion {
+        imu_factors: vec![imu_edge(KF_IDS[4], 70)],
+        ..Default::default()
+    })
+    .unwrap();
+    let result = map.apply_ba_update(update).unwrap();
+    let solved: Vec<usize> = result
+        .keyframe_corrections
+        .iter()
+        .filter(|c| !c.propagated)
+        .map(|c| c.kf_idx)
+        .collect();
+    assert!(solved.contains(&KF_IDS[4]), "{solved:?}");
+    assert_eq!(carried(&result), [70]);
+}

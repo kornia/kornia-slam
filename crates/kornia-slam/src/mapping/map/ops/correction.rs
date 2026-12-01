@@ -9,7 +9,7 @@
 use super::snapshot::KeyframeBaState;
 use crate::features::Descriptor;
 use crate::mapping::ba::outlier_erase::EraseReport;
-use crate::mapping::map::{BaUpdate, Map, PriorUpdate};
+use crate::mapping::map::{BaSnapshot, BaUpdate, Map, PriorUpdate};
 use crate::pose_conversion::{apply_reference_pose_correction, rigid};
 use kornia_3d::pose::Pose3d;
 use kornia_algebra::{Mat15F64, SO3F64, Vec3F64};
@@ -685,22 +685,10 @@ impl<D: Descriptor> Map<D> {
             });
         }
         let mut carried_points = Vec::new();
-        let newest_correction = snapshot
-            .keyframes
-            .iter()
-            .map(|kf| kf.frame.idx)
-            .max()
-            .and_then(|newest| {
-                result
-                    .keyframe_corrections
-                    .iter()
-                    .find(|c| c.kf_idx == newest)
-                    .copied()
-            });
         if update.merge == LocalBaMerge::PropagateToNewer
-            && let Some(newest) = newest_correction
+            && let Some((newest_slot, newest)) = self.newest_snapshot_correction(snapshot, &result)
         {
-            let carried = self.propagate_to_newer(&newest, update.merge_inertial);
+            let carried = self.propagate_to_newer(newest_slot, &newest, update.merge_inertial);
             carried_points = self.carry_landmarks(&newest, &carried, &snapshot.landmark_ids);
             moved_keyframes.extend(
                 carried
@@ -762,8 +750,9 @@ impl<D: Descriptor> Map<D> {
         Ok(result)
     }
 
-    /// Carries `newest`, the correction of the snapshot's newest keyframe, to
-    /// the live keyframes inserted after it, oldest first, and returns what it
+    /// Carries `newest`, the correction of the snapshot keyframe at live
+    /// slot `newest_slot`, to the live keyframes inserted after it, oldest
+    /// first, and returns what it
     /// wrote. The pose keeps its tracked pose relative to `newest`; the
     /// velocity is re-predicted from the corrected keyframe before it over
     /// their IMU edge when `inertial` (gravity, `T_bc`) is given, else
@@ -773,17 +762,40 @@ impl<D: Descriptor> Map<D> {
     /// old segment is inflated. The old window's correction then stays a
     /// residual on that edge, as ORB-SLAM3 carries nothing inertial into a
     /// new map.
+    /// The live slot of the snapshot keyframe inserted last, and its
+    /// correction; `None` if the solve did not change it. Ids need not grow
+    /// with insertion, so the slot, not the largest id, marks the newest.
+    fn newest_snapshot_correction(
+        &self,
+        snapshot: &BaSnapshot<D>,
+        result: &LocalBaMergeResult,
+    ) -> Option<(usize, KeyframeBaCorrection)> {
+        let captured: HashSet<usize> = snapshot.keyframes.iter().map(|kf| kf.frame.idx).collect();
+        let slot = self
+            .keyframes
+            .iter()
+            .rposition(|kf| captured.contains(&kf.frame.idx))?;
+        let newest = self.keyframes[slot].frame.idx;
+        result
+            .keyframe_corrections
+            .iter()
+            .find(|c| c.kf_idx == newest)
+            .map(|c| (slot, *c))
+    }
+
     fn propagate_to_newer(
         &mut self,
+        newest_slot: usize,
         newest: &KeyframeBaCorrection,
         inertial: Option<(Vec3F64, Option<Pose3d>)>,
     ) -> Vec<KeyframeBaCorrection> {
-        // Keyframes are inserted in frame order, so the newer ones are the
-        // tail of the list, already oldest first.
-        let first_newer = self
-            .keyframes
-            .partition_point(|kf| kf.frame.idx <= newest.kf_idx);
-        let newer = first_newer..self.keyframes.len();
+        // The keyframes inserted after the newest captured one, in insertion
+        // order.
+        let newer = newest_slot + 1..self.keyframes.len();
+        let newer_ids: HashSet<usize> = newer
+            .clone()
+            .map(|slot| self.keyframes[slot].frame.idx)
+            .collect();
         // Edges are appended at insertion, so those into the newer keyframes
         // are the tail of the list: one reverse pass, not one scan per
         // keyframe. An edge out of that order only stops the propagation.
@@ -791,7 +803,7 @@ impl<D: Descriptor> Map<D> {
             .imu_factors
             .iter()
             .rev()
-            .take_while(|f| f.curr_kf_idx > newest.kf_idx)
+            .take_while(|f| newer_ids.contains(&f.curr_kf_idx))
             .map(|f| (f.curr_kf_idx, (f.prev_kf_idx, &f.preintegrated)))
             .collect();
         let mut carried = Vec::with_capacity(newer.len());
