@@ -59,7 +59,7 @@ pub(crate) struct FrameReport {
     pub solve: Option<SolveReport>,
     pub marginalized: bool,
     pub pseudo_inverse: bool,
-    /// `nᵀHn / (‖n‖² ‖H‖_F)` of the nullspace twin, `x y z roll pitch yaw`.
+    /// `‖Hn‖ / (‖n‖ ‖H‖_F)` of the nullspace twin, `x y z roll pitch yaw`.
     #[cfg(test)]
     pub nullspace: Option<[f64; 6]>,
     /// `r_navᵀ Ω r_nav / 9` and `r_biasᵀ Ω r_bias / 6` of the newest IMU

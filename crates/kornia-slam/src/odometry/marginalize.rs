@@ -199,7 +199,7 @@ pub(crate) fn marginalize_system(
     ))
 }
 
-/// Per direction `x, y, z, roll, pitch, yaw`: `nᵀHn / (‖n‖² ‖H‖_F)` of the
+/// Per direction `x, y, z, roll, pitch, yaw`: `‖Hn‖ / (‖n‖ ‖H‖_F)` of the
 /// prior on the world-transform tangent `n` (Basalt `sqrt_ba_base.cpp:43-228`).
 /// A world translation `e_k` is `ρ = −e_k` on every pose; a world rotation
 /// about axis `a` through `m`, the centroid of the positions, is
@@ -242,13 +242,15 @@ pub(crate) fn nullspace_residual(
             }
         }
         let norm2: f64 = v.iter().map(|x| x * x).sum();
-        let quadratic: f64 = (0..n)
-            .map(|r| v[r] * (0..n).map(|c| prior.h[(r, c)] * v[c]).sum::<f64>())
+        // `‖Hn‖`, not `nᵀHn`: an off-diagonal coupling into another
+        // direction leaks with `nᵀHn = 0`.
+        let hn2: f64 = (0..n)
+            .map(|r| (0..n).map(|c| prior.h[(r, c)] * v[c]).sum::<f64>().powi(2))
             .sum();
         if norm2 == 0.0 || frobenius == 0.0 {
             0.0
         } else {
-            quadratic.abs() / (norm2 * frobenius)
+            hn2.sqrt() / (norm2.sqrt() * frobenius)
         }
     })
 }

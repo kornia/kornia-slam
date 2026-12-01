@@ -265,6 +265,12 @@ fn the_prior_keeps_the_four_dof_nullspace() {
             "{arm:?} worst {:.3e}",
             run.nullspace_worst_gauge
         );
+        // Gravity makes roll and pitch observable: a zero prior would pass
+        // the gauge bounds above.
+        for d in [3, 4] {
+            let n = run.nullspace_final[d];
+            assert!(n >= 1e-7, "{arm:?} direction {d}: {n:.3e}");
+        }
     }
     let n = walk_run(VisualJacobians::FirstEstimate).nullspace_final;
     for d in [3, 4] {

@@ -492,3 +492,14 @@ fn keep_pose_keeps_the_pose_of_a_state() {
         assert_eq!(prior.b[i], i as f64);
     }
 }
+
+/// A prior coupling yaw into roll leaks yaw although `nᵀHn` is zero: the
+/// check measures `‖Hn‖`.
+#[test]
+fn the_nullspace_check_sees_a_cross_coupling() {
+    let mut prior = MargPrior::zero(0);
+    prior.h[(3, 5)] = 1.0;
+    prior.h[(5, 3)] = 1.0;
+    let n = nullspace_residual(&prior, [0.0; 3], &[Some([0.0; 3])]);
+    assert!(n[5] > 0.1, "yaw {}", n[5]);
+}
