@@ -21,8 +21,10 @@ default pipeline is still `OrbSlam` and its config header text is the same.
   `BasaltHybrid`).
 - `PipelineDefinition::{orb, orb_mut}` give the OrbSlam settings without a pattern that a new variant breaks.
 - CLI: a Vio run file writes `--trajectory-out` with a `# segment N` line each time the window restarts from
-  the origin, so poses of different segments are never joined; `--vio-states` adds velocity, biases, counts
-  and the segment. `[summary] vio` lines report the estimator's counters. `--evaluate`,
+  the origin. The segments share no frame: `scripts/eval` refuses a trajectory with more than one segment
+  (generic TUM readers skip the line), and `[summary] vio segments=N` says how many a run had.
+  `--vio-states` adds velocity, biases, counts and the segment. `[summary] vio` lines report the
+  estimator's counters. `--evaluate`,
   `--trajectory-smoothed`, `--trajectory-exclude-coasted`, `--session-out` and `--rerun-stream` read OrbSlam
   state and are refused under Vio.
 

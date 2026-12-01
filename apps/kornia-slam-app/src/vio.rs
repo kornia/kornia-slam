@@ -30,6 +30,8 @@ struct VioReport {
     errors: usize,
     repeated_stamps: usize,
     frames_dropped_late: usize,
+    /// Segments with an estimate: one more than the last segment number.
+    segments: u32,
 }
 
 /// Runs the Vio pipeline over `source` and prints its `[summary]` lines.
@@ -112,6 +114,7 @@ fn step(
         }
     };
     report.processed += 1;
+    report.segments = output.segment + 1;
     eprintln!(
         "[{idx:>5}] Vio segment={} landmarks={:<5} rows={}/{} kf={}",
         output.segment,
@@ -151,6 +154,7 @@ fn finish(system: &VioSystem, outputs: VioOutputs, report: &VioReport) -> Result
         );
     }
     eprintln!("{}", summary::format_vio(system.counters(), report.errors));
+    eprintln!("[summary] vio segments={}", report.segments);
     for writer in [outputs.trajectory, outputs.states].into_iter().flatten() {
         eprintln!(
             "[summary] trajectory poses_written={} poses_non_finite={}",

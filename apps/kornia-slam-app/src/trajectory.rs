@@ -75,8 +75,9 @@ impl TrajectoryWriter {
         Ok(true)
     }
 
-    /// Writes `# segment N` when `segment` differs from the last rows', so
-    /// poses from before and after an estimator restart are never joined.
+    /// Writes `# segment N` when `segment` differs from the last rows'. The
+    /// segments share no frame; generic TUM readers skip the line, so
+    /// `scripts/eval` refuses a file with more than one segment.
     pub fn segment(&mut self, segment: u32) -> std::io::Result<()> {
         if segment != self.segment {
             writeln!(self.out, "# segment {segment}")?;
