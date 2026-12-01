@@ -129,7 +129,7 @@ pub(crate) fn landmark_rows(
 }
 
 /// [`landmark_rows`], appending the key of every row that entered to `keys`.
-fn landmark_rows_keyed(
+pub(crate) fn landmark_rows_keyed(
     window: &Window,
     lm: &Landmark,
     order: &Order,

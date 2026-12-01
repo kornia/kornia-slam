@@ -15,7 +15,7 @@ use super::config::VioTuning;
 use super::init::first_state;
 use super::keyframes::{KeyframeCounts, MargPlan, is_keyframe, plan_marginalization};
 use super::landmarks::{Landmark, LandmarkId, LandmarkStore};
-use super::linearize::{Cost, Order, Rows, VarKind, imu_edge, landmark_rows};
+use super::linearize::{Cost, Order, Rows, VarKind, imu_edge, landmark_rows_keyed};
 #[cfg(test)]
 use super::marginalize::nullspace_residual;
 use super::marginalize::{Fate, MargPrior, MarginalizeError, PriorEntry, marginalize_system};
@@ -70,6 +70,10 @@ pub(crate) struct FrameReport {
     /// values it is absorbed at: both its states have been through the
     /// window's solves.
     pub imu_chi2_marg: Vec<f64>,
+    /// `(landmark, frame, camera)` of every observation the frame's
+    /// marginalization absorbed into the prior.
+    #[cfg(test)]
+    pub absorbed: Vec<(LandmarkId, FrameId, u8)>,
 }
 
 /// An IMU factor between consecutive states, with its information.
@@ -295,13 +299,21 @@ impl Window {
 
     /// Stores the frame's observations and adds those of existing landmarks;
     /// returns how many camera-0 ones have a landmark.
-    fn add_observations(&mut self, id: FrameId, observations: &[Observation]) -> usize {
+    pub(super) fn add_observations(&mut self, id: FrameId, observations: &[Observation]) -> usize {
         self.counts.connected.clear();
         let mut connected0 = 0;
         for o in observations {
+            // Once per landmark: a right observation counts only when the
+            // left one is missing (`observations` is sorted by camera).
+            let left_seen = o.camera != 0
+                && observations
+                    .binary_search_by(|x| (x.camera, x.landmark).cmp(&(0, o.landmark)))
+                    .is_ok();
             if let Some(lm) = self.landmarks.get_mut(o.landmark) {
                 lm.observations.insert((id, o.camera), o.pixel);
-                *self.counts.connected.entry(lm.host).or_insert(0) += 1;
+                if !left_seen {
+                    *self.counts.connected.entry(lm.host).or_insert(0) += 1;
+                }
                 connected0 += usize::from(o.camera == 0);
             }
         }
@@ -559,17 +571,21 @@ impl Window {
             .collect();
         let mut block = LandmarkBlock::default();
         let mut scratch_cost = Cost::default();
+        let mut keys = Vec::new();
+        let mut absorbed: Vec<(LandmarkId, FrameId, u8)> = Vec::new();
         for id in &leaving {
             let Some(lm) = self.landmarks.get(*id) else {
                 continue;
             };
-            if landmark_rows(
+            keys.clear();
+            if landmark_rows_keyed(
                 self,
                 lm,
                 &order,
                 Rows::In(&order),
                 &mut block,
                 &mut scratch_cost,
+                Some(&mut keys),
             )
             .is_none()
             {
@@ -578,6 +594,7 @@ impl Window {
             if block.eliminate_reduced_into(&mut factors) {
                 #[cfg(test)]
                 ledger.extend(self.ledger_landmark(&order, &block));
+                absorbed.extend(keys.iter().map(|&(frame, camera)| (*id, frame, camera)));
             }
         }
         #[cfg(test)]
@@ -675,6 +692,20 @@ impl Window {
         self.landmarks.remove_frames(&removed);
         for id in &removed {
             self.frame_observations.remove(id);
+        }
+        // An absorbed observation is in the prior now: a track that lives on
+        // must not bring it into a new landmark's factors as well.
+        for &(landmark, frame, camera) in &absorbed {
+            if let Some(list) = self.frame_observations.get_mut(&frame)
+                && let Ok(k) =
+                    list.binary_search_by(|o| (o.camera, o.landmark).cmp(&(camera, landmark)))
+            {
+                list.remove(k);
+            }
+        }
+        #[cfg(test)]
+        {
+            report.absorbed = absorbed;
         }
         Ok(())
     }

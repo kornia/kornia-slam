@@ -16,7 +16,7 @@ use crate::odometry::keyframes::{KeyframeCounts, MargPlan, is_keyframe, plan_mar
 use crate::odometry::linearize::{VarKind, cost};
 use crate::odometry::state::{FrameId, PoseWithLin, StateWithLin};
 use crate::odometry::synthetic::{StereoWalk, camera_to_body, gravity, stereo_views};
-use crate::odometry::window::{FrameInput, FrameReport, Window};
+use crate::odometry::window::{FrameInput, FrameReport, Observation, Window};
 
 fn biased() -> ImuBias {
     ImuBias {
@@ -679,4 +679,72 @@ fn a_noisy_walk_recovers_bias_gravity_and_path() {
     assert!(tilt <= 0.3, "tilt {tilt}");
     assert!(position <= 0.25, "position {position}");
     assert_eq!(failed, 0);
+}
+
+/// Observations a marginalization absorbed into the prior are gone from
+/// the frames that stay, so a track that lives on cannot bring them back
+/// into a new landmark (they would count twice: prior and factor).
+#[test]
+fn absorbed_observations_are_not_reused() {
+    let walk = StereoWalk::new(10.0, biased(), None);
+    let mut checked = 0;
+    drive(
+        &walk,
+        &VioTuning::default(),
+        0,
+        walk.frames(),
+        None,
+        false,
+        |_, window, report| {
+            for &(landmark, frame, camera) in &report.absorbed {
+                let Some(list) = window.frame_observations.get(&frame) else {
+                    continue;
+                };
+                checked += 1;
+                assert!(
+                    !list
+                        .iter()
+                        .any(|o| o.landmark == landmark && o.camera == camera),
+                    "landmark {landmark} frame {frame} camera {camera} kept"
+                );
+            }
+        },
+    );
+    assert!(checked > 0);
+}
+
+/// A landmark seen by both cameras of a frame counts once toward its
+/// host keyframe's tracked share.
+#[test]
+fn a_stereo_landmark_counts_once_for_its_host() {
+    let walk = StereoWalk::new(1.0, biased(), None);
+    let mut window = drive(
+        &walk,
+        &VioTuning::default(),
+        0,
+        2,
+        None,
+        false,
+        |_, _, _| {},
+    );
+    let (id, lm) = window
+        .landmarks
+        .iter()
+        .next()
+        .map(|(id, lm)| (*id, lm.host))
+        .unwrap();
+    let observations = [
+        Observation {
+            landmark: id,
+            camera: 0,
+            pixel: [300.0, 200.0],
+        },
+        Observation {
+            landmark: id,
+            camera: 1,
+            pixel: [280.0, 200.0],
+        },
+    ];
+    window.add_observations(StereoWalk::id(2), &observations);
+    assert_eq!(window.counts.connected.get(&lm), Some(&1));
 }
