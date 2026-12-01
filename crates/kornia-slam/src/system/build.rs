@@ -1,5 +1,6 @@
 use kornia_imgproc::features::OrbDetector;
 use kornia_sensors::SensorRig;
+use kornia_sensors::wheel::WheelError;
 
 use super::config::{
     CameraSelection, FlowPose, ForwardBackward, FrontendConfig, GyroGuess, KltRetry, KltRig,
@@ -36,6 +37,8 @@ pub enum BuildError {
     FlowPool(#[from] FlowPoolError),
     #[error(transparent)]
     Odometry(#[from] OdometryError),
+    #[error("wheels: {0}")]
+    Wheel(#[from] WheelError),
 }
 
 /// Settings a [`SlamSystem`](crate::SlamSystem) is assembled from, resolved

@@ -106,6 +106,13 @@ class EvaluateTest(SequenceCase):
         self.assertEqual(e.exception.code, 2)
         self.assertIn('no poses', e.exception.reason)
 
+    def test_an_ordinary_comment_is_not_a_restart(self):
+        path = self.tum(self.gt)
+        with open(path) as f:
+            rows = f.read().splitlines()
+        write(path, '\n'.join(['# segments: 1'] + rows) + '\n')
+        evaluate(self.seq, path)
+
     def test_tum_with_a_restart_exits_2(self):
         path = self.tum(self.gt)
         with open(path) as f:

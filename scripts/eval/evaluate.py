@@ -123,7 +123,7 @@ def load_tum(path):
         line = line.strip()
         # kornia-slam's Vio pipeline marks each restart from the origin; the
         # segments share no frame, so one alignment over them is meaningless.
-        if line.startswith('# segment'):
+        if re.fullmatch(r'# segment \d+', line):
             segments += 1
             continue
         if not line or line.startswith('#'):
