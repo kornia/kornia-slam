@@ -2442,6 +2442,43 @@ mod recovery_after_loss {
     }
 
     #[test]
+    fn a_carried_give_up_frame_keeps_its_reseed_reason() {
+        let mut system = kept(7.0);
+        system.inertial.latest_image_timestamp_sec = Some(15.0);
+        system.process_imu(&level_samples(14.0, 400, Vec3F64::ZERO));
+        let mut status = TrackingStatus::Skipped;
+
+        let result = system
+            .recover_or_coast(&mut status, stereo_frame(140), centred_at(7.0), 15.0)
+            .expect("an empty map gives up at once");
+
+        assert_eq!(result.status, TrackingStatus::Skipped);
+        assert!(system.state.reseeding());
+        assert!(!system.reseed_held, "the coast was plausible");
+        assert_eq!(system.last_skip, Some(SkipKind::Reseeding));
+    }
+
+    /// A re-seed frame through the public entry point reports `Reseeding` on
+    /// its result, where the trajectory writer reads it.
+    #[test]
+    fn a_reseed_frame_reports_reseeding_on_its_result() {
+        let mut system = reseeding_system();
+        let dark = Image::from_size_val(
+            ImageSize {
+                width: 376,
+                height: 240,
+            },
+            0u8,
+        )
+        .unwrap();
+
+        let result = system.process_stereo(15.05, &dark, &dark).unwrap();
+
+        assert_eq!(result.status, TrackingStatus::Skipped);
+        assert_eq!(result.skip, Some(SkipKind::Reseeding));
+    }
+
+    #[test]
     fn a_plausible_coast_seeds_the_next_map_there_and_keeps_the_inertial_state() {
         let mut system = kept(7.0);
 

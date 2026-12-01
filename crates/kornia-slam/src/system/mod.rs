@@ -2180,11 +2180,18 @@ impl SlamSystem {
                 frame.idx, recently_lost_for, map_established,
             ));
             self.tracker.reset_tracks();
-            if self.give_up(&frame, recently_lost_for) {
+            let kept = self.give_up(&frame, recently_lost_for);
+            if kept {
                 // This frame's coast is already in the seed.
                 self.state.last_frame_timestamp_sec = timestamp_sec;
             }
-            return Some(self.bootstrap_step(frame, timestamp_sec));
+            let result = self.bootstrap_step(frame, timestamp_sec);
+            // The re-coast in `bootstrap_step` spans no time, so it cannot
+            // tell that the seed carried this frame's coast.
+            if kept && !self.reseed_held && result.status == TrackingStatus::Skipped {
+                self.last_skip = Some(SkipKind::Reseeding);
+            }
+            return Some(result);
         }
         let due = imu_confident && self.keyframe_due_while_lost(timestamp_sec);
         let withheld = self.withhold_lost_keyframe(frame.idx, timestamp_sec, due);
