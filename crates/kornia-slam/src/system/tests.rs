@@ -1015,6 +1015,28 @@ mod windowed_flow {
         assert_eq!(system.tracker.tracks().len(), 9);
     }
 
+    /// Off `WindowedU8` a landmark cannot be carried past the frame after its
+    /// keyframe, so growth landing later would never be adopted.
+    #[test]
+    fn worker_growth_with_adoption_needs_the_windowed_kernel() {
+        let mut config = windowed(OrbFrontendConfig::default());
+        let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline;
+        orb.frontend = FrontendConfig::Orb(OrbFrontendConfig {
+            adopt_landmarks: true,
+            klt_kernel: LkKernel::F32,
+            klt_window: 21,
+            ..OrbFrontendConfig::default()
+        });
+        orb.mapping.keyframe_growth = KeyframeGrowth::Mapping;
+        assert!(matches!(
+            SlamSystem::build(config, stereo_rig()),
+            Err(BuildError::Config(ConfigError::FrontendKnobNeeds {
+                knob: "adopt_landmarks",
+                ..
+            }))
+        ));
+    }
+
     /// A bootstrap keyframe queues no growth: its seed landmarks are adopted
     /// on the next frame.
     #[test]

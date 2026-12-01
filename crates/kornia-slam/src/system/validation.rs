@@ -16,12 +16,12 @@ use crate::loop_closure::{
     LoopClosingConfig, LoopGraphInformation, LoopOdometryGate, LoopTemporalConsistency,
     OdometryRandomWalk,
 };
-use crate::mapping::GrowthNeighbours;
 use crate::mapping::ba::LargeWindow;
 use crate::mapping::ba::marginalization::BoundaryPrior;
 use crate::mapping::ba::online_calibration::OnlineCalibrationConfig;
 use crate::mapping::ba::outlier_erase::OutlierErase;
 use crate::mapping::global_vi_ba::{OfflineBaConfig, OfflineCalibrationConfig};
+use crate::mapping::{GrowthNeighbours, KeyframeGrowth};
 use crate::tracking::optical_flow::LkKernel;
 use crate::tracking::pose_estimation::map_projection::ProjectionMatchConfig;
 use crate::tracking::relocalization::RelocalizationSolver;
@@ -140,6 +140,17 @@ impl OrbSlamPipeline {
             FrontendConfig::Orb(orb) => {
                 orb.validate()?;
                 validate_flow(orb, sensors)?;
+                // Growth on the worker can land after the next frame; only
+                // WindowedU8 carries a landmark into a later frame.
+                if orb.adopt_landmarks
+                    && self.mapping.keyframe_growth == KeyframeGrowth::Mapping
+                    && orb.klt_kernel != LkKernel::WindowedU8
+                {
+                    return Err(ConfigError::FrontendKnobNeeds {
+                        knob: "adopt_landmarks",
+                        needs: "klt_kernel WindowedU8 with mapping.keyframe_growth Mapping",
+                    });
+                }
             }
         }
         validate_keyframes(&self.keyframes, sensors.imu)?;

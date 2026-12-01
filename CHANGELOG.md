@@ -15,8 +15,10 @@ Mapping` moves keyframe growth (pair triangulation of new landmarks) from the tr
 local-mapping worker, queued ahead of local BA; the default `Tracking` grows inline as before. The
 queue holds at most 4 keyframes and a waiting BA runs after at most 4 of them; a full queue, or a stopped
 worker, grows the keyframe on the tracking thread, and `SlamSystem::finish` waits for the queued growth.
-`mapping.growth_neighbours: OrbSlam3(covisible: n)` grows against the n most covisible keyframes instead of
-the ten most recent. `mapping.growth_min_baseline_ratio` (default 0.0, off) skips a pair whose baseline is
+`mapping.growth_neighbours: OrbSlam3(covisible: n)` uses ORB-SLAM3's lists instead of the ten most recent
+keyframes: triangulation against the previous keyframe's n best covisible keyframes plus the previous-keyframe
+chain, and fusion against those, their 20 best covisible each, then temporal keyframes. With
+`adopt_landmarks`, worker growth requires `klt_kernel: WindowedU8`. `mapping.growth_min_baseline_ratio` (default 0.0, off) skips a pair whose baseline is
 below that fraction of the scene depth, measured per rig camera. Growth no longer panics on a map lock
 poisoned by another thread; the tracking thread's own map locks still do. Defaults are unchanged bit for
 bit.
