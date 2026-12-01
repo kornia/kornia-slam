@@ -36,3 +36,11 @@ inherits = "release"
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# Debug test builds keep debug assertions and overflow checks but are optimized:
+# the unoptimized solvers made the CI test jobs run past their time limit.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.test]
+opt-level = 1
