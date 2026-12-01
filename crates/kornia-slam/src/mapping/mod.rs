@@ -24,5 +24,6 @@ pub mod local_mapping;
 pub mod map;
 pub mod session;
 
+pub use keyframe_mapping::{GrowthNeighbours, KeyframeGrowth};
 pub use local_mapping::{KeyframeJob, LocalMapping, LocalMappingMode};
 pub use map::{Keyframe, Map, MapPoint};

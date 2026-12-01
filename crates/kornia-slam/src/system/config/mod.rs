@@ -8,12 +8,12 @@ use crate::inertial::still::RUN_CHUNK_SEC;
 use crate::inertial::trust::ImuTrustMode;
 use crate::initialization::two_view::TwoViewInitConfig;
 use crate::loop_closure::{LoopClosingConfig, LoopGraphInformation, LoopGraphSettings};
-use crate::mapping::LocalMappingMode;
 use crate::mapping::ba::marginalization::BoundaryPrior;
 use crate::mapping::ba::online_calibration::OnlineCalibrationConfig;
 use crate::mapping::ba::outlier_erase::OutlierErase;
 use crate::mapping::ba::visual_information::VisualInformation;
 use crate::mapping::ba::{LargeWindow, LocalBaParams};
+use crate::mapping::{GrowthNeighbours, KeyframeGrowth, LocalMappingMode};
 use crate::tracking::optical_flow::LkKernel;
 use crate::tracking::pose_estimation::map_projection::{KeyframeObservations, MapProjectionConfig};
 use crate::tracking::pose_gate::PoseGate;
@@ -475,6 +475,14 @@ pub struct MappingConfig {
     /// which makes runs replay identically.
     pub execution: LocalMappingMode,
     pub local_ba: LocalBaConfig,
+    /// Which keyframes a new keyframe triangulates and fuses against.
+    pub growth_neighbours: GrowthNeighbours,
+    /// The thread keyframe growth and forward fusion run on.
+    pub keyframe_growth: KeyframeGrowth,
+    /// Smallest baseline, as a fraction of a camera's median scene depth in
+    /// the new keyframe, from which a keyframe pair grows map points in that
+    /// camera; `0.0` is off.
+    pub growth_min_baseline_ratio: f64,
     /// Which tracked matches a new keyframe links; `AllMatches` by default.
     pub keyframe_observations: KeyframeObservations,
 }
@@ -788,6 +796,23 @@ impl fmt::Display for SystemConfig {
             LocalMappingMode::Asynchronous => "asynchronous",
         };
         writeln!(f, "  local mapping: {execution}")?;
+        if orb.mapping.keyframe_growth != KeyframeGrowth::default() {
+            writeln!(f, "  keyframe growth: {:?}", orb.mapping.keyframe_growth)?;
+        }
+        if orb.mapping.growth_neighbours != GrowthNeighbours::default() {
+            writeln!(
+                f,
+                "  growth neighbours: {:?}",
+                orb.mapping.growth_neighbours
+            )?;
+        }
+        if orb.mapping.growth_min_baseline_ratio > 0.0 {
+            writeln!(
+                f,
+                "  growth: pairs under baseline/depth {} skipped",
+                orb.mapping.growth_min_baseline_ratio
+            )?;
+        }
         if orb.mapping.keyframe_observations != KeyframeObservations::AllMatches {
             writeln!(
                 f,

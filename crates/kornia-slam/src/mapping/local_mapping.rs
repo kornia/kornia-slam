@@ -1,17 +1,20 @@
+use std::collections::VecDeque;
 use std::str::FromStr;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 
 use kornia_3d::camera::PinholeCamera;
-use kornia_3d::pose::Pose3d;
+use kornia_3d::pose::{Pose3d, TriangulationConfig};
 use kornia_algebra::Vec3F64;
 
+use crate::features::{Descriptor, RBrief};
 use crate::mapping::ba::online_calibration::OnlineCalibrationState;
 use crate::mapping::ba::outlier_erase::{self, EraseReport};
 use crate::mapping::ba::{
     LocalBaParams, local_window_for, run_local_ba_with, run_local_inertial_ba_calibrated,
     run_local_inertial_ba_with,
 };
+use crate::mapping::keyframe_mapping::{KeyframeGrowthPlan, KeyframeGrowthResult, grow_keyframe};
 use crate::mapping::map::{BaSnapshot, BaUpdate, BaUpdateError, LocalBaMergeResult, Map};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -106,6 +109,7 @@ enum LocalMappingBackend {
         map: Arc<Mutex<Map>>,
         camera: PinholeCamera,
         results: Mutex<Vec<LocalBaMergeResult>>,
+        growth_results: Mutex<Vec<GrowthOutcome>>,
         /// The online calibration the next solve starts from; boxed, as it
         /// dwarfs the asynchronous variant.
         calibration: Box<Mutex<CarriedCalibration>>,
@@ -187,6 +191,7 @@ impl LocalMapping {
                 map,
                 camera,
                 results: Mutex::new(Vec::new()),
+                growth_results: Mutex::new(Vec::new()),
                 calibration: Box::default(),
             },
             LocalMappingMode::Asynchronous => {
@@ -217,6 +222,7 @@ impl LocalMapping {
                 camera,
                 results,
                 calibration,
+                ..
             } => {
                 let snapshot = capture_local_window(
                     &map.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
@@ -247,6 +253,77 @@ impl LocalMapping {
         }
     }
 
+    /// Grows `job`'s keyframe: inline in synchronous mode, else queued to the
+    /// worker ahead of any BA. A full queue or a stopped worker hands the job
+    /// back.
+    pub(crate) fn submit_growth(&self, job: GrowthJob) -> GrowthSubmission {
+        match &self.backend {
+            LocalMappingBackend::Synchronous {
+                map,
+                camera,
+                growth_results,
+                ..
+            } => {
+                let outcome = job.run(map, camera);
+                growth_results
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(outcome);
+                GrowthSubmission::Accepted
+            }
+            LocalMappingBackend::Asynchronous { handle, .. } => handle.submit_growth(job),
+        }
+    }
+
+    /// Blocks until no growth job is queued or running; returns at once in
+    /// synchronous mode and once the worker has stopped.
+    pub(crate) fn wait_for_growth(&self) {
+        if let LocalMappingBackend::Asynchronous { handle, .. } = &self.backend {
+            handle.wait_for_growth();
+        }
+    }
+
+    /// Stops the worker as a panic in it would.
+    #[cfg(test)]
+    pub(crate) fn stop_worker_for_test(&self) {
+        if let LocalMappingBackend::Asynchronous { handle, .. } = &self.backend {
+            handle.stop();
+        }
+    }
+
+    /// The growth finished since the last call, in submission order.
+    pub(crate) fn drain_growth(&self) -> Vec<GrowthOutcome> {
+        match &self.backend {
+            LocalMappingBackend::Synchronous { growth_results, .. } => std::mem::take(
+                &mut *growth_results
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            ),
+            LocalMappingBackend::Asynchronous { handle, .. } => handle.drain_growth(),
+        }
+    }
+
+    /// Drops the queued growth and any result not yet drained, for a map that
+    /// was cleared: their keyframes are gone.
+    pub(crate) fn clear_growth(&self) {
+        match &self.backend {
+            LocalMappingBackend::Synchronous { growth_results, .. } => growth_results
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear(),
+            LocalMappingBackend::Asynchronous { handle, .. } => handle.clear_growth(),
+        }
+    }
+
+    /// Always idle in synchronous mode, which grows and solves inside the call.
+    #[cfg(test)]
+    pub(crate) fn load(&self) -> MappingLoad {
+        match &self.backend {
+            LocalMappingBackend::Synchronous { .. } => MappingLoad::default(),
+            LocalMappingBackend::Asynchronous { handle, .. } => handle.load(),
+        }
+    }
+
     /// Queues `result` as if a synchronous job had produced it.
     #[cfg(test)]
     pub(crate) fn push_result_for_test(&self, result: LocalBaMergeResult) {
@@ -270,9 +347,82 @@ impl LocalMapping {
     }
 }
 
+/// Most growth jobs the worker holds queued, and most it runs in a row while
+/// a BA waits: past it tracking grows inline, so a worker slower than the
+/// keyframe rate slows tracking instead of starving BA.
+pub(crate) const MAX_QUEUED_GROWTH: usize = 4;
+
+/// What became of a submitted [`GrowthJob`].
+pub(crate) enum GrowthSubmission {
+    /// Grown inline (synchronous mapping) or queued to the worker.
+    Accepted,
+    /// The queue is full; the caller grows the job.
+    Full(GrowthJob),
+    /// The worker has stopped; the caller grows the job.
+    Stopped(GrowthJob),
+}
+
+/// One keyframe's growth and forward fusion, queued by
+/// [`KeyframeGrowth::Mapping`](crate::mapping::KeyframeGrowth::Mapping).
+pub(crate) struct GrowthJob {
+    pub plan: KeyframeGrowthPlan,
+    pub match_config: <RBrief as Descriptor>::MatchConfig,
+    pub triangulation_config: TriangulationConfig,
+    pub min_baseline_ratio: f64,
+}
+
+impl GrowthJob {
+    fn run(self, map: &Mutex<Map>, camera: &PinholeCamera) -> GrowthOutcome {
+        let keyframe_idx = self.plan.keyframe_idx;
+        let result = grow_keyframe(
+            map,
+            self.plan,
+            camera,
+            &self.match_config,
+            &self.triangulation_config,
+            self.min_baseline_ratio,
+        );
+        GrowthOutcome {
+            keyframe_idx,
+            result,
+            generation: 0,
+        }
+    }
+}
+
+/// A finished [`GrowthJob`].
+pub(crate) struct GrowthOutcome {
+    pub keyframe_idx: usize,
+    pub result: KeyframeGrowthResult,
+    /// The queue generation it was submitted in; a reset discards the older ones.
+    generation: u64,
+}
+
+/// Local mapping's load; the growth tests wait on it.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct MappingLoad {
+    /// A growth job is running or waits for the worker.
+    pub busy: bool,
+    /// Growth jobs the worker has finished since it started; only grows.
+    pub growth_finished: u64,
+    /// `growth_finished` when the worker first took a BA job.
+    pub first_ba_after_growth: Option<u64>,
+}
+
 #[derive(Default)]
 struct PendingState {
     latest: Option<KeyframeJob>,
+    /// FIFO, drained before `latest`, so a keyframe grows before its BA.
+    growth: VecDeque<GrowthJob>,
+    growth_generation: u64,
+    growing: bool,
+    /// Growth jobs run in a row while `latest` waited.
+    growth_while_ba_waits: usize,
+    #[cfg(test)]
+    growth_finished: u64,
+    #[cfg(test)]
+    first_ba_after_growth: Option<u64>,
     shutdown: bool,
 }
 
@@ -280,6 +430,8 @@ struct PendingState {
 struct PendingJob {
     state: Mutex<PendingState>,
     ready: Condvar,
+    /// Signalled when a growth job finishes or the worker stops.
+    growth_done: Condvar,
 }
 
 struct WorkerExit {
@@ -295,13 +447,17 @@ impl Drop for WorkerExit {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.shutdown = true;
         state.latest = None;
+        state.growth.clear();
+        state.growing = false;
         self.pending.ready.notify_all();
+        self.pending.growth_done.notify_all();
     }
 }
 
 struct LocalMappingHandle {
     pending: Arc<PendingJob>,
     results: mpsc::Receiver<LocalBaMergeResult>,
+    growth_results: mpsc::Receiver<GrowthOutcome>,
     join_handle: Option<JoinHandle<()>>,
 }
 
@@ -314,6 +470,7 @@ impl LocalMappingHandle {
         let pending = Arc::new(PendingJob::default());
         let worker_pending = Arc::clone(&pending);
         let (result_sender, results) = mpsc::channel();
+        let (growth_sender, growth_results) = mpsc::channel();
 
         let join_handle = thread::Builder::new()
             .name("kornia-local-mapping".into())
@@ -329,7 +486,7 @@ impl LocalMappingHandle {
                             .state
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        while state.latest.is_none() && !state.shutdown {
+                        while state.latest.is_none() && state.growth.is_empty() && !state.shutdown {
                             state = worker_pending
                                 .ready
                                 .wait(state)
@@ -338,7 +495,59 @@ impl LocalMappingHandle {
                         if state.shutdown {
                             break;
                         }
-                        state.latest.take().expect("pending job disappeared")
+                        // Growth runs ahead of BA, but not without end while a
+                        // BA waits.
+                        let ba_due = state.latest.is_some()
+                            && (state.growth.is_empty()
+                                || state.growth_while_ba_waits >= MAX_QUEUED_GROWTH);
+                        if !ba_due && let Some(growth) = state.growth.pop_front() {
+                            if state.latest.is_some() {
+                                state.growth_while_ba_waits += 1;
+                            }
+                            state.growing = true;
+                            Err((growth, state.growth_generation))
+                        } else {
+                            let Some(job) = state.latest.take() else {
+                                continue;
+                            };
+                            state.growth_while_ba_waits = 0;
+                            #[cfg(test)]
+                            {
+                                let finished = state.growth_finished;
+                                state.first_ba_after_growth.get_or_insert(finished);
+                            }
+                            Ok(job)
+                        }
+                    };
+                    let job = match job {
+                        Ok(job) => job,
+                        Err((growth, generation)) => {
+                            // Map lock only, never the publication gate: the
+                            // tracking thread holds the gate for a whole frame.
+                            let outcome = GrowthOutcome {
+                                generation,
+                                ..growth.run(&map, &camera)
+                            };
+                            // Sent before the job counts as done, so a caller
+                            // that waited for it finds its outcome.
+                            let sent = growth_sender.send(outcome).is_ok();
+                            {
+                                let mut state = worker_pending
+                                    .state
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                state.growing = false;
+                                #[cfg(test)]
+                                {
+                                    state.growth_finished += 1;
+                                }
+                            }
+                            worker_pending.growth_done.notify_all();
+                            if !sent {
+                                break;
+                            }
+                            continue;
+                        }
                     };
 
                     // The gate makes compound keyframe publication atomic to local
@@ -379,7 +588,87 @@ impl LocalMappingHandle {
         Self {
             pending,
             results,
+            growth_results,
             join_handle: Some(join_handle),
+        }
+    }
+
+    fn submit_growth(&self, job: GrowthJob) -> GrowthSubmission {
+        let mut state = self
+            .pending
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.shutdown {
+            return GrowthSubmission::Stopped(job);
+        }
+        if state.growth.len() >= MAX_QUEUED_GROWTH {
+            return GrowthSubmission::Full(job);
+        }
+        state.growth.push_back(job);
+        self.pending.ready.notify_one();
+        GrowthSubmission::Accepted
+    }
+
+    fn wait_for_growth(&self) {
+        let mut state = self
+            .pending
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while (state.growing || !state.growth.is_empty()) && !state.shutdown {
+            state = self
+                .pending
+                .growth_done
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    #[cfg(test)]
+    fn stop(&self) {
+        self.pending
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .shutdown = true;
+        self.pending.ready.notify_all();
+    }
+
+    fn drain_growth(&self) -> Vec<GrowthOutcome> {
+        let generation = self
+            .pending
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .growth_generation;
+        self.growth_results
+            .try_iter()
+            .filter(|outcome| outcome.generation == generation)
+            .collect()
+    }
+
+    fn clear_growth(&self) {
+        let mut state = self
+            .pending
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.growth.clear();
+        state.growth_generation += 1;
+    }
+
+    #[cfg(test)]
+    fn load(&self) -> MappingLoad {
+        let state = self
+            .pending
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        MappingLoad {
+            busy: state.growing || !state.growth.is_empty(),
+            growth_finished: state.growth_finished,
+            first_ba_after_growth: state.first_ba_after_growth,
         }
     }
 
@@ -413,6 +702,7 @@ impl Drop for LocalMappingHandle {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             state.shutdown = true;
             state.latest = None;
+            state.growth.clear();
         }
         self.pending.ready.notify_one();
 

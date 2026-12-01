@@ -11,8 +11,8 @@ use super::validation::ConfigError;
 use crate::initialization::two_view::TwoViewInitConfig;
 use crate::loop_closure::place_recognition::{VocabularyLoadError, load_vocabulary};
 use crate::loop_closure::{LoopCloser, LoopClosingConfig, LoopSolver};
-use crate::mapping::LocalMappingMode;
 use crate::mapping::ba::LocalBaParams;
+use crate::mapping::{GrowthNeighbours, KeyframeGrowth, LocalMappingMode};
 use crate::tracking::flow_pool::FlowPoolError;
 use crate::tracking::optical_flow::LkKernel;
 use crate::tracking::pose_estimation::map_projection::MapProjectionConfig;
@@ -48,6 +48,9 @@ pub(crate) struct SystemSettings {
     pub pose_gate: PoseGate,
     pub local_mapping: LocalMappingMode,
     pub local_ba: LocalBaParams,
+    pub growth_neighbours: GrowthNeighbours,
+    pub keyframe_growth: KeyframeGrowth,
+    pub growth_min_baseline_ratio: f64,
     /// Metric baseline of the rectified pair under [`CameraSelection::Stereo`];
     /// `None` for every other selection, whatever the rig could offer.
     pub stereo_baseline_m: Option<f64>,
@@ -173,6 +176,9 @@ impl SystemConfig {
             pose_gate: orb.tracking_loss.pose_gate,
             local_mapping: orb.mapping.execution,
             local_ba: orb.mapping.local_ba.params(),
+            growth_neighbours: orb.mapping.growth_neighbours,
+            keyframe_growth: orb.mapping.keyframe_growth,
+            growth_min_baseline_ratio: orb.mapping.growth_min_baseline_ratio,
             stereo_baseline_m,
             multi_camera,
             stereo_close_depth_m: close_depth_baseline_m

@@ -6,6 +6,7 @@
 
 use crate::features::Descriptor;
 use crate::mapping::map::Map;
+use kornia_3d::pose::Pose3d;
 use std::collections::HashMap;
 
 impl<D: Descriptor> Map<D> {
@@ -21,6 +22,26 @@ impl<D: Descriptor> Map<D> {
                 .filter_map(|&mp_idx| self.map_points().get(mp_idx))
                 .filter(|mp| !mp.culled)
                 .map(|mp| kf.frame.pose_world_to_cam.transform_point(&mp.position).z),
+        )
+    }
+
+    /// Median depth, in metres, of the live landmarks rig camera `camera` of
+    /// `kf_idx` observes, in that camera's frame (`pose_cw`, world to that
+    /// camera). `None` as [`Map::scene_median_depth`].
+    pub fn camera_median_depth(
+        &self,
+        kf_idx: usize,
+        camera: usize,
+        pose_cw: &Pose3d,
+    ) -> Option<f64> {
+        let kf = self.get_keyframe(kf_idx)?;
+        median_positive_depth(
+            kf.frame
+                .camera_range(camera)
+                .filter_map(|feature| kf.map_point(feature))
+                .filter_map(|mp_idx| self.map_points().get(mp_idx))
+                .filter(|mp| !mp.culled)
+                .map(|mp| pose_cw.transform_point(&mp.position).z),
         )
     }
 
