@@ -13,15 +13,16 @@
 //! the tracking thread, while that thread holds the publication gate.
 //! `Mapping` queues it to the local-mapping worker, ahead of the keyframe's
 //! BA, and the worker takes the map lock only, never the gate; the keyframe's
-//! new landmarks then appear at a later frame.
+//! new landmarks then appear at a later frame. The queue is bounded: when it
+//! is full, or the worker has stopped, tracking grows the keyframe inline.
 //!
 //! ## Why a `Mutex` and not `&mut Map`
 //!
 //! The lock is taken and released once per pair, and once more for fusion, so
 //! tracking and the local-mapping worker can take the map between pairs. A plan
 //! names keyframes by id and may wait in the queue: a neighbour removed in the
-//! meantime is skipped, not an error. A poisoned lock is recovered, since each
-//! mutation under it is one complete batch.
+//! meantime is skipped, not an error. Growth does not panic on a lock poisoned
+//! by another thread; the tracking thread's own map locks still do.
 
 use crate::features::RBrief;
 use std::sync::Mutex;
@@ -106,8 +107,9 @@ pub(crate) fn keyframe_insertion<D>(
 
 /// Neighbours captured before the core keyframe is published.
 ///
-/// Not a queued, independently valid snapshot: it names keyframes by id and is
-/// consumed during the same publication interval that produced it.
+/// It names keyframes by id. Grown inline, it is consumed in the publication
+/// interval that produced it; queued to the mapping worker, it runs later,
+/// and a neighbour removed in the meantime is skipped.
 pub(crate) struct KeyframeGrowthPlan {
     pub(crate) keyframe_idx: usize,
     /// Neighbours the keyframe triangulates new landmarks against.
