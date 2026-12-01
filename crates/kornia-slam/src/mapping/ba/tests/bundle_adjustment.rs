@@ -1,6 +1,8 @@
 use super::*;
 use crate::mapping::map::tests::test_frame;
-use crate::mapping::map::{ImuFactor, LandmarkSeed, MapInsertion, ObservationKey};
+use crate::mapping::map::{
+    ImuFactor, KeyframeBaCorrection, LandmarkSeed, MapInsertion, ObservationKey,
+};
 use kornia_algebra::{Mat3F64, SO3F64};
 use kornia_sensors::imu::{ImuBias, ImuCalib, ImuMeasurement, PreintegratedImu};
 
@@ -1888,4 +1890,119 @@ fn a_gated_zero_gyro_solve_keeps_the_stored_preintegrations() {
     }
     let prior = |update: &BaUpdate| next_prior(update).map(|p| (p.info, p.rhs));
     assert_eq!(prior(&calibrated), prior(&plain));
+}
+
+#[test]
+fn active_start_without_anchors_is_len_minus_active() {
+    for len in 0..12 {
+        let ids: Vec<usize> = (0..len).map(|i| 10 * i + 1).collect();
+        let mut map = Map::new();
+        for &id in &ids {
+            map.insert_keyframe(Keyframe::from_frame(test_frame(id, vec![[0; 32]; 1])))
+                .unwrap();
+        }
+        for active in 0..12 {
+            assert_eq!(
+                active_start(map.keyframes(), active),
+                len.saturating_sub(active),
+                "len {len}, active {active}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_anchor_does_not_count_toward_active_keyframes() {
+    let mut map = fixture();
+    map.edit_keyframes_for_test(|slot, kf| kf.anchor = slot >= 3);
+    assert_eq!(active_start(map.keyframes(), 1), 2);
+    assert_eq!(active_start(map.keyframes(), 3), 0);
+    map.edit_keyframes_for_test(|slot, kf| kf.anchor = slot == 2);
+    assert_eq!(active_start(map.keyframes(), 2), 3);
+    assert_eq!(active_start(map.keyframes(), 3), 1);
+}
+
+/// An anchor is never active: it enters the window only as fixed context of
+/// the landmarks the active keyframes observe, and its own landmarks stay out.
+#[test]
+fn an_anchor_enters_the_local_window_only_as_context() {
+    let mut map = Map::new();
+    for id in [50, 40, 30, 20, 10] {
+        map.insert_keyframe(Keyframe::from_frame(test_frame(id, vec![[0; 32]; 2])))
+            .unwrap();
+    }
+    map.edit_keyframes_for_test(|_, kf| kf.anchor = [30, 10].contains(&kf.frame.idx));
+    let seed = |keyframe_idx| LandmarkSeed {
+        position: Vec3F64::new(0.0, 0.0, 5.0),
+        color: [0; 3],
+        reference: ObservationKey {
+            keyframe_idx,
+            feature_idx: 0,
+        },
+    };
+    let shared = map.insert_landmark(seed(30)).unwrap();
+    map.link_observation(20, 1, shared).unwrap();
+    map.insert_landmark(seed(10)).unwrap();
+
+    let window = local_window(&map);
+    // Active: 20, 40, 50 (the three newest non-anchors). 30 shares a landmark
+    // with 20; 10 observes only its own.
+    assert_eq!(window.keyframe_slots, vec![0, 1, 2, 3]);
+    assert_eq!(window.landmark_ids, vec![shared]);
+}
+
+/// A window [tracked, anchor, anchor, tracked] behind fixed context, the
+/// tracked pair bridged by one IMU edge, solves and leaves both anchors bit
+/// for bit as they were.
+#[test]
+fn an_anchor_in_the_window_keeps_its_pose_bit_equal() {
+    let mut map = fixture();
+    map.edit_keyframes_for_test(|slot, kf| {
+        kf.anchor = slot == 2 || slot == 3;
+        kf.velocity_world = Vec3F64::new(0.1 * slot as f64, 0.0, 0.0);
+        kf.imu_bias.accel.x = 0.01 * slot as f64;
+    });
+    map.apply_insertion(MapInsertion {
+        imu_factors: vec![imu_edge(KF_IDS[1], KF_IDS[4])],
+        ..Default::default()
+    })
+    .unwrap();
+    let params = LocalBaParams {
+        active_keyframes: 2,
+        ..LocalBaParams::default()
+    };
+    let window = local_window_of(&map, params.active_keyframes, []);
+    assert_eq!(window.keyframe_slots, vec![0, 1, 2, 3, 4]);
+    let anchors = |map: &Map| {
+        KF_IDS[2..4]
+            .iter()
+            .map(|id| format!("{:?}", map.get_keyframe(*id)))
+            .collect::<Vec<_>>()
+    };
+    let only_tracked_moved = |corrections: &[KeyframeBaCorrection]| {
+        !corrections.is_empty()
+            && corrections
+                .iter()
+                .all(|c| [KF_IDS[1], KF_IDS[4]].contains(&c.kf_idx))
+    };
+    let before = anchors(&map);
+
+    let visual = run_local_ba_with(map.ba_snapshot(&window), &camera(), &params);
+    let mut solved = map.clone();
+    let result = solved.apply_ba_update(visual).unwrap();
+    assert!(only_tracked_moved(&result.keyframe_corrections));
+    assert_eq!(anchors(&solved), before);
+
+    let inertial = run_local_inertial_ba_with(
+        map.ba_snapshot(&window),
+        &camera(),
+        None,
+        Vec3F64::ZERO,
+        &[],
+        &[],
+        &params,
+    );
+    let result = map.apply_ba_update(inertial).unwrap();
+    assert!(only_tracked_moved(&result.keyframe_corrections));
+    assert_eq!(anchors(&map), before);
 }

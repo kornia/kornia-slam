@@ -194,9 +194,12 @@ pub fn local_window_of(
     neighbors: impl IntoIterator<Item = (usize, usize)>,
 ) -> BaWindow {
     let keyframes = map.keyframes();
-    let active_start = keyframes.len().saturating_sub(active_keyframes);
-    let active = &keyframes[active_start..];
-    let landmark_ids = live_landmarks_of(map, active);
+    let active_start = active_start(keyframes, active_keyframes);
+    let active: Vec<&Keyframe> = keyframes[active_start..]
+        .iter()
+        .filter(|kf| !kf.anchor)
+        .collect();
+    let landmark_ids = live_landmarks_of(map, active.iter().copied());
 
     let active_ids: HashSet<usize> = active.iter().map(|kf| kf.frame.idx).collect();
     let mut context: HashSet<usize> = landmark_ids
@@ -217,7 +220,9 @@ pub fn local_window_of(
     let keyframe_slots = keyframes
         .iter()
         .enumerate()
-        .filter(|(slot, kf)| *slot >= active_start || context.contains(&kf.frame.idx))
+        .filter(|(slot, kf)| {
+            (*slot >= active_start && !kf.anchor) || context.contains(&kf.frame.idx)
+        })
         .map(|(slot, _)| slot)
         .collect();
     BaWindow {
@@ -255,7 +260,7 @@ pub fn local_window_for(
 /// for a chain longer than [`MAX_PRIOR_CHAIN_KEYFRAMES`].
 fn prior_chain_slots(map: &Map, active_keyframes: usize) -> std::ops::Range<usize> {
     let keyframes = map.keyframes();
-    let active_start = keyframes.len().saturating_sub(active_keyframes);
+    let active_start = active_start(keyframes, active_keyframes);
     let prior_slot = map.marginal_prior().and_then(|prior| {
         keyframes
             .iter()
@@ -279,10 +284,29 @@ fn initial_window(map: &Map) -> BaWindow {
     }
 }
 
-/// Live landmark ids observed by `keyframes`, ascending.
-fn live_landmarks_of(map: &Map, keyframes: &[Keyframe]) -> Vec<usize> {
-    let mut ids: Vec<usize> = keyframes
+/// Slot of the `active`-th newest keyframe that is not an anchor, or 0 if
+/// there are fewer: the active part of a window starts there, and the
+/// anchors inside it stay fixed.
+pub(crate) fn active_start<D>(keyframes: &[Keyframe<D>], active: usize) -> usize {
+    let Some(nth) = active.checked_sub(1) else {
+        return keyframes.len();
+    };
+    keyframes
         .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, kf)| !kf.anchor)
+        .nth(nth)
+        .map_or(0, |(slot, _)| slot)
+}
+
+/// Live landmark ids observed by `keyframes`, ascending.
+fn live_landmarks_of<'a>(
+    map: &Map,
+    keyframes: impl IntoIterator<Item = &'a Keyframe>,
+) -> Vec<usize> {
+    let mut ids: Vec<usize> = keyframes
+        .into_iter()
         .flat_map(|kf| kf.map_point_by_desc_idx.iter().flatten().copied())
         .filter(|&id| map.map_points().get(id).is_some_and(|mp| !mp.culled))
         .collect();
@@ -442,9 +466,12 @@ pub fn run_local_ba_with(
         return update;
     }
 
-    let active_start = n_kfs.saturating_sub(params.active_keyframes);
+    let active_start = active_start(snapshot.keyframes(), params.active_keyframes);
+    let active = snapshot.keyframes()[active_start..]
+        .iter()
+        .filter(|kf| !kf.anchor);
 
-    let window = WindowPoints::collect(snapshot, &snapshot.keyframes()[active_start..], false);
+    let window = WindowPoints::collect(snapshot, active, false);
     if window.is_empty() {
         return update;
     }
@@ -460,7 +487,7 @@ pub fn run_local_ba_with(
             .keyframes()
             .iter()
             .enumerate()
-            .map(|(kf_idx, kf)| (kf_idx, kf, kf_idx < active_start)),
+            .map(|(kf_idx, kf)| (kf_idx, kf, kf_idx < active_start || kf.anchor)),
         camera,
     );
 
@@ -480,7 +507,7 @@ pub fn run_local_ba_with(
     };
 
     for (kf_idx, pose) in ba_result.poses.iter().enumerate() {
-        if kf_idx >= active_start {
+        if kf_idx >= active_start && !snapshot.keyframes()[kf_idx].anchor {
             update.keyframes[kf_idx].pose_world_to_cam = rigid(*pose);
         }
     }
@@ -617,9 +644,12 @@ fn run_local_inertial_ba_inner(
     // A VI problem has a 4-DOF gauge (translation, yaw): with every keyframe
     // free only damping would hold it, so the oldest stays fixed (ORB-SLAM3
     // `Nd = min(KFs - 2, maxOpt)`).
-    let active_start = n_kfs.saturating_sub(params.active_keyframes).max(1);
+    let active_start = active_start(snapshot.keyframes(), params.active_keyframes).max(1);
+    let active = snapshot.keyframes()[active_start..]
+        .iter()
+        .filter(|kf| !kf.anchor);
 
-    let window = WindowPoints::collect(snapshot, &snapshot.keyframes()[active_start..], true);
+    let window = WindowPoints::collect(snapshot, active, true);
     if window.is_empty() {
         return update;
     }
@@ -633,7 +663,7 @@ fn run_local_inertial_ba_inner(
             pose: kf.frame.pose_world_to_cam,
             velocity: kf.velocity_world,
             bias: kf.imu_bias,
-            fixed: kf_idx < active_start,
+            fixed: kf_idx < active_start || kf.anchor,
         })
         .collect();
 
@@ -647,7 +677,7 @@ fn run_local_inertial_ba_inner(
             .keyframes()
             .iter()
             .enumerate()
-            .map(|(kf_idx, kf)| (kf_idx, kf, kf_idx < active_start)),
+            .map(|(kf_idx, kf)| (kf_idx, kf, kf_idx < active_start || kf.anchor)),
         camera,
         true,
         (params.visual_information, snapshot.scale_pyramid()),
@@ -888,7 +918,7 @@ fn run_local_inertial_ba_inner(
     };
 
     // Write back optimised poses, velocities, and biases for active keyframes.
-    for kf_idx in active_start..n_kfs {
+    for kf_idx in (active_start..n_kfs).filter(|&slot| !snapshot.keyframes()[slot].anchor) {
         let vi_kf = &vi_result.keyframes[kf_idx];
         update.keyframes[kf_idx].pose_world_to_cam = rigid(vi_kf.pose);
         update.keyframes[kf_idx].velocity_world = vi_kf.velocity;
