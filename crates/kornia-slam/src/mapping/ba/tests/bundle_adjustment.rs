@@ -2023,6 +2023,19 @@ fn stale_cruise(
     anchor_five: bool,
     segment_start_five: bool,
 ) -> (Map, BaUpdate, usize) {
+    let params = LocalBaParams {
+        merge,
+        ..LocalBaParams::default()
+    };
+    stale_cruise_with(&params, anchor_five, segment_start_five)
+}
+
+/// [`stale_cruise`] solved with `params`.
+fn stale_cruise_with(
+    params: &LocalBaParams,
+    anchor_five: bool,
+    segment_start_five: bool,
+) -> (Map, BaUpdate, usize) {
     let gravity = Vec3F64::new(0.0, 9.81, 0.0);
     let mut map = cruise_map(gravity, Vec3F64::ZERO, 5);
     map.edit_keyframes_for_test(|_, kf| {
@@ -2030,10 +2043,6 @@ fn stale_cruise(
             kf.frame.pose_world_to_cam.translation.y += 0.02;
         }
     });
-    let params = LocalBaParams {
-        merge,
-        ..LocalBaParams::default()
-    };
     let update = run_local_inertial_ba_with(
         map.ba_snapshot(&local_window_of(&map, params.active_keyframes, [])),
         &camera(),
@@ -2041,7 +2050,7 @@ fn stale_cruise(
         gravity,
         &[],
         &[],
-        &params,
+        params,
     );
     let points: Vec<Vec3F64> = (0..12)
         .map(|i| {
@@ -2210,4 +2219,28 @@ fn a_propagating_merge_still_rejects_another_world_epoch() {
         Err(BaUpdateError::ObsoleteWorldFrame)
     ));
     assert_eq!(map.state_fingerprint_for_test(), before);
+}
+
+/// With a marginal boundary the prior lands on the window's oldest active
+/// keyframe, older than any carried one: propagating stores the prior the
+/// snapshot-only merge stores, bit for bit.
+#[test]
+fn a_propagating_merge_leaves_the_stored_prior_bit_equal() {
+    use crate::mapping::ba::marginalization::{BoundaryPrior, FrozenPoseSigma};
+    let stored = |merge| {
+        let params = LocalBaParams {
+            merge,
+            boundary: BoundaryPrior::Marginal(FrozenPoseSigma::default()),
+            ..LocalBaParams::default()
+        };
+        let (mut map, update, _) = stale_cruise_with(&params, false, false);
+        let result = map.apply_ba_update(update).unwrap();
+        (format!("{:?}", map.marginal_prior()), carried(&result))
+    };
+    let (snapshot_only, none) = stored(LocalBaMerge::SnapshotOnly);
+    let (propagating, carried_ids) = stored(LocalBaMerge::PropagateToNewer);
+    assert!(snapshot_only.starts_with("Some("), "{snapshot_only}");
+    assert!(none.is_empty());
+    assert_eq!(carried_ids, [5, 6]);
+    assert_eq!(propagating, snapshot_only);
 }

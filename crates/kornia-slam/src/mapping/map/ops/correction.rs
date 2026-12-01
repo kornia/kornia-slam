@@ -599,7 +599,9 @@ impl<D: Descriptor> Map<D> {
     /// Applies solver-changed geometry from a BA update.
     ///
     /// Only captured entities are written; anything outside the window or
-    /// inserted after the snapshot is left untouched. A snapshot is
+    /// inserted after the snapshot is left untouched, unless `update.merge`
+    /// is [`LocalBaMerge::PropagateToNewer`], which also carries the solve to
+    /// the keyframes inserted after it and their own landmarks. A snapshot is
     /// rejected wholesale if the live map has since been scaled, rotated, or
     /// cleared, because its coordinates then belong to another world frame.
     ///
@@ -776,10 +778,12 @@ impl<D: Descriptor> Map<D> {
         newest: &KeyframeBaCorrection,
         inertial: Option<(Vec3F64, Option<Pose3d>)>,
     ) -> Vec<KeyframeBaCorrection> {
-        let mut newer: Vec<usize> = (0..self.keyframes.len())
-            .filter(|&slot| self.keyframes[slot].frame.idx > newest.kf_idx)
-            .collect();
-        newer.sort_unstable_by_key(|&slot| self.keyframes[slot].frame.idx);
+        // Keyframes are inserted in frame order, so the newer ones are the
+        // tail of the list, already oldest first.
+        let first_newer = self
+            .keyframes
+            .partition_point(|kf| kf.frame.idx <= newest.kf_idx);
+        let newer = first_newer..self.keyframes.len();
         // Edges are appended at insertion, so those into the newer keyframes
         // are the tail of the list: one reverse pass, not one scan per
         // keyframe. An edge out of that order only stops the propagation.
@@ -853,10 +857,9 @@ impl<D: Descriptor> Map<D> {
         in_snapshot: &[usize],
     ) -> Vec<usize> {
         let carried_ids: HashSet<usize> = carried.iter().map(|c| c.kf_idx).collect();
-        let mut moved: Vec<usize> = self
-            .keyframes
+        let mut moved: Vec<usize> = carried
             .iter()
-            .filter(|kf| carried_ids.contains(&kf.frame.idx))
+            .filter_map(|c| self.get_keyframe(c.kf_idx))
             .flat_map(|kf| kf.map_point_by_desc_idx.iter().flatten().copied())
             .filter(|&idx| {
                 self.map_points.get(idx).is_some_and(|point| {
