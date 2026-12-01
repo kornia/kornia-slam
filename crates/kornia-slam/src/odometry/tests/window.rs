@@ -237,11 +237,10 @@ fn the_synthetic_walk_recovers_bias_gravity_and_path() {
 }
 
 /// After 400 frames the twin prior keeps x, y, z and yaw unobservable,
-/// while gravity makes roll and pitch observable. Only `FirstEstimate`
-/// builds every factor at the points the nullspace is taken at; the
-/// opt-in arms evaluate visual Jacobians at the current values, so their
-/// prior leaks into the gauge directions by up to about 1e-5 on this walk
-/// (logged, not asserted).
+/// while gravity makes roll and pitch observable. `FirstEstimate` and
+/// `BasaltHybrid` build every absolute-pose chain at the first estimates
+/// the nullspace is taken at; `Current` evaluates it at the current values,
+/// so its prior leaks into the gauge directions (logged, not asserted).
 #[test]
 fn the_prior_keeps_the_four_dof_nullspace() {
     for arm in ARMS {
@@ -251,25 +250,31 @@ fn the_prior_keeps_the_four_dof_nullspace() {
             "nullspace {arm:?}: final x {:.2e} y {:.2e} z {:.2e} roll {:.2e} pitch {:.2e} yaw {:.2e}; worst gauge {:.2e}",
             n[0], n[1], n[2], n[3], n[4], n[5], run.nullspace_worst_gauge
         );
-        for d in [3, 4] {
-            assert!(
-                n[d] >= 1e3 * n[5],
-                "{arm:?} direction {d}: {:.3e} against yaw {:.3e}",
-                n[d],
-                n[5]
-            );
+    }
+    for arm in [
+        VisualJacobians::FirstEstimate,
+        VisualJacobians::BasaltHybrid,
+    ] {
+        let run = walk_run(arm);
+        for d in [0, 1, 2, 5] {
+            let n = run.nullspace_final[d];
+            assert!(n <= 1e-9, "{arm:?} direction {d}: {n:.3e}");
         }
+        assert!(
+            run.nullspace_worst_gauge <= 1e-9,
+            "{arm:?} worst {:.3e}",
+            run.nullspace_worst_gauge
+        );
     }
-    let run = walk_run(VisualJacobians::FirstEstimate);
-    for d in [0, 1, 2, 5] {
-        let n = run.nullspace_final[d];
-        assert!(n <= 1e-9, "direction {d}: {n:.3e}");
+    let n = walk_run(VisualJacobians::FirstEstimate).nullspace_final;
+    for d in [3, 4] {
+        assert!(
+            n[d] >= 1e3 * n[5],
+            "direction {d}: {:.3e} against yaw {:.3e}",
+            n[d],
+            n[5]
+        );
     }
-    assert!(
-        run.nullspace_worst_gauge <= 1e-9,
-        "worst {:.3e}",
-        run.nullspace_worst_gauge
-    );
 }
 
 /// The 8-attempt cap holds on every solve of the walk.

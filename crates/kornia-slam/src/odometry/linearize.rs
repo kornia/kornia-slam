@@ -224,13 +224,15 @@ fn jacobians_of(
     }
 }
 
-/// `J_r(δ)` of frame `id`'s pose when it is linearized and `arm` takes
-/// Jacobians away from its first estimate: the solver adds its step `Δ` to
-/// `δ`, and `lin · Exp(δ + Δ) ≈ lin · Exp(δ) · Exp(J_r(δ) Δ)`, so a
-/// Jacobian for a right perturbation of the current value maps to the step
-/// through `J_r(δ)`. `None` means the identity.
+/// `J_r(δ)` of frame `id`'s pose under `Current`, when the pose is
+/// linearized: the solver adds its step `Δ` to `δ`, and
+/// `lin · Exp(δ + Δ) ≈ lin · Exp(δ) · Exp(J_r(δ) Δ)`, so a Jacobian for a
+/// right perturbation of the current value maps to the step through
+/// `J_r(δ)`. The other arms take the absolute-pose chain at the first
+/// estimate, where the step is the perturbation (Basalt applies no `J_r`
+/// there), which keeps the prior's gauge nullspace. `None` means identity.
 fn tangent_jacobian(window: &Window, arm: VisualJacobians, id: FrameId) -> Option<SMatF64<6, 6>> {
-    if arm == VisualJacobians::FirstEstimate {
+    if arm != VisualJacobians::Current {
         return None;
     }
     let delta = window.frame_linearized_delta(id)?;

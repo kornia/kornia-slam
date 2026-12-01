@@ -30,7 +30,8 @@ pub enum VisualJacobians {
     Current,
     /// Basalt's split: the projection and its derivative at the current
     /// state, the absolute-pose chain at the first estimate
-    /// (`linearization_abs_qr.cpp:206-221`), mapped by `J_r(δ)`.
+    /// (`linearization_abs_qr.cpp:206-221`). The chain is the prior's, so
+    /// the gauge nullspace holds as under `FirstEstimate`.
     BasaltHybrid,
 }
 
