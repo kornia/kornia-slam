@@ -298,11 +298,19 @@ fn a_failed_factorization_keeps_the_prediction() {
     for i in 0..window.prior.dim() {
         window.prior.h[(i, i)] -= 1e12;
     }
-    let before: Vec<_> = window.states.values().map(|s| s.value().pose_cw).collect();
+    let full = |w: &Window| -> Vec<_> {
+        w.states
+            .values()
+            .map(|s| {
+                let v = s.value();
+                (v.pose_cw, v.velocity, v.bias.gyro, v.bias.accel)
+            })
+            .collect()
+    };
+    let before = full(&window);
     let report = optimize(&mut window, &mut SolveScratch::default());
     assert!(report.failed);
-    let after: Vec<_> = window.states.values().map(|s| s.value().pose_cw).collect();
-    assert_eq!(before, after);
+    assert_eq!(before, full(&window));
 }
 
 /// A marginalization reads only the rows of frames in its order; here
@@ -357,7 +365,7 @@ fn current_visual_jacobians_read_the_current_pose() {
         fresh.states.insert(0, StateWithLin::new(value));
         fresh.states.get_mut(&0).unwrap().set_linearized();
         let (a, b) = (blocks(&moved), blocks(&fresh));
-        assert_eq!(a.len(), b.len());
+        assert_eq!((a.len(), b.len()), (4, 4));
         let pose = |p: Option<(usize, SMatF64<2, 6>)>| p.map_or(SMatF64::zeros(), |(_, j)| j);
         let max = a
             .iter()

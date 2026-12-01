@@ -128,7 +128,7 @@ struct WalkRun {
     nullspace_final: [f64; 6],
     nullspace_worst_gauge: f64,
     attempts_max: usize,
-    resets: usize,
+    failed_solves: usize,
     landmarks_fixed: usize,
 }
 
@@ -152,7 +152,7 @@ fn walk_run(arm: VisualJacobians) -> &'static WalkRun {
             nullspace_final: [f64::NAN; 6],
             nullspace_worst_gauge: 0.0,
             attempts_max: 0,
-            resets: 0,
+            failed_solves: 0,
             landmarks_fixed: 0,
         };
         let (mut est, mut truth) = (Vec::new(), Vec::new());
@@ -173,7 +173,7 @@ fn walk_run(arm: VisualJacobians) -> &'static WalkRun {
                 truth.push(body_position(&walk.truth(k)));
                 if let Some(solve) = report.solve {
                     run.attempts_max = run.attempts_max.max(solve.attempts);
-                    run.resets += usize::from(solve.failed);
+                    run.failed_solves += usize::from(solve.failed);
                     run.landmarks_fixed += solve.landmarks_fixed;
                 }
                 if let Some(n) = report.nullspace {
@@ -203,12 +203,12 @@ fn the_synthetic_walk_recovers_bias_gravity_and_path() {
         let run = walk_run(arm);
         eprintln!(
             "walk {arm:?}: accel bias error {:.5} m/s², gyro {:.2e} rad/s, tilt {:.4} deg at 10 s; \
-             position {:.4} m at 20 s; resets {}; landmarks fixed {}",
+             position {:.4} m at 20 s; failed solves {}; landmarks fixed {}",
             run.accel_error_10s,
             run.gyro_error_10s,
             run.tilt_10s_deg,
             run.position_error_20s,
-            run.resets,
+            run.failed_solves,
             run.landmarks_fixed
         );
         assert!(
@@ -231,7 +231,7 @@ fn the_synthetic_walk_recovers_bias_gravity_and_path() {
             "{arm:?}: position {}",
             run.position_error_20s
         );
-        assert_eq!(run.resets, 0, "{arm:?}");
+        assert_eq!(run.failed_solves, 0, "{arm:?}");
         assert_eq!(run.landmarks_fixed, 0, "{arm:?}");
     }
 }

@@ -73,6 +73,12 @@ impl Ledger {
     /// variables, against `prior`: the largest relative difference of `H`
     /// and of `b`.
     pub(crate) fn compare(&self, prior: &MargPrior) -> (f64, f64) {
+        // `f64::max` drops NaN: a non-finite prior is a mismatch.
+        let finite = prior.b.iter().all(|v| v.is_finite())
+            && (0..prior.h.ncols()).all(|c| prior.h.col(c).iter().all(|v| v.is_finite()));
+        if !finite {
+            return (f64::INFINITY, f64::INFINITY);
+        }
         let mut index: BTreeMap<LedgerVar, usize> = BTreeMap::new();
         let mut n = 0;
         for entry in &self.entries {
