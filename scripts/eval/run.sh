@@ -2,13 +2,13 @@
 # Run one arm (a preset plus knob lines) over sequences, RUNS times each, at most JOBS at once.
 #   run.sh ARM PRESET.ron OUTDIR SEQ_DIR [SEQ_DIR ...]
 # Each run writes OUTDIR/<ARM>_<seq>_s<start>_r<k>/ with run.ron, meta.txt, out.log, err.log,
-# header.txt, the --evaluate CSVs and traj.txt (when the binary has --trajectory-out), then
+# header.txt and traj.txt (when the binary has --trajectory-out), then
 # `done` (rc, wall, load) or `invalid` (header guard). A directory whose `done` holds rc=0 is skipped.
 # Exits 1 when any run failed to configure, ended with rc != 0 or went invalid; 2 on a usage error.
 # Env: BIN (kornia-slam binary, required), RUNS (1), JOBS (1), START_FRAME (0), MAX_FRAMES (0), VOCAB,
 #      KNOBS (newline-separated knob lines), PACE=app (no flag: the app default) | none (--no-pace) |
 #      timestamps (--pace-timestamps), CPUS (taskset CPU list), TIMEOUT (900 s), DEBUG (0 | 1: --debug
-#      and KORNIA_SLAM_DEBUG=1), EVALUATE (1: --evaluate), RUN_FLAGS (extra app flags).
+#      and KORNIA_SLAM_DEBUG=1), RUN_FLAGS (extra app flags).
 set -u
 if [ $# -lt 4 ]; then
   echo "usage: run.sh ARM PRESET.ron OUTDIR SEQ_DIR [SEQ_DIR ...]" >&2; exit 2
@@ -59,7 +59,6 @@ one() {
   flags=(--config "$d/run.ron" --no-tui)
   [ -n "$pace_flag" ] && flags+=("$pace_flag")
   [ -n "$debug_flag" ] && flags+=("$debug_flag")
-  [ "${EVALUATE:-1}" = 1 ] && flags+=(--evaluate --eval-out "$d")
   [ "$traj_out" = 1 ] && flags+=(--trajectory-out "$d/traj.txt")
   s0=$(date +%s)
   # shellcheck disable=SC2086

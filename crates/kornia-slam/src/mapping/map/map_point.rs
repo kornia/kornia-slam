@@ -255,7 +255,7 @@ mod tests {
         assert!(mp.culled);
     }
 
-    /// T1a: `predict_scale` matches ORB-SLAM3's
+    /// `predict_scale` matches ORB-SLAM3's
     /// `nScale = clamp(ceil(log(maxDist/dist) / log(scaleFactor)), 0, nLevels-1)`.
     #[test]
     fn predict_scale_matches_orbslam3_closed_form() {

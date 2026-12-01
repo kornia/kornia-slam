@@ -10,7 +10,6 @@
 
 mod config;
 mod datasets;
-mod evaluation;
 mod pace;
 mod run;
 mod session;
@@ -33,17 +32,6 @@ struct Args {
     #[argh(option)]
     config: Option<String>,
 
-    /// after the run, align the scored frames' body positions (as
-    /// --trajectory-out has them) to ground truth and report ATE/RPE/drift
-    /// (writes kornia_slam_raw.csv and kornia_slam_aligned.csv); needs a
-    /// source with ground truth (EuRoC, Hilti)
-    #[argh(switch)]
-    evaluate: bool,
-
-    /// directory for the evaluation CSVs (created if missing; default: current dir)
-    #[argh(option, default = "String::from(\".\")")]
-    eval_out: String,
-
     /// write `timestamp_ns tx ty tz qx qy qz qw` per scored frame to this
     /// file: the body (IMU) pose in the world when the rig has an IMU, else
     /// the camera pose (the LaMAria/TUM estimate layout). Scored are the
@@ -53,7 +41,7 @@ struct Args {
     trajectory_out: Option<String>,
 
     /// score only the tracked frames: leave the inertial coasts and re-seed
-    /// frames out of --trajectory-out, --trajectory-smoothed and --evaluate
+    /// frames out of --trajectory-out and --trajectory-smoothed
     #[argh(switch)]
     trajectory_exclude_coasted: bool,
 
@@ -176,12 +164,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let OpenedSource {
         mut source,
-        ground_truth,
         summary,
     } = run.source.open(run.system.sensors, run.rectification)?;
-    if args.evaluate && ground_truth.is_none() {
-        return Err("--evaluate needs ground truth, and this source has none".into());
-    }
     if let Some(path) = &args.write_rig_calibration {
         let calibration = RigCalibration::from_sensor_rig(&source.rig());
         let text = ron::ser::to_string_pretty(&calibration, ron::ser::PrettyConfig::default())?;
@@ -198,20 +182,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let n_frames_hint = source.n_frames_hint();
     let recording = session_recorder.is_some();
     let (mut system, klt_first) = build_system(run, rig, args.debug, recording, tui_active)?;
-    let evaluation = ground_truth
-        .filter(|_| args.evaluate)
-        .map(|gt| run::Evaluation::new(gt, std::path::PathBuf::from(&args.eval_out)));
     #[cfg(feature = "viz")]
     let rerun = spawn_rerun(&args, &system)?;
     let scored = scored_outputs(&args, system.rig().camera_to_body())?;
-    let mut outputs = open_outputs(
-        &args,
-        tui_active,
-        n_frames_hint,
-        session_recorder,
-        evaluation,
-        scored,
-    )?;
+    let mut outputs = open_outputs(&args, tui_active, n_frames_hint, session_recorder, scored)?;
     #[cfg(feature = "viz")]
     {
         outputs.rerun = rerun;
@@ -305,14 +279,12 @@ fn spawn_rerun(
     }))
 }
 
-/// The terminal UI the flags ask for, with the session recorder and
-/// evaluation.
+/// The terminal UI the flags ask for, with the session recorder.
 fn open_outputs(
     args: &Args,
     tui_active: bool,
     n_frames_hint: Option<usize>,
     session: Option<session::SessionRecorder>,
-    evaluation: Option<run::Evaluation>,
     scored: run::ScoredOutputs,
 ) -> Result<run::RunOutputs, Box<dyn std::error::Error>> {
     let tui = if tui_active {
@@ -327,7 +299,6 @@ fn open_outputs(
         tui,
         session,
         args.session_out.clone().unwrap_or_default(),
-        evaluation,
         n_frames_hint,
         scored,
     ))
@@ -361,7 +332,6 @@ fn scored_outputs(
         });
     Ok(run::ScoredOutputs {
         include_coasted: !args.trajectory_exclude_coasted,
-        camera_to_body,
         writer,
         smoothed,
     })
@@ -441,8 +411,6 @@ fn command_name(args: &Args) -> &'static str {
 fn refuse_online_flags(args: &Args) -> Result<(), String> {
     let given = [
         ("--session-out", args.session_out.is_some()),
-        ("--evaluate", args.evaluate),
-        ("--eval-out", args.eval_out != "."),
         ("--debug", args.debug),
         ("--trajectory-out", args.trajectory_out.is_some()),
         (
@@ -506,15 +474,13 @@ mod cli_tests {
     }
 
     #[test]
-    fn parses_the_run_file_and_evaluation_options() {
+    fn parses_the_run_file_and_refuses_the_removed_evaluation_flags() {
         let args = parse(&["--config", "configs/euroc.ron"]).unwrap();
         assert_eq!(run_file(&args).unwrap(), "configs/euroc.ron");
-        assert!(!args.evaluate);
-        assert_eq!(args.eval_out, ".");
 
-        let args = parse(&["--config", "r.ron", "--evaluate", "--eval-out", "out"]).unwrap();
-        assert!(args.evaluate);
-        assert_eq!(args.eval_out, "out");
+        // scripts/eval/evaluate.py scores --trajectory-out instead.
+        assert!(parse(&["--config", "r.ron", "--evaluate"]).is_err());
+        assert!(parse(&["--config", "r.ron", "--eval-out", "out"]).is_err());
     }
 
     /// A trusted inertial coast is scored without any flag, and
@@ -612,8 +578,6 @@ mod cli_tests {
         assert!(with(&[]).is_ok());
         for flags in [
             &["--session-out", "x.cbor"][..],
-            &["--evaluate"],
-            &["--eval-out", "out"],
             &["--debug"],
             &["--trajectory-out", "t.txt"],
             &["--trajectory-exclude-coasted"],

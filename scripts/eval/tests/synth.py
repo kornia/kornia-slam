@@ -63,13 +63,6 @@ def write_tum(path, ts, ps):
             f.write(f'{t} {p[0]:.9f} {p[1]:.9f} {p[2]:.9f} {x:.9f} {y:.9f} {z:.9f} {w:.9f}\n')
 
 
-def write_kornia(path, ps):
-    with open(path, 'w') as f:
-        f.write('idx,x,y,z\n')
-        for i, (_, p) in enumerate(ps):
-            f.write(f'{i},{p[0]:.9f},{p[1]:.9f},{p[2]:.9f}\n')
-
-
 def write_status_log(path, frame_indices):
     with open(path, 'w') as f:
         f.write('Dataset: synthetic\n')

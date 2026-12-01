@@ -171,12 +171,13 @@ impl SlamSystem {
         self.estimator.trust = Some((timestamp_sec, trust));
         self.tracker.set_search_scale_override(trust.search_scale);
         if self.debug {
-            self.dbg(format!(
+            debug_line!(
+                self,
                 "[trust] frame={frame_idx} t={timestamp_sec:.6} trusted={} sigma_px={:.2} scale={:.2}",
                 u8::from(trust.trusted),
                 trust.pixel_sigma.unwrap_or(f64::NAN),
                 trust.search_scale.unwrap_or(f32::NAN),
-            ));
+            );
         }
     }
 
@@ -416,13 +417,14 @@ impl SlamSystem {
         let inliers = solution.inliers.iter().filter(|&&inlier| inlier).count();
         let min_inliers = self.pose_inertial_min_inliers();
         if self.debug {
-            self.dbg(format!(
+            debug_line!(
+                self,
                 "[pose_inertial] frame={} anchor={} inliers={inliers} imu_chi2={:.3} prior_pd={}",
                 frame.idx,
                 if keyframe_anchored { "kf" } else { "frame" },
                 solution.imu_chi2,
                 u8::from(solution.prior.is_some()),
-            ));
+            );
         }
         if inliers < min_inliers {
             self.counters.pose_inertial_rejects += 1;

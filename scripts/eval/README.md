@@ -33,7 +33,7 @@ window, `PACE` selects the replay pacing, `CPUS` pins the run with `taskset`. A 
 exits 1 when any run failed to configure, ended with a non-zero `rc` or went `invalid`.
 
 A run directory holds `run.ron` (the run file), `meta.txt` (arm, sequence, data path, start frame,
-repetition, binary md5, pacing, load), `out.log`, `err.log`, the `--evaluate` CSVs, then `done`
+repetition, binary md5, pacing, load), `out.log`, `err.log`, `traj.txt`, then `done`
 (`rc`, `wall`, `load_end`). The lines `err.log` prints before `Dataset:` are the system
 configuration; when they differ from the arm's header (`<OUTDIR>/<ARM>.header`, copied from the
 arm's first run that printed `Dataset:` and ended with `rc=0`), the run gets `invalid` in place of
@@ -80,7 +80,6 @@ no entry for the key or no value for the metric, which are in no median.
 
 ```bash
 python scripts/eval/evaluate.py data/euroc/MH_01_easy traj.txt --rpe 1,10
-python scripts/eval/evaluate.py data/euroc/MH_01_easy kornia_slam_raw.csv --fmt kornia --log err.log --nearest-gt  # runs before --trajectory-out
 ```
 
 ## TUM-VI

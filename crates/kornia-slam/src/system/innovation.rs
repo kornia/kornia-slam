@@ -169,7 +169,8 @@ impl SlamSystem {
                 nis_rot: f64::NAN,
                 nis_trans: f64::NAN,
             });
-            self.dbg(format!(
+            debug_line!(
+                self,
                 "[nis] frame={} nis6={:.3} nis_rot={:.3} nis_trans={:.3} c={:.3} inl={inliers} \
                  lost={} verdict={}",
                 frame.idx,
@@ -185,7 +186,7 @@ impl SlamSystem {
                     Verdict::WarmingUp => "warm",
                     Verdict::Unavailable => "na",
                 },
-            ));
+            );
         }
         match measured {
             Some(m) if refused && m.nis_rot >= m.nis_trans => {

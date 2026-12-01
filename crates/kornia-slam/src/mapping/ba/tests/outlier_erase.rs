@@ -236,7 +236,7 @@ fn erased(candidate: EraseCandidate<'_>) -> bool {
     !select_outliers(&erase_on(), [candidate]).links.is_empty()
 }
 
-/// R053: 5.991 bounds a χ² whitened by the keypoint sigma. A unit-weight
+/// 5.991 bounds a χ² whitened by the keypoint sigma. A unit-weight
 /// solve leaves raw px²: 10 px² at octave 4 is 10 / 1.2^8 = 2.33 whitened,
 /// an inlier; tested raw it would be erased 1.2^8 times too readily.
 #[test]

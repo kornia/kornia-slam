@@ -900,7 +900,7 @@ fn the_erase_lists_exactly_the_displaced_observation() {
     assert_eq!(update.erase_tested.tested_newest, 12);
 }
 
-/// Off, the solve lists and tests nothing and keeps the A0 bits; on, the
+/// Off, the solve lists and tests nothing and keeps the plain bits; on, the
 /// residual report changes no solved value either.
 #[test]
 fn outlier_erase_off_unlinks_nothing() {
@@ -914,7 +914,7 @@ fn outlier_erase_off_unlinks_nothing() {
     assert_eq!(merged_fingerprint(&map, on), 0x5150_3157_aab2_a370);
 }
 
-/// R053 at the window: 6 px at octave 7 (sigma 1.2^7 = 3.58 px) is an inlier
+/// At the window: 6 px at octave 7 (sigma 1.2^7 = 3.58 px) is an inlier
 /// of the whitened test after either solve; the raw test of a unit solve
 /// would erase it. At octave 0 the same 6 px is an outlier.
 #[test]
@@ -1501,8 +1501,8 @@ fn carried_rotation(config: &OnlineCalibrationConfig, theta: Vec3F64) -> OnlineC
 }
 
 /// With every state off the calibrated entry is the plain one: it never
-/// reaches the bordered solver, carries no estimate, and merges to A0's
-/// fingerprint whatever estimate it is handed.
+/// reaches the bordered solver, carries no estimate, and merges to the plain
+/// solver's fingerprint whatever estimate it is handed.
 #[test]
 fn no_calibration_state_takes_the_plain_solver() {
     use crate::mapping::ba::schur::CALIBRATED_SOLVES;

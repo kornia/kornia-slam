@@ -12,7 +12,7 @@ RUN = os.path.join(EVAL, 'run.sh')
 
 # Stands in for the app: lists flags on --help, records its arguments, prints a header then `Dataset:`.
 STUB = '''#!/bin/bash
-if [ "$1" = --help ]; then echo "--config --evaluate --eval-out --no-tui --debug ${STUB_HELP:-}"; exit 0; fi
+if [ "$1" = --help ]; then echo "--config --no-tui --debug ${STUB_HELP:-}"; exit 0; fi
 echo "$*" >> "$STUB_CALLS"
 if [ "${STUB_DIE:-0}" = 1 ]; then echo "Error: bad config" >&2; exit 3; fi
 echo "system: ${STUB_HEADER:-a}" >&2

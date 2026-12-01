@@ -91,7 +91,6 @@ impl McapConfig {
             summary: source
                 .n_frames_hint()
                 .map(|n| format!("MCAP: {n} frames from /{}", self.channel)),
-            ground_truth: None,
             source: Box::new(source),
         })
     }

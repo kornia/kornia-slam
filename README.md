@@ -30,7 +30,7 @@ keypoints, and a follow view.</sub>
 - Local bundle adjustment, including visual-inertial BA
 - Place recognition (DBoW2) and loop closure with pose-graph optimization
 - Sources: EuRoC, Hilti, MCAP, OAK-D, UVC webcams
-- Terminal UI, Rerun streaming, ATE/RPE evaluation
+- Terminal UI, Rerun streaming, TUM trajectory output scored by `scripts/eval/evaluate.py`
 
 See [ROADMAP.md](ROADMAP.md) for what's next.
 
@@ -47,8 +47,11 @@ curl -L --remote-name-all https://github.com/kornia/kornia-slam/releases/downloa
 sha256sum -c $NAME.tar.gz.sha256
 tar -xzf $NAME.tar.gz
 
-# stereo + IMU on an EuRoC sequence, with evaluation against ground truth
-./$NAME/kornia-slam euroc --data /path/to/MH_01_easy --stereo --imu --evaluate
+# stereo + IMU on an EuRoC sequence, scored against ground truth
+./$NAME/kornia-slam euroc --data /path/to/MH_01_easy --stereo --imu --trajectory-out traj.txt
+# the scorer lives in the repository (not in the archive):
+#   git clone https://github.com/kornia/kornia-slam && pip install -r kornia-slam/scripts/eval/requirements.txt
+python kornia-slam/scripts/eval/evaluate.py /path/to/MH_01_easy traj.txt
 ```
 
 The archive holds the binary, `README.md`, `CHANGELOG.md` and `LICENSE`.
@@ -87,8 +90,10 @@ the run file, then:
 # monocular
 cargo run --release -p kornia-slam-app -- --config configs/euroc.ron
 
-# stereo + IMU with loop closing, with evaluation against ground truth
-cargo run --release -p kornia-slam-app -- --config configs/euroc-stereo-imu-loop.ron --evaluate
+# stereo + IMU with loop closing, scored against ground truth
+cargo run --release -p kornia-slam-app -- --config configs/euroc-stereo-imu-loop.ron --trajectory-out traj.txt
+pip install -r scripts/eval/requirements.txt   # once: evo and its dependencies
+python scripts/eval/evaluate.py /path/to/MH_01_easy traj.txt
 ```
 
 Loop closing needs ORB-SLAM3's vocabulary: extract `Vocabulary/ORBvoc.txt.tar.gz`

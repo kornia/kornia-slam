@@ -85,7 +85,6 @@ impl UvcConfig {
         let source = UvcSource::open(self.index, self.width, self.height, camera, self.max_frames)?;
         Ok(OpenedSource {
             summary: None,
-            ground_truth: None,
             source: Box::new(source),
         })
     }

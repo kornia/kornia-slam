@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -48,6 +49,15 @@ class EvaluateTest(SequenceCase):
         self.assertEqual(out['pose'], 'body')
         self.assertEqual(out['total_frames'], N)
 
+    def test_the_hilti_layout_without_mav0_scores(self):
+        mav0 = os.path.join(self.seq, 'mav0')
+        for name in os.listdir(mav0):
+            shutil.move(os.path.join(mav0, name), self.seq)
+        os.rmdir(mav0)
+        out = evaluate(self.seq, self.tum(synth.moved(self.gt, R0, T0)))
+        self.assertEqual(out['ate_se3_rmse'], 0.0)
+        self.assertEqual(out['total_frames'], N)
+
     def test_scaled_copy_is_zero_only_under_sim3(self):
         out = evaluate(self.seq, self.tum(synth.moved(self.gt, R0, T0, scale=1.1)))
         self.assertEqual(out['ate_sim3_rmse'], 0.0)
@@ -89,15 +99,6 @@ class EvaluateTest(SequenceCase):
         out = evaluate(self.seq, self.tum(self.gt), total=0)
         self.assertEqual((out['total_frames'], out['tracked_pct']), (0, None))
 
-    def test_nearest_gt_has_no_time_limit(self):
-        late = os.path.join(self.dir, 'late')
-        synth.make_sequence(late, N, gt_offset_ns=20_000_000)
-        path = self.tum(self.gt)
-        out = evaluate(late, path)
-        self.assertEqual(out['n_assoc'], 0)
-        self.assertIn('assoc_error', out)
-        self.assertEqual(evaluate(late, path, nearest_gt=True)['n_assoc'], N)
-
     def test_tum_without_poses_exits_2(self):
         path = os.path.join(self.dir, 'traj.txt')
         write(path, '# t x y z qx qy qz qw\n')
@@ -130,74 +131,6 @@ class EvaluateTest(SequenceCase):
             evaluate(self.seq, path)
         self.assertIn('7 fields', e.exception.reason)
 
-    def test_kornia_row_count_mismatch_exits_2(self):
-        csv_path = os.path.join(self.dir, 'kornia_slam_raw.csv')
-        log = os.path.join(self.dir, 'err.log')
-        synth.write_kornia(csv_path, self.gt)
-        synth.write_status_log(log, range(N - 1))
-        with self.assertRaises(SystemExit) as e:
-            evaluate(self.seq, csv_path, fmt='kornia', log=log)
-        self.assertEqual(e.exception.code, 2)
-
-    def test_kornia_refuses_the_body_position_csv(self):
-        csv_path = os.path.join(self.dir, 'kornia_slam_raw.csv')
-        log = os.path.join(self.dir, 'err.log')
-        synth.write_kornia(csv_path, self.gt)
-        with open(csv_path) as f:
-            body = f.read().replace('idx,x,y,z', 'idx,body_x,body_y,body_z', 1)
-        with open(csv_path, 'w') as f:
-            f.write(body)
-        synth.write_status_log(log, range(N))
-        with self.assertRaises(SystemExit) as e:
-            evaluate(self.seq, csv_path, fmt='kornia', log=log)
-        self.assertIn('--trajectory-out', e.exception.reason)
-
-    def test_kornia_rows_take_the_status_line_frames(self):
-        start = 5
-        csv_path = os.path.join(self.dir, 'kornia_slam_raw.csv')
-        log = os.path.join(self.dir, 'err.log')
-        synth.write_kornia(csv_path, synth.moved(self.gt[start:], R0, T0))
-        synth.write_status_log(log, range(start, N))
-        out = evaluate(self.seq, csv_path, fmt='kornia', log=log)
-        self.assertEqual(out['n_assoc'], N - start)
-        self.assertEqual(out['ate_se3_rmse'], 0.0)
-        self.assertEqual(out['pose'], 'camera_centre')
-
-    def test_kornia_ignores_lines_that_are_not_status_lines(self):
-        csv_path = os.path.join(self.dir, 'kornia_slam_raw.csv')
-        log = os.path.join(self.dir, 'err.log')
-        synth.write_kornia(csv_path, synth.moved(self.gt[:3], R0, T0))
-        write(log, 'Dataset: synthetic\n[summary] wall=1\n[   12]x\n[    0] Tracked\n[pgo] failed\n'
-                   '[    1] Tracked\n[    2] Lost\n')
-        out = evaluate(self.seq, csv_path, fmt='kornia', log=log)
-        self.assertEqual((out['n_assoc'], out['ate_se3_rmse']), (3, 0.0))
-
-    def test_kornia_status_frame_past_cam0_exits_2(self):
-        csv_path = os.path.join(self.dir, 'kornia_slam_raw.csv')
-        log = os.path.join(self.dir, 'err.log')
-        synth.write_kornia(csv_path, self.gt)
-        synth.write_status_log(log, [*range(N - 1), N])
-        with self.assertRaises(SystemExit) as e:
-            evaluate(self.seq, csv_path, fmt='kornia', log=log)
-        self.assertEqual(e.exception.code, 2)
-        self.assertIn(f'names frame {N}', e.exception.reason)
-
-    def test_kornia_without_rows_exits_2(self):
-        csv_path = os.path.join(self.dir, 'kornia_slam_raw.csv')
-        log = os.path.join(self.dir, 'err.log')
-        synth.write_kornia(csv_path, [])
-        synth.write_status_log(log, [])
-        with self.assertRaises(SystemExit) as e:
-            evaluate(self.seq, csv_path, fmt='kornia', log=log)
-        self.assertIn('no poses', e.exception.reason)
-
-    def test_kornia_needs_a_log(self):
-        csv_path = os.path.join(self.dir, 'kornia_slam_raw.csv')
-        synth.write_kornia(csv_path, self.gt)
-        with self.assertRaises(SystemExit) as e:
-            evaluate(self.seq, csv_path, fmt='kornia')
-        self.assertEqual(e.exception.code, 2)
-
     def test_one_outlier_is_two_jumps(self):
         ps = [(r, p.copy()) for r, p in self.gt]
         ps[60][1][2] += 0.5
@@ -227,7 +160,6 @@ class ScoreTest(SequenceCase):
                     'load_start=0.1 0.2 0.3\n')
         synth.write_status_log(os.path.join(d, 'err.log'), range(N))
         synth.write_tum(os.path.join(d, 'traj.txt'), self.ts, self.gt)
-        synth.write_kornia(os.path.join(d, 'kornia_slam_raw.csv'), self.gt)
         if done:
             write(os.path.join(d, 'done'), f'rc={rc} wall=3 load_end=0.1 0.2 0.3\n')
         if invalid:
@@ -254,7 +186,6 @@ class ScoreTest(SequenceCase):
         self.assertEqual((r['arm'], r['seq'], r['start'], r['rep'], r['rc']), ('main', 'seq', 0, 1, 0))
         self.assertEqual(r['traj.txt']['ate_se3_rmse'], 0.0)
         self.assertIn('rpe10', r['traj.txt'])
-        self.assertNotIn('kornia_slam_raw.csv', r, 'the --evaluate CSV is not scored')
         self.assertNotIn('traj_smoothed.txt', r)
         json.dumps(r)
 

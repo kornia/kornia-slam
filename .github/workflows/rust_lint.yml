@@ -29,6 +29,7 @@ jobs:
               - "tests/**"
               - "Cargo.toml"
               - "Cargo.lock"
+              - "configs/**"
               - ".github/workflows/rust_lint.yml"
               - "scripts/check_version_pins.py"
               - ".github/actions/setup-rust-cache/**"
@@ -49,6 +50,16 @@ jobs:
       - name: cargo fmt --check
         if: env.RUST_CHANGED == 'true'
         run: cargo fmt --all -- --check
+      # Review and experiment ids rot once their tracker is gone; comments keep the reason only.
+      # The pattern also matches short math names after `//` (e.g. `T1`); rename those to words.
+      - name: no review ids in comments
+        if: env.RUST_CHANGED == 'true'
+        run: |
+          set +e
+          git grep -nE '//.*\b(R[0-9]{1,3}|T[0-9][a-c]?|A[0-9]|G[0-9]{1,3}|card [A-Z0-9]|lane [A-Z]|pr180)\b' -- crates apps configs
+          rc=$?
+          # 1 = no match (pass); 0 = ids found; anything else is a git error.
+          test "$rc" -eq 1
 
   rustdoc:
     name: Rustdoc

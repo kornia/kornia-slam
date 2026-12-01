@@ -4,6 +4,17 @@
 //! bottom in the same order frames move through the system. With the `serde`
 //! feature, configurations load from versioned RON files.
 
+// Declared before the submodules so they can use it. Unlike `SlamSystem::dbg`,
+// the message is formatted only when debug output is on.
+macro_rules! debug_line {
+    ($system:expr, $($arg:tt)*) => {
+        if $system.debug {
+            let message = format!($($arg)*);
+            $system.debug_messages.push(message);
+        }
+    };
+}
+
 mod build;
 mod config;
 mod counters;
@@ -701,9 +712,10 @@ impl SlamSystem {
             Err(error) => {
                 self.tracker.reset_tracks();
                 if self.debug {
-                    self.dbg(format!(
+                    debug_line!(
+                        self,
                         "[flow] frame={frame_idx} frames not prepared: {error}"
-                    ));
+                    );
                 }
             }
         }
@@ -785,11 +797,12 @@ impl SlamSystem {
             depths.sort_by(f64::total_cmp);
             let median = depths.get(depths.len() / 2).copied().unwrap_or(0.0);
             let per_camera: Vec<usize> = frame.rig.camera_ranges.iter().map(|r| r.len()).collect();
-            self.dbg(format!(
+            debug_line!(
+                self,
                 "[overlap] frame={} features={per_camera:?} triangulated={} median_depth={median:.3}m",
                 frame.idx,
                 depths.len()
-            ));
+            );
             return;
         }
         let Some(matched) = self.frontend.observation().stereo_matched else {
@@ -802,10 +815,11 @@ impl SlamSystem {
             depths.sort_by(|a, b| a.total_cmp(b));
             depths[depths.len() / 2]
         };
-        self.dbg(format!(
+        debug_line!(
+            self,
             "[stereo] frame={} matched={matched} median_depth={median:.3}m",
             frame.idx
-        ));
+        );
     }
 
     /// Tracks one frame of prepared or deferred features.
@@ -1218,10 +1232,11 @@ impl SlamSystem {
         let insertion = match bootstrap::stereo_initial_map(keyframe, &self.camera, min_points) {
             Ok(insertion) => insertion,
             Err(TooFewStereoPoints { found }) => {
-                self.dbg(format!(
+                debug_line!(
+                    self,
                     "[bootstrap_stereo] frame={curr_idx} skip: only {found} stereo points \
                      (need >= {min_points})"
-                ));
+                );
                 return self.frame_result(TrackingStatus::Skipped);
             }
         };
@@ -1232,16 +1247,18 @@ impl SlamSystem {
         let added = match published {
             Ok(result) => result.landmark_ids.len(),
             Err(error) => {
-                self.dbg(format!(
+                debug_line!(
+                    self,
                     "[bootstrap_stereo] frame={curr_idx} publication rejected: {error}"
-                ));
+                );
                 return self.frame_result(TrackingStatus::Skipped);
             }
         };
 
-        self.dbg(format!(
+        debug_line!(
+            self,
             "[bootstrap_stereo] frame={curr_idx} metric map created with {added} points",
-        ));
+        );
         let bridged =
             bridge_anchor.and_then(|anchor| self.publish_bridge(anchor, curr_idx, timestamp_sec));
         if self.state.reseeding() {
@@ -1275,20 +1292,24 @@ impl SlamSystem {
         let two_view_estimate = match decision {
             // A stale reference is dropped with the frame: neither is viable.
             BootstrapDecision::Unusable { keypoints } => {
-                self.dbg(format!(
+                debug_line!(
+                    self,
                     "[bootstrap] frame={} skip: too few keypoints ({}, need > {})",
-                    curr_frame.idx, keypoints, MIN_KEYPOINTS_FOR_BOOTSTRAP,
-                ));
+                    curr_frame.idx,
+                    keypoints,
+                    MIN_KEYPOINTS_FOR_BOOTSTRAP,
+                );
                 self.state.bootstrap_frame = None;
                 // No reference is held: the next one is a later frame.
                 self.prune_imu_before(timestamp_sec);
                 return self.frame_result(TrackingStatus::Skipped);
             }
             BootstrapDecision::StoreAsReference => {
-                self.dbg(format!(
+                debug_line!(
+                    self,
                     "[bootstrap] frame={} stored as reference (awaiting second frame)",
                     curr_frame.idx,
-                ));
+                );
                 self.store_bootstrap_reference(curr_frame, timestamp_sec);
                 return self.frame_result(TrackingStatus::Skipped);
             }
@@ -1297,10 +1318,13 @@ impl SlamSystem {
                 reference_idx,
                 reason,
             } => {
-                self.dbg(format!(
+                debug_line!(
+                    self,
                     "[bootstrap] frame={} (ref={}) reject: {:?}",
-                    curr_frame.idx, reference_idx, reason,
-                ));
+                    curr_frame.idx,
+                    reference_idx,
+                    reason,
+                );
                 // A reference that keeps failing to match has lost the scene
                 // (ORB-SLAM3 replaces it on the first such frame; waiting a
                 // little keeps the better-conditioned early pairs).
@@ -1308,10 +1332,11 @@ impl SlamSystem {
                     .state
                     .bootstrap_reference_lost(&reason, MAX_LOW_MATCH_REJECTIONS)
                 {
-                    self.dbg(format!(
+                    debug_line!(
+                        self,
                         "[bootstrap] frame={} replaces reference {reference_idx}",
                         curr_frame.idx
-                    ));
+                    );
                     self.store_bootstrap_reference(curr_frame, timestamp_sec);
                 }
                 return self.frame_result(TrackingStatus::Skipped);
@@ -1324,13 +1349,14 @@ impl SlamSystem {
             .take()
             .expect("an accepted bootstrap consumes the reference it matched against");
 
-        self.dbg(format!(
+        debug_line!(
+            self,
             "[bootstrap] frame={} accept: model={} triangulated={} inliers={}",
             curr_frame.idx,
             two_view_estimate.model_kind,
             two_view_estimate.points3d.len(),
             two_view_estimate.estimate.inliers,
-        ));
+        );
 
         let estimated_pose = two_view_estimate.estimate.pose;
         let prev_pose_world_to_cam = curr_frame.pose_world_to_cam;
@@ -1348,9 +1374,10 @@ impl SlamSystem {
         let insertion =
             bootstrap::two_view_initial_map(reference_kf, current_kf, &two_view_estimate);
         if let Err(error) = self.publish_initial_map(insertion, [prev_idx, curr_idx]) {
-            self.dbg(format!(
+            debug_line!(
+                self,
                 "[bootstrap] frame={curr_idx} publication rejected: {error}"
-            ));
+            );
             self.reset_tracking();
             return self.frame_result(TrackingStatus::Skipped);
         }
@@ -1359,10 +1386,13 @@ impl SlamSystem {
         // conditioned pair.
         let health = crate::initialization::initial_map_health(&self.map.lock().unwrap());
         if health.is_degenerate() {
-            self.dbg(format!(
+            debug_line!(
+                self,
                 "[init_gate] reject: valid_in_both={} median_depth={:.3} (need >= {} and > 0)",
-                health.valid_in_both, health.median_depth_older_kf, MIN_VALID_POINTS,
-            ));
+                health.valid_in_both,
+                health.median_depth_older_kf,
+                MIN_VALID_POINTS,
+            );
             self.map.lock().unwrap().clear_active();
             self.local_mapping.clear_growth();
             self.reset_tracking();
@@ -1390,9 +1420,10 @@ impl SlamSystem {
                     ..Default::default()
                 });
                 if let Err(error) = published {
-                    self.dbg(format!(
+                    debug_line!(
+                        self,
                         "[bootstrap] frame={curr_idx} imu edge rejected: {error}"
-                    ));
+                    );
                 }
             }
             self.prune_imu_before(timestamp_sec);
@@ -1432,7 +1463,7 @@ impl SlamSystem {
         let refined =
             crate::mapping::ba::run_initial_ba(&mut self.map.lock().unwrap(), &self.camera);
         if let Err(error) = refined {
-            self.dbg(format!("[init_ba] {error}; keeping the unrefined map"));
+            debug_line!(self, "[init_ba] {error}; keeping the unrefined map");
         }
         for kf_idx in keyframes {
             self.register_place_recognition(kf_idx);
@@ -1616,7 +1647,7 @@ impl SlamSystem {
                         Ok(applied) => self.resume_tracking_after_viba0(timestamp_sec, applied),
                         // Staying in ImuInit lets the retry throttle re-solve later.
                         Err(error) => {
-                            self.dbg(format!("[imu_init] VIBA0 alignment refused: {error}"));
+                            debug_line!(self, "[imu_init] VIBA0 alignment refused: {error}");
                         }
                     }
                 }
@@ -1679,11 +1710,17 @@ impl SlamSystem {
             gyro_bias: bg,
             ..
         } = applied;
-        self.dbg(format!(
+        debug_line!(
+            self,
             "[imu_init] VIBA0 accepted: scale={scale:.4} gravity=({:.3},{:.3},{:.3}) \
              gyro_bias=({:.4},{:.4},{:.4})",
-            gravity.x, gravity.y, gravity.z, bg.x, bg.y, bg.z
-        ));
+            gravity.x,
+            gravity.y,
+            gravity.z,
+            bg.x,
+            bg.y,
+            bg.z
+        );
     }
 
     /// Local BA updates keyframe state asynchronously, so the cached IMU
@@ -2228,10 +2265,13 @@ impl SlamSystem {
             self.map.lock().unwrap().keyframes().len() > policy.min_keyframes_for_grace;
 
         if !map_established || recently_lost_for >= grace_period_sec {
-            self.dbg(format!(
+            debug_line!(
+                self,
                 "[lost] frame={} giving up after {:.2}s (map_established={}): resetting",
-                frame.idx, recently_lost_for, map_established,
-            ));
+                frame.idx,
+                recently_lost_for,
+                map_established,
+            );
             self.tracker.reset_tracks();
             let kept = self.give_up(&frame, recently_lost_for);
             if kept {
@@ -2250,27 +2290,30 @@ impl SlamSystem {
         let withheld = self.withhold_lost_keyframe(frame.idx, timestamp_sec, due);
         let due = due && !withheld;
         if due && self.recovery.keep_inertial && self.runaway.runaway() {
-            self.dbg(format!(
+            debug_line!(
+                self,
                 "[lost] frame={} runaway at {:.1} m/s: no keyframe at the coasted pose",
                 frame.idx,
                 self.runaway.speed_mps().unwrap_or(f64::NAN)
-            ));
+            );
         } else if due {
             match self.keyframes_while_lost {
                 KeyframesWhileLost::Enabled => {
                     if self.insert_keyframe(&frame, timestamp_sec, 0, &[]) {
-                        self.dbg(format!(
+                        debug_line!(
+                            self,
                             "[lost] frame={} keyframe inserted at the inertial prediction",
                             frame.idx
-                        ));
+                        );
                     }
                 }
                 KeyframesWhileLost::Anchor => {
                     if self.insert_anchor(&frame, timestamp_sec) {
-                        self.dbg(format!(
+                        debug_line!(
+                            self,
                             "[anchor] frame={} inserted at the inertial prediction",
                             frame.idx
-                        ));
+                        );
                     }
                 }
             }
@@ -2401,14 +2444,15 @@ impl SlamSystem {
             self.tilt.clear();
         }
         let travelled = (coasted.camera_centre() - before.camera_centre()).length();
-        self.dbg(format!(
+        debug_line!(
+            self,
             "[recover] frame={} inertial state kept; seed at the {} pose (coast {travelled:.2} m \
              in {lost_for_sec:.2} s), bridge from {:?} tilt={tilt:.1}{}{bias_reset}",
             frame.idx,
             if plausible { "coasted" } else { "last tracked" },
             anchor.map(|anchor| anchor.kf_idx),
             if relevel { " levelled" } else { "" },
-        ));
+        );
         self.reseed_held = !plausible;
         self.reseed_tracked_sec = give_up_sec - coast_sec;
         self.reseed_level_rad = if relevel { tilt.to_radians() } else { 0.0 };
@@ -2429,7 +2473,7 @@ impl SlamSystem {
     fn chain_wheel_keyframe(&mut self, previous: Option<usize>, idx: usize, timestamp_sec: f64) {
         if let Some(wheel) = &mut self.wheel {
             let interval = wheel.keyframe(previous, idx, timestamp_sec);
-            self.dbg(format!("[wheel] frame={idx} {interval:?}"));
+            debug_line!(self, "[wheel] frame={idx} {interval:?}");
         }
     }
 
@@ -2684,7 +2728,7 @@ impl SlamSystem {
         drop(map);
         let Ok(estimate) = result else {
             if self.debug {
-                self.dbg(format!("[klt-first] frame={idx} refused seeded={n_seeded}"));
+                debug_line!(self, "[klt-first] frame={idx} refused seeded={n_seeded}");
             }
             return FlowOnly::Refused;
         };
@@ -2698,10 +2742,11 @@ impl SlamSystem {
         let image = self.image_still_vote(self.tracker.flow_stand_in(), &estimate.matches);
         if self.keyframe_due(&evidence, image, timestamp_sec) {
             if self.debug {
-                self.dbg(format!(
+                debug_line!(
+                    self,
                     "[klt-first] frame={idx} keyframe due seeded={n_seeded} inliers={}",
                     estimate.inliers
-                ));
+                );
             }
             return FlowOnly::KeyframeDue(estimate.pose);
         }
@@ -2777,7 +2822,7 @@ impl SlamSystem {
             Ok(solved) => solved,
             Err(_) => {
                 if self.debug {
-                    self.dbg(format!("[klt-first] frame={idx} refused seeded={n_seeded}"));
+                    debug_line!(self, "[klt-first] frame={idx} refused seeded={n_seeded}");
                 }
                 return Some(FlowOnly::Refused);
             }
@@ -2801,10 +2846,11 @@ impl SlamSystem {
         };
         if self.keyframe_due(&evidence, image, timestamp_sec) {
             if self.debug {
-                self.dbg(format!(
+                debug_line!(
+                    self,
                     "[klt-first] frame={idx} keyframe due seeded={n_seeded} inliers={}",
                     estimate.inliers
-                ));
+                );
             }
             return Some(FlowOnly::KeyframeDue(estimate.pose));
         }
@@ -2830,11 +2876,12 @@ impl SlamSystem {
         self.flow_counters.flow_seeds += n_seeded as u64;
         self.flow_counters.flow_inliers += estimate.inliers as u64;
         if self.debug && (self.flow.rig == FlowCameras::AllCameras || self.rig_flow.is_some()) {
-            self.dbg(format!(
+            debug_line!(
+                self,
                 "[klt-first] frame={idx} tracked seeded={n_seeded} inliers={} secondary={secondary} analytic={}",
                 estimate.inliers,
                 u8::from(analytic),
-            ));
+            );
         }
     }
 
@@ -3215,19 +3262,23 @@ impl SlamSystem {
                 })
         };
         for (keyframe_idx, jump) in refused {
-            self.dbg(format!(
+            debug_line!(
+                self,
                 "[reloc] frame={} refused kf={keyframe_idx} jump={jump:.2}m",
                 frame.idx
-            ));
+            );
         }
         let Some(found) = found else {
             self.set_own_window(self.own_window);
             return false;
         };
-        self.dbg(format!(
+        debug_line!(
+            self,
             "[reloc] frame={} against kf={} inliers={}",
-            frame.idx, found.keyframe_idx, found.estimate.inliers
-        ));
+            frame.idx,
+            found.keyframe_idx,
+            found.estimate.inliers
+        );
         self.adopt_relocalized_pose(found.estimate.pose, found.keyframe_idx, timestamp_sec, lost);
         self.estimator.last_relocalization_frame = Some(frame.idx);
         true
@@ -3469,10 +3520,11 @@ impl SlamSystem {
         if let Err(error) = published {
             // Nothing was written, so no tracker or IMU reference may advance to
             // a keyframe the map does not hold.
-            self.dbg(format!(
+            debug_line!(
+                self,
                 "[kf] frame={} publication rejected: {error}",
                 frame.idx
-            ));
+            );
             return false;
         }
         // An anchor leaves the wheel interval open, as it leaves the IMU edge
@@ -3481,10 +3533,12 @@ impl SlamSystem {
             self.chain_wheel_keyframe(chained_from, frame.idx, timestamp_sec);
         }
         if self.stereo_close_depth.is_some() && is_stereo {
-            self.dbg(format!(
+            debug_line!(
+                self,
                 "[kf_stereo] frame={} close_points={}",
-                frame.idx, n_close
-            ));
+                frame.idx,
+                n_close
+            );
         }
 
         self.state.current_keyframe_idx = Some(frame.idx);
@@ -3522,10 +3576,11 @@ impl SlamSystem {
             && let Err(error) = rig_flow.keep_keyframe()
             && self.debug
         {
-            self.dbg(format!(
+            debug_line!(
+                self,
                 "[flow] frame={} keyframe frames not kept: {error}",
                 frame.idx
-            ));
+            );
         }
 
         // Optional mapping work the accepted keyframe earns: grow against the
@@ -3625,21 +3680,26 @@ impl SlamSystem {
             return;
         }
         for failure in &growth.pair_failures {
-            self.dbg(format!(
+            debug_line!(
+                self,
                 "[kf] frame={frame_idx} pair growth against {} rejected: {}",
-                failure.neighbor_keyframe_idx, failure.error
-            ));
+                failure.neighbor_keyframe_idx,
+                failure.error
+            );
         }
-        self.dbg(format!(
+        debug_line!(
+            self,
             "[kf] frame={frame_idx} grown={} from {} neighbor kfs",
-            growth.landmarks_added, growth.neighbor_count
-        ));
-        self.dbg(format!(
+            growth.landmarks_added,
+            growth.neighbor_count
+        );
+        debug_line!(
+            self,
             "[fuse] frame={frame_idx} fused={}",
             growth.observations_added
-        ));
+        );
         for error in &growth.fusion_failures {
-            self.dbg(format!("[fuse] frame={frame_idx} link refused: {error}"));
+            debug_line!(self, "[fuse] frame={frame_idx} link refused: {error}");
         }
     }
 
@@ -3676,20 +3736,24 @@ impl SlamSystem {
                         ..
                     }) => {
                         self.inertial.schedule.accept(refinement);
-                        self.dbg(format!(
+                        debug_line!(
+                            self,
                             "[imu_init] {stage} accepted: scale_correction={scale:.4} gyro_bias=({:.4},{:.4},{:.4})",
-                            bg.x, bg.y, bg.z
-                        ));
+                            bg.x,
+                            bg.y,
+                            bg.z
+                        );
                     }
                     Err(error) => {
-                        self.dbg(format!("[imu_init] {stage} alignment refused: {error}"));
+                        debug_line!(self, "[imu_init] {stage} alignment refused: {error}");
                     }
                 }
             }
             None => {
-                self.dbg(format!(
+                debug_line!(
+                    self,
                     "[imu_init] {stage} rejected: solve failed or invalid scale"
-                ));
+                );
             }
         }
 
@@ -3724,10 +3788,11 @@ impl SlamSystem {
             self.dbg(message.clone());
         }
         if !outcome.events.is_empty() || outcome.queued {
-            self.dbg(format!(
+            debug_line!(
+                self,
                 "[loop-time] kf={kf_idx} on_keyframe_ms={elapsed_ms:.1} {}",
                 format_loop_timing(&outcome)
-            ));
+            );
         }
         self.adopt_loop_outcome(outcome);
     }
@@ -3749,13 +3814,14 @@ impl SlamSystem {
             loop_closer.on_frame(&mut map, &self.camera, context)
         };
         if let Some(latency) = outcome.written_back {
-            self.dbg(format!(
+            debug_line!(
+                self,
                 "[loop-apply] frame={} applied={} latency_ms={:.1} {}",
                 self.next_frame_idx.saturating_sub(1),
                 outcome.pgo_applied,
                 latency.as_secs_f64() * 1000.0,
                 format_loop_timing(&outcome)
-            ));
+            );
         }
         self.adopt_loop_outcome(outcome);
     }

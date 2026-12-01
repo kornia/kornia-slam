@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""evaluate.py SEQ TRAJ [--fmt tum|kornia] [options]: score one trajectory against ground truth.
+"""evaluate.py SEQ TRAJ [options]: score one TUM trajectory against ground truth.
 
-SEQ is a sequence in the EuRoC layout. Ground truth is the first of
-mav0/state_groundtruth_estimate0/data.csv and mav0/mocap0/data.csv that exists (the app's order).
+SEQ is a sequence in the EuRoC layout, or the Hilti layout with the same folders at its root
+(no mav0/). Ground truth is the first of state_groundtruth_estimate0/data.csv and
+mocap0/data.csv that exists (the app's order).
 evo does the association, the Umeyama alignment and the APE.
 
 Output: one JSON line with
@@ -15,18 +16,13 @@ Output: one JSON line with
   ate_sim3_*       : the same after Sim(3) alignment, and its sim3_scale
   jumps            : consecutive associated pairs whose relative motion differs from ground truth's
                      by more than --jump-m after the SE(3) alignment
-  pose             : "body" (tum) or "camera_centre" (kornia); never compare the two in one table
+  pose             : "body"
   rpe<d>           : with --rpe, relative pose error over pairs d seconds apart (within 25 ms):
                      translation RMSE (m) in frame i's axes, and yaw RMSE (deg) of the world-frame
-                     relative rotation about ground truth's z (gravity) axis. Needs orientations (tum).
+                     relative rotation about ground truth's z (gravity) axis.
 
-Formats:
-  tum    : rows "t x y z qx qy qz qw" (space or comma; t in s or ns, autodetected; # lines skipped).
-  kornia : kornia_slam_raw.csv "idx,x,y,z" of an app from before --trajectory-out (camera centres of
-           every frame, position only). Needs --log, the app's stderr: row i takes the cam0 timestamp
-           of the frame named by the i-th status line. Newer apps write body positions of scored
-           frames only (header idx,body_x,body_y,body_z), which this format refuses: score their
-           TUM file.
+TRAJ is the app's --trajectory-out file: rows "t x y z qx qy qz qw" (space or comma; t in s or ns,
+autodetected; # lines skipped).
 """
 import argparse
 import csv
@@ -39,8 +35,7 @@ import numpy as np
 from evo.core import metrics, sync
 from evo.core.trajectory import PoseTrajectory3D
 
-GT_FILES = ('mav0/state_groundtruth_estimate0/data.csv', 'mav0/mocap0/data.csv')
-STATUS_LINE = re.compile(r'^\[\s*(\d+)\] \w')
+GT_FILES = ('state_groundtruth_estimate0/data.csv', 'mocap0/data.csv')
 
 
 class BadInput(SystemExit):
@@ -69,8 +64,14 @@ def read_ts(path):
     return [int(r[0]) for r in csv_rows(path) if not r[0].startswith('#')]
 
 
+def sensors(seq):
+    """The sensor folder root: SEQ/mav0 for EuRoC, SEQ itself for the Hilti layout."""
+    mav0 = os.path.join(seq, 'mav0')
+    return mav0 if os.path.isdir(mav0) else seq
+
+
 def load_gt(seq):
-    paths = [os.path.join(seq, p) for p in GT_FILES]
+    paths = [os.path.join(sensors(seq), p) for p in GT_FILES]
     path = next((p for p in paths if os.path.exists(p)), None)
     if path is None:
         fail(f'no ground truth: neither {paths[0]} nor {paths[1]}')
@@ -81,39 +82,12 @@ def load_gt(seq):
 
 
 def frame_count(seq):
-    cam0 = read_ts(os.path.join(seq, 'mav0/cam0/data.csv'))
-    cam1_csv = os.path.join(seq, 'mav0/cam1/data.csv')
+    cam0 = read_ts(os.path.join(sensors(seq), 'cam0/data.csv'))
+    cam1_csv = os.path.join(sensors(seq), 'cam1/data.csv')
     if not os.path.exists(cam1_csv):
         return len(cam0)
     right = set(read_ts(cam1_csv))
     return sum(t in right for t in cam0)
-
-
-def status_frame_indices(log):
-    return [int(m.group(1)) for m in map(STATUS_LINE.match, lines(log)) if m]
-
-
-def load_kornia(seq, path, log):
-    rows = csv_rows(path)
-    if rows and rows[0][:2] == ['idx', 'body_x']:
-        fail(f'{path} holds body positions of the scored frames, which the status lines cannot place '
-             'in time: score the --trajectory-out TUM file')
-    rows = [r for r in rows if r[0] != 'idx']
-    if not rows:
-        fail(f'{path}: no poses')
-    short = next((r for r in rows if len(r) < 4), None)
-    if short is not None:
-        fail(f'{path}: row has {len(short)} fields, expected idx,x,y,z')
-    frames = status_frame_indices(log)
-    if len(rows) != len(frames):
-        fail(f'{path} has {len(rows)} rows but {log} has {len(frames)} status lines')
-    cam0 = read_ts(os.path.join(seq, 'mav0/cam0/data.csv'))
-    if frames and max(frames) >= len(cam0):
-        fail(f'{log} names frame {max(frames)} but cam0 has {len(cam0)} frames')
-    xyz = np.array([[float(x) for x in r[1:4]] for r in rows]).reshape(-1, 3)
-    ts = np.array([cam0[i] for i in frames], dtype=float) * 1e-9
-    q = np.tile([1.0, 0, 0, 0], (len(rows), 1))
-    return PoseTrajectory3D(positions_xyz=xyz, orientations_quat_wxyz=q, timestamps=ts)
 
 
 def load_tum(path):
@@ -196,7 +170,7 @@ def rpe(est, gt, delta, tol=0.025):
 
 def to_cam0_body(seq, traj):
     """Rotates a cam0 trajectory into the body frame by R_BS of cam0/sensor.yaml (lever arm not modelled)."""
-    txt = '\n'.join(lines(os.path.join(seq, 'mav0/cam0/sensor.yaml')))
+    txt = '\n'.join(lines(os.path.join(sensors(seq), 'cam0/sensor.yaml')))
     vals = [float(x) for x in re.search(r'T_BS:.*?data:\s*\[([^\]]*)\]', txt, re.S).group(1).replace('\n', ' ').split(',')]
     r_bs = np.array(vals).reshape(4, 4)[:3, :3]
     poses = [np.block([[p[:3, :3] @ r_bs.T, p[:3, 3:4]], [np.zeros((1, 3)), np.ones((1, 1))]]) for p in traj.poses_se3]
@@ -224,21 +198,14 @@ def associate(gt, est, max_diff):
         return None, str(e)
 
 
-def evaluate(seq, traj, fmt='tum', log=None, max_diff=0.005, nearest_gt=False, total=None,
-             rpe_deltas=None, cam0_body=False, jump_m=0.3, keep=None):
+def evaluate(seq, traj, max_diff=0.005, total=None, rpe_deltas=None, cam0_body=False, jump_m=0.3,
+             keep=None):
     """Scores TRAJ against SEQ's ground truth; returns the output dict. Bad input raises SystemExit(2).
 
     keep: optional cam0 stamps (ns); only poses within 5 ms of one are scored.
     """
-    if fmt == 'kornia':
-        if log is None:
-            fail('--fmt kornia needs --log (the app stderr with the status lines)')
-        est = load_kornia(seq, traj, log)
-    else:
-        est = load_tum(traj)
+    est = load_tum(traj)
     gt = load_gt(seq)
-    if nearest_gt:
-        max_diff = float('inf')
     n_est = len(est.timestamps)
     if keep is not None:
         mask = keep_near(est, keep)
@@ -251,7 +218,7 @@ def evaluate(seq, traj, fmt='tum', log=None, max_diff=0.005, nearest_gt=False, t
     n_assoc = len(pair[1].timestamps) if pair else 0
     if total is None:
         total = frame_count(seq)
-    out = {'pose': 'camera_centre' if fmt == 'kornia' else 'body',
+    out = {'pose': 'body',
            'n_est': n_est, 'n_assoc': n_assoc, 'total_frames': total,
            'tracked_pct': round(100.0 * n_assoc / total, 2) if total else None}
     if assoc_error:
@@ -278,19 +245,15 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('seq')
     ap.add_argument('traj')
-    ap.add_argument('--fmt', default='tum', choices=['tum', 'kornia'])
-    ap.add_argument('--log', default=None, help='app stderr with the per-frame status lines (--fmt kornia)')
     ap.add_argument('--max-diff', type=float, default=0.005, help='association limit (s)')
-    ap.add_argument('--nearest-gt', action='store_true',
-                    help='nearest ground truth with no time limit (reproduces the app --evaluate printout)')
     ap.add_argument('--total', type=int, default=None, help='override total frames for tracked_pct')
     ap.add_argument('--rpe', default=None, help='comma-separated deltas in seconds, e.g. 1,10')
     ap.add_argument('--cam0-body', action='store_true',
                     help='before RPE, rotate a cam0 trajectory into the body frame by cam0 R_BS')
     ap.add_argument('--jump-m', type=float, default=0.3, help='relative-motion error (m) counted as a jump')
     a = ap.parse_args()
-    out = evaluate(a.seq, a.traj, fmt=a.fmt, log=a.log, max_diff=a.max_diff, nearest_gt=a.nearest_gt,
-                   total=a.total, rpe_deltas=a.rpe, cam0_body=a.cam0_body, jump_m=a.jump_m)
+    out = evaluate(a.seq, a.traj, max_diff=a.max_diff, total=a.total, rpe_deltas=a.rpe,
+                   cam0_body=a.cam0_body, jump_m=a.jump_m)
     print(json.dumps(out))
 
 

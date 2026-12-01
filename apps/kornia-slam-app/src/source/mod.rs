@@ -23,7 +23,6 @@ use kornia_sensors::{ImuCalibration, SensorRig};
 use serde::Deserialize;
 
 use crate::datasets::StereoRectifier;
-use crate::datasets::euroc::GroundTruthPose;
 use kornia_slam::rectify::{RemapQuantisation, StereoRemap};
 use kornia_slam::{CameraSelection, SensorSelection};
 
@@ -102,8 +101,6 @@ impl SourceError {
 /// A source opened from its run configuration.
 pub struct OpenedSource {
     pub source: Box<dyn FrameSource>,
-    /// Ground truth for evaluation; `None` when the dataset has none.
-    pub ground_truth: Option<Vec<GroundTruthPose>>,
     /// One line describing what will be read, for the startup log.
     pub summary: Option<String>,
 }
@@ -269,11 +266,6 @@ fn dataset_summary(total: usize, start: usize, n_frames: Option<usize>) -> Strin
         "Dataset: {total} frames (processing {start}..{})",
         start + n_frames.unwrap_or(0)
     )
-}
-
-/// Datasets report missing ground truth as an empty list.
-fn non_empty(poses: Vec<GroundTruthPose>) -> Option<Vec<GroundTruthPose>> {
-    (!poses.is_empty()).then_some(poses)
 }
 
 /// How a raw stereo pair is rectified (`RunConfig.rectification`).
