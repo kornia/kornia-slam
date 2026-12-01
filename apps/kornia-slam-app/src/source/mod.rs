@@ -136,6 +136,12 @@ impl SourceConfig {
         }
     }
 
+    /// Whether the source rectifies a raw stereo pair, so that
+    /// `RunConfig.rectification` applies to it.
+    pub fn rectifies_stereo(&self) -> bool {
+        matches!(self, Self::Euroc(_) | Self::Mcap(_) | Self::Oakd(_))
+    }
+
     /// Resolves relative paths against `base_dir`.
     pub fn resolve_paths(&mut self, base_dir: &Path) {
         match self {

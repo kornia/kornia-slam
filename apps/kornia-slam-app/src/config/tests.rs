@@ -151,6 +151,25 @@ fn system_settings_are_validated() {
     ));
 }
 
+/// R078: only Euroc, Mcap and Oakd rectify a raw pair; elsewhere a
+/// non-default `rectification` would be ignored silently.
+#[test]
+fn rectification_is_refused_where_no_pair_is_rectified() {
+    for source in [
+        r#"Hilti((data: "d", calib: "c"))"#,
+        r#"Lamaria((data: "d", calib: "c"))"#,
+        r#"TumVi((data: "d"))"#,
+        "Uvc((fx: 600, fy: 600, cx: 320, cy: 240))",
+    ] {
+        let text = format!("(source: {source}, rectification: FixedPoint)");
+        assert!(source_error(&text).contains("rectification"), "{source}");
+        parse(&format!("(source: {source}, rectification: RemapF32)")).unwrap();
+    }
+    for source in [r#"Euroc((data: "d"))"#, r#"Mcap((path: "r.mcap"))"#] {
+        parse(&format!("(source: {source}, rectification: FixedPoint)")).unwrap();
+    }
+}
+
 #[test]
 fn sources_are_checked_before_opening() {
     let run = |source: &str, sensors: &str| {

@@ -15,6 +15,7 @@ mod pace;
 mod run;
 mod session;
 mod source;
+mod summary;
 mod trajectory;
 mod tui;
 mod utils;
@@ -27,9 +28,10 @@ use source::OpenedSource;
 #[derive(argh::FromArgs)]
 #[argh(description = "Visual and visual-inertial ORB-SLAM over the source a run file describes")]
 struct Args {
-    /// run file (RON): the source to read and the system to run on it; see configs/
+    /// run file (RON): the source to read and the system to run on it; see
+    /// configs/. Required except for session-slice
     #[argh(option)]
-    config: String,
+    config: Option<String>,
 
     /// after the run, align the scored frames' body positions (as
     /// --trajectory-out has them) to ground truth and report ATE/RPE/drift
@@ -98,6 +100,7 @@ struct Args {
 #[argh(subcommand)]
 enum Command {
     OfflineBa(OfflineBaArgs),
+    SessionSlice(SessionSliceArgs),
 }
 
 /// Offline global visual-inertial BA over a recorded session, with the run
@@ -118,6 +121,28 @@ struct OfflineBaArgs {
     #[argh(option)]
     report: Option<String>,
 }
+/// Cuts a time span out of a recorded session (break-case fixtures); the run
+/// file is not read.
+#[derive(argh::FromArgs)]
+#[argh(subcommand, name = "session-slice")]
+struct SessionSliceArgs {
+    /// session file written by --session-out
+    #[argh(option)]
+    session: String,
+
+    /// first keyframe stamp to keep, in the session's clock (s)
+    #[argh(option)]
+    from_sec: f64,
+
+    /// last keyframe stamp to keep, in the session's clock (s)
+    #[argh(option)]
+    to_sec: f64,
+
+    /// write the slice here (CBOR)
+    #[argh(option)]
+    out: String,
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Args = argh::from_env();
 
@@ -126,7 +151,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(not(feature = "viz"))]
     let tui_active = !args.no_tui;
 
-    let run = RunConfig::from_ron_file(&args.config)?;
+    if let Some(Command::SessionSlice(slice)) = &args.command {
+        refuse_online_flags(&args)?;
+        return run_session_slice(slice);
+    }
+    let run = RunConfig::from_ron_file(run_file(&args)?)?;
     if let Some(Command::OfflineBa(offline)) = &args.command {
         refuse_online_flags(&args)?;
         return run_offline_ba(&run, offline);
@@ -337,6 +366,45 @@ fn run_offline_ba(run: &RunConfig, args: &OfflineBaArgs) -> Result<(), Box<dyn s
     Ok(())
 }
 
+/// The run file; every command but `session-slice` reads one.
+fn run_file(args: &Args) -> Result<&str, String> {
+    args.config
+        .as_deref()
+        .ok_or_else(|| "--config is required: the run file to read".to_owned())
+}
+
+/// `session-slice`: the keyframes stamped in the span, written as a session.
+fn run_session_slice(args: &SessionSliceArgs) -> Result<(), Box<dyn std::error::Error>> {
+    if args.from_sec.is_nan() || args.to_sec.is_nan() || args.from_sec > args.to_sec {
+        return Err("--from-sec must be a time at or before --to-sec".into());
+    }
+    let dump = session::read(std::path::Path::new(&args.session))?;
+    let sliced = session::slice(&dump, args.from_sec, args.to_sec);
+    if sliced.keyframes.is_empty() {
+        return Err(format!(
+            "no keyframe of {} lies in {}..={} s",
+            args.session, args.from_sec, args.to_sec
+        )
+        .into());
+    }
+    session::write_dump(std::path::Path::new(&args.out), &sliced)?;
+    eprintln!(
+        "[session_slice] keyframes={} landmarks={} imu={} -> {}",
+        sliced.keyframes.len(),
+        sliced.landmarks.len(),
+        sliced.imu.len(),
+        args.out
+    );
+    Ok(())
+}
+
+fn command_name(args: &Args) -> &'static str {
+    match args.command {
+        Some(Command::SessionSlice(_)) => "session-slice",
+        _ => "offline-ba",
+    }
+}
+
 /// `offline-ba` runs no online pass, so the flags that only shape one are
 /// refused rather than ignored.
 fn refuse_online_flags(args: &Args) -> Result<(), String> {
@@ -358,7 +426,7 @@ fn refuse_online_flags(args: &Args) -> Result<(), String> {
         ),
     ];
     match given.iter().find(|(_, set)| *set) {
-        Some((flag, _)) => Err(format!("offline-ba does not take {flag}")),
+        Some((flag, _)) => Err(format!("{} does not take {flag}", command_name(args))),
         None => Ok(()),
     }
 }
@@ -375,10 +443,8 @@ mod cli_tests {
 
     #[test]
     fn parses_the_run_file_and_evaluation_options() {
-        assert!(parse(&[]).is_err(), "a run file is required");
-
         let args = parse(&["--config", "configs/euroc.ron"]).unwrap();
-        assert_eq!(args.config, "configs/euroc.ron");
+        assert_eq!(run_file(&args).unwrap(), "configs/euroc.ron");
         assert!(!args.evaluate);
         assert_eq!(args.eval_out, ".");
 
@@ -410,6 +476,30 @@ mod cli_tests {
         assert!(scores_coast(&[]));
         assert!(!scores_coast(&["--trajectory-exclude-coasted"]));
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// R077: `session-slice` reads no run file, so it needs no --config;
+    /// an online run still does.
+    #[test]
+    fn session_slice_needs_no_run_file() {
+        let slice = [
+            "session-slice",
+            "--session",
+            "s.cbor",
+            "--from-sec",
+            "1",
+            "--to-sec",
+            "2",
+            "--out",
+            "o.cbor",
+        ];
+        let args = parse(&slice).unwrap();
+        let Some(Command::SessionSlice(slice)) = args.command else {
+            panic!("session-slice did not parse");
+        };
+        assert_eq!((slice.from_sec, slice.to_sec), (1.0, 2.0));
+        let online = parse(&[]).unwrap();
+        assert!(run_file(&online).is_err());
     }
 
     #[test]

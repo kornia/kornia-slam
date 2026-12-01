@@ -113,8 +113,7 @@ fn write_to(mut out: BufWriter<File>, dump: &SessionDump) -> Result<(), Error> {
 }
 
 /// Writes `dump` as CBOR, creating the parent directory.
-#[cfg(test)]
-fn write_dump(path: &Path, dump: &SessionDump) -> Result<(), Error> {
+pub fn write_dump(path: &Path, dump: &SessionDump) -> Result<(), Error> {
     write_to(create_file(path)?, dump)
 }
 
@@ -125,6 +124,49 @@ pub fn write_report(path: &Path, report: &OfflineBaReport) -> Result<(), Error> 
     serde_json::to_writer_pretty(&mut out, report)?;
     out.flush()?;
     Ok(())
+}
+
+/// The keyframes of `dump` stamped in `from_sec..=to_sec`, the landmarks
+/// they observe, and the IMU samples from the keyframe before the span to
+/// its end, so the first kept keyframe keeps its IMU edge.
+pub fn slice(dump: &SessionDump, from_sec: f64, to_sec: f64) -> SessionDump {
+    let in_span = |t: f64| t >= from_sec && t <= to_sec;
+    let keyframes: Vec<_> = dump
+        .keyframes
+        .iter()
+        .filter(|kf| in_span(kf.timestamp_sec))
+        .cloned()
+        .collect();
+    let observed: std::collections::BTreeSet<u32> = keyframes
+        .iter()
+        .flat_map(|kf| kf.observations.iter().map(|obs| obs.landmark))
+        .collect();
+    let imu_from = dump
+        .keyframes
+        .iter()
+        .map(|kf| kf.timestamp_sec)
+        .filter(|&t| t < from_sec)
+        .reduce(f64::max)
+        .unwrap_or(from_sec);
+    SessionDump {
+        version: dump.version,
+        rig: dump.rig.clone(),
+        scale_factor: dump.scale_factor,
+        keyframes,
+        landmarks: dump
+            .landmarks
+            .iter()
+            .filter(|lm| observed.contains(&lm.idx))
+            .copied()
+            .collect(),
+        imu: dump
+            .imu
+            .iter()
+            .filter(|s| s.t >= imu_from && s.t <= to_sec)
+            .copied()
+            .collect(),
+        gravity_world: dump.gravity_world,
+    }
 }
 
 /// Reads a session written by [`SessionRecorder::write`].
@@ -253,6 +295,21 @@ mod tests {
         let mut bytes = Vec::new();
         ciborium::into_writer(dump, &mut bytes).unwrap();
         bytes
+    }
+
+    /// Keyframe `k` at `k` s observes landmarks `k` and `k + 1`; IMU every
+    /// 0.125 s, so the span ends fall on samples exactly. The slice is a
+    /// dump this build reads back.
+    #[test]
+    fn a_slice_keeps_its_span_its_landmarks_and_the_imu_from_the_keyframe_before() {
+        let sliced = slice(&dump(), 1.5, 3.0);
+        let stamps: Vec<f64> = sliced.keyframes.iter().map(|kf| kf.timestamp_sec).collect();
+        assert_eq!(stamps, vec![2.0, 3.0]);
+        let landmarks: Vec<u32> = sliced.landmarks.iter().map(|lm| lm.idx).collect();
+        assert_eq!(landmarks, vec![2, 3, 4]);
+        assert_eq!(sliced.imu.first().map(|s| s.t), Some(1.0));
+        assert_eq!(sliced.imu.last().map(|s| s.t), Some(3.0));
+        assert_eq!(parse(&encoded(&sliced)).unwrap(), sliced);
     }
 
     #[test]
