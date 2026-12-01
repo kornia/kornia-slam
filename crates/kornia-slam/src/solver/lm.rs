@@ -26,22 +26,21 @@ pub(crate) fn damp(h: &Mat<f64>, lambda: f64, lambda_min: f64, out: &mut Mat<f64
     }
 }
 
-/// Buffers of [`damped_step`], reused while the system keeps its size.
+/// Buffers of [`damped_solve`], reused while the system keeps its size.
 #[derive(Default)]
 pub(crate) struct DampedScratch {
     damped: Option<Mat<f64>>,
     llt: Option<DenseLlt>,
 }
 
-/// The damped step `−H_d⁻¹ b` of `system` into `increment`, raising λ as on
-/// a reject up to 3 times when the factor fails or the step is not finite
-/// (`:1207-1227`); `false` when it never succeeds.
-pub(crate) fn damped_step(
+/// The damped step `−H_d⁻¹ b` of `system` into `increment` (`:1207-1227`);
+/// `false` when the damped system does not factor or the step is not
+/// finite, so the caller raises λ.
+pub(crate) fn damped_solve(
     system: &DenseSystem,
     scratch: &mut DampedScratch,
     increment: &mut Vec<f64>,
-    lambda: &mut f64,
-    vee: &mut f64,
+    lambda: f64,
     lambda_min: f64,
 ) -> bool {
     let n = system.dim();
@@ -55,17 +54,14 @@ pub(crate) fn damped_step(
     let Some(llt) = scratch.llt.as_mut() else {
         return false;
     };
-    for _ in 0..=3 {
-        damp(&system.h, *lambda, lambda_min, damped);
-        if llt.factor(damped).is_ok()
-            && let Ok(x) = llt.solve_column(&system.b)
-            && x.iter().all(|v| v.is_finite())
-        {
-            increment.clear();
-            increment.extend(x.iter().map(|v| -v));
-            return true;
-        }
-        (*lambda, *vee) = lambda_after_reject(*lambda, *vee);
+    damp(&system.h, lambda, lambda_min, damped);
+    if llt.factor(damped).is_ok()
+        && let Ok(x) = llt.solve_column(&system.b)
+        && x.iter().all(|v| v.is_finite())
+    {
+        increment.clear();
+        increment.extend(x.iter().map(|v| -v));
+        return true;
     }
     false
 }

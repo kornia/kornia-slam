@@ -6,10 +6,10 @@ use kornia_algebra::SVecF64;
 use kornia_factors::reprojection::AnchoredLandmark;
 
 use super::landmarks::{LandmarkId, LandmarkStore};
-use super::linearize::{Linearization, VarKind, cost_with, linearize};
+use super::linearize::{Linearization, VarKind, cost_with, linearize, reduce};
 use super::state::{FrameId, POSE_DOF, PoseWithLin, STATE_DOF, StateWithLin};
 use super::window::Window;
-use crate::solver::lm::{DampedScratch, damped_step, lambda_after_accept, lambda_after_reject};
+use crate::solver::lm::{DampedScratch, damped_solve, lambda_after_accept, lambda_after_reject};
 
 /// How one solve went.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -34,6 +34,8 @@ pub(crate) struct SolveScratch {
     lin: Linearization,
     damped: DampedScratch,
     increment: Vec<f64>,
+    /// Each block's landmark step for `increment`.
+    landmark_steps: Vec<SVecF64<3>>,
     /// The prior's deltas of each trial cost.
     delta: Vec<f64>,
     backup: Snapshot,
@@ -76,9 +78,8 @@ impl Snapshot {
     }
 }
 
-/// Applies the pose step `inc` (in `lin.order`) and each landmark's
-/// back-substituted step.
-fn apply_step(window: &mut Window, lin: &Linearization, inc: &[f64]) {
+/// Applies the pose step `inc` (in `lin.order`) and each landmark's step.
+fn apply_step(window: &mut Window, lin: &Linearization, inc: &[f64], steps: &[SVecF64<3>]) {
     for entry in lin.order.entries() {
         let o = entry.offset;
         match entry.kind {
@@ -94,8 +95,8 @@ fn apply_step(window: &mut Window, lin: &Linearization, inc: &[f64]) {
             }
         }
     }
-    for (id, block) in &lin.blocks[..lin.used_blocks] {
-        apply_landmark_step(&mut window.landmarks, *id, &block.back_substitute(inc));
+    for ((id, _), step) in lin.blocks[..lin.used_blocks].iter().zip(steps) {
+        apply_landmark_step(&mut window.landmarks, *id, step);
     }
 }
 
@@ -109,16 +110,66 @@ pub(super) fn apply_landmark_step(store: &mut LandmarkStore, id: LandmarkId, ste
     }
 }
 
-/// `l = −bᵀδ − ½ δᵀHδ + ½ Σ b_lᵀ H_ll⁻¹ b_l` with the undamped `H`
-/// (`imu_block.hpp:210-222`).
-fn model_decrease(lin: &Linearization, inc: &[f64]) -> f64 {
+/// The decrease `l = −gᵀδ − ½ δᵀHδ` the undamped quadratic model predicts
+/// for the pose step `inc` and the landmark steps (`imu_block.hpp:210-222`):
+/// prior and IMU from `lin.base`, each landmark's rows from its block.
+fn model_decrease(lin: &Linearization, inc: &[f64], steps: &[SVecF64<3>]) -> f64 {
     let n = inc.len();
-    let h = &lin.system.h;
+    let h = &lin.base.h;
     let quadratic: f64 = (0..n)
         .map(|r| inc[r] * (0..n).map(|c| h[(r, c)] * inc[c]).sum::<f64>())
         .sum();
-    let linear: f64 = (0..n).map(|r| lin.system.b[r] * inc[r]).sum();
-    -linear - 0.5 * quadratic + lin.landmark_model
+    let linear: f64 = (0..n).map(|r| lin.base.b[r] * inc[r]).sum();
+    let landmarks: f64 = lin.blocks[..lin.used_blocks]
+        .iter()
+        .zip(steps)
+        .map(|((_, block), step)| block.model_decrease(inc, step))
+        .sum();
+    -linear - 0.5 * quadratic + landmarks
+}
+
+/// The damped pose step at λ, the landmarks eliminated with the same
+/// damping; λ rises as on a reject up to 3 times when the damped system does
+/// not factor (`:1207-1227`). `false` when it never does.
+fn damped_step(
+    scratch: &mut SolveScratch,
+    lambda: &mut f64,
+    vee: &mut f64,
+    lambda_min: f64,
+) -> bool {
+    for _ in 0..=3 {
+        reduce(&mut scratch.lin, *lambda, lambda_min);
+        if damped_solve(
+            &scratch.lin.system,
+            &mut scratch.damped,
+            &mut scratch.increment,
+            *lambda,
+            lambda_min,
+        ) {
+            let lin = &scratch.lin;
+            scratch.landmark_steps.clear();
+            scratch.landmark_steps.extend(
+                lin.blocks[..lin.used_blocks]
+                    .iter()
+                    .map(|(_, block)| block.back_substitute(&scratch.increment)),
+            );
+            return true;
+        }
+        (*lambda, *vee) = lambda_after_reject(*lambda, *vee);
+    }
+    false
+}
+
+/// After a rejected step: `Some(converged)` to stop. Past `λ_max` the solve
+/// gave up, which is never convergence.
+pub(super) fn stop_after_reject(lambda: f64, lambda_max: f64, max_step: f64) -> Option<bool> {
+    if lambda > lambda_max {
+        Some(false)
+    } else if max_step < 1e-4 {
+        Some(true)
+    } else {
+        None
+    }
 }
 
 /// The LM loop: Basalt's step acceptance and stopping rules. A landmark
@@ -152,25 +203,25 @@ fn levenberg_marquardt(window: &mut Window, scratch: &mut SolveScratch) -> Solve
     report.landmarks_fixed = scratch.lin.fixed_landmarks;
     let mut iteration = 0;
     while iteration <= tuning.lm_iterations {
-        if !damped_step(
-            &scratch.lin.system,
-            &mut scratch.damped,
-            &mut scratch.increment,
-            &mut lambda,
-            &mut vee,
-            tuning.lm_lambda_min,
-        ) {
+        if !damped_step(scratch, &mut lambda, &mut vee, tuning.lm_lambda_min) {
             scratch.start.restore(window);
             report.failed = true;
             report.final_cost = report.initial_cost;
             return report;
         }
-        let max_step = scratch.increment.iter().fold(0.0f64, |a, v| a.max(v.abs()));
-        let decrease = model_decrease(&scratch.lin, &scratch.increment);
+        let max_step = scratch
+            .increment
+            .iter()
+            .chain(scratch.landmark_steps.iter().flat_map(|s| s.iter()))
+            .fold(0.0f64, |a, v| a.max(v.abs()));
+        let decrease = model_decrease(&scratch.lin, &scratch.increment, &scratch.landmark_steps);
         scratch.backup.save(window);
-        let increment = std::mem::take(&mut scratch.increment);
-        apply_step(window, &scratch.lin, &increment);
-        scratch.increment = increment;
+        apply_step(
+            window,
+            &scratch.lin,
+            &scratch.increment,
+            &scratch.landmark_steps,
+        );
         let evaluated = cost_with(window, &mut scratch.delta);
         let next = evaluated.total();
         let actual = current - next;
@@ -198,8 +249,8 @@ fn levenberg_marquardt(window: &mut Window, scratch: &mut SolveScratch) -> Solve
             scratch.backup.restore(window);
             report.rejected += 1;
             (lambda, vee) = lambda_after_reject(lambda, vee);
-            if lambda > tuning.lm_lambda_max || max_step < 1e-4 {
-                report.converged = max_step < 1e-4;
+            if let Some(converged) = stop_after_reject(lambda, tuning.lm_lambda_max, max_step) {
+                report.converged = converged;
                 break;
             }
         }

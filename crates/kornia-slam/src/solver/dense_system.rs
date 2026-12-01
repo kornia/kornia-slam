@@ -32,6 +32,16 @@ impl DenseSystem {
         self.b.resize(dim, 0.0);
     }
 
+    /// Makes `self` a copy of `other`, reusing its buffers when they fit.
+    pub(crate) fn copy_from(&mut self, other: &DenseSystem) {
+        if self.h.nrows() == other.h.nrows() {
+            self.h.copy_from(&other.h);
+        } else {
+            self.h = other.h.clone();
+        }
+        self.b.clone_from(&other.b);
+    }
+
     pub(crate) fn dim(&self) -> usize {
         self.b.len()
     }

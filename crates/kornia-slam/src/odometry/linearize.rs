@@ -303,11 +303,12 @@ pub(crate) fn imu_edge(
 #[derive(Debug, Default)]
 pub(crate) struct Linearization {
     pub order: Order,
+    /// Prior and IMU edges, before any landmark is eliminated.
+    pub base: DenseSystem,
+    /// `base` with every landmark eliminated at the last [`reduce`]'s λ.
     pub system: DenseSystem,
     pub blocks: Vec<(LandmarkId, LandmarkBlock)>,
     pub used_blocks: usize,
-    /// `½ Σ b_lᵀ H_ll⁻¹ b_l`, the landmarks' share of the model decrease.
-    pub landmark_model: f64,
     pub fixed_landmarks: usize,
     pub cost: Cost,
     /// Scratch: the prior's deltas and its system offsets.
@@ -318,16 +319,15 @@ pub(crate) struct Linearization {
 /// Linearizes the whole window at its current values ; the cost is `lin.cost`.
 pub(crate) fn linearize(window: &Window, lin: &mut Linearization) -> Result<(), MissingVariable> {
     window.order(&mut lin.order);
-    lin.system.reset(lin.order.dim());
+    lin.base.reset(lin.order.dim());
     lin.cost = Cost::default();
-    lin.landmark_model = 0.0;
     lin.fixed_landmarks = 0;
     lin.used_blocks = 0;
     window.prior_delta_into(&window.prior, &mut lin.delta);
     lin.cost.prior =
         window
             .prior
-            .accumulate(&lin.delta, &lin.order, &mut lin.system, &mut lin.offsets)?;
+            .accumulate(&lin.delta, &lin.order, &mut lin.base, &mut lin.offsets)?;
     for (&from, edge) in &window.imu {
         let (Some((cost, residual, j_i, j_j)), Some(oi), Some(oj)) = (
             imu_edge(window, from, edge),
@@ -337,7 +337,7 @@ pub(crate) fn linearize(window: &Window, lin: &mut Linearization) -> Result<(), 
             continue;
         };
         lin.cost.imu += cost;
-        lin.system
+        lin.base
             .add_pair(Some((oi, &j_i)), Some((oj, &j_j)), &edge.omega, &residual);
     }
     for (&id, lm) in window.landmarks.iter() {
@@ -349,13 +349,22 @@ pub(crate) fn linearize(window: &Window, lin: &mut Linearization) -> Result<(), 
         if landmark_rows(window, lm, &lin.order, Rows::All, block, &mut lin.cost).is_none() {
             continue;
         }
-        match block.eliminate_into(&mut lin.system) {
-            Some(model) => lin.landmark_model += model,
-            None => lin.fixed_landmarks += 1,
+        if !block.prepare() {
+            lin.fixed_landmarks += 1;
         }
         lin.used_blocks += 1;
     }
+    reduce(lin, 0.0, 0.0);
     Ok(())
+}
+
+/// `lin.system`: `lin.base` with every landmark eliminated, `H_ll` damped
+/// by `max(λ · diag, λ_min)` (undamped at zero).
+pub(crate) fn reduce(lin: &mut Linearization, lambda: f64, lambda_min: f64) {
+    lin.system.copy_from(&lin.base);
+    for (_, block) in &mut lin.blocks[..lin.used_blocks] {
+        block.eliminate_into(&mut lin.system, lambda, lambda_min);
+    }
 }
 
 /// The window's cost at its current values.

@@ -512,3 +512,46 @@ fn a_point_behind_the_target_camera_has_no_row() {
     assert_eq!(block.rows(), 1);
     assert_eq!(c.rows, [1, 0]);
 }
+
+/// One landmark whose Gauss-Newton step overshoots (a 10 m point seen
+/// 40 px off in the target frame, IMU edges removed so vision decides) must
+/// not freeze the solve. Undamped, its step stays the full Gauss-Newton
+/// step however large λ grows, so every trial is rejected; damped, the step
+/// shrinks with λ until one is accepted.
+#[test]
+fn an_overshooting_landmark_does_not_stall_the_solve() {
+    let mut window = two_state_window();
+    window.imu.clear();
+    let id1 = 100_000_000;
+    let pose0 = window.frame_pose(0).unwrap();
+    let pose1 = window.frame_pose(id1).unwrap();
+    let point_h = Vec3F64::new(0.4, -0.2, 10.0);
+    let point_w = pose0.inverse().transform_point(&point_h);
+    let mut observations = BTreeMap::new();
+    observations.insert((0, 0u8), project(&views()[0], &pose0, &point_w));
+    let mut off = project(&views()[0], &pose1, &point_w);
+    off[0] += 40.0;
+    observations.insert((id1, 0u8), off);
+    window.landmarks.insert(
+        77,
+        Landmark {
+            host: 0,
+            value: AnchoredLandmark::from_host_point(&point_h).unwrap(),
+            observations,
+        },
+    );
+    let mut scratch = SolveScratch::default();
+    let report = optimize(&mut window, &mut scratch);
+    assert!(report.rejected < report.attempts, "{report:?}");
+    assert!(report.final_cost < report.initial_cost, "{report:?}");
+}
+
+/// Past `λ_max` a rejected step stops the solve as not converged, even
+/// when the step was tiny; below it a tiny step is convergence.
+#[test]
+fn a_lambda_max_exit_is_not_convergence() {
+    use crate::odometry::solve::stop_after_reject;
+    assert_eq!(stop_after_reject(1e3, 1e2, 0.0), Some(false));
+    assert_eq!(stop_after_reject(1.0, 1e2, 0.0), Some(true));
+    assert_eq!(stop_after_reject(1.0, 1e2, 1.0), None);
+}

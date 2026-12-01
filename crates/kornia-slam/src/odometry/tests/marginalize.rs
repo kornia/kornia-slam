@@ -218,7 +218,8 @@ fn sequential_marginalization_is_the_batch_solve() {
         let mut blocks = Vec::new();
         for &i in &active {
             landmark_block(&mut block, &order, &p.landmarks[i], &x, &l[i]);
-            block.eliminate_into(&mut system);
+            block.prepare();
+            block.eliminate_into(&mut system, 0.0, 0.0);
             blocks.push((i, block.clone()));
         }
         let inc = solve(&system);

@@ -19,8 +19,10 @@ pub(crate) struct LandmarkBlock {
     b_p: Vec<SVecF64<6>>,
     h_ll: SMatF64<3, 3>,
     b_l: SVecF64<3>,
-    /// `H_ll⁻¹` once eliminated; `None` when the landmark is held fixed.
+    /// `H_ll⁻¹` once prepared; `None` when the landmark is held fixed.
     h_ll_inv: Option<SMatF64<3, 3>>,
+    /// The (damped) inverse of the last elimination, which the step uses.
+    h_ll_step: Option<SMatF64<3, 3>>,
     rows: usize,
     /// Every row as added: target and host offsets, Jacobians, residual and
     /// weight, for the tests' factor ledger.
@@ -46,6 +48,7 @@ impl LandmarkBlock {
         self.h_ll = SMatF64::zeros();
         self.b_l = SVecF64::zeros();
         self.h_ll_inv = None;
+        self.h_ll_step = None;
         self.rows = 0;
         #[cfg(test)]
         self.recorded.clear();
@@ -127,23 +130,43 @@ impl LandmarkBlock {
         })
     }
 
-    /// Eliminates the landmark into `system`; returns `½ b_lᵀ H_ll⁻¹ b_l`,
-    /// its share of the model decrease, or `None` when the landmark is held
-    /// fixed because [`Self::landmark_inverse`] fails: its pose rows then
-    /// enter unreduced.
-    pub(crate) fn eliminate_into(&mut self, system: &mut DenseSystem) -> Option<f64> {
+    /// Inverts `H_ll` once its rows are in; returns `false` when the
+    /// landmark is held fixed because [`Self::landmark_inverse`] fails: its
+    /// pose rows then enter unreduced and it takes no step.
+    pub(crate) fn prepare(&mut self) -> bool {
         self.h_ll_inv = self.landmark_inverse();
-        self.apply(system);
-        self.h_ll_inv
-            .map(|inv| 0.5 * self.b_l.dot(&(inv * self.b_l)))
+        self.h_ll_step = self.h_ll_inv;
+        self.h_ll_inv.is_some()
     }
 
-    /// As [`Self::eliminate_into`] for a marginalization, where a landmark
+    /// Eliminates the landmark into `system` with `H_ll` damped as the
+    /// poses are, `max(λ · diag, λ_min)` on its diagonal, so a landmark's
+    /// step shrinks with λ like the poses' (at λ = λ_min = 0, undamped).
+    /// Call [`Self::prepare`] first.
+    pub(crate) fn eliminate_into(
+        &mut self,
+        system: &mut DenseSystem,
+        lambda: f64,
+        lambda_min: f64,
+    ) {
+        self.h_ll_step = self.h_ll_inv.map(|undamped| {
+            if lambda == 0.0 && lambda_min == 0.0 {
+                return undamped;
+            }
+            let mut damped = self.h_ll;
+            for i in 0..3 {
+                damped[(i, i)] += (lambda * self.h_ll[(i, i)]).max(lambda_min);
+            }
+            damped.cholesky().map_or(undamped, |c| c.inverse())
+        });
+        self.apply(system);
+    }
+
+    /// The undamped elimination for a marginalization, where a landmark
     /// that cannot be eliminated is dropped without contributing; returns
     /// whether it entered.
     pub(crate) fn eliminate_reduced_into(&mut self, system: &mut DenseSystem) -> bool {
-        self.h_ll_inv = self.landmark_inverse();
-        if self.h_ll_inv.is_some() {
+        if self.prepare() {
             self.apply(system);
         }
         self.h_ll_inv.is_some()
@@ -152,7 +175,7 @@ impl LandmarkBlock {
     fn apply(&self, system: &mut DenseSystem) {
         let m = self.frames.len();
         for a in 0..m {
-            let g_a = self.h_ll_inv.map(|inv| self.h_pl[a] * inv);
+            let g_a = self.h_ll_step.map(|inv| self.h_pl[a] * inv);
             let mut b_a = self.b_p[a];
             if let Some(g_a) = g_a {
                 b_a -= g_a * self.b_l;
@@ -168,11 +191,29 @@ impl LandmarkBlock {
         }
     }
 
+    /// The decrease `−gᵀδ − ½ δᵀHδ` this landmark's rows predict for the
+    /// pose step `inc` and its own step `step`, with the undamped `H`.
+    pub(crate) fn model_decrease(&self, inc: &[f64], step: &SVecF64<3>) -> f64 {
+        let pose = |a: usize| SVecF64::<6>::from_fn(|r, _| inc[self.frames[a] + r]);
+        let m = self.frames.len();
+        let mut linear = self.b_l.dot(step);
+        let mut quadratic = step.dot(&(self.h_ll * step));
+        for a in 0..m {
+            let pa = pose(a);
+            linear += self.b_p[a].dot(&pa);
+            quadratic += 2.0 * pa.dot(&(self.h_pl[a] * step));
+            for b in 0..m {
+                quadratic += pa.dot(&(self.h_pp[a * m + b] * pose(b)));
+            }
+        }
+        -linear - 0.5 * quadratic
+    }
+
     /// `(H_pl H_ll⁻¹ b_l)[i]` at system index `i`: what elimination took
     /// from the gradient there.
     #[cfg(test)]
     pub(crate) fn schur_gradient(&self, i: usize) -> f64 {
-        let Some(inv) = self.h_ll_inv else {
+        let Some(inv) = self.h_ll_step else {
             return 0.0;
         };
         self.frames
@@ -183,10 +224,10 @@ impl LandmarkBlock {
             .sum()
     }
 
-    /// `δ_l = −H_ll⁻¹ (b_l + H_lp δ_p)` for the pose step `inc`; zero when
-    /// the landmark is fixed.
+    /// `δ_l = −H_ll⁻¹ (b_l + H_lp δ_p)` for the pose step `inc`, with the
+    /// last elimination's (damped) `H_ll`; zero when the landmark is fixed.
     pub(crate) fn back_substitute(&self, inc: &[f64]) -> SVecF64<3> {
-        let Some(inv) = self.h_ll_inv else {
+        let Some(inv) = self.h_ll_step else {
             return SVecF64::zeros();
         };
         let mut rhs = self.b_l;
