@@ -3466,7 +3466,7 @@ mod recovery_after_loss {
         assert!((seed.camera_centre() - centre).length() < 1e-9);
         // The levelled attitude carries the measured body force to world up.
         let force_world = seed.inverse().rotation * stats.mean_accel;
-        let tilt = recovery::tilt_deg(force_world, gravity);
+        let tilt = crate::inertial::divergence::tilt_deg(force_world, gravity);
         assert!(tilt.to_radians() < 1e-6, "{tilt} deg");
         assert_eq!(system.state.velocity_world, Vec3F64::ZERO);
         assert_eq!(system.state.bridge_anchor, None);
@@ -3493,7 +3493,8 @@ mod recovery_after_loss {
             Vec3F64::ZERO,
             &kornia_algebra::Mat3F64::IDENTITY,
         );
-        let tilt = recovery::tilt_deg(system.tilt.measured_up().unwrap(), gravity);
+        let tilt =
+            crate::inertial::divergence::tilt_deg(system.tilt.measured_up().unwrap(), gravity);
         assert!((tilt - 10.96).abs() < 0.01, "{tilt}");
 
         assert!(system.give_up(&stereo_frame(140), 5.0));

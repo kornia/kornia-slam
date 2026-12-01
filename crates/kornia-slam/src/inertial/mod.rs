@@ -4,6 +4,7 @@
 //! Calibration lives in [`SensorRig`](kornia_sensors::SensorRig); this is
 //! the estimated part. The system coordinates writeback to the tracker.
 
+pub(crate) mod divergence;
 pub mod initialization;
 pub(crate) mod nav_state;
 mod schedule;
