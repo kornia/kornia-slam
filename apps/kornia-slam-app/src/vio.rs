@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use kornia_sensors::SensorRig;
 use kornia_slam::odometry::{OdometryOutput, VioError, VioSystem};
+use kornia_slam::system::PipelineDefinition;
 use kornia_slam::{ProcessError, SystemConfig};
 
 use crate::Args;
@@ -35,15 +36,14 @@ struct VioReport {
 }
 
 /// Runs the Vio pipeline over `source` and prints its `[summary]` lines.
-/// Status lines go to stderr; the terminal UI, the session recording, the
-/// evaluation and the Rerun viewer read OrbSlam state and are refused.
+/// Status lines go to stderr; the flags that read OrbSlam state were refused
+/// by [`refuse_pipeline_flags`] before any output was opened.
 pub fn run(
     args: &Args,
     system: SystemConfig,
     rig: SensorRig,
     source: &mut dyn FrameSource,
 ) -> Result<(), Error> {
-    refuse_orb_flags(args)?;
     let mut system = VioSystem::build(system, rig).map_err(|e| e.to_string())?;
     let camera_to_body = system.rig().camera_to_body();
     let open = |flag: &str, path: &str| {
@@ -192,8 +192,15 @@ fn state_columns(vio: &OdometryOutput) -> String {
     )
 }
 
-/// The flags that read OrbSlam state are refused rather than ignored.
-fn refuse_orb_flags(args: &Args) -> Result<(), String> {
+/// The flags `pipeline` does not read are refused rather than ignored:
+/// `--vio-states` under OrbSlam, the flags that read OrbSlam state under Vio.
+pub fn refuse_pipeline_flags(args: &Args, pipeline: &PipelineDefinition) -> Result<(), String> {
+    if pipeline.orb().is_some() {
+        return match args.vio_states {
+            Some(_) => Err("--vio-states needs pipeline: Vio(..)".into()),
+            None => Ok(()),
+        };
+    }
     #[cfg(feature = "viz")]
     let rerun = args.rerun_stream;
     #[cfg(not(feature = "viz"))]
@@ -207,6 +214,7 @@ fn refuse_orb_flags(args: &Args) -> Result<(), String> {
         ),
         ("--session-out", args.session_out.is_some()),
         ("--rerun-stream", rerun),
+        ("--debug", args.debug),
     ];
     match given.iter().find(|(_, set)| *set) {
         Some((flag, _)) => Err(format!(

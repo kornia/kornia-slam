@@ -168,16 +168,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         refuse_online_flags(&args)?;
         return run_offline_ba(&run, offline);
     }
-    // Created now: a path that cannot be written fails before the run.
-    let session_recorder = args
-        .session_out
-        .as_deref()
-        .map(|path| {
-            session::SessionRecorder::create(std::path::Path::new(path))
-                .map_err(|error| format!("--session-out {path}: {error}"))
-        })
-        .transpose()?;
-    if !tui_active {
+    let session_recorder = open_session(&args, &run)?;
+    // Vio never starts the terminal UI, so its header always prints.
+    let print_header = !tui_active || run.system.pipeline.orb().is_none();
+    if print_header {
         eprint!("{}", run.system);
     }
 
@@ -196,14 +190,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let rig = run.apply_rig_calibration(source.rig())?;
-    if !tui_active && let Some(summary) = summary {
+    if print_header && let Some(summary) = summary {
         eprintln!("{summary}");
     }
     if run.system.pipeline.orb().is_none() {
         return vio::run(&args, run.system, rig, source.as_mut());
-    }
-    if args.vio_states.is_some() {
-        return Err("--vio-states needs pipeline: Vio(..)".into());
     }
     let n_frames_hint = source.n_frames_hint();
     let recording = session_recorder.is_some();
@@ -233,6 +224,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.pace_timestamps,
     )?;
     run::finish(report, &mut system, outputs, klt_first)
+}
+
+/// The `--session-out` recorder, created now so a path that cannot be
+/// written fails before the run; the flags the run file's pipeline does not
+/// take are refused first, so a refused run truncates no file.
+fn open_session(
+    args: &Args,
+    run: &RunConfig,
+) -> Result<Option<session::SessionRecorder>, Box<dyn std::error::Error>> {
+    vio::refuse_pipeline_flags(args, &run.system.pipeline)?;
+    Ok(args
+        .session_out
+        .as_deref()
+        .map(|path| {
+            session::SessionRecorder::create(std::path::Path::new(path))
+                .map_err(|error| format!("--session-out {path}: {error}"))
+        })
+        .transpose()?)
 }
 
 /// The system the run file describes, with the startup lines it prints;
@@ -464,6 +473,38 @@ mod cli_tests {
 
     fn parse(args: &[&str]) -> Result<Args, argh::EarlyExit> {
         Args::from_args(&["kornia-slam"], args)
+    }
+
+    /// A Vio run file refuses `--session-out` before the file is created,
+    /// so an existing session survives.
+    #[test]
+    fn a_refused_vio_run_keeps_an_existing_session_file() {
+        let dir = std::env::temp_dir().join(format!("vio-session-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let run_file = dir.join("run.ron");
+        let session = dir.join("old.cbor");
+        std::fs::write(
+            &run_file,
+            r#"(
+                source: Euroc((data: "d")),
+                system: (version: 1, sensors: (cameras: Stereo, imu: true), pipeline: Vio(())),
+            )"#,
+        )
+        .unwrap();
+        std::fs::write(&session, b"keep").unwrap();
+        let args = parse(&[
+            "--config",
+            run_file.to_str().unwrap(),
+            "--session-out",
+            session.to_str().unwrap(),
+        ])
+        .unwrap();
+        let run = RunConfig::from_ron_file(&run_file).unwrap();
+        let refused = open_session(&args, &run).is_err();
+        let kept = std::fs::read(&session).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(refused);
+        assert_eq!(kept, b"keep");
     }
 
     #[test]
