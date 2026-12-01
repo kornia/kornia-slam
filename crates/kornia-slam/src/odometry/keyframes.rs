@@ -70,10 +70,13 @@ pub(crate) fn plan_marginalization(
     let mut kept: BTreeSet<FrameId> = keyframes.clone();
     let mut keyframes_to_marg = Vec::new();
     while kept.len() > tuning.max_keyframes && !states_vel_bias.is_empty() {
+        // `last_state_to_marg` and later states stay: the first becomes the
+        // prior's full state.
         let candidates: Vec<FrameId> = kept
             .iter()
             .copied()
             .take(kept.len().saturating_sub(2))
+            .filter(|id| *id < last_state_to_marg)
             .collect();
         let Some(id) = by_tracked_share(&candidates, counts, tuning)
             .or_else(|| by_distance_score(&candidates, &kept, &position))

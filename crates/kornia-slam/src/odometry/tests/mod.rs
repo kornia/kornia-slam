@@ -1,5 +1,6 @@
 //! The estimator's tests.
 
+mod estimator;
 mod frontend;
 mod linearize;
 mod marginalize;

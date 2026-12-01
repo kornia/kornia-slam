@@ -138,15 +138,26 @@ pub(crate) enum Fate {
     Drop,
 }
 
+/// Why a marginalization gave no prior.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum MarginalizeError {
+    #[error(transparent)]
+    Schur(#[from] SchurError),
+    /// `H_mm` had a clearly negative eigenvalue: the result would not be a
+    /// marginal of any Gaussian.
+    #[error("the marginalized block is indefinite")]
+    Indefinite,
+}
+
 /// The prior left when `system` (over `order`) loses what `fate` drops, in
 /// the order's sequence; `b` is still the gradient at the current values
 /// (call [`MargPrior::recentre`] next). The flag says `H_mm` was
-/// pseudo-inverted.
+/// pseudo-inverted. An indefinite `H_mm` is refused.
 pub(crate) fn marginalize_system(
     system: &DenseSystem,
     order: &Order,
     fate: impl Fn(FrameId) -> Fate,
-) -> Result<(MargPrior, bool), SchurError> {
+) -> Result<(MargPrior, bool), MarginalizeError> {
     let mut keep = Vec::new();
     let mut marg = Vec::new();
     let mut prior_order = Vec::new();
@@ -169,6 +180,9 @@ pub(crate) fn marginalize_system(
         marg.extend((kept_dim..dim).map(|d| entry.offset + d));
     }
     let schur = schur_complement(&system.h, &system.b, &keep, &marg)?;
+    if schur.indefinite {
+        return Err(MarginalizeError::Indefinite);
+    }
     Ok((
         MargPrior {
             order: prior_order,

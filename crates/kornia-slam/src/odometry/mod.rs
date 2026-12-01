@@ -43,6 +43,8 @@ const IMU_KEEP_SEC: f64 = 1.0;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum OdometryError {
+    #[error("the frame timestamp is not finite")]
+    NonFiniteTimestamp,
     #[error("the window is not initialized")]
     NotInitialized,
     #[error("no finite accelerometer sample to start from")]
@@ -53,7 +55,7 @@ pub enum OdometryError {
     NonFinite,
     #[error("a prior variable is not in the window")]
     PriorOutsideWindow,
-    #[error("the marginal prior is not finite")]
+    #[error("the marginal prior is not finite or not a marginal")]
     Marginalization,
     #[error(transparent)]
     Flow(#[from] FlowPoolError),
@@ -73,6 +75,9 @@ pub struct OdometryOutput {
     pub bias: ImuBias,
     pub keyframe: bool,
     pub optimized: bool,
+    /// Counts the window's restarts: each starts a new world at the origin,
+    /// so poses of different segments are not comparable.
+    pub segment: u32,
     /// Landmarks in the window after the frame.
     pub landmarks: usize,
     /// The frame's flow observations, left and right camera.
@@ -124,6 +129,9 @@ pub struct OdometryCounters {
     pub movement_rejects: u64,
     pub landmarks_fixed: u64,
     pub marg_pinv: u64,
+    /// Marginalizations refused because the marginalized block was
+    /// indefinite.
+    pub marg_indefinite: u64,
     pub imu_chi2_nav_sum: f64,
     pub bias_walk_chi2_sum: f64,
     pub chi2_count: u64,
@@ -192,6 +200,9 @@ pub struct SlidingWindowOdometry {
     window: Window,
     /// Timestamp (s) of the newest frame in the window.
     last: Option<f64>,
+    /// Restarts of the window after its first start.
+    segment: u32,
+    started: bool,
     observations: Vec<Observation>,
     counters: OdometryCounters,
 }
@@ -212,17 +223,25 @@ impl SlidingWindowOdometry {
             camera: c.pinhole(),
             camera_from_primary: c.primary_from_camera.inverse(),
         };
-        let cameras = [view(left), view(right)];
         let noise = match config.imu_noise {
             OdometryImuNoise::Rig => rig.imu_noise(),
             OdometryImuNoise::Explicit(noise) => noise,
         };
-        let tuning = &VioTuning {
+        let tuning = VioTuning {
             visual_jacobians: config.visual_jacobians,
             ..config.tuning
         };
+        Self::from_views(&tuning, [view(left), view(right)], t_bc, noise).map(Some)
+    }
+
+    fn from_views(
+        tuning: &VioTuning,
+        cameras: [StereoView; 2],
+        t_bc: Pose3d,
+        noise: ImuCalib,
+    ) -> Result<Self, OdometryError> {
         let gravity = Vec3F64::new(0.0, 0.0, -GRAVITY_MAGNITUDE);
-        Ok(Some(Self {
+        Ok(Self {
             noise,
             t_bc,
             imu: VecDeque::new(),
@@ -230,9 +249,11 @@ impl SlidingWindowOdometry {
             frontend: FlowFrontend::new(tuning, &cameras)?,
             window: Window::new(tuning, cameras, t_bc, gravity),
             last: None,
+            segment: 0,
+            started: false,
             observations: Vec::new(),
             counters: OdometryCounters::default(),
-        }))
+        })
     }
 
     /// Queues IMU samples (body frame, timestamps in s, increasing); keeps
@@ -268,24 +289,12 @@ impl SlidingWindowOdometry {
         left: &Image<u8, 1>,
         right: &Image<u8, 1>,
     ) -> Result<OdometryOutput, OdometryError> {
+        if !timestamp_sec.is_finite() {
+            return Err(OdometryError::NonFiniteTimestamp);
+        }
         let started = Instant::now();
         self.counters.frames += 1;
-        let id = (timestamp_sec * 1e9).round() as FrameId;
-        // Samples of the interval since the last frame were pruned.
-        let cut = self.last.is_some_and(|t0| self.imu_pruned_to > t0);
-        let pim = match (self.last, self.window.newest()) {
-            (Some(t0), Some((_, state))) => {
-                let bias = state.value().bias;
-                Some(PreintegratedImu::from_measurements(
-                    bias,
-                    self.noise,
-                    self.imu.make_contiguous(),
-                    t0,
-                    timestamp_sec,
-                ))
-            }
-            _ => None,
-        };
+        let pim = self.preintegrate(timestamp_sec);
         // R_cur_prev of the left camera: R_cb ΔRᵀ R_bc.
         let r_bc = self.t_bc.rotation;
         let rotation = pim
@@ -299,33 +308,74 @@ impl SlidingWindowOdometry {
         self.update_frontend_counts();
 
         let observations = std::mem::take(&mut self.observations);
-        let result = match pim {
-            Some(pim) if pim.dt > 0.0 && !cut => self.window.add_frame(FrameInput {
-                id,
-                imu: Some(pim),
-                observations: &observations,
-            }),
-            Some(_) => Err(OdometryError::ImuGap),
-            None => self.start(id, timestamp_sec, &observations),
-        };
-        let result = match result {
-            Err(
-                OdometryError::ImuGap | OdometryError::NonFinite | OdometryError::Marginalization,
-            ) if self.last.is_some() => {
-                self.counters.resets += 1;
-                self.start(id, timestamp_sec, &observations)
-            }
-            other => other,
-        };
+        let result = self.add_frame(timestamp_sec, pim, &observations);
         self.observations = observations;
         let report = result?;
-        self.last = Some(timestamp_sec);
-        self.prune_imu(timestamp_sec - IMU_KEEP_SEC);
         let done = Instant::now();
         self.counters.solve.add(done - flow_done);
         self.counters.total.add(done - started);
         self.record(&report);
         self.output(timestamp_sec, &report)
+    }
+
+    /// The IMU interval from the newest frame to `timestamp_sec` at its
+    /// bias; `None` before the first frame. Its `dt` is 0 when samples of
+    /// the interval were pruned.
+    fn preintegrate(&mut self, timestamp_sec: f64) -> Option<PreintegratedImu> {
+        let (Some(t0), Some((_, state))) = (self.last, self.window.newest()) else {
+            return None;
+        };
+        let bias = state.value().bias;
+        if self.imu_pruned_to > t0 {
+            return Some(PreintegratedImu::new(bias, self.noise));
+        }
+        Some(PreintegratedImu::from_measurements(
+            bias,
+            self.noise,
+            self.imu.make_contiguous(),
+            t0,
+            timestamp_sec,
+        ))
+    }
+
+    /// Adds a frame's observations with its IMU interval `pim` (`None` for
+    /// the first frame), restarting the window at this frame whenever the
+    /// window refuses it. A failed restart empties the window.
+    fn add_frame(
+        &mut self,
+        timestamp_sec: f64,
+        pim: Option<PreintegratedImu>,
+        observations: &[Observation],
+    ) -> Result<FrameReport, OdometryError> {
+        let id = (timestamp_sec * 1e9).round() as FrameId;
+        let result = match pim {
+            Some(pim) if pim.dt > 0.0 => self.window.add_frame(FrameInput {
+                id,
+                imu: Some(pim),
+                observations,
+            }),
+            Some(_) => Err(OdometryError::ImuGap),
+            None => self.start(id, timestamp_sec, observations),
+        };
+        let result = match result {
+            Err(_) if self.last.is_some() => {
+                self.counters.resets += 1;
+                self.start(id, timestamp_sec, observations)
+            }
+            other => other,
+        };
+        self.counters.marg_indefinite = self.window.indefinite_marginals();
+        let report = match result {
+            Ok(report) => report,
+            Err(error) => {
+                self.window.clear();
+                self.last = None;
+                return Err(error);
+            }
+        };
+        self.last = Some(timestamp_sec);
+        self.prune_imu(timestamp_sec - IMU_KEEP_SEC);
+        Ok(report)
     }
 
     /// Starts the window at this frame (`sqrt_keypoint_vio.cpp:185-220`).
@@ -339,11 +389,16 @@ impl SlidingWindowOdometry {
             .accel_at(timestamp_sec)
             .ok_or(OdometryError::NoGravity)?;
         self.window.initialize(id, accel)?;
-        self.window.add_frame(FrameInput {
+        let report = self.window.add_frame(FrameInput {
             id,
             imu: None,
             observations,
-        })
+        })?;
+        if self.started {
+            self.segment += 1;
+        }
+        self.started = true;
+        Ok(report)
     }
 
     /// Drops the samples stamped before `cutoff`.
@@ -405,6 +460,7 @@ impl SlidingWindowOdometry {
             bias: value.bias,
             keyframe: report.keyframe,
             optimized: report.optimized,
+            segment: self.segment,
             landmarks: self.window.landmark_count(),
             observations: [0u8, 1]
                 .map(|c| self.observations.iter().filter(|o| o.camera == c).count()),

@@ -18,7 +18,7 @@ use super::landmarks::{Landmark, LandmarkId, LandmarkStore};
 use super::linearize::{Cost, Order, Rows, VarKind, imu_edge, landmark_rows};
 #[cfg(test)]
 use super::marginalize::nullspace_residual;
-use super::marginalize::{Fate, MargPrior, PriorEntry, marginalize_system};
+use super::marginalize::{Fate, MargPrior, MarginalizeError, PriorEntry, marginalize_system};
 use super::solve::{SolveReport, SolveScratch, optimize};
 use super::state::{FrameId, PoseWithLin, StateWithLin};
 use crate::inertial::nav_state::FrameNavState;
@@ -102,6 +102,7 @@ pub(crate) struct Window {
     pub(super) lost: Vec<LandmarkId>,
     optimization_started: bool,
     frames_after_keyframe: usize,
+    indefinite_marginals: u64,
     scratch: SolveScratch,
     #[cfg(test)]
     pub(super) ledger: Option<super::tests::Ledger>,
@@ -132,6 +133,7 @@ impl Window {
             lost: Vec::new(),
             optimization_started: false,
             frames_after_keyframe: 0,
+            indefinite_marginals: 0,
             scratch: SolveScratch::default(),
             #[cfg(test)]
             ledger: None,
@@ -152,16 +154,7 @@ impl Window {
 
     /// As [`Self::initialize`] from a given first state.
     pub(crate) fn initialize_at(&mut self, id: FrameId, state: FrameNavState) {
-        self.states.clear();
-        self.poses.clear();
-        self.imu.clear();
-        self.keyframes.clear();
-        self.frame_observations.clear();
-        self.landmarks = LandmarkStore::default();
-        self.counts = KeyframeCounts::default();
-        self.lost.clear();
-        self.optimization_started = false;
-        self.frames_after_keyframe = 0;
+        self.clear();
         let mut first = StateWithLin::new(state);
         first.set_linearized();
         self.states.insert(id, first);
@@ -183,8 +176,33 @@ impl Window {
         }
     }
 
+    /// Empties the window; [`Self::newest`] is `None` until it is
+    /// initialized again.
+    pub(crate) fn clear(&mut self) {
+        self.states.clear();
+        self.poses.clear();
+        self.imu.clear();
+        self.keyframes.clear();
+        self.frame_observations.clear();
+        self.landmarks = LandmarkStore::default();
+        self.counts = KeyframeCounts::default();
+        self.lost.clear();
+        self.optimization_started = false;
+        self.frames_after_keyframe = 0;
+        self.prior = MargPrior::zero(0);
+        #[cfg(test)]
+        {
+            self.twin = MargPrior::zero(0);
+        }
+    }
+
     pub(crate) fn landmark_count(&self) -> usize {
         self.landmarks.len()
+    }
+
+    /// Marginalizations refused for an indefinite block, since creation.
+    pub(crate) fn indefinite_marginals(&self) -> u64 {
+        self.indefinite_marginals
     }
 
     pub(crate) fn newest(&self) -> Option<(FrameId, &StateWithLin)> {
@@ -198,12 +216,13 @@ impl Window {
         let mut report = FrameReport::default();
         let (newest_id, newest) = self.newest().ok_or(OdometryError::NotInitialized)?;
         let newest = *newest;
-        if input.id != newest_id {
-            let pim = input.imu.ok_or(OdometryError::ImuGap)?;
-            if pim.dt <= 0.0 || input.id <= newest_id {
-                return Err(OdometryError::ImuGap);
+        match input.imu {
+            Some(pim) if pim.dt > 0.0 && input.id > newest_id => {
+                self.predict(newest_id, &newest, input.id, pim)?;
             }
-            self.predict(newest_id, &newest, input.id, pim)?;
+            // The first frame, at the state the window was initialized with.
+            None if input.id == newest_id => {}
+            _ => return Err(OdometryError::ImuGap),
         }
         let connected0 = self.add_observations(input.id, input.observations);
         let unconnected0 = input
@@ -375,7 +394,7 @@ impl Window {
         Some(pose_bw.inverse().translation)
     }
 
-    fn is_finite(&self) -> bool {
+    pub(super) fn is_finite(&self) -> bool {
         let pose_finite = |p: &Pose3d| {
             p.rotation.to_cols_array().iter().all(|v| v.is_finite())
                 && p.translation.to_array().iter().all(|v| v.is_finite())
@@ -388,6 +407,7 @@ impl Window {
                 && v.bias.accel.to_array().iter().all(|x| x.is_finite())
         }) && self.poses.values().all(|p| pose_finite(&p.value()))
             && self.prior.b.iter().all(|v| v.is_finite())
+            && (0..self.prior.h.ncols()).all(|c| self.prior.h.col(c).iter().all(|v| v.is_finite()))
     }
 
     /// The variable order: keyframe poses by time, then states by time.
@@ -567,7 +587,12 @@ impl Window {
             .accumulate(&self.prior_delta(&self.prior), &order, &mut joint)
             .map_err(|_| OdometryError::PriorOutsideWindow)?;
         let (mut prior, pseudo_inverse) =
-            marginalize_system(&joint, &order, fate).map_err(|_| OdometryError::Marginalization)?;
+            marginalize_system(&joint, &order, fate).map_err(|error| {
+                if error == MarginalizeError::Indefinite {
+                    self.indefinite_marginals += 1;
+                }
+                OdometryError::Marginalization
+            })?;
         #[cfg(test)]
         let mut twin = {
             self.twin

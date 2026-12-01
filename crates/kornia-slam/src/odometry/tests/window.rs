@@ -25,7 +25,7 @@ fn biased() -> ImuBias {
     }
 }
 
-fn datasheet() -> ImuCalib {
+pub(super) fn datasheet() -> ImuCalib {
     ImuCalib {
         gyro_noise: 1.6968e-4,
         accel_noise: 2.0e-3,
