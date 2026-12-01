@@ -97,11 +97,13 @@ fn apply_step(window: &mut Window, lin: &Linearization, inc: &[f64]) {
     }
 }
 
-fn apply_landmark_step(store: &mut LandmarkStore, id: LandmarkId, step: &SVecF64<3>) {
+pub(super) fn apply_landmark_step(store: &mut LandmarkStore, id: LandmarkId, step: &SVecF64<3>) {
     if let Some(lm) = store.get_mut(id) {
         lm.value.bearing[0] += step[0];
         lm.value.bearing[1] += step[1];
-        lm.value.inverse_distance += step[2];
+        // ρ < 0 has no rows and would hold the landmark fixed (Basalt clamps
+        // the same way).
+        lm.value.inverse_distance = (lm.value.inverse_distance + step[2]).max(0.0);
     }
 }
 
@@ -117,8 +119,21 @@ fn model_decrease(lin: &Linearization, inc: &[f64]) -> f64 {
     -linear - 0.5 * quadratic + lin.landmark_model
 }
 
-/// The LM loop: Basalt's step acceptance and stopping rules.
+/// The LM loop: Basalt's step acceptance and stopping rules. A landmark
+/// none of whose rows could be formed in the last linearization leaves the
+/// window: it has no information and would stay fixed until its host goes.
 pub(crate) fn optimize(window: &mut Window, scratch: &mut SolveScratch) -> SolveReport {
+    let report = levenberg_marquardt(window, scratch);
+    let lin = &scratch.lin;
+    for (id, block) in &lin.blocks[..lin.used_blocks] {
+        if block.rows() == 0 {
+            window.landmarks.remove(*id);
+        }
+    }
+    report
+}
+
+fn levenberg_marquardt(window: &mut Window, scratch: &mut SolveScratch) -> SolveReport {
     let tuning = window.tuning;
     let mut report = SolveReport::default();
     let mut lambda = tuning.lm_lambda_initial;

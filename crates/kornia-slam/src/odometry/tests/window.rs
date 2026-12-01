@@ -129,6 +129,7 @@ struct WalkRun {
     nullspace_worst_gauge: f64,
     attempts_max: usize,
     resets: usize,
+    landmarks_fixed: usize,
 }
 
 fn walk_run() -> &'static WalkRun {
@@ -145,6 +146,7 @@ fn walk_run() -> &'static WalkRun {
             nullspace_worst_gauge: 0.0,
             attempts_max: 0,
             resets: 0,
+            landmarks_fixed: 0,
         };
         let (mut est, mut truth) = (Vec::new(), Vec::new());
         drive(
@@ -161,6 +163,7 @@ fn walk_run() -> &'static WalkRun {
                 if let Some(solve) = report.solve {
                     run.attempts_max = run.attempts_max.max(solve.attempts);
                     run.resets += usize::from(solve.failed);
+                    run.landmarks_fixed += solve.landmarks_fixed;
                 }
                 if let Some(n) = report.nullspace {
                     run.nullspace_final = n;
@@ -187,12 +190,13 @@ fn the_synthetic_walk_recovers_bias_gravity_and_path() {
     let run = walk_run();
     eprintln!(
         "walk: accel bias error {:.5} m/s², gyro {:.2e} rad/s, tilt {:.4} deg at 10 s; \
-         position {:.4} m at 20 s; resets {}",
+         position {:.4} m at 20 s; resets {}; landmarks fixed {}",
         run.accel_error_10s,
         run.gyro_error_10s,
         run.tilt_10s_deg,
         run.position_error_20s,
-        run.resets
+        run.resets,
+        run.landmarks_fixed
     );
     assert!(
         run.accel_error_10s <= 0.01,
@@ -211,6 +215,7 @@ fn the_synthetic_walk_recovers_bias_gravity_and_path() {
         run.position_error_20s
     );
     assert_eq!(run.resets, 0);
+    assert_eq!(run.landmarks_fixed, 0);
 }
 
 /// After 400 frames the twin prior keeps x, y, z and yaw

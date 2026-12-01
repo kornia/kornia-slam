@@ -15,7 +15,7 @@ use crate::odometry::landmarks::{Landmark, LandmarkStore};
 use crate::odometry::linearize::{
     Cost, Linearization, Order, Rows, VarKind, cost, landmark_rows, linearize,
 };
-use crate::odometry::solve::{SolveScratch, optimize};
+use crate::odometry::solve::{SolveScratch, apply_landmark_step, optimize};
 use crate::odometry::state::{STATE_DOF, StateWithLin};
 use crate::odometry::window::{ImuEdge, StereoView, Window};
 use crate::solver::landmark_schur::{LandmarkBlock, huber};
@@ -362,4 +362,56 @@ fn current_visual_jacobians_read_the_current_pose() {
             assert!(max > 1e-3, "{jacobians:?}: {max}");
         }
     }
+}
+
+/// A step that would take the inverse distance below zero stops at zero:
+/// the landmark keeps its rows and is not held fixed.
+#[test]
+fn a_step_past_zero_inverse_distance_clamps_at_zero() {
+    let mut window = two_state_window();
+    let lm = window.landmarks.get_mut(0).unwrap();
+    lm.value.inverse_distance = 0.01;
+    apply_landmark_step(
+        &mut window.landmarks,
+        0,
+        &SVecF64::<3>::new(0.0, 0.0, -0.05),
+    );
+    let rho = window.landmarks.get(0).unwrap().value.inverse_distance;
+    let mut lin = Linearization::default();
+    linearize(&window, &mut lin).unwrap();
+    let block = lin.blocks[..lin.used_blocks]
+        .iter()
+        .find(|(id, _)| *id == 0)
+        .map(|(_, block)| block)
+        .unwrap();
+    assert_eq!(lin.fixed_landmarks, 0, "rho {rho}");
+    assert_eq!(rho, 0.0);
+    assert!(block.rows() > 0);
+}
+
+/// A landmark none of whose rows can be formed (its point is behind every
+/// camera) leaves the window after the solve instead of staying fixed.
+#[test]
+fn a_landmark_without_rows_leaves_after_the_solve() {
+    let mut window = two_state_window();
+    let mut observations = BTreeMap::new();
+    for frame in [0, 100_000_000] {
+        for camera in 0..2u8 {
+            observations.insert((frame, camera), [300.0, 200.0]);
+        }
+    }
+    let behind = Vec3F64::new(0.5, 0.2, -3.0);
+    window.landmarks.insert(
+        99,
+        Landmark {
+            host: 0,
+            value: AnchoredLandmark::from_host_point(&behind).unwrap(),
+            observations,
+        },
+    );
+    let mut scratch = SolveScratch::default();
+    let report = optimize(&mut window, &mut scratch);
+    assert!(report.landmarks_fixed >= 1);
+    assert!(window.landmarks.get(99).is_none());
+    assert_eq!(window.landmarks.len(), 12);
 }
