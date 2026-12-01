@@ -72,6 +72,12 @@ impl SessionRecorder {
         }
     }
 
+    /// Samples recorded so far.
+    #[cfg(test)]
+    pub fn imu_len(&self) -> usize {
+        self.imu.len()
+    }
+
     /// Writes the session `system` recorded; returns its keyframe count.
     pub fn write(self, system: &SlamSystem) -> Result<usize, Error> {
         let Self { out, imu, frames } = self;

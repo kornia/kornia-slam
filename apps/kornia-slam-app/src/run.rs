@@ -12,6 +12,7 @@ use kornia_slam::{LoopClosureEvent, ProcessError, SlamSystem, TrackingResult, Tr
 
 use crate::datasets::euroc::GroundTruthPose;
 use crate::evaluation::{self, associate_gt};
+use crate::pace::TimestampPacer;
 use crate::source::{FrameItem, FrameSource};
 use crate::trajectory::{TrajectoryWriter, is_finite_pose, world_from_frame};
 use crate::utils::trajectory_point_from_pose;
@@ -172,9 +173,20 @@ impl Evaluation {
 pub struct RunReport {
     pub processed: usize,
     pub repeated_stamps: usize,
+    /// `--pace-timestamps`: what the pacer saw; `None` unpaced.
+    pub pacing: Option<PacingReport>,
     /// An error that ended the loop: with a recording, the session so far is
     /// still written before it is returned.
     pub error: Option<Error>,
+}
+
+/// `--pace-timestamps`: frames refused for lateness, and the time spent
+/// reading frames, which the per-frame `ms` leaves out (R075).
+#[derive(Default)]
+pub struct PacingReport {
+    pub frames_dropped_late: usize,
+    pub source: Duration,
+    pub source_max: Duration,
 }
 
 enum Next {
@@ -184,16 +196,30 @@ enum Next {
 
 /// Feeds every frame of `source` to `system`. An error the terminal UI
 /// raises returns at once; any other ends the loop into the report.
+/// Unpaced, at most 30 frames per second are processed; under
+/// `--pace-timestamps` each frame waits for its source time instead.
 pub fn run_loop(
     source: &mut dyn FrameSource,
     system: &mut SlamSystem,
     outputs: &mut RunOutputs,
+    pace_timestamps: bool,
 ) -> Result<RunReport, Error> {
     let target_dt = Duration::from_secs_f64(1.0 / 30.0);
     let mut last_frame_walltime = Instant::now();
-    let mut report = RunReport::default();
+    let mut pacer = pace_timestamps.then(TimestampPacer::default);
+    let mut report = RunReport {
+        pacing: pace_timestamps.then(PacingReport::default),
+        ..Default::default()
+    };
     loop {
-        let item = match source.next_frame() {
+        let read_start = Instant::now();
+        let next = source.next_frame();
+        if let Some(pacing) = report.pacing.as_mut() {
+            let read = read_start.elapsed();
+            pacing.source += read;
+            pacing.source_max = pacing.source_max.max(read);
+        }
+        let item = match next {
             Ok(Some(item)) => item,
             Ok(None) => break,
             Err(error) => {
@@ -201,19 +227,45 @@ pub fn run_loop(
                 break;
             }
         };
-        let now = Instant::now();
-        let elapsed = now.duration_since(last_frame_walltime);
+        if let Some(pacer) = pacer.as_mut() {
+            std::thread::sleep(pacer.delay(item.timestamp_sec, Instant::now()));
+            if !pacer.admit(item.timestamp_sec, Instant::now()) {
+                drop_late(item, system, outputs, &mut report);
+                continue;
+            }
+        } else {
+            let now = Instant::now();
+            let elapsed = now.duration_since(last_frame_walltime);
 
-        if elapsed < target_dt {
-            std::thread::sleep(target_dt - elapsed);
+            if elapsed < target_dt {
+                std::thread::sleep(target_dt - elapsed);
+            }
+
+            last_frame_walltime = Instant::now();
         }
-
-        last_frame_walltime = Instant::now();
         if let Next::Stop = step(item, system, outputs, &mut report)? {
             break;
         }
     }
     Ok(report)
+}
+
+/// A frame the pacer refused: its image is never tracked, but its IMU
+/// samples still reach the system and the recording, so the next frame's
+/// preintegration spans the gap.
+fn drop_late(
+    item: FrameItem,
+    system: &mut SlamSystem,
+    outputs: &mut RunOutputs,
+    report: &mut RunReport,
+) {
+    system.process_imu(&item.imu_samples);
+    if let Some(recorder) = outputs.session.as_mut() {
+        recorder.record(&item.imu_samples);
+    }
+    if let Some(pacing) = report.pacing.as_mut() {
+        pacing.frames_dropped_late += 1;
+    }
 }
 
 /// One frame: track it, print its status line, and feed the outputs.
@@ -402,6 +454,9 @@ pub fn finish(
         );
     }
     print_counters(system, klt_first);
+    if let Some(pacing) = &report.pacing {
+        eprintln!("{}", pacing_summary(pacing));
+    }
     finish_trajectories(outputs.scored, system)?;
     if let Some(evaluation) = outputs.evaluation {
         evaluation::report(
@@ -442,6 +497,17 @@ fn finish_trajectories(scored: ScoredOutputs, system: &SlamSystem) -> std::io::R
         writer.finish()?;
     }
     Ok(())
+}
+
+/// The `[summary] pacing` line of a `--pace-timestamps` run.
+fn pacing_summary(p: &PacingReport) -> String {
+    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+    format!(
+        "[summary] pacing frames_dropped_late={} source_ms_total={:.1} source_ms_max={:.1}",
+        p.frames_dropped_late,
+        ms(p.source),
+        ms(p.source_max)
+    )
 }
 
 fn print_final_map(system: &SlamSystem) {
@@ -672,6 +738,79 @@ mod tests {
                 include
             ));
             assert!(!writes_scored_pose(Skipped, None, include));
+        }
+    }
+
+    /// R071: a refused frame feeds its IMU samples to the recording (and the
+    /// system) and is counted, and the pacing line shows it.
+    #[test]
+    fn a_late_frame_keeps_its_imu_and_is_counted() {
+        let rig = kornia_sensors::SensorRig::mono(test_camera(), test_size())
+            .with_imu(kornia_3d::pose::Pose3d::IDENTITY);
+        let mut config = kornia_slam::system::SystemConfig::default();
+        config.sensors.imu = true;
+        let mut system = SlamSystem::build(config, rig).unwrap();
+        let path = std::env::temp_dir().join(format!("late-{}.cbor", std::process::id()));
+        let recorder = session::SessionRecorder::create(&path).unwrap();
+        let mut outputs = RunOutputs::new(
+            None,
+            Some(recorder),
+            String::new(),
+            None,
+            None,
+            Default::default(),
+        );
+        let mut report = RunReport {
+            pacing: Some(PacingReport::default()),
+            ..Default::default()
+        };
+        let imu_samples: Vec<_> = (0..10)
+            .map(|k| kornia_sensors::imu::ImuMeasurement {
+                timestamp: k as f64 * 0.005,
+                gyro: Vec3F64::ZERO,
+                accel: Vec3F64::new(0.0, 0.0, 9.81),
+            })
+            .collect();
+        let item = FrameItem {
+            idx: 0,
+            timestamp_sec: 0.05,
+            timestamp_ns: None,
+            image: kornia_image::Image::from_size_val(test_size(), 0u8).unwrap(),
+            right_image: None,
+            rig_images: Vec::new(),
+            imu_samples,
+        };
+
+        drop_late(item, &mut system, &mut outputs, &mut report);
+
+        assert_eq!(report.processed, 0);
+        assert_eq!(outputs.session.as_ref().unwrap().imu_len(), 10);
+        let pacing = report.pacing.unwrap();
+        assert!(
+            pacing_summary(&pacing).starts_with("[summary] pacing frames_dropped_late=1 "),
+            "{}",
+            pacing_summary(&pacing)
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    fn test_camera() -> kornia_3d::camera::PinholeCamera {
+        kornia_3d::camera::PinholeCamera {
+            fx: 400.0,
+            fy: 400.0,
+            cx: 188.0,
+            cy: 120.0,
+            k1: 0.0,
+            k2: 0.0,
+            p1: 0.0,
+            p2: 0.0,
+        }
+    }
+
+    fn test_size() -> kornia_image::ImageSize {
+        kornia_image::ImageSize {
+            width: 376,
+            height: 240,
         }
     }
 

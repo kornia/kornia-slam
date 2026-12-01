@@ -11,6 +11,7 @@
 mod config;
 mod datasets;
 mod evaluation;
+mod pace;
 mod run;
 mod session;
 mod source;
@@ -63,6 +64,12 @@ struct Args {
     #[argh(switch)]
     #[cfg(feature = "viz")]
     rerun_stream: bool,
+
+    /// process each frame no earlier than its source timestamp after the
+    /// first frame's, instead of at most 30 per second; a frame more than
+    /// one frame period late is dropped (its IMU samples are kept)
+    #[argh(switch)]
+    pace_timestamps: bool,
 
     /// disable the terminal UI (status lines stream to stderr instead)
     #[argh(switch)]
@@ -176,7 +183,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         outputs.rerun = rerun;
     }
-    let report = run::run_loop(source.as_mut(), &mut system, &mut outputs)?;
+    let report = run::run_loop(
+        source.as_mut(),
+        &mut system,
+        &mut outputs,
+        args.pace_timestamps,
+    )?;
     run::finish(report, &mut system, outputs, klt_first)
 }
 
@@ -339,6 +351,7 @@ fn refuse_online_flags(args: &Args) -> Result<(), String> {
             args.trajectory_exclude_coasted,
         ),
         ("--trajectory-smoothed", args.trajectory_smoothed.is_some()),
+        ("--pace-timestamps", args.pace_timestamps),
         (
             "--write-rig-calibration",
             args.write_rig_calibration.is_some(),
@@ -451,6 +464,7 @@ mod cli_tests {
             &["--trajectory-out", "t.txt"],
             &["--trajectory-exclude-coasted"],
             &["--trajectory-smoothed", "s.txt"],
+            &["--pace-timestamps"],
         ] {
             let error = with(flags).unwrap_err();
             assert!(error.contains(flags[0]), "{error}");
