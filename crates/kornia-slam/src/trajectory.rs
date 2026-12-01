@@ -5,71 +5,135 @@ use std::collections::HashMap;
 
 use kornia_3d::pose::Pose3d;
 
+/// Keyframe `T_cw`s (world to camera) by frame index, and the map's world
+/// scale, read at one instant.
+#[derive(Debug, Clone, Default)]
+pub struct KeyframePoses {
+    poses: HashMap<usize, Pose3d>,
+    world_scale: f64,
+}
+
+impl KeyframePoses {
+    pub fn new(poses: impl IntoIterator<Item = (usize, Pose3d)>, world_scale: f64) -> Self {
+        Self {
+            poses: poses.into_iter().collect(),
+            world_scale,
+        }
+    }
+
+    /// `T_cw` of keyframe `kf`, if the map held it.
+    pub fn get(&self, kf: usize) -> Option<Pose3d> {
+        self.poses.get(&kf).copied()
+    }
+
+    /// See [`Map::world_scale`](crate::mapping::map::Map::world_scale).
+    pub fn world_scale(&self) -> f64 {
+        self.world_scale
+    }
+}
+
 /// Each scored frame stored against its reference keyframe, so its pose can be
 /// re-read from that keyframe's pose at shutdown. A keyframe culled by then
 /// stands in through its parent, the reference keyframe it replaced, as
 /// ORB-SLAM3 walks `GetParent`. Poses are `T_cw` (world to camera).
+///
+/// A parent link is re-read while its keyframe is the reference. ORB-SLAM3
+/// fixes it at cull time instead, so a correction that moves a keyframe and
+/// its parent differently after the keyframe stops being the reference, and
+/// before it is culled, is not in the link here.
 #[derive(Debug, Default)]
 pub struct KeyframeAnchoredTrajectory {
     frames: Vec<AnchoredFrame>,
-    /// Keyframe -> (parent keyframe, `T_kf_from_parent`), at first reference.
-    parents: HashMap<usize, (usize, Pose3d)>,
+    /// Keyframe -> its parent link.
+    parents: HashMap<usize, ParentLink>,
     last_reference: Option<usize>,
-    /// Scored frames with no reference keyframe to record against.
-    unrecorded: usize,
+    /// Scored frames with no reference keyframe the map held.
+    unreferenced: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ParentLink {
+    parent: usize,
+    /// `T_kf_from_parent`, camera frames.
+    kf_from_parent: Pose3d,
+    /// World scale `kf_from_parent` was measured at.
+    world_scale: f64,
 }
 
 #[derive(Debug)]
 struct AnchoredFrame {
     timestamp_ns: i64,
-    reference_kf: usize,
+    /// `None` without a reference keyframe: the causal pose is written.
+    reference_kf: Option<usize>,
     /// `T_frame_from_kf`, camera frames, when the frame was scored.
     frame_from_kf: Pose3d,
+    /// World scale `frame_from_kf` was measured at.
+    world_scale: f64,
     /// The causal `T_cw`, kept when no keyframe of the chain survives.
     pose_world_to_cam: Pose3d,
 }
 
 impl KeyframeAnchoredTrajectory {
-    /// Records a scored frame against `reference_kf`; `pose_of(kf)` is a
-    /// keyframe's current `T_cw`. A frame without a reference keyframe, or
-    /// whose keyframe the map no longer holds, is counted as unrecorded.
+    /// Records a scored frame against `reference_kf`, with `poses` read at
+    /// this frame (they must hold `reference_kf` and [`Self::last_reference`]).
+    /// A frame without a reference keyframe the map holds keeps only its
+    /// causal pose and is counted as unreferenced.
     pub fn record(
         &mut self,
         timestamp_ns: i64,
         pose_world_to_cam: &Pose3d,
         reference_kf: Option<usize>,
-        pose_of: impl Fn(usize) -> Option<Pose3d>,
+        poses: &KeyframePoses,
     ) {
-        let Some((reference_kf, reference_pose)) =
-            reference_kf.and_then(|kf| pose_of(kf).map(|pose| (kf, pose)))
-        else {
-            self.unrecorded += 1;
+        let world_scale = poses.world_scale();
+        let reference = reference_kf.and_then(|kf| poses.get(kf).map(|pose| (kf, pose)));
+        let Some((reference_kf, reference_pose)) = reference else {
+            self.unreferenced += 1;
+            self.frames.push(AnchoredFrame {
+                timestamp_ns,
+                reference_kf: None,
+                frame_from_kf: Pose3d::IDENTITY,
+                world_scale,
+                pose_world_to_cam: *pose_world_to_cam,
+            });
             return;
         };
-        // Both poses now: a pose cached from an earlier frame may predate a
-        // correction that moved only one of them (R074).
-        if let Some(parent) = self.last_reference
-            && parent != reference_kf
-            && !self.parents.contains_key(&reference_kf)
-            && let Some(parent_pose) = pose_of(parent)
+        let parent = match self.parents.get(&reference_kf) {
+            Some(link) => Some(link.parent),
+            None => self.last_reference.filter(|&kf| kf != reference_kf),
+        };
+        // Both poses now, while both keyframes live: a pose read earlier may
+        // predate a correction that moved only one of them.
+        if let Some(parent) = parent
+            && let Some(parent_pose) = poses.get(parent)
         {
             self.parents.insert(
                 reference_kf,
-                (parent, Pose3d::between(&parent_pose, &reference_pose)),
+                ParentLink {
+                    parent,
+                    kf_from_parent: Pose3d::between(&parent_pose, &reference_pose),
+                    world_scale,
+                },
             );
         }
         self.last_reference = Some(reference_kf);
         self.frames.push(AnchoredFrame {
             timestamp_ns,
-            reference_kf,
+            reference_kf: Some(reference_kf),
             frame_from_kf: Pose3d::between(&reference_pose, pose_world_to_cam),
+            world_scale,
             pose_world_to_cam: *pose_world_to_cam,
         });
     }
 
-    /// Scored frames [`Self::record`] could not record.
-    pub fn unrecorded(&self) -> usize {
-        self.unrecorded
+    /// The reference keyframe of the last frame recorded against one.
+    pub fn last_reference(&self) -> Option<usize> {
+        self.last_reference
+    }
+
+    /// Scored frames recorded without a reference keyframe.
+    pub fn unreferenced(&self) -> usize {
+        self.unreferenced
     }
 
     /// Frames recorded.
@@ -77,23 +141,28 @@ impl KeyframeAnchoredTrajectory {
         self.frames.len()
     }
 
-    /// Every recorded frame as `(timestamp_ns, T_cw)` at its keyframe's final
-    /// pose; `final_pose(kf)` is the keyframe's `T_cw` at shutdown, `None`
-    /// once culled. A frame with no surviving keyframe up its chain keeps its
+    /// Every recorded frame as `(timestamp_ns, T_cw)` at its keyframe's
+    /// final pose in `poses`, read at shutdown. Relative translations recorded
+    /// before an inertial alignment are rescaled with the world, as ORB-SLAM3
+    /// `Tracking::UpdateFrameIMU` scales its relative frame poses. A frame
+    /// with no surviving keyframe up its chain, or none at all, keeps its
     /// causal pose and is counted in the returned total.
-    pub fn final_poses(
-        &self,
-        final_pose: impl Fn(usize) -> Option<Pose3d>,
-    ) -> (Vec<(i64, Pose3d)>, usize) {
+    pub fn final_poses(&self, poses: &KeyframePoses) -> (Vec<(i64, Pose3d)>, usize) {
+        let final_scale = poses.world_scale();
         let mut unanchored = 0;
-        let poses = self
+        let written = self
             .frames
             .iter()
             .map(|frame| {
-                let pose = match self.walk_parents(frame.reference_kf, &final_pose) {
-                    Some((kf_pose, kf_from_ancestor)) => frame
-                        .frame_from_kf
-                        .compose(&kf_from_ancestor.compose(&kf_pose)),
+                let anchored = frame
+                    .reference_kf
+                    .and_then(|kf| self.walk_parents(kf, final_scale, |kf| poses.get(kf)));
+                let pose = match anchored {
+                    Some((kf_pose, kf_from_ancestor)) => {
+                        let frame_from_kf =
+                            rescaled(&frame.frame_from_kf, final_scale / frame.world_scale);
+                        frame_from_kf.compose(&kf_from_ancestor.compose(&kf_pose))
+                    }
                     None => {
                         unanchored += 1;
                         frame.pose_world_to_cam
@@ -102,19 +171,22 @@ impl KeyframeAnchoredTrajectory {
                 (frame.timestamp_ns, pose)
             })
             .collect();
-        (poses, unanchored)
+        (written, unanchored)
     }
 
     /// Every recorded frame as `(timestamp_ns, keyframe, T_frame_from_kf)`
-    /// against the nearest keyframe of its parent chain that `kept` holds;
-    /// a frame with no such keyframe is left out.
+    /// against the nearest keyframe of its parent chain that `kept` holds,
+    /// at the world scale it was recorded at; a frame with no such keyframe
+    /// is left out.
     pub fn anchored_frames<'a>(
         &'a self,
         kept: impl Fn(usize) -> bool + 'a,
     ) -> impl Iterator<Item = (i64, usize, Pose3d)> + 'a {
         self.frames.iter().filter_map(move |frame| {
             let (kf, kf_from_ancestor) =
-                self.walk_parents(frame.reference_kf, |kf| kept(kf).then_some(kf))?;
+                self.walk_parents(frame.reference_kf?, frame.world_scale, |kf| {
+                    kept(kf).then_some(kf)
+                })?;
             Some((
                 frame.timestamp_ns,
                 kf,
@@ -124,10 +196,12 @@ impl KeyframeAnchoredTrajectory {
     }
 
     /// The first `found(ancestor)` up the parent chain from `kf`, with
-    /// `T_kf_from_ancestor`; `None` when the chain ends or loops first.
+    /// `T_kf_from_ancestor` at `world_scale`; `None` when the chain ends or
+    /// loops first.
     fn walk_parents<T>(
         &self,
         kf: usize,
+        world_scale: f64,
         found: impl Fn(usize) -> Option<T>,
     ) -> Option<(T, Pose3d)> {
         let mut kf_from_ancestor = Pose3d::IDENTITY;
@@ -139,12 +213,19 @@ impl KeyframeAnchoredTrajectory {
             if let Some(value) = found(current) {
                 return Some((value, kf_from_ancestor));
             }
-            let (parent, child_from_parent) = self.parents.get(&current)?;
-            kf_from_ancestor = kf_from_ancestor.compose(child_from_parent);
-            current = *parent;
+            let link = self.parents.get(&current)?;
+            let child_from_parent = rescaled(&link.kf_from_parent, world_scale / link.world_scale);
+            kf_from_ancestor = kf_from_ancestor.compose(&child_from_parent);
+            current = link.parent;
         }
         None
     }
+}
+
+/// `relative` with its translation scaled by `scale`: a relative pose between
+/// two camera frames after the world was scaled by `scale`.
+fn rescaled(relative: &Pose3d, scale: f64) -> Pose3d {
+    Pose3d::new(relative.rotation, relative.translation * scale)
 }
 
 #[cfg(test)]
@@ -156,20 +237,26 @@ mod tests {
         Pose3d::new(Mat3F64::IDENTITY, Vec3F64::new(x, 0.0, 0.0))
     }
 
-    /// Keyframe poses as a lookup, the way the system answers `pose_of`.
-    fn poses(kfs: &[(usize, Pose3d)]) -> impl Fn(usize) -> Option<Pose3d> + '_ {
-        |kf| kfs.iter().find(|(k, _)| *k == kf).map(|(_, pose)| *pose)
+    fn poses(kfs: &[(usize, f64)]) -> KeyframePoses {
+        poses_at(kfs, 1.0)
     }
 
+    fn poses_at(kfs: &[(usize, f64)], world_scale: f64) -> KeyframePoses {
+        KeyframePoses::new(kfs.iter().map(|&(kf, x)| (kf, translation(x))), world_scale)
+    }
+
+    /// Keyframe k stays at k / 10 m.
     fn record(trajectory: &mut KeyframeAnchoredTrajectory, t: i64, frame_x: f64, kf: usize) {
-        // Keyframe k stays at k / 10 m.
-        trajectory.record(t, &translation(frame_x), Some(kf), |k| {
-            Some(translation(k as f64 / 10.0))
-        });
+        let kfs: Vec<_> = [10, 20, 30].map(|k| (k, k as f64 / 10.0)).to_vec();
+        trajectory.record(t, &translation(frame_x), Some(kf), &poses(&kfs));
     }
 
     fn xs(poses: &[(i64, Pose3d)]) -> Vec<f64> {
         poses.iter().map(|(_, pose)| pose.translation.x).collect()
+    }
+
+    fn near(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-12
     }
 
     /// A frame follows its keyframe's final pose; a culled keyframe is
@@ -177,18 +264,13 @@ mod tests {
     #[test]
     fn frames_follow_their_keyframe_or_its_parent_to_the_final_pose() {
         let mut trajectory = KeyframeAnchoredTrajectory::default();
-        let all = [
-            (10, translation(1.0)),
-            (20, translation(2.0)),
-            (30, translation(3.0)),
-        ];
-        trajectory.record(0, &translation(1.5), Some(10), poses(&all));
-        trajectory.record(1, &translation(2.5), Some(20), poses(&all));
-        trajectory.record(2, &translation(3.5), Some(30), poses(&all));
+        let all = poses(&[(10, 1.0), (20, 2.0), (30, 3.0)]);
+        trajectory.record(0, &translation(1.5), Some(10), &all);
+        trajectory.record(1, &translation(2.5), Some(20), &all);
+        trajectory.record(2, &translation(3.5), Some(30), &all);
         trajectory.parents.remove(&30);
         // Keyframe 10 moved by +1 m, 20 was culled, 30's chain is gone too.
-        let (written, unanchored) =
-            trajectory.final_poses(|kf| (kf == 10).then(|| translation(2.0)));
+        let (written, unanchored) = trajectory.final_poses(&poses(&[(10, 2.0)]));
         assert_eq!(xs(&written), vec![2.5, 3.5, 3.5]);
         assert_eq!(unanchored, 1);
     }
@@ -209,57 +291,101 @@ mod tests {
         assert_eq!(trajectory.anchored_frames(|kf| kf == 99).count(), 0);
     }
 
-    /// R074: a loop correction moves keyframe 10 between the frame on 10 and
-    /// the frame on 20. The 20-from-10 link must come from both poses after
-    /// the correction, so the frame on 20 lands exactly where it was scored
-    /// once 20 is culled and 10 stands in for it.
+    /// A loop correction moves keyframe 10 between the frame on 10 and the
+    /// frame on 20. The 20-from-10 link comes from both poses after the
+    /// correction, so the frame on 20 lands where it was scored once 20 is
+    /// culled and 10 stands in for it.
     #[test]
     fn a_parent_link_never_spans_a_correction() {
         let mut trajectory = KeyframeAnchoredTrajectory::default();
-        let before = [(10, translation(1.0))];
-        trajectory.record(0, &translation(1.5), Some(10), poses(&before));
+        trajectory.record(0, &translation(1.5), Some(10), &poses(&[(10, 1.0)]));
         // The correction shifts every keyframe by 0.4 m.
-        let after = [(10, translation(1.4)), (20, translation(2.4))];
-        trajectory.record(1, &translation(2.9), Some(20), poses(&after));
+        let after = poses(&[(10, 1.4), (20, 2.4)]);
+        trajectory.record(1, &translation(2.9), Some(20), &after);
 
-        let (written, unanchored) = trajectory.final_poses(|kf| (kf == 10).then(|| after[0].1));
+        let (written, unanchored) = trajectory.final_poses(&poses(&[(10, 1.4)]));
         assert_eq!(unanchored, 0);
-        assert!(
-            (written[1].1.translation.x - 2.9).abs() < 1e-12,
-            "{written:?}"
-        );
+        assert!(near(written[1].1.translation.x, 2.9), "{written:?}");
     }
 
-    /// R-F6: a reference sequence 10, 20, 10 gives 20 the parent 10 and 10
-    /// the parent 20; a walk that finds neither ends instead of spinning.
+    /// Keyframe 20 is corrected relative to its parent 10 after the link
+    /// exists (20 from 2 m to 3 m, 10 stays); a frame scored on 20 after the
+    /// correction lands where it was scored once 20 is culled.
+    #[test]
+    fn a_parent_link_follows_a_correction_while_its_keyframe_is_the_reference() {
+        let mut trajectory = KeyframeAnchoredTrajectory::default();
+        trajectory.record(0, &translation(1.5), Some(10), &poses(&[(10, 1.0)]));
+        trajectory.record(
+            1,
+            &translation(2.5),
+            Some(20),
+            &poses(&[(10, 1.0), (20, 2.0)]),
+        );
+        trajectory.record(
+            2,
+            &translation(3.5),
+            Some(20),
+            &poses(&[(10, 1.0), (20, 3.0)]),
+        );
+
+        let (written, _) = trajectory.final_poses(&poses(&[(10, 1.0)]));
+        assert!(near(written[2].1.translation.x, 3.5), "{written:?}");
+    }
+
+    /// An inertial alignment doubles the world after a frame is recorded
+    /// 0.5 m from its keyframe: at shutdown the frame is 1.0 m from it, as
+    /// the keyframe moved from 1 m to 2 m, so it lands at 3 m, not 2.5 m.
+    /// The parent link is rescaled alike.
+    #[test]
+    fn relative_poses_recorded_before_an_inertial_alignment_are_rescaled() {
+        let mut trajectory = KeyframeAnchoredTrajectory::default();
+        trajectory.record(0, &translation(1.5), Some(10), &poses(&[(10, 1.0)]));
+        trajectory.record(
+            1,
+            &translation(2.5),
+            Some(20),
+            &poses(&[(10, 1.0), (20, 2.0)]),
+        );
+
+        let (written, _) = trajectory.final_poses(&poses_at(&[(10, 2.0)], 2.0));
+        assert!(near(written[0].1.translation.x, 3.0), "{written:?}");
+        assert!(near(written[1].1.translation.x, 5.0), "{written:?}");
+    }
+
+    /// A reference sequence 10, 20, 10 gives 20 the parent 10 and 10 the
+    /// parent 20; a walk that finds neither ends instead of spinning.
     #[test]
     fn walk_parents_ends_on_a_cycle() {
         let mut trajectory = KeyframeAnchoredTrajectory::default();
         record(&mut trajectory, 0, 1.5, 10);
         record(&mut trajectory, 1, 2.5, 20);
         record(&mut trajectory, 2, 1.5, 10);
-        assert_eq!(trajectory.parents.get(&20).map(|p| p.0), Some(10));
-        assert_eq!(trajectory.parents.get(&10).map(|p| p.0), Some(20));
-        assert!(trajectory.walk_parents(10, |_| None::<()>).is_none());
+        assert_eq!(trajectory.parents.get(&20).map(|p| p.parent), Some(10));
+        assert_eq!(trajectory.parents.get(&10).map(|p| p.parent), Some(20));
+        assert!(trajectory.walk_parents(10, 1.0, |_| None::<()>).is_none());
         assert_eq!(trajectory.anchored_frames(|_| false).count(), 0);
         assert_eq!(
             trajectory
-                .walk_parents(20, |kf| (kf == 10).then_some(kf))
+                .walk_parents(20, 1.0, |kf| (kf == 10).then_some(kf))
                 .map(|f| f.0),
             Some(10)
         );
     }
 
-    /// A scored frame without a reference keyframe, or with one the map no
-    /// longer holds, is counted rather than recorded.
+    /// A scored frame without a reference keyframe the map holds is kept at
+    /// its causal pose and counted, so the smoothed file has every scored
+    /// frame the causal one has.
     #[test]
-    fn unrecorded_scored_frames_are_counted() {
+    fn unreferenced_frames_keep_their_causal_pose() {
         let mut trajectory = KeyframeAnchoredTrajectory::default();
         record(&mut trajectory, 0, 1.5, 10);
-        trajectory.record(1, &translation(1.6), None, |_| None);
-        trajectory.record(2, &translation(1.6), Some(10), |_| None);
-        record(&mut trajectory, 3, 1.7, 10);
-        assert_eq!(trajectory.frame_count(), 2);
-        assert_eq!(trajectory.unrecorded(), 2);
+        trajectory.record(1, &translation(1.6), None, &KeyframePoses::default());
+        trajectory.record(2, &translation(1.7), Some(10), &KeyframePoses::default());
+        assert_eq!(trajectory.frame_count(), 3);
+        assert_eq!(trajectory.unreferenced(), 2);
+
+        let (written, unanchored) = trajectory.final_poses(&poses(&[(10, 1.0)]));
+        assert_eq!(xs(&written), vec![1.5, 1.6, 1.7]);
+        assert_eq!(unanchored, 2);
     }
 }

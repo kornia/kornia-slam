@@ -97,6 +97,8 @@ pub struct Map<D = RBrief> {
     /// Tracking resets and give-up re-seeds so far: local mapping starts the
     /// online calibration of the map that follows one from the factory value.
     resets: u64,
+    /// Product of the scales inertial alignments applied to the world.
+    world_scale: f64,
 }
 
 impl Default for Map {
@@ -117,6 +119,7 @@ impl<D> Map<D> {
             marginal_prior: None,
             keyframe_removals: 0,
             resets: 0,
+            world_scale: 1.0,
         }
     }
 
@@ -190,6 +193,13 @@ impl<D> Map<D> {
     /// belongs to another world.
     pub(crate) fn world_epoch(&self) -> u64 {
         self.world_epoch
+    }
+
+    /// Product of the scales every inertial alignment so far applied to the
+    /// world; a length measured at scale `a` is `world_scale / a` times
+    /// longer now.
+    pub fn world_scale(&self) -> f64 {
+        self.world_scale
     }
 
     /// Counts a tracking reset or give-up re-seed.

@@ -442,6 +442,7 @@ impl<D: Descriptor> Map<D> {
         }
 
         self.commit_world_transform(transform);
+        self.world_scale *= alignment.scale;
         for (assignment, velocity_world) in alignment
             .keyframe_velocities
             .iter()
@@ -1029,6 +1030,28 @@ mod tests {
         assert_eq!(error, InertialAlignmentError::MissingKeyframe(11));
         // Validation runs before the first mutation, so nothing was scaled.
         assert!((map.get_keyframe(10).unwrap().velocity_world).length() < 1e-12);
+    }
+
+    /// The world scale multiplies across alignments; a refused one leaves it.
+    #[test]
+    fn inertial_alignments_compose_the_world_scale() {
+        let mut map = Map::new();
+        map.insert_keyframe(Keyframe::from_frame(test_frame(0, Vec::new())))
+            .unwrap();
+        let align = |scale| InertialAlignment {
+            scale,
+            rotation: SO3F64::IDENTITY,
+            keyframe_velocities: vec![KeyframeVelocity {
+                keyframe_idx: 0,
+                velocity_world: Vec3F64::ZERO,
+            }],
+            bias: ImuBias::default(),
+        };
+        assert_eq!(map.world_scale(), 1.0);
+        map.apply_inertial_alignment(align(2.0)).unwrap();
+        map.apply_inertial_alignment(align(1.5)).unwrap();
+        assert!(map.apply_inertial_alignment(align(-1.0)).is_err());
+        assert_eq!(map.world_scale(), 3.0);
     }
 
     #[test]

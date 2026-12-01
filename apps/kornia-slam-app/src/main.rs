@@ -316,20 +316,26 @@ fn scored_outputs(
     args: &Args,
     camera_to_body: Option<kornia_3d::pose::Pose3d>,
 ) -> Result<run::ScoredOutputs, Box<dyn std::error::Error>> {
+    let open = |flag: &str, path: &str| {
+        trajectory::TrajectoryWriter::create(std::path::Path::new(path), camera_to_body)
+            .map_err(|error| format!("{flag} {path}: {error}"))
+    };
     let writer = args
         .trajectory_out
         .as_deref()
-        .map(|path| {
-            trajectory::TrajectoryWriter::create(std::path::Path::new(path), camera_to_body)
-                .map_err(|error| format!("--trajectory-out {path}: {error}"))
-        })
+        .map(|path| open("--trajectory-out", path))
         .transpose()?;
-    let smoothed = args.trajectory_smoothed.as_ref().map(|path| {
-        (
-            kornia_slam::trajectory::KeyframeAnchoredTrajectory::default(),
-            std::path::PathBuf::from(path),
-        )
-    });
+    let smoothed = args
+        .trajectory_smoothed
+        .as_deref()
+        .map(|path| open("--trajectory-smoothed", path))
+        .transpose()?
+        .map(|writer| {
+            (
+                kornia_slam::trajectory::KeyframeAnchoredTrajectory::default(),
+                writer,
+            )
+        });
     Ok(run::ScoredOutputs {
         include_coasted: !args.trajectory_exclude_coasted,
         camera_to_body,

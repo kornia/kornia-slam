@@ -50,8 +50,9 @@ pub struct ScoredOutputs {
     /// `T_BC`; `None` without an IMU, when the camera pose is scored.
     pub camera_to_body: Option<Pose3d>,
     pub writer: Option<TrajectoryWriter>,
-    /// `--trajectory-smoothed`: the frames and where they go at shutdown.
-    pub smoothed: Option<(KeyframeAnchoredTrajectory, PathBuf)>,
+    /// `--trajectory-smoothed`: the frames, and the file they go to at
+    /// shutdown, opened before the run.
+    pub smoothed: Option<(KeyframeAnchoredTrajectory, TrajectoryWriter)>,
 }
 
 impl RunOutputs {
@@ -75,12 +76,13 @@ impl RunOutputs {
         if let Some((smoothed, _)) = scored.smoothed.as_mut()
             && is_finite_pose(pose_world_to_cam)
         {
-            smoothed.record(
-                timestamp_ns,
-                pose_world_to_cam,
-                system.current_keyframe_idx(),
-                |kf| system.keyframe_pose(kf),
-            );
+            let reference = system.current_keyframe_idx();
+            let ids: Vec<usize> = reference
+                .into_iter()
+                .chain(smoothed.last_reference())
+                .collect();
+            let poses = system.keyframe_poses_of(&ids);
+            smoothed.record(timestamp_ns, pose_world_to_cam, reference, &poses);
         }
         Ok(())
     }
@@ -482,16 +484,17 @@ fn finish_trajectories(scored: ScoredOutputs, system: &SlamSystem) -> std::io::R
         );
         writer.finish()?;
     }
-    if let Some((smoothed, path)) = scored.smoothed {
-        let (poses, unanchored) = smoothed.final_poses(|kf| system.keyframe_pose(kf));
-        let mut writer = TrajectoryWriter::create(&path, scored.camera_to_body)?;
+    if let Some((smoothed, mut writer)) = scored.smoothed {
+        // One snapshot, so every frame is read against the same map.
+        let (poses, unanchored) = smoothed.final_poses(&system.keyframe_poses());
         for (timestamp_ns, pose_world_to_cam) in &poses {
             writer.write(*timestamp_ns, pose_world_to_cam)?;
         }
         eprintln!(
-            "[summary] trajectory_smoothed frames={} unanchored={unanchored} unrecorded={} poses_non_finite={}",
+            "[summary] trajectory_smoothed smoothed_frames={} smoothed_unanchored={unanchored} \
+             smoothed_unreferenced={} smoothed_non_finite={}",
             poses.len(),
-            smoothed.unrecorded(),
+            smoothed.unreferenced(),
             writer.non_finite()
         );
         writer.finish()?;

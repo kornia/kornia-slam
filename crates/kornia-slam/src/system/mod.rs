@@ -88,6 +88,7 @@ use crate::mapping::session::{
     ImuSample, SESSION_DUMP_VERSION, SessionDump, nearest_ns, session_rig, snapshot_map,
 };
 use crate::mapping::{GrowthNeighbours, KeyframeGrowth, KeyframeJob, LocalMapping};
+use crate::trajectory::KeyframePoses;
 use build::{FlowSettings, SystemSettings};
 use kornia_3d::camera::PinholeCamera;
 use kornia_3d::pose::Pose3d;
@@ -847,11 +848,32 @@ impl SlamSystem {
         })
     }
 
-    /// `T_cw` of the keyframe numbered `frame_idx`, while the map holds it.
-    pub fn keyframe_pose(&self, frame_idx: usize) -> Option<Pose3d> {
-        let map = self.map.lock().ok()?;
-        map.get_keyframe(frame_idx)
-            .map(|kf| kf.frame.pose_world_to_cam)
+    /// `T_cw` of each keyframe numbered in `frame_indices` that the map
+    /// holds, and the world scale, read under one map lock so no correction
+    /// lands between them. Empty if the map lock is poisoned.
+    pub fn keyframe_poses_of(&self, frame_indices: &[usize]) -> KeyframePoses {
+        let Ok(map) = self.map.lock() else {
+            return KeyframePoses::default();
+        };
+        let poses = frame_indices.iter().filter_map(|&idx| {
+            map.get_keyframe(idx)
+                .map(|kf| (idx, kf.frame.pose_world_to_cam))
+        });
+        KeyframePoses::new(poses, map.world_scale())
+    }
+
+    /// Every keyframe's `T_cw` and the world scale, read under one map lock.
+    /// An asynchronous local BA still in flight lands after it. Empty if the
+    /// map lock is poisoned.
+    pub fn keyframe_poses(&self) -> KeyframePoses {
+        let Ok(map) = self.map.lock() else {
+            return KeyframePoses::default();
+        };
+        let poses = map
+            .keyframes()
+            .iter()
+            .map(|kf| (kf.frame.idx, kf.frame.pose_world_to_cam));
+        KeyframePoses::new(poses, map.world_scale())
     }
 
     /// Returns the number of active (non-culled) map points.
