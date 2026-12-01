@@ -110,7 +110,8 @@ fn by_tracked_share(
 }
 
 /// The candidate of lowest `√d(i, newest) · Σ_j 1 / (d(i, j) + 1e-5)`,
-/// DSO's score (`:638-671`).
+/// Basalt's form of DSO's score (`:638-671`). As in Basalt the sum runs
+/// over `j = i` too, which adds 1e5 to every candidate; DSO leaves it out.
 fn by_distance_score(
     candidates: &[FrameId],
     keyframes: &BTreeSet<FrameId>,

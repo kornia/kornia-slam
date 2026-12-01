@@ -25,7 +25,8 @@ pub(crate) fn projection_matrix(camera: &PinholeCamera, pose_cw: &Pose3d) -> [f6
 /// The landmark seen at `host_pixel` by the host camera `host_cw`, from
 /// the first `other` observation whose camera centre is at least
 /// `min_baseline_m` from the host's (`sqrt_keypoint_vio.cpp:412-445`):
-/// two-view DLT, accepted when finite with `0 < ρ < max_inverse_distance`.
+/// two-view DLT, accepted when finite with `0 < ρ < max_inverse_distance`
+/// and in front of both cameras.
 /// `other` gives each candidate's world-to-camera pose and pixel, in order.
 pub(crate) fn triangulate_from_host(
     host_cw: &Pose3d,
@@ -55,6 +56,7 @@ pub(crate) fn triangulate_from_host(
             && lm.inverse_distance > 0.0
             && lm.inverse_distance < max_inverse_distance
             && point_h.z > 0.0
+            && other_from_host.transform_point(&point_h).z > 0.0
         {
             return Some(lm);
         }
@@ -130,5 +132,24 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    /// A candidate the point is behind does not seed the landmark, even
+    /// when the host sees it in front: a point 4 m ahead of the host and a
+    /// candidate 5 m further along its view.
+    #[test]
+    fn a_seed_behind_the_candidate_camera_is_refused() {
+        let cam = camera();
+        let behind = Pose3d::new(Mat3F64::IDENTITY, Vec3F64::new(0.1, 0.0, -5.0));
+        let pixel = [cam.cx - 0.1 * cam.fx, cam.cy];
+        let seed = triangulate_from_host(
+            &Pose3d::IDENTITY,
+            [cam.cx, cam.cy],
+            [(behind, pixel)],
+            &cam,
+            0.05,
+            3.0,
+        );
+        assert!(seed.is_none(), "{seed:?}");
     }
 }
