@@ -10,10 +10,11 @@ use super::snapshot::KeyframeBaState;
 use crate::features::Descriptor;
 use crate::mapping::ba::outlier_erase::EraseReport;
 use crate::mapping::map::{BaUpdate, Map, PriorUpdate};
-use crate::pose_conversion::rigid;
+use crate::pose_conversion::{apply_reference_pose_correction, rigid};
 use kornia_3d::pose::Pose3d;
 use kornia_algebra::{Mat15F64, SO3F64, Vec3F64};
-use kornia_sensors::imu::ImuBias;
+use kornia_factors::inertial::preintegration::body_frame;
+use kornia_sensors::imu::{ImuBias, PreintegratedImu};
 use std::collections::{HashMap, HashSet};
 
 /// Geometry changed by an accepted global pose-graph correction.
@@ -549,6 +550,23 @@ struct WorldTransform {
     positions: Vec<Vec3F64>,
 }
 
+/// Which keyframes a local-BA merge writes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum LocalBaMerge {
+    /// The snapshot's keyframes only: those inserted during the solve keep
+    /// their seed, so the next window starts inconsistent across them.
+    #[default]
+    SnapshotOnly,
+    /// Also the keyframes inserted during the solve: the snapshot's newest
+    /// correction carried rigidly (OKVIS2 `ViSlamBackend.cpp:1442-1470`),
+    /// velocities re-predicted on their IMU edges (ORB-SLAM3
+    /// `Tracking.cc:1754-1757`), bias copied, and their own landmarks moved
+    /// with them (ORB-SLAM3 `LoopClosing.cc:2481-2484`). Stops at an anchor
+    /// and at a re-seeded segment's first keyframe.
+    PropagateToNewer,
+}
+
 /// A keyframe state change accepted from a BA result.
 #[derive(Debug, Clone, Copy)]
 pub struct KeyframeBaCorrection {
@@ -557,6 +575,9 @@ pub struct KeyframeBaCorrection {
     pub pose_after: Pose3d,
     pub velocity_world: Vec3F64,
     pub imu_bias: ImuBias,
+    /// Carried from the snapshot's newest keyframe, not solved
+    /// ([`LocalBaMerge::PropagateToNewer`]).
+    pub propagated: bool,
 }
 
 /// Changes accepted by BA writeback and published by the local-mapping worker.
@@ -658,7 +679,34 @@ impl<D: Descriptor> Map<D> {
                 pose_after: optimized.pose_world_to_cam,
                 velocity_world: optimized.velocity_world,
                 imu_bias: optimized.imu_bias,
+                propagated: false,
             });
+        }
+        let mut carried_points = Vec::new();
+        let newest_correction = snapshot
+            .keyframes
+            .iter()
+            .map(|kf| kf.frame.idx)
+            .max()
+            .and_then(|newest| {
+                result
+                    .keyframe_corrections
+                    .iter()
+                    .find(|c| c.kf_idx == newest)
+                    .copied()
+            });
+        if update.merge == LocalBaMerge::PropagateToNewer
+            && let Some(newest) = newest_correction
+        {
+            let carried = self.propagate_to_newer(&newest, update.merge_inertial);
+            carried_points = self.carry_landmarks(&newest, &carried, &snapshot.landmark_ids);
+            moved_keyframes.extend(
+                carried
+                    .iter()
+                    .filter(|c| c.pose_before != c.pose_after)
+                    .map(|c| c.kf_idx),
+            );
+            result.keyframe_corrections.extend(carried);
         }
 
         let mut changed_points = Vec::new();
@@ -685,7 +733,12 @@ impl<D: Descriptor> Map<D> {
         // Counters describe position changes; the refresh set is larger,
         // covering every live landmark whose observers moved.
         let observers_moved = self.landmarks_observed_by(&moved_keyframes);
-        self.finalize_landmark_geometry(changed_points.into_iter().chain(observers_moved));
+        self.finalize_landmark_geometry(
+            changed_points
+                .into_iter()
+                .chain(carried_points)
+                .chain(observers_moved),
+        );
 
         // VI-BA may repropagate an existing preintegration on its private copy.
         // Preserve newer live factors while copying those refreshed edges back.
@@ -705,6 +758,123 @@ impl<D: Descriptor> Map<D> {
             PriorUpdate::Clear => self.marginal_prior = None,
         }
         Ok(result)
+    }
+
+    /// Carries `newest`, the correction of the snapshot's newest keyframe, to
+    /// the live keyframes inserted after it, oldest first, and returns what it
+    /// wrote. The pose keeps its tracked pose relative to `newest`; the
+    /// velocity is re-predicted from the corrected keyframe before it over
+    /// their IMU edge when `inertial` (gravity, `T_bc`) is given, else
+    /// rotated with the correction; the bias is `newest`'s. Stops at an
+    /// anchor or at the start of a segment: a keyframe no IMU edge reaches,
+    /// or a re-seeded segment's first keyframe, whose bridge edge from the
+    /// old segment is inflated. The old window's correction then stays a
+    /// residual on that edge, as ORB-SLAM3 carries nothing inertial into a
+    /// new map.
+    fn propagate_to_newer(
+        &mut self,
+        newest: &KeyframeBaCorrection,
+        inertial: Option<(Vec3F64, Option<Pose3d>)>,
+    ) -> Vec<KeyframeBaCorrection> {
+        let mut newer: Vec<usize> = (0..self.keyframes.len())
+            .filter(|&slot| self.keyframes[slot].frame.idx > newest.kf_idx)
+            .collect();
+        newer.sort_unstable_by_key(|&slot| self.keyframes[slot].frame.idx);
+        // Edges are appended at insertion, so those into the newer keyframes
+        // are the tail of the list: one reverse pass, not one scan per
+        // keyframe. An edge out of that order only stops the propagation.
+        let incoming: HashMap<usize, (usize, &PreintegratedImu)> = self
+            .imu_factors
+            .iter()
+            .rev()
+            .take_while(|f| f.curr_kf_idx > newest.kf_idx)
+            .map(|f| (f.curr_kf_idx, (f.prev_kf_idx, &f.preintegrated)))
+            .collect();
+        let mut carried = Vec::with_capacity(newer.len());
+        let mut previous = *newest;
+        for slot in newer {
+            let live = &self.keyframes[slot];
+            let Some(&(prev_kf_idx, edge)) = incoming.get(&live.frame.idx) else {
+                break;
+            };
+            if live.anchor || live.segment_start {
+                break;
+            }
+            let velocity_world = match inertial {
+                Some((gravity, t_bc)) if prev_kf_idx == previous.kf_idx => {
+                    let (r_bw, _) = body_frame(&previous.pose_after, t_bc.as_ref());
+                    previous.velocity_world
+                        + gravity * edge.dt
+                        + r_bw.transpose() * edge.delta_velocity_with_bias(&previous.imu_bias)
+                }
+                _ => {
+                    newest.pose_after.rotation.transpose()
+                        * newest.pose_before.rotation
+                        * live.velocity_world
+                }
+            };
+            let pose_before = live.frame.pose_world_to_cam;
+            let correction = KeyframeBaCorrection {
+                kf_idx: live.frame.idx,
+                pose_before,
+                pose_after: apply_reference_pose_correction(
+                    pose_before,
+                    newest.pose_before,
+                    newest.pose_after,
+                ),
+                velocity_world,
+                imu_bias: newest.imu_bias,
+                propagated: true,
+            };
+            carried.push((slot, correction));
+            previous = correction;
+        }
+        carried
+            .into_iter()
+            .map(|(slot, correction)| {
+                let live = &mut self.keyframes[slot];
+                live.frame.pose_world_to_cam = correction.pose_after;
+                live.velocity_world = correction.velocity_world;
+                live.imu_bias = correction.imu_bias;
+                correction
+            })
+            .collect()
+    }
+
+    /// Moves the live landmarks outside the snapshot (`in_snapshot`, sorted)
+    /// whose reference keyframe is in `carried` rigidly with `newest`, and
+    /// returns their indices in ascending order. An active landmark is
+    /// observed by its reference keyframe, so the carried keyframes' feature
+    /// slots hold every candidate.
+    fn carry_landmarks(
+        &mut self,
+        newest: &KeyframeBaCorrection,
+        carried: &[KeyframeBaCorrection],
+        in_snapshot: &[usize],
+    ) -> Vec<usize> {
+        let carried_ids: HashSet<usize> = carried.iter().map(|c| c.kf_idx).collect();
+        let mut moved: Vec<usize> = self
+            .keyframes
+            .iter()
+            .filter(|kf| carried_ids.contains(&kf.frame.idx))
+            .flat_map(|kf| kf.map_point_by_desc_idx.iter().flatten().copied())
+            .filter(|&idx| {
+                self.map_points.get(idx).is_some_and(|point| {
+                    !point.culled
+                        && carried_ids.contains(&point.keyframe_idx)
+                        && in_snapshot.binary_search(&idx).is_err()
+                })
+            })
+            .collect();
+        moved.sort_unstable();
+        moved.dedup();
+        for &idx in &moved {
+            let point = &mut self.map_points[idx];
+            point.position = newest
+                .pose_after
+                .untransform_point(&newest.pose_before.transform_point(&point.position));
+        }
+        moved
     }
 }
 /// Tolerance on a rotation's unit-quaternion norm.

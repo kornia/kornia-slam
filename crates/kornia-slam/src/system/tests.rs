@@ -1342,6 +1342,7 @@ mod pose_inertial_guards {
                 pose_after: Pose3d::IDENTITY,
                 velocity_world: Vec3F64::ZERO,
                 imu_bias: Default::default(),
+                propagated: false,
             }],
             ..Default::default()
         };
@@ -2119,6 +2120,7 @@ mod corrections_while_lost {
                     pose_after: after,
                     velocity_world: Vec3F64::ZERO,
                     imu_bias: ImuBias::default(),
+                    propagated: false,
                 }],
                 ..LocalBaMergeResult::default()
             });
@@ -2144,6 +2146,7 @@ mod corrections_while_lost {
                 pose_after: after,
                 velocity_world: Vec3F64::ZERO,
                 imu_bias: ImuBias::default(),
+                propagated: false,
             }],
             ..LocalBaMergeResult::default()
         };
@@ -4036,6 +4039,7 @@ mod relocalization_while_lost {
                 pose_after: Pose3d::IDENTITY,
                 velocity_world: stale(),
                 imu_bias: Default::default(),
+                propagated: false,
             }],
             ..Default::default()
         }

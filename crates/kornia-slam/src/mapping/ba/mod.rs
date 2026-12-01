@@ -23,8 +23,8 @@ use crate::mapping::ba::outlier_erase::{
 use crate::mapping::ba::schur::{RigObservationCamera, ViBaKeyframe, ViBaParams, ViBaResult};
 use crate::mapping::ba::visual_information::VisualInformation;
 use crate::mapping::map::{
-    BaSnapshot, BaUpdate, BaUpdateError, BaWindow, Keyframe, LocalBaStats, Map, ObservationKey,
-    PriorUpdate,
+    BaSnapshot, BaUpdate, BaUpdateError, BaWindow, Keyframe, LocalBaMerge, LocalBaStats, Map,
+    ObservationKey, PriorUpdate,
 };
 use crate::pose_conversion::rigid;
 use kornia_3d::ba::{BaObservation, BaParams};
@@ -78,6 +78,8 @@ pub struct LocalBaParams {
     /// worker, which carries the estimate; [`run_local_inertial_ba_with`]
     /// refuses a window with one on.
     pub online_calibration: OnlineCalibrationConfig,
+    /// Whether the merge also corrects the keyframes inserted during the solve.
+    pub merge: LocalBaMerge,
 }
 
 /// ORB-SLAM3's larger window when tracking is strong (`LocalMapping.cc:148`,
@@ -120,6 +122,7 @@ impl Default for LocalBaParams {
             boundary: BoundaryPrior::ScaledEdge,
             large_window: LargeWindow::Off,
             online_calibration: OnlineCalibrationConfig::default(),
+            merge: LocalBaMerge::SnapshotOnly,
         }
     }
 }
@@ -458,6 +461,7 @@ pub fn run_local_ba_with(
     params: &LocalBaParams,
 ) -> BaUpdate {
     let mut update = snapshot.into_update();
+    update.merge = params.merge;
     let snapshot = &update.snapshot;
     const MIN_OBSERVATIONS: usize = 8;
 
@@ -628,6 +632,8 @@ fn run_local_inertial_ba_inner(
     calibration: Option<&OnlineCalibrationState>,
 ) -> BaUpdate {
     let mut update = snapshot.into_update();
+    update.merge = params.merge;
+    update.merge_inertial = Some((gravity_world, imu_t_bc));
     let snapshot = &update.snapshot;
     use crate::mapping::ba::schur::{
         boundary_under_calibration, calibration_gate_open, visual_inertial_bundle_adjust,

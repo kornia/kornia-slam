@@ -141,6 +141,7 @@ impl LocalBaConfig {
             boundary: self.boundary,
             large_window: self.large_window,
             online_calibration: self.online_calibration,
+            merge: self.merge,
         }
     }
 }

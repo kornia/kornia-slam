@@ -1552,7 +1552,12 @@ const CRUISE_SPEED: f64 = 2.0;
 
 /// Cruise keyframe `id` imaging `points` exactly on its first features.
 fn cruise_keyframe(id: usize, points: &[Vec3F64]) -> Keyframe {
-    let mut frame = test_frame(id, vec![[0; 32]; points.len()]);
+    cruise_keyframe_of(id, points, points.len())
+}
+
+/// [`cruise_keyframe`] with `features` features in all.
+fn cruise_keyframe_of(id: usize, points: &[Vec3F64], features: usize) -> Keyframe {
+    let mut frame = test_frame(id, vec![[0; 32]; features]);
     let x = CRUISE_SPEED * CRUISE_EDGE_SEC * id as f64;
     for (feature, point) in points.iter().enumerate() {
         frame.features.keypoints_xy[feature] = [
@@ -2005,4 +2010,204 @@ fn an_anchor_in_the_window_keeps_its_pose_bit_equal() {
     let result = map.apply_ba_update(inertial).unwrap();
     assert!(only_tracked_moved(&result.keyframe_corrections));
     assert_eq!(anchors(&map), before);
+}
+
+/// A cruise map solved over keyframes 0..=4, its newest 2 cm off in y so the
+/// solve moves it, and keyframes 5 and 6 inserted during that solve tracked
+/// from it, at a seed 0.3 m/s fast, with one landmark of their own
+/// (referenced by 5). Keyframe 5 is an anchor or a re-seeded segment's first
+/// keyframe (the 4 -> 5 edge then its bridge) as asked. Returns the live
+/// map, the solve, and that landmark.
+fn stale_cruise(
+    merge: LocalBaMerge,
+    anchor_five: bool,
+    segment_start_five: bool,
+) -> (Map, BaUpdate, usize) {
+    let gravity = Vec3F64::new(0.0, 9.81, 0.0);
+    let mut map = cruise_map(gravity, Vec3F64::ZERO, 5);
+    map.edit_keyframes_for_test(|_, kf| {
+        if kf.frame.idx == 4 {
+            kf.frame.pose_world_to_cam.translation.y += 0.02;
+        }
+    });
+    let params = LocalBaParams {
+        merge,
+        ..LocalBaParams::default()
+    };
+    let update = run_local_inertial_ba_with(
+        map.ba_snapshot(&local_window_of(&map, params.active_keyframes, [])),
+        &camera(),
+        None,
+        gravity,
+        &[],
+        &[],
+        &params,
+    );
+    let points: Vec<Vec3F64> = (0..12)
+        .map(|i| {
+            Vec3F64::new(
+                (i % 4) as f64 * 0.4 - 0.6,
+                (i / 4) as f64 * 0.3 - 0.3,
+                4.0 + (i % 3) as f64 * 0.5,
+            )
+        })
+        .collect();
+    let landmarks = map.map_points().len();
+    for id in [5, 6] {
+        let mut kf = cruise_keyframe_of(id, &points, 13);
+        kf.frame.pose_world_to_cam.translation.y += 0.02;
+        kf.velocity_world = Vec3F64::new(CRUISE_SPEED + 0.3, 0.0, 0.0);
+        kf.anchor = anchor_five && id == 5;
+        kf.segment_start = segment_start_five && id == 5;
+        map.insert_keyframe(kf).unwrap();
+        for landmark in 0..landmarks {
+            map.link_observation(id, landmark, landmark).unwrap();
+        }
+    }
+    let own = map
+        .insert_landmark(LandmarkSeed {
+            position: Vec3F64::new(0.9, 0.05, 4.2),
+            color: [0; 3],
+            reference: ObservationKey {
+                keyframe_idx: 5,
+                feature_idx: 12,
+            },
+        })
+        .unwrap();
+    map.link_observation(6, 12, own).unwrap();
+    map.apply_insertion(MapInsertion {
+        imu_factors: vec![
+            cruise_edge(4, gravity, Vec3F64::ZERO),
+            cruise_edge(5, gravity, Vec3F64::ZERO),
+        ],
+        ..Default::default()
+    })
+    .unwrap();
+    (map, update, own)
+}
+
+/// Pose, velocity and bias `[b_g b_a]` of live keyframe `idx`.
+fn live_state(map: &Map, idx: usize) -> Option<(Pose3d, Vec3F64, [Vec3F64; 2])> {
+    let kf = map.get_keyframe(idx)?;
+    let bias = [kf.imu_bias.gyro, kf.imu_bias.accel];
+    Some((kf.frame.pose_world_to_cam, kf.velocity_world, bias))
+}
+
+fn carried(result: &crate::mapping::map::LocalBaMergeResult) -> Vec<usize> {
+    result
+        .keyframe_corrections
+        .iter()
+        .filter(|c| c.propagated)
+        .map(|c| c.kf_idx)
+        .collect()
+}
+
+/// Knob off, the keyframes inserted during the solve are left exactly as
+/// they were, and so is the map's state but for the solved window.
+#[test]
+fn a_snapshot_only_merge_leaves_newer_keyframes_untouched() {
+    assert_eq!(LocalBaParams::default().merge, LocalBaMerge::SnapshotOnly);
+    let (mut map, update, own) = stale_cruise(LocalBaMerge::SnapshotOnly, false, false);
+    let before = [live_state(&map, 5), live_state(&map, 6)];
+    let landmark = map.map_points()[own].position;
+    let result = map.apply_ba_update(update).unwrap();
+    assert!(!result.keyframe_corrections.is_empty());
+    assert!(carried(&result).is_empty());
+    assert_eq!([live_state(&map, 5), live_state(&map, 6)], before);
+    assert_eq!(map.map_points()[own].position, landmark);
+}
+
+/// Knob on, the correction of keyframe 4 is carried to 5 and 6: their
+/// tracked pose relative to 4 is kept, the crossing edge starts with no
+/// velocity residual, the bias is 4's, and 5's own landmark moves with it.
+#[test]
+fn a_propagating_merge_carries_the_correction_to_newer_keyframes() {
+    let gravity = Vec3F64::new(0.0, 9.81, 0.0);
+    let (mut map, update, own) = stale_cruise(LocalBaMerge::PropagateToNewer, false, false);
+    let (four_before, ..) = live_state(&map, 4).unwrap();
+    let (five_before, ..) = live_state(&map, 5).unwrap();
+    let landmark_in_five = five_before.transform_point(&map.map_points()[own].position);
+    let result = map.apply_ba_update(update).unwrap();
+
+    let (four, v4, b4) = live_state(&map, 4).unwrap();
+    let (five, v5, b5) = live_state(&map, 5).unwrap();
+    assert!((four.translation - four_before.translation).length() > 1e-4);
+    let relative = |a: &Pose3d, b: &Pose3d| Pose3d::between(a, b);
+    let (after, before) = (relative(&four, &five), relative(&four_before, &five_before));
+    assert!((after.translation - before.translation).length() < 1e-12);
+    let rotation_gap = after
+        .rotation
+        .to_cols_array()
+        .iter()
+        .zip(before.rotation.to_cols_array())
+        .fold(0.0f64, |m, (x, y)| m.max((x - y).abs()));
+    assert!(rotation_gap < 1e-12, "{rotation_gap:.3e}");
+    let edge = &map
+        .imu_factors()
+        .iter()
+        .find(|f| f.prev_kf_idx == 4 && f.curr_kf_idx == 5)
+        .unwrap()
+        .preintegrated;
+    let nav = |pose_cw, velocity, bias: [Vec3F64; 2]| kornia_factors::inertial::NavState {
+        pose_cw,
+        velocity,
+        bias: ImuBias {
+            gyro: bias[0],
+            accel: bias[1],
+        },
+    };
+    let (res, _, _) = preintegration::residual_and_jacobians(
+        nav(&four, v4, b4),
+        nav(&five, v5, b5),
+        edge,
+        &gravity,
+        None,
+    );
+    let r_v = res.fixed_rows::<3>(3).norm();
+    assert!(r_v < 1e-9, "crossing r_v {r_v:.3e} m/s");
+    assert_eq!(b5, b4);
+    assert_eq!(live_state(&map, 6).unwrap().2, b4);
+    let moved = five.transform_point(&map.map_points()[own].position);
+    assert!((moved - landmark_in_five).length() < 1e-9);
+    assert_eq!(carried(&result), [5, 6]);
+}
+
+/// An anchor among the newer keyframes stops the propagation before it.
+#[test]
+fn a_propagating_merge_does_not_cross_an_anchor() {
+    let (mut map, update, _) = stale_cruise(LocalBaMerge::PropagateToNewer, true, false);
+    let before = [live_state(&map, 5), live_state(&map, 6)];
+    let result = map.apply_ba_update(update).unwrap();
+    assert!(carried(&result).is_empty());
+    assert_eq!([live_state(&map, 5), live_state(&map, 6)], before);
+}
+
+/// A bridged re-seed's first keyframe stops the propagation, so neither it
+/// nor anything after it takes the old window's correction.
+#[test]
+fn a_propagating_merge_stops_at_a_bridged_segment_start() {
+    let (mut map, update, _) = stale_cruise(LocalBaMerge::PropagateToNewer, false, true);
+    assert!(
+        map.imu_factors()
+            .iter()
+            .any(|f| f.prev_kf_idx == 4 && f.curr_kf_idx == 5),
+        "the bridge edge reaches 5"
+    );
+    let before = [live_state(&map, 5), live_state(&map, 6)];
+    let result = map.apply_ba_update(update).unwrap();
+    assert!(carried(&result).is_empty());
+    assert_eq!([live_state(&map, 5), live_state(&map, 6)], before);
+}
+
+/// A snapshot from another world frame is still refused wholesale.
+#[test]
+fn a_propagating_merge_still_rejects_another_world_epoch() {
+    let (mut map, update, _) = stale_cruise(LocalBaMerge::PropagateToNewer, false, false);
+    map.advance_world_epoch_for_test();
+    let before = map.state_fingerprint_for_test();
+    assert!(matches!(
+        map.apply_ba_update(update),
+        Err(BaUpdateError::ObsoleteWorldFrame)
+    ));
+    assert_eq!(map.state_fingerprint_for_test(), before);
 }

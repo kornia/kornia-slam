@@ -832,6 +832,22 @@ fn anchors_while_lost_are_named_in_the_header() {
     );
 }
 
+#[test]
+fn a_propagating_merge_reaches_the_params_and_the_header() {
+    use crate::mapping::map::LocalBaMerge;
+    let mut config = SystemConfig::default();
+    orb_mut(&mut config).mapping.local_ba.merge = LocalBaMerge::PropagateToNewer;
+    assert_eq!(
+        config.settings(&rig()).local_ba.merge,
+        LocalBaMerge::PropagateToNewer
+    );
+    assert!(
+        config
+            .to_string()
+            .contains("  local BA merge: PropagateToNewer\n")
+    );
+}
+
 /// The literals the local BA used before its settings existed: 3 active
 /// keyframes (`MAX_ACTIVE_KFS`), a VI-BA cap of 50 iterations from λ 1.
 #[test]
@@ -848,6 +864,10 @@ fn local_ba_defaults_reproduce_main() {
     let params = SystemConfig::default().settings(&rig()).local_ba;
     assert_eq!(params, crate::mapping::ba::LocalBaParams::default());
     assert!(!params.newest_marginal);
+    assert_eq!(
+        local_ba.merge,
+        crate::mapping::map::LocalBaMerge::SnapshotOnly
+    );
     let header = SystemConfig::default().to_string();
     assert!(!header.contains("local BA"), "{header}");
 

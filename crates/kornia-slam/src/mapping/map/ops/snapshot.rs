@@ -9,7 +9,7 @@ use crate::features::ScalePyramid;
 use crate::mapping::ba::marginalization::MarginalPrior;
 use crate::mapping::ba::online_calibration::OnlineCalibrationState;
 use crate::mapping::ba::outlier_erase::{ErasedTested, OutlierLink};
-use crate::mapping::map::{ImuFactor, Keyframe, Map, MapPoint};
+use crate::mapping::map::{ImuFactor, Keyframe, LocalBaMerge, Map, MapPoint};
 use kornia_3d::pose::Pose3d;
 use kornia_algebra::{Mat15F64, Vec3F64};
 use kornia_sensors::imu::{ImuBias, PreintegratedImu};
@@ -71,6 +71,12 @@ pub struct BaUpdate<D = RBrief> {
     pub(crate) erase_tested: ErasedTested,
     /// What the merge does with the map's marginal prior.
     pub(crate) prior_update: PriorUpdate,
+    /// Whether [`Map::apply_ba_update`] carries the result to keyframes
+    /// inserted after the snapshot.
+    pub(crate) merge: LocalBaMerge,
+    /// Gravity and `T_bc` of a VI-BA solve, with which that merge re-predicts
+    /// their velocities.
+    pub(crate) merge_inertial: Option<(Vec3F64, Option<Pose3d>)>,
     /// The online calibration estimate the next solve starts from, kept by
     /// the local-mapping worker once this update merges; `None` from a solve
     /// without calibration states.
@@ -214,6 +220,8 @@ impl<D> BaSnapshot<D> {
             outlier_links: Vec::new(),
             erase_tested: ErasedTested::default(),
             prior_update: PriorUpdate::Keep,
+            merge: LocalBaMerge::SnapshotOnly,
+            merge_inertial: None,
             online_calibration: None,
         }
     }

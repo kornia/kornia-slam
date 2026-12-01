@@ -935,7 +935,9 @@ impl SlamSystem {
         if let Some((kf_idx, marginal)) = result.newest_marginal {
             self.estimator.newest_marginal = Some((kf_idx, result.world_epoch, marginal));
         }
-        if !result.keyframe_corrections.is_empty() {
+        // Propagated corrections come only with a solved one; the solve is
+        // what changed the map.
+        if result.keyframe_corrections.iter().any(|c| !c.propagated) {
             self.estimator.map_changed = true;
             self.estimator.anchor_next_frame =
                 self.tracking_config.snapback_fix == SnapbackFix::AnchorNextFrame;

@@ -13,6 +13,7 @@ use crate::mapping::ba::online_calibration::OnlineCalibrationConfig;
 use crate::mapping::ba::outlier_erase::OutlierErase;
 use crate::mapping::ba::visual_information::VisualInformation;
 use crate::mapping::ba::{LargeWindow, LocalBaParams};
+use crate::mapping::map::LocalBaMerge;
 use crate::mapping::{GrowthNeighbours, KeyframeGrowth, LocalMappingMode};
 use crate::tracking::optical_flow::LkKernel;
 use crate::tracking::pose_estimation::map_projection::{KeyframeObservations, MapProjectionConfig};
@@ -528,6 +529,8 @@ pub struct LocalBaConfig {
     /// initialization, full inertial BA and loop-closure BA keep the factory
     /// calibration, while the map is written back under the estimate.
     pub online_calibration: OnlineCalibrationConfig,
+    /// Whether a merge also corrects the keyframes inserted during the solve.
+    pub merge: LocalBaMerge,
 }
 
 /// Cap of `mapping.local_ba.active_keyframes`: the reduced system is
@@ -546,6 +549,7 @@ impl Default for LocalBaConfig {
             boundary: params.boundary,
             large_window: params.large_window,
             online_calibration: params.online_calibration,
+            merge: params.merge,
         }
     }
 }
@@ -852,6 +856,9 @@ impl fmt::Display for SystemConfig {
         }
         if ba.large_window != LargeWindow::default() {
             writeln!(f, "  local BA large window: {:?}", ba.large_window)?;
+        }
+        if ba.merge != LocalBaMerge::default() {
+            writeln!(f, "  local BA merge: {:?}", ba.merge)?;
         }
         if ba.online_calibration.is_enabled() {
             writeln!(
