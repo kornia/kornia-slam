@@ -54,7 +54,8 @@ impl PoseGraphEdge for PgoEdge {}
 impl PoseGraphEdge for InformationEdge {}
 
 // The PgoEdge path is the pre-information solver verbatim: same residual, same per-component
-// cost sum, no robust weight. `optimize_pose_graph_output_matches_its_golden_fingerprint` holds it.
+// cost sum, no robust weight. `ScalarWeights` information reproduces its output bits, which
+// `pose_graph_output_matches_its_golden_fingerprint` pins.
 impl sealed::EdgeTerm for PgoEdge {
     fn pose_a(&self) -> usize {
         self.pose_a

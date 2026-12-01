@@ -37,7 +37,7 @@ pub(crate) use worker::LoopSolver;
 #[cfg(test)]
 use closer::{gap_link, keyframe_poses, snapshot_graph_config, solve_in_graph};
 #[cfg(test)]
-use pose_graph::{max_gravity_alignment_error, pose_graph_cost};
+use pose_graph::max_gravity_alignment_error;
 #[cfg(test)]
 use verification::verification_input;
 
