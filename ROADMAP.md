@@ -89,9 +89,9 @@ Each lane links its open issues. Status, owner and dependencies are on the issue
 
 ## Done
 
-The [#180 stack](https://github.com/kornia/kornia-slam/pull/180) (PRs #209-#247) landed on main:
+The [#180 stack](https://github.com/kornia/kornia-slam/pull/180) (PRs [#209](https://github.com/kornia/kornia-slam/pull/209) to [#247](https://github.com/kornia/kornia-slam/pull/247)) landed on main:
 
-- #180 split into stacked, reviewable PRs
+- [#180](https://github.com/kornia/kornia-slam/pull/180) split into stacked, reviewable PRs
 - General kernels moved to kornia-rs: Fisheye624, `Pose3d::camera_centre`, two-camera
   triangulation, rig PnP, analytic pose refine, dense Cholesky and Schur complement, table
   remap, GFTT and sub-pixel corners, window-only LK
