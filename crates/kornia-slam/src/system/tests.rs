@@ -2537,6 +2537,78 @@ mod recovery_after_loss {
         assert_eq!(system.last_skip, Some(SkipKind::Reseeding));
     }
 
+    /// The loss was already running, so no new lost run; the give-up keeps
+    /// the inertial state and its frame stalls the re-seed.
+    #[test]
+    fn reseed_counters_count_a_kept_give_up_and_its_stalled_frame() {
+        let mut system = kept(7.0);
+        system.inertial.latest_image_timestamp_sec = Some(15.0);
+        system.process_imu(&level_samples(14.0, 400, Vec3F64::ZERO));
+        let mut status = TrackingStatus::Skipped;
+        system.recover_or_coast(&mut status, stereo_frame(140), centred_at(7.0), 15.0);
+
+        let stage = system.stage_counters();
+        assert_eq!((stage.coast.lost_runs, stage.coast.give_ups), (0, 1));
+        let reseed = stage.reseed;
+        assert_eq!(
+            (
+                reseed.reseeds_kept,
+                reseed.reseeds_cold,
+                reseed.reseeds_held,
+                reseed.reseed_stall_frames
+            ),
+            (1, 0, 0, 1)
+        );
+    }
+
+    #[test]
+    fn reseed_counters_count_a_held_seed() {
+        let mut system = held(7.0);
+        system.inertial.latest_image_timestamp_sec = Some(15.0);
+        system.process_imu(&level_samples(14.0, 400, Vec3F64::ZERO));
+        assert!(system.give_up(&stereo_frame(140), 5.0));
+        let reseed = system.stage_counters().reseed;
+        assert_eq!((reseed.reseeds_kept, reseed.reseeds_held), (1, 1));
+    }
+
+    /// A new loss on an empty map: one lost run, given up at once and cold.
+    #[test]
+    fn coast_counters_count_a_lost_run_and_a_cold_give_up() {
+        let mut system = lost_metric_system(7.0, |_| {});
+        system.state.mark_tracked();
+        let mut status = TrackingStatus::Skipped;
+        system.recover_or_coast(&mut status, stereo_frame(140), centred_at(7.0), 15.0);
+
+        let stage = system.stage_counters();
+        assert_eq!((stage.coast.lost_runs, stage.coast.give_ups), (1, 1));
+        assert_eq!(
+            (stage.reseed.reseeds_cold, stage.reseed.reseeds_kept),
+            (1, 0)
+        );
+    }
+
+    /// A re-seed with `own_window_keyframes: 2` opens its window with the
+    /// seed keyframe and fills it with the next.
+    #[test]
+    fn reseed_counters_count_an_own_window_opened_and_filled() {
+        let mut system = lost_metric_system(7.0, |orb| {
+            orb.tracking_loss.reseed.keep_inertial = true;
+            orb.tracking_loss.reseed.min_seed_points = 10;
+            orb.tracking_loss.reseed.own_window_keyframes = 2;
+        });
+        system.inertial.latest_image_timestamp_sec = Some(15.0);
+        system.process_imu(&level_samples(14.0, 400, Vec3F64::ZERO));
+        assert!(system.give_up(&stereo_frame(140), 5.0));
+        let pose = system.state.pose_world_to_cam;
+        let booted = system.bootstrap_step(seeding_frame(141, pose), 15.05);
+        assert_eq!(booted.status, TrackingStatus::KeyframeAccepted);
+        assert_eq!(system.stage_counters().reseed.own_windows_opened, 1);
+
+        system.count_own_window_keyframe();
+
+        assert_eq!(system.stage_counters().reseed.own_windows_filled, 1);
+    }
+
     /// A re-seed frame through the public entry point reports `Reseeding` on
     /// its result, where the trajectory writer reads it.
     #[test]
@@ -2860,6 +2932,34 @@ mod recovery_after_loss {
         assert_eq!(system.inertial.last_keyframe_timestamp_sec, Some(11.6));
         assert_eq!(system.map.lock().unwrap().keyframes().len(), keyframes);
         assert_eq!(system.run_counters().relocalizations_after_give_up, 1);
+    }
+
+    /// A try against the closer's database that finds nothing, then an
+    /// adoption through the seam.
+    #[test]
+    fn relocalization_counters_count_attempts_and_adoptions() {
+        let (mut system, _vocabulary) = given_up_with_closer("reloc-counters", true);
+        assert!(!system.relocalize_with(&stereo_frame(141), 11.6, true));
+        let counters = system.stage_counters().relocalization;
+        assert_eq!(
+            (
+                counters.relocalization_attempts,
+                counters.relocalization_refused_jump,
+                counters.relocalizations_adopted
+            ),
+            (1, 0, 0)
+        );
+
+        let pose = system.state.pose_world_to_cam;
+        system.bootstrap_step_with(seeding_frame(142, pose), 11.65, relocalized_far);
+
+        assert_eq!(
+            system
+                .stage_counters()
+                .relocalization
+                .relocalizations_adopted,
+            1
+        );
     }
 
     /// The next keyframe has no IMU edge across the jump, joins keyframe 40

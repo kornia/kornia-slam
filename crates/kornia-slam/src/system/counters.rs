@@ -80,3 +80,89 @@ pub struct StillnessCounters {
     /// Runs carried across a keyframe inserted on a still frame.
     pub runs_carried: u64,
 }
+
+/// Tracking losses and what the frames of a loss did; all zero on a run
+/// that never lost tracking.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CoastCounters {
+    /// Losses: rejected frames that started a lost interval.
+    pub lost_runs: u64,
+    /// Losses that ran past their grace period and ended the map.
+    pub give_ups: u64,
+    /// Coasted frames by their final [`SkipKind::Coasting`].
+    pub coast_inertial_trusted: u64,
+    pub coast_inertial_untrusted: u64,
+    pub coast_visual: u64,
+    /// Coasted frames the runaway check judged too fast to trust.
+    pub coast_runaway_frames: u64,
+    /// Keyframes and anchors inserted at the coasted pose while lost.
+    pub lost_keyframes: u64,
+    pub lost_anchors: u64,
+    /// Keyframes due while lost but refused for a runaway coast.
+    pub lost_keyframes_refused_runaway: u64,
+}
+
+impl CoastCounters {
+    /// Counts a frame by its final skip reason.
+    pub(crate) fn record_skip(&mut self, skip: Option<SkipKind>) {
+        match skip {
+            Some(SkipKind::Coasting {
+                inertial: true,
+                trusted: true,
+            }) => self.coast_inertial_trusted += 1,
+            Some(SkipKind::Coasting {
+                inertial: true,
+                trusted: false,
+            }) => self.coast_inertial_untrusted += 1,
+            Some(SkipKind::Coasting {
+                inertial: false, ..
+            }) => self.coast_visual += 1,
+            _ => {}
+        }
+    }
+}
+
+/// The counters of every stage beside the per-frame estimators', each owned
+/// by the stage that increments it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StageCounters {
+    pub loop_closure: crate::loop_closure::LoopCounters,
+    pub reseed: super::ReseedCounters,
+    pub relocalization: super::RelocalizationCounters,
+    pub coast: CoastCounters,
+    pub ba_writeback: crate::mapping::BaWritebackCounters,
+    pub growth_queue: crate::mapping::GrowthQueueCounters,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coast_counters_count_frames_by_their_final_skip_kind() {
+        let mut counters = CoastCounters::default();
+        let coasting = |inertial, trusted| Some(SkipKind::Coasting { inertial, trusted });
+        for skip in [
+            coasting(true, true),
+            coasting(true, false),
+            coasting(true, false),
+            coasting(false, false),
+            Some(SkipKind::Reseeding),
+            Some(SkipKind::Bootstrap),
+            None,
+        ] {
+            counters.record_skip(skip);
+        }
+        assert_eq!(
+            counters,
+            CoastCounters {
+                coast_inertial_trusted: 1,
+                coast_inertial_untrusted: 2,
+                coast_visual: 1,
+                ..Default::default()
+            }
+        );
+    }
+}
