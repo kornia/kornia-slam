@@ -171,6 +171,74 @@ mod tests {
         assert!(!text.contains("NaN") && !text.contains("inf"), "{text}");
     }
 
+    /// Pins today's text, so the counter lines added later leave it alone.
+    #[test]
+    fn the_tracking_summary_text_is_pinned() {
+        let mut c = kornia_slam::system::RunCounters::default();
+        c.pose_inertial_solves = 1;
+        c.pose_inertial_keyframe_anchored = 2;
+        c.pose_inertial_prior_dropped = 3;
+        c.pose_inertial_rejects = 4;
+        c.imu_trust_lost = 5;
+        c.pose_innovation_judged = 6;
+        c.pose_innovation_over = 7;
+        c.pose_innovation_rejects = 8;
+        c.pose_innovation_unavailable = 9;
+        c.pose_innovation_scale_milli_max = 10;
+        c.relocalizations_while_lost = 11;
+        c.relocalizations_after_give_up = 12;
+        assert_eq!(
+            tracking_summary(&c),
+            "[summary] tracking pose_inertial_solves=1 pose_inertial_keyframe_anchored=2 \
+             pose_inertial_prior_dropped=3 pose_inertial_rejects=4 imu_trust_lost=5 \
+             pose_innovation_judged=6 pose_innovation_over=7 pose_innovation_rejects=8 \
+             pose_innovation_unavailable=9 pose_innovation_scale_milli_max=10 \
+             relocalizations_while_lost=11 relocalizations_after_give_up=12"
+        );
+    }
+
+    #[test]
+    fn the_stillness_summary_text_is_pinned() {
+        let mut c = kornia_slam::system::StillnessCounters::default();
+        c.still_frames = 1;
+        c.still_runs = 2;
+        c.keyframe_asks_withheld = 3;
+        c.heartbeat_keyframes = 4;
+        c.still_quality_keyframes = 5;
+        c.lost_keyframes_withheld = 6;
+        c.runs_closed_imu = 7;
+        c.runs_closed_image = 8;
+        c.vouched_image = 9;
+        c.vouched_imu = 10;
+        c.runs_carried = 11;
+        assert_eq!(
+            stillness_summary(&c),
+            "[summary] stillness still_frames=1 still_runs=2 keyframe_asks_withheld=3 \
+             heartbeat_keyframes=4 still_quality_keyframes=5 lost_keyframes_withheld=6 \
+             runs_closed_imu=7 runs_closed_image=8 vouched_image=9 vouched_imu=10 runs_carried=11"
+        );
+    }
+
+    #[test]
+    fn the_flow_summary_text_is_pinned() {
+        let c = kornia_slam::system::FlowCounters {
+            flow_frames: 1,
+            flow_keyframe_due: 2,
+            flow_refused: 3,
+            flow_unavailable: 4,
+            flow_due_orb_rejected: 5,
+            flow_seeds: 6,
+            flow_inliers: 7,
+            klt_errors: 8,
+            snap_errors: 9,
+        };
+        assert_eq!(
+            flow_summary(&c),
+            "[summary] flow flow_frames=1 flow_keyframe_due=2 flow_refused=3 flow_unavailable=4 \
+             flow_due_orb_rejected=5 flow_seeds=6 flow_inliers=7 klt_errors=8 snap_errors=9"
+        );
+    }
+
     #[test]
     fn relocalizations_while_lost_print_only_when_counted() {
         let mut counters = kornia_slam::system::RunCounters::default();
