@@ -198,7 +198,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let n_frames_hint = source.n_frames_hint();
     let recording = session_recorder.is_some();
-    let (mut system, klt_first) = build_system(run, rig, args.debug, recording, tui_active)?;
+    let (mut system, groups) = build_system(run, rig, args.debug, recording, tui_active)?;
     #[cfg(feature = "viz")]
     let rerun = spawn_rerun(&args, &system)?;
     let scored = scored_outputs(&args, system.rig().camera_to_body())?;
@@ -213,7 +213,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &mut outputs,
         args.pace_timestamps,
     )?;
-    run::finish(report, &mut system, outputs, klt_first)
+    run::finish(report, &mut system, outputs, groups)
 }
 
 /// The `--session-out` recorder, created now so a path that cannot be
@@ -235,14 +235,14 @@ fn open_session(
 }
 
 /// The system the run file describes, with the startup lines it prints;
-/// also whether `flow.first` is on, for the flow summary.
+/// also the counter lines its run file turns on.
 fn build_system(
     run: RunConfig,
     rig: kornia_sensors::SensorRig,
     debug: bool,
     recording: bool,
     tui_active: bool,
-) -> Result<(SlamSystem, bool), Box<dyn std::error::Error>> {
+) -> Result<(SlamSystem, summary::SummaryGroups), Box<dyn std::error::Error>> {
     let Some(orb) = run.system.pipeline.orb() else {
         return Err(kornia_slam::ConfigError::PipelineNotOrbSlam.into());
     };
@@ -250,7 +250,7 @@ fn build_system(
         .loop_closing
         .vocabulary()
         .map(std::path::Path::to_path_buf);
-    let klt_first = orb.flow.first.min_tracks().is_some();
+    let groups = summary::SummaryGroups::of(orb);
     let mut system = SlamSystem::build(run.system, rig).map_err(|e| e.to_string())?;
     system.set_debug(debug);
     if recording {
@@ -275,7 +275,7 @@ fn build_system(
             baseline * camera.fx,
         );
     }
-    Ok((system, klt_first))
+    Ok((system, groups))
 }
 
 /// `--rerun-stream`: a spawned viewer, with the primary camera to draw.

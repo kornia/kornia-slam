@@ -30,7 +30,7 @@ fn vocabulary(run: &RunConfig) -> Option<&Path> {
     orb.loop_closing.vocabulary()
 }
 
-fn configs_dir() -> PathBuf {
+pub(crate) fn configs_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../configs")
 }
 

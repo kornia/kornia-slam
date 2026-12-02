@@ -409,7 +409,7 @@ pub fn finish(
     report: RunReport,
     system: &mut SlamSystem,
     mut outputs: RunOutputs,
-    klt_first: bool,
+    groups: summary::SummaryGroups,
 ) -> Result<(), Error> {
     let session_path = outputs.session_path.as_str();
     if let Some(error) = report.error {
@@ -442,7 +442,7 @@ pub fn finish(
             report.repeated_stamps
         );
     }
-    summary::print_counters(system, klt_first);
+    summary::print_counters(system, groups);
     if let Some(pacing) = &report.pacing {
         eprintln!("{}", summary::pacing(pacing));
     }
@@ -758,7 +758,12 @@ mod tests {
         };
         let outputs = RunOutputs::new(None, None, String::new(), None, scored);
 
-        let result = finish(RunReport::default(), &mut system, outputs, false);
+        let result = finish(
+            RunReport::default(),
+            &mut system,
+            outputs,
+            summary::SummaryGroups::default(),
+        );
 
         assert!(result.is_err());
     }
