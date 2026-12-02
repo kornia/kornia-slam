@@ -95,7 +95,7 @@ use crate::mapping::ba::LocalBaParams;
 use crate::mapping::keyframe_mapping::{
     self, KeyframeGrowthPlan, KeyframeGrowthResult, KeyframeInsertion, TrackedMatches,
 };
-use crate::mapping::local_mapping::{GrowthJob, GrowthSubmission};
+use crate::mapping::local_mapping::{GrowthJob, GrowthQueueCounters, GrowthSubmission};
 use crate::mapping::map::{
     InertialAlignmentError, Keyframe, LocalBaMergeResult, Map, MapInsertion, MapMutationError,
     MapPoint,
@@ -261,6 +261,7 @@ pub struct SlamSystem {
     growth_min_baseline_ratio: f64,
     // The newest keyframe whose queued growth has come back (`KeyframeGrowth::Mapping`).
     growth_done_through: Option<usize>,
+    growth_queue: GrowthQueueCounters,
     // Place recognition for every keyframe, and loop closing when configured.
     loop_closer: Option<LoopCloser>,
     loop_closure_events: Vec<LoopClosureEvent>,
@@ -406,6 +407,7 @@ impl SlamSystem {
             local_ba: settings.local_ba,
             state: SystemState::new(),
             inertial: InertialState::new(),
+            growth_queue: GrowthQueueCounters::default(),
             loop_closer,
             loop_closure_events: Vec::new(),
             frontend,
@@ -3625,8 +3627,10 @@ impl SlamSystem {
                 triangulation_config: self.two_view_init_config.triangulation_config.clone(),
                 min_baseline_ratio: self.growth_min_baseline_ratio,
             };
-            plan = match self.local_mapping.submit_growth(job) {
-                GrowthSubmission::Accepted => {
+            let submission = self.local_mapping.submit_growth(job);
+            self.growth_queue.record(&submission);
+            plan = match submission {
+                GrowthSubmission::Accepted { .. } => {
                     // Synchronous mapping has grown it already, in the inline order.
                     self.apply_growth_results();
                     return;
@@ -3671,6 +3675,8 @@ impl SlamSystem {
             return;
         }
         for outcome in self.local_mapping.drain_growth() {
+            self.growth_queue
+                .note_lag(self.next_frame_idx.saturating_sub(outcome.keyframe_idx + 1));
             self.growth_done_through = self.growth_done_through.max(Some(outcome.keyframe_idx));
             self.report_growth(outcome.keyframe_idx, &outcome.result);
         }

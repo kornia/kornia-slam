@@ -1072,6 +1072,24 @@ mod windowed_flow {
         assert_eq!(system.tracker.tracks().len(), 9);
     }
 
+    /// One job queued while the worker waits on the map, back after frame 1:
+    /// one frame after its keyframe 0.
+    #[test]
+    fn growth_queue_counters_count_a_queued_job_and_its_lag() {
+        let (mut system, plan) = growing_on_the_worker();
+        let map = Arc::clone(&system.map);
+        {
+            let _held = map.lock().unwrap();
+            system.grow_keyframe(0, plan);
+        }
+        system.finish();
+        let mut expected = crate::mapping::GrowthQueueCounters::default();
+        expected.growth_queued = 1;
+        expected.growth_queue_max = 1;
+        expected.growth_lag_frames_max = 1;
+        assert_eq!(system.growth_queue, expected);
+    }
+
     /// Off `WindowedU8` a landmark cannot be carried past the frame after its
     /// keyframe, so growth landing later would never be adopted.
     #[test]

@@ -987,7 +987,7 @@ mod tests {
             insert_and_grow(&synchronous, &ids, |plan| {
                 assert!(matches!(
                     sync_mapping.submit_growth(job(plan)),
-                    GrowthSubmission::Accepted
+                    GrowthSubmission::Accepted { .. }
                 ));
             });
             assert_eq!(sync_mapping.drain_growth().len(), 3);
@@ -1119,7 +1119,7 @@ mod tests {
                 let _held = map.lock().unwrap();
                 while let Some(job) = next.take() {
                     match mapping.submit_growth(job) {
-                        GrowthSubmission::Accepted => next = pending.next(),
+                        GrowthSubmission::Accepted { .. } => next = pending.next(),
                         GrowthSubmission::Full(job) => {
                             refused += 1;
                             next = Some(job);
@@ -1140,7 +1140,7 @@ mod tests {
             // Refill whenever a slot frees, until every keyframe is in.
             while let Some(job) = next.take() {
                 match mapping.submit_growth(job) {
-                    GrowthSubmission::Accepted => next = pending.next(),
+                    GrowthSubmission::Accepted { .. } => next = pending.next(),
                     GrowthSubmission::Full(job) => next = Some(job),
                     GrowthSubmission::Stopped(_) => panic!("the worker stopped"),
                 }
