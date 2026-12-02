@@ -3,7 +3,7 @@
 This roadmap sets a direction, not a commitment. It holds goals, lanes and how we work.
 Per-item status lives in GitHub issue labels, not here.
 
-**Work queues:** [ready for agents](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Aagent-ready+label%3Astatus%3Aready) · [ready](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Astatus%3Aready) · [blocked](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Astatus%3Ablocked) · [in progress](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Astatus%3Ain-progress) · [needs dataset runs](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Astatus%3Aneeds-data)
+**Work queues:** [ready for agents](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Aagent-ready+label%3Astatus%3Aready+-is%3Ablocked) · [ready](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Astatus%3Aready+-is%3Ablocked) · [blocked](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+is%3Ablocked) · [in progress](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Astatus%3Ain-progress) · [needs dataset runs](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Astatus%3Aneeds-data)
 
 How to pick up and land work: [CONTRIBUTING.md](CONTRIBUTING.md).
 
@@ -35,7 +35,8 @@ SLAM against SLAM.
 
 ## Lanes
 
-Each lane links its open issues. Status, owner and dependencies are on the issues.
+Each lane links its open issues. Status, owner and dependencies are on the issues. Dependencies
+are native GitHub "blocked by" relationships, which also link issues in other repositories.
 
 - **Reviewable code** ([open](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Alane%3Areviewable)).
   Code that people and agents can review and change safely: small modules, clear state

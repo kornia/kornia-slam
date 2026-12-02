@@ -5,20 +5,28 @@ Direction and lanes live in [ROADMAP.md](ROADMAP.md). This file says how to take
 
 ## Agents and maintainers
 
-Agents and people follow the same rules. GitHub issues and their labels are the
-single source of truth for what is open, claimed or blocked.
+Agents and people follow the same rules, and [AI_POLICY.md](AI_POLICY.md) (the org-wide Kornia
+AI policy) applies to both. Agents work for a named human submitter, who verifies, explains and
+answers for what they produce; agent workflow is in [AGENTS.md](AGENTS.md). GitHub issues, their
+labels and their native "blocked by" dependencies are the single source of truth for what is
+open, claimed or blocked.
 
 ### Find work
 
 Open the work queues (links in [ROADMAP.md](ROADMAP.md)) or list issues:
 
 ```bash
-gh issue list --repo kornia/kornia-slam --label agent-ready --label status:ready
-gh issue list --repo kornia/kornia-slam --label lane:accuracy --label status:ready
+gh issue list --repo kornia/kornia-slam --search 'label:agent-ready label:status:ready -is:blocked'
+gh issue list --repo kornia/kornia-slam --search 'label:lane:accuracy label:status:ready -is:blocked'
+gh issue list --repo kornia/kornia-slam --search 'is:blocked'
 ```
 
-- `agent-ready`: fully specified; take it without asking.
-- `status:ready`: nothing blocks it. `status:blocked`: wait for the `Blocked by: #N` issues.
+- `agent-ready`: fully specified; an agent may implement it without asking. A human submitter
+  verifies, explains and answers for the result. Never on the same issue as `good first issue`.
+- `good first issue`: for people learning the codebase; do not solve it with AI tools.
+- `status:ready`: nothing blocks it. `status:blocked`: wait for the issues it is blocked by.
+- Dependencies are native GitHub "blocked by" relationships (issue sidebar, Relationships);
+  they work across repositories, e.g. on a kornia-rs issue. `is:blocked` lists blocked issues.
 - `status:needs-data`: the decision needs dataset runs; a maintainer runs or schedules them.
 - `size:S/M/L`: under a day, a few days, a week or more.
 
@@ -26,10 +34,11 @@ New roadmap work uses the **Roadmap item** issue form.
 
 ### Claim
 
-1. Assign yourself and comment "taking this" with a one-line plan.
-2. Open a draft PR early that links the issue (`Closes #N`).
-3. One claim per person or agent at a time per issue. Do not take an assigned issue.
-4. No progress for 7 days: unassign yourself and comment what you learned. Others may then take it.
+1. Check assignees, comments and linked PRs. Do not take an assigned or claimed issue.
+2. Assign yourself and comment "taking this" with a one-line plan.
+3. Open a draft PR that links the issue (`Closes #N`) within 7 days, or the claim lapses and
+   others may take the issue after saying so. Unassign yourself and comment what you learned.
+4. One claim per person at a time per issue. Your agents count as you; one agent per issue.
 
 ### Branches, commits, PRs
 
@@ -37,7 +46,10 @@ New roadmap work uses the **Roadmap item** issue form.
 - [Conventional Commits](https://www.conventionalcommits.org) with a scope, e.g. `fix(tracking): …`.
 - One concern per PR. Large work lands as stacked PRs, each reviewable on its own.
 - Never force-push a shared branch. Force-push your own branch only before review starts.
-- The PR description states what changed and why, breaking changes, and numbers where relevant.
+- The PR description follows [the PR template](.github/pull_request_template.md): what changed
+  and why, breaking changes, numbers where relevant, and the AI disclosure.
+- Commits with AI-written content carry `Assisted-by: <agent>:<model>`; a tool-added
+  `Co-Authored-By:` AI trailer is also accepted.
 
 ### Local gate
 
@@ -61,7 +73,9 @@ For changes that can affect accuracy or runtime, also run the issue's dataset A/
 
 ### Review
 
-A PR merges after one maintainer approval and green CI. Reviewers check:
+A PR merges after one human maintainer approval and green CI; AI review is advisory. A
+maintainer who ran an agent may approve and admin-merge that PR alone, with the disclosure
+filled in ([AI_POLICY.md](AI_POLICY.md) §3). Reviewers check:
 
 - the issue's acceptance criteria, each one met or explained;
 - defaults bit-identical, or the change and its numbers stated;

@@ -1,3 +1,5 @@
+@AGENTS.md
+
 # CLAUDE.md
 
 Guidance for AI agents and human contributors working in this repository.

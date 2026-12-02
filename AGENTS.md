@@ -1,0 +1,48 @@
+# AGENTS.md
+
+Guide for AI coding agents in kornia-slam. Claude Code loads it through `CLAUDE.md`. Other agents:
+read [CLAUDE.md](CLAUDE.md) too, for code conventions, build commands and architecture.
+
+Rules come from [AI_POLICY.md](AI_POLICY.md) (org-wide), [CONTRIBUTING.md](CONTRIBUTING.md) (how to
+take and land work) and [ROADMAP.md](ROADMAP.md) (direction). If this file disagrees with them,
+they win.
+
+## Before you start
+
+- You work for a named human submitter. They verify, explain and answer for what you produce.
+  Do not open pull requests, issues or comments that they did not ask for.
+- Take work from issues labelled `agent-ready` and `status:ready` that nothing blocks (`-is:blocked`).
+  Never take an issue labelled `good first issue`.
+- Check assignees, comments and linked pull requests. If someone has claimed the issue, stop.
+- Claim: comment "taking this" with a one-line plan, then open a draft pull request with
+  `Closes #N` within 7 days. One agent per issue.
+
+## While you work
+
+- Stay inside the issue's scope. Comment on the issue and wait for a maintainer before you change
+  a default or shipped config, break a public API, add a dependency, or promote or delete an
+  opt-in knob. Open a new issue for anything else you find.
+- Reuse kornia-rs and this workspace before writing new code (CLAUDE.md, Core Principles).
+
+## Before you ask for review
+
+- Run the local gate in CONTRIBUTING.md (fmt, clippy, tests, docs, link check) and report what
+  passed, what failed and what you did not run.
+- For changes that can affect accuracy or runtime, run the issue's dataset A/B
+  (`scripts/eval/README.md`) against the base branch and paste the numbers.
+- Fill in `.github/pull_request_template.md`, including the AI disclosure. Say honestly what the
+  human did; if they only asked for the task, say so.
+- Commits: Conventional Commits with a scope, plus `Assisted-by: <agent>:<model>` (a tool-added
+  `Co-Authored-By:` AI trailer also counts).
+- End any pull request body, issue, comment or review you post with
+  `Posted on behalf of @<github-handle> by <Agent> (<model>).`
+
+## Review guidelines
+
+For agents asked to review a pull request (Copilot, Codex, Claude):
+
+- Check the issue's acceptance criteria, each met or explained.
+- Defaults bit-identical, or the change and its numbers stated.
+- Tests for new behaviour; a regression test for a fix.
+- Nothing beyond the issue's scope; CLAUDE.md conventions.
+- Do not speculate about whether AI was used. Your review is advisory; a human maintainer approves.
