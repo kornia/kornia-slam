@@ -1083,10 +1083,12 @@ mod windowed_flow {
             system.grow_keyframe(0, plan);
         }
         system.finish();
-        let mut expected = crate::mapping::GrowthQueueCounters::default();
-        expected.growth_queued = 1;
-        expected.growth_queue_max = 1;
-        expected.growth_lag_frames_max = 1;
+        let expected = crate::mapping::GrowthQueueCounters {
+            growth_queued: 1,
+            growth_queue_max: 1,
+            growth_lag_frames_max: 1,
+            ..Default::default()
+        };
         assert_eq!(system.growth_queue, expected);
     }
 
