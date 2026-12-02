@@ -31,7 +31,7 @@ rerun = { version = "0.29.2", optional = true }
 ratatui = { version = "0.29", default-features = false, features = ["crossterm"] }
 crossterm = "0.28"
 libc = "0.2"
-depthai = { version = "0.1", optional = true }
+sensor-oak = { git = "https://github.com/kornia/sensor-rt", rev = "d04c3e2a15fe16d878b8f1942a6fd577ded7d7ab", optional = true }
 nokhwa = { version = "0.10", optional = true, default-features = false, features = ["input-native", "decoding"] }
 mcap = "0.21"
 ciborium = "0.2"
@@ -44,5 +44,7 @@ thiserror = "2"
 [features]
 default = ["viz"]
 viz = ["dep:rerun"]
-oakd = ["dep:depthai"]
+oakd = ["dep:sensor-oak"]
+# Builds depthai-core from source (see kornia/depthai-rs) instead of using DEPTHAI_PREFIX.
+oakd-vendored = ["oakd", "sensor-oak/vendored"]
 uvc = ["dep:nokhwa"]

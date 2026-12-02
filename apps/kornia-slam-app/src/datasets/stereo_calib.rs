@@ -1,8 +1,8 @@
-//! YAML stereo calibration for non-rectified sources (e.g. OAK-D mono pair).
+//! Stereo calibration for non-rectified sources (e.g. an OAK-D mono pair).
 //!
-//! A device's factory calibration (per-camera intrinsics + Brown-Conrady
-//! distortion, plus the left→right extrinsic) is dumped to YAML once and loaded
-//! here to build a [`StereoRectifier`]. Distortion is the 8-coefficient OpenCV
+//! Per-camera intrinsics + Brown-Conrady distortion, plus the left→right
+//! extrinsic, loaded from YAML or read off a device, to build a
+//! [`StereoRectifier`]. Distortion is the 8-coefficient OpenCV
 //! order `[k1, k2, p1, p2, k3, k4, k5, k6]`; the rotation is row-major 3×3 and
 //! the translation is in metres.
 //!
@@ -15,29 +15,30 @@ use serde::Deserialize;
 
 use kornia_3d::stereo::{CameraCalib, StereoError, StereoRectifier};
 
+/// One eye's pinhole intrinsics (pixels) and distortion.
 #[derive(Deserialize)]
-struct CamYaml {
-    fx: f64,
-    fy: f64,
-    cx: f64,
-    cy: f64,
+pub struct StereoEye {
+    pub fx: f64,
+    pub fy: f64,
+    pub cx: f64,
+    pub cy: f64,
     /// `[k1, k2, p1, p2, k3, k4, k5, k6]` (OpenCV order).
-    distortion: [f64; 8],
+    pub distortion: [f64; 8],
 }
 
-/// Deserialized stereo calibration (see module docs for the schema).
+/// Stereo calibration (see module docs for the conventions).
 #[derive(Deserialize)]
 pub struct StereoCalib {
     /// Image width (pixels) both views are calibrated for.
     pub width: usize,
     /// Image height (pixels) both views are calibrated for.
     pub height: usize,
-    left: CamYaml,
-    right: CamYaml,
-    /// Left→right rotation, row-major 3×3.
-    r_left_to_right: [f64; 9],
+    pub left: StereoEye,
+    pub right: StereoEye,
+    /// Left→right rotation (`X_right = R · X_left + t`), row-major 3×3.
+    pub r_left_to_right: [f64; 9],
     /// Left→right translation in metres.
-    t_left_to_right_m: [f64; 3],
+    pub t_left_to_right_m: [f64; 3],
 }
 
 impl StereoCalib {
@@ -49,7 +50,7 @@ impl StereoCalib {
 
     /// Builds a [`StereoRectifier`] from this calibration.
     pub fn rectifier(&self) -> Result<StereoRectifier, StereoError> {
-        let calib = |c: &CamYaml| CameraCalib {
+        let calib = |c: &StereoEye| CameraCalib {
             width: self.width,
             height: self.height,
             fx: c.fx,

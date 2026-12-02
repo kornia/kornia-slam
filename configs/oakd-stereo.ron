@@ -1,9 +1,9 @@
-// Live OAK-D (CamB + CamC), rectified online; requires `--features oakd`.
-// For mono (CamB), drop calib and the sensors line and set width/height/fps.
+// Live OAK-D (CamB + CamC), rectified online with the device's factory
+// calibration; requires `--features oakd`. Add `calib: "<yaml>"` to override it.
+// For mono (CamB), drop the sensors line.
 (
     source: Oakd((
         fps: 30.0,
-        calib: "../data/oakd_calib.yaml",
     )),
     system: (
         version: 1,

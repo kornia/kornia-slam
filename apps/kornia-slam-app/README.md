@@ -37,6 +37,7 @@ cargo run --release -p kornia-slam-app -- --config run.ron
 | `tumvi-imu.ron` | TUM-VI fisheye sequence with the IMU |
 | `mcap-stereo.ron` | MCAP recording, rectified stereo |
 | `oakd-stereo.ron` | Live OAK-D stereo (`--features oakd`) |
+| `oakd-stereo-imu.ron` | Live OAK-D stereo + IMU (`--features oakd`) |
 | `uvc.ron` | Live UVC camera (`--features uvc`) |
 
 Sensors each source can provide:
@@ -46,7 +47,7 @@ Sensors each source can provide:
 | `Euroc` | yes | yes (raw cam0 + cam1) | yes |
 | `Lamaria` | no | yes (both SLAM cameras) | yes |
 | `Mcap` | yes, with `calib` | no | no |
-| `Oakd` | yes, with `calib` | no | no |
+| `Oakd` | yes | no | yes |
 | `Hilti` | no | no | with `rotate_180: false` |
 | `TumVi` | no | no | yes |
 | `Uvc` | no | no | no |
@@ -96,40 +97,31 @@ cargo run --release -p kornia-slam-app -- --config configs/euroc.ron
 
 ## OAK-D camera
 
-Build prerequisites (`depthai-sys` builds [depthai-core](https://github.com/luxonis/depthai-core) v3 from source on first compile — ~5–10 min wall, several GB of `target/`):
+The `oakd` feature drives the camera through [`sensor-oak`](https://github.com/kornia/sensor-rt) on [depthai-rs](https://github.com/kornia/depthai-rs) (depthai-core v3.7.1). CamB + CamC stream as a time-synced raw pair and are rectified on the host with the **factory calibration read from the device**; mono drops the right view. With `imu: true` the on-board IMU is read at `imu_hz` (default 200, max 400), on the frames' clock and rotated into the CamB optical frame by the EEPROM extrinsics; the IMU lever arm is not on the EEPROM and is taken as zero.
 
-- `cmake` (3.20+) and a C/C++ toolchain (`gcc`/`g++` or `clang`)
-- `pkg-config`
-- udev rules for non-root device access — see `/etc/udev/rules.d/80-movidius.rules` in the [depthai docs](https://docs.luxonis.com/projects/api/en/latest/install/)
-- **libclang 14** (or older) so `autocxx`/bindgen can parse depthai-core headers. Clang 19+ rejects a libnop template construct used in vcpkg-installed deps; libclang is pinned at the workspace level via `.cargo/config.toml`:
+depthai-core has to be built once:
 
-  ```toml
-  [env]
-  LIBCLANG_PATH = "/usr/lib/llvm-14/lib"
-  ```
+- `oakd-vendored` builds it from depthai-rs's pinned source into `~/.cache/kornia-depthai` (needs `cmake` ≥ 3.20, `ninja`, a C++17 compiler; 10–30 min). Each depthai-core translation unit takes 1–2 GB, so on a RAM-limited machine cap the jobs with `DEPTHAI_JOBS=4`.
+- `oakd` alone links an existing install prefix given by `DEPTHAI_PREFIX` (see the depthai-rs README).
+- Non-root access needs the udev rule from the [depthai docs](https://docs.luxonis.com/software/depthai/manual-install/#Linux).
 
-  Adjust for your system, or set the env var when invoking cargo.
-
-The Rerun feature (`viz`, default-on) collides with `depthai-sys`'s vendored lz4 at link time. Until either upstream stops vendoring lz4, pass:
-
-```text
-RUSTFLAGS="-C link-arg=-Wl,--allow-multiple-definition"
-```
-
-at cargo invocation time when building with both `viz` and `oakd`.
+The binary loads `libdepthai-core.so` and its `libusb-1.0.so` at run time:
 
 ```bash
-# Live, with Rerun visualization:
-RUSTFLAGS="-C link-arg=-Wl,--allow-multiple-definition" \
-  cargo run --release -p kornia-slam-app --features oakd -- \
-  --config configs/oakd-stereo.ron --rerun-stream
+P=~/.cache/kornia-depthai/v3.7.1/x86_64-unknown-linux-gnu
+export LD_LIBRARY_PATH=$P/lib:$P/build/vcpkg_installed/x64-linux/lib
+export DEPTHAI_TELEMETRY=0  # depthai-core reports usage to Luxonis unless disabled
 
-# Live, TUI only (no Rerun, no lz4 clash):
-cargo run --release -p kornia-slam-app --no-default-features --features oakd -- \
-  --config configs/oakd-stereo.ron
+DEPTHAI_JOBS=4 cargo run --release -p kornia-slam-app --features oakd-vendored -- \
+  --config configs/oakd-stereo-imu.ron
 ```
 
-In **mono** mode intrinsics are placeholder (rough scale of the OAK-D Pro factory fx/fy at 1280×800); reading the on-device factory calibration is a TODO. In **stereo** mode (stereo cameras plus `calib`) the intrinsics come from the calibration YAML and online rectification produces metric pairs — see [Stereo mode](#stereo-mode).
+| Config | Sensors |
+| --- | --- |
+| `oakd-stereo.ron` | Stereo |
+| `oakd-stereo-imu.ron` | Stereo + IMU |
+
+Drop the `sensors` line for mono. `calib: "<yaml>"` overrides the factory calibration (see [Calibration YAML](#calibration-yaml)); its `width`/`height` then win over the run file's.
 
 ## Stereo mode
 
@@ -139,9 +131,9 @@ Selecting `cameras: Stereo` in the configuration opens a left/right pair instead
 | ------- | ------------------------------------------------------------------------ | ------------------------------------ |
 | `Euroc` | From `cam0`/`cam1` `sensor.yaml` (intrinsics + `T_BS`), computed in-proc | none                                 |
 | `Mcap`  | From a calibration YAML; left/right channels paired by timestamp         | `calib`, optionally `right_channel`  |
-| `Oakd`  | From a calibration YAML; CamB+CamC streamed and rectified online         | `calib`                              |
+| `Oakd`  | Factory calibration read off the device; CamB+CamC rectified online      | optionally `calib` to override       |
 
-EuRoC is already rectifiable from its `sensor.yaml`, so it needs no `calib`. MCAP and OAK-D record **raw** (unrectified) frames, so they need a calibration YAML.
+EuRoC is already rectifiable from its `sensor.yaml`, so it needs no `calib`. MCAP records **raw** (unrectified) frames, so it needs a calibration YAML; a live OAK-D reads its own.
 
 ### Calibration YAML
 
@@ -166,7 +158,7 @@ r_left_to_right: [1, 0, 0, 0, 1, 0, 0, 0, 1]   # row-major 3x3
 t_left_to_right_m: [-0.075, 0, 0]              # baseline in metres
 ```
 
-For an OAK-D this is the device's factory calibration (readable once via the depthai Python API's `readCalibration`) dumped to this schema.
+For an MCAP recorded from an OAK-D this is the device's factory calibration dumped to this schema.
 
 ### Examples
 
@@ -182,11 +174,9 @@ cargo run --release -p kornia-slam-app -- --config configs/mcap-stereo.ron
 
 # Live OAK-D stereo (free the device first if a daemon holds it, e.g.
 # `bubbaloop node stop oak-camera`):
-cargo run --release -p kornia-slam-app --no-default-features --features oakd -- \
+cargo run --release -p kornia-slam-app --features oakd-vendored -- \
     --config configs/oakd-stereo.ron
 ```
-
-For the live OAK-D case, stereo uses the `width`/`height` from the YAML; the run file's `width`/`height` apply to mono only. CamB/CamC are hardware-synced, so consecutive items from each queue are paired directly.
 
 ## UVC camera
 
