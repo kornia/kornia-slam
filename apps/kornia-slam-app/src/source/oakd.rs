@@ -60,7 +60,23 @@ impl OakdConfig {
             positive("imu_hz", self.imu_hz.into())?;
         }
         positive("width", self.width.into())?;
-        positive("height", self.height.into())
+        positive("height", self.height.into())?;
+        self.factory_intrinsics_match_stream()
+    }
+
+    /// depthai-core scales the factory intrinsics for a letterboxed image when a
+    /// 16:10 sensor is asked for 4:3 or narrower, but the stream is cropped, so
+    /// those sizes need a `calib` YAML.
+    fn factory_intrinsics_match_stream(&self) -> Result<(), String> {
+        let aspect = self.width as f32 / self.height as f32;
+        if self.calib.is_none() && aspect <= 1.34 {
+            return Err(format!(
+                "{}x{} is 4:3 or narrower, where the factory intrinsics do not match the \
+                 cropped stream; use a 16:10 size such as 640x400, or give `calib`",
+                self.width, self.height
+            ));
+        }
+        Ok(())
     }
 
     pub(super) fn resolve_paths(&mut self, base_dir: &Path) {

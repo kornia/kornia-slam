@@ -122,6 +122,9 @@ fn source_settings_keep_their_defaults() {
     assert_eq!(oakd.imu_hz, 200);
     assert!(oakd.calib.is_none());
 
+    // A calibration file is what makes a 4:3 stream usable.
+    parse(r#"(source: Oakd((width: 640, height: 480, calib: "oakd.yaml")))"#).unwrap();
+
     // Stereo and the IMU come from the device itself, so neither needs a file.
     parse("(source: Oakd(()), system: (version: 1, sensors: (cameras: Stereo, imu: true)))")
         .unwrap();
@@ -226,6 +229,7 @@ fn sources_are_checked_before_opening() {
         (uvc, imu, "no IMU data"),
         ("Oakd((fps: 0))", mono, "fps is 0"),
         ("Oakd((width: 0))", mono, "width is 0"),
+        ("Oakd((width: 640, height: 480))", mono, "4:3 or narrower"),
         ("Uvc((fx: -1, fy: 600, cx: 320, cy: 240))", mono, "fx is -1"),
         (
             "Uvc((fx: 600, fy: 600, cx: 320, cy: 240, height: 0))",

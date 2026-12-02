@@ -128,10 +128,12 @@ impl OakdSource {
         Pose3d::from_rt(r_rect_t, Vec3F64::ZERO)
     }
 
-    fn next_raw_pair(&mut self) -> Result<Option<RawPair>, SourceError> {
-        let Some(frame) = self.oak.next_stereo() else {
-            return Ok(None);
-        };
+    /// A live camera never ends by itself, so the driver ending the stream is a
+    /// failure, not the end of the run.
+    fn next_raw_pair(&mut self) -> Result<RawPair, SourceError> {
+        let frame = self.oak.next_stereo().ok_or_else(|| {
+            SourceError::other("OAK stream ended: device error or no frame for 5 s")
+        })?;
         let size = ImageSize {
             width: frame.width() as usize,
             height: frame.height() as usize,
@@ -148,7 +150,7 @@ impl OakdSource {
             .ok_or_else(|| SourceError::other("OAK frame has no device timestamp"))?;
         let left = Image::new(size, frame.left().to_vec()).map_err(SourceError::other)?;
         let right = Image::new(size, frame.right().to_vec()).map_err(SourceError::other)?;
-        Ok(Some(RawPair { ts_ns, left, right }))
+        Ok(RawPair { ts_ns, left, right })
     }
 }
 
@@ -174,14 +176,11 @@ impl FrameSource for OakdSource {
         if self.max_frames > 0 && self.cursor >= self.max_frames {
             return Ok(None);
         }
-        let Some(RawPair {
+        let RawPair {
             ts_ns,
             left: left_raw,
             right: right_raw,
-        }) = self.next_raw_pair()?
-        else {
-            return Ok(None);
-        };
+        } = self.next_raw_pair()?;
         let t0_ns = *self.t0_ns.get_or_insert(ts_ns);
         let (image, right) = self.rectifier.rectify(&left_raw, &right_raw)?;
 
