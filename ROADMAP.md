@@ -1,57 +1,105 @@
 # Roadmap
 
-This roadmap will keep evolving. It sets a direction, not a commitment.
+This roadmap sets a direction, not a commitment. It holds goals, lanes and how we work.
+Per-item status lives in GitHub issue labels, not here.
 
-## Deployment realism
+**Work queues:** [ready for agents](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Aagent-ready+label%3Astatus%3Aready) · [ready](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Astatus%3Aready) · [blocked](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Astatus%3Ablocked) · [in progress](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Astatus%3Ain-progress) · [needs dataset runs](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Astatus%3Aneeds-data)
 
-Themes derived from ongoing studies of industrial and egocentric deployments. These guide our backlog and evaluation, not parity with MicroAGI microSLAM or any external system, and we do not claim SOTA.
+How to pick up and land work: [CONTRIBUTING.md](CONTRIBUTING.md).
 
-- Dynamic‑object‑aware tracking — https://github.com/kornia/kornia-slam/issues/139
-- Long‑sequence consistency — https://github.com/kornia/kornia-slam/issues/140
-- Dense/TSDF consistency from fixed poses — https://github.com/kornia/kornia-slam/issues/141
-- Monocular scale (already covered) — https://github.com/kornia/kornia-slam/issues/71
-- Place recognition / loop features — https://github.com/kornia/kornia-slam/issues/48
-- Appearance‑robust relocalization — https://github.com/kornia/kornia-slam/issues/68
-- LaMAria / egocentric evaluation — https://github.com/kornia/kornia-slam/issues/78
-- Multi‑camera + IMU — https://github.com/kornia/kornia-slam/issues/138
+## Vision
 
-## Next — complete the SLAM stack
+kornia-slam grows from a visual-inertial SLAM library into a general SLAM stack: more
+sensors, richer maps, embedded targets, and a map that other systems and agents can query.
 
-- [ ] GPU acceleration of the per-frame hot paths (feature extraction, matching, KLT
-      tracking), starting with the KLT frontend from Rerun's
-      [slam-rs](https://github.com/rerun-io/examples-monorepo/tree/main/packages/slam-rs)
-- [ ] Relocalization on tracking loss, robust to appearance change (day/night, lighting) —
-      measure the degradation first ([#68](https://github.com/kornia/kornia-slam/issues/68))
-- [ ] Metric scale for monocular maps: Sim3 loop closure, and AprilTag anchoring
-      ([#71](https://github.com/kornia/kornia-slam/issues/71), [#72](https://github.com/kornia/kornia-slam/pull/72))
-- [ ] Match ORB-SLAM3 on trajectory accuracy and tracking robustness
-- [ ] Upstream general-purpose code (solvers, camera models, image ops) to
-      [kornia-rs](https://github.com/kornia/kornia-rs)
+Deployment realism guides the backlog and evaluation, from studies of industrial and
+egocentric deployments. We do not chase parity with any external system or claim SOTA.
 
-## Library structure
+- Dynamic-object-aware tracking ([#139](https://github.com/kornia/kornia-slam/issues/139))
+- Long-sequence consistency ([#140](https://github.com/kornia/kornia-slam/issues/140))
+- Dense/TSDF consistency from fixed poses ([#141](https://github.com/kornia/kornia-slam/issues/141))
+- Monocular metric scale ([#71](https://github.com/kornia/kornia-slam/issues/71))
+- Place recognition and loop features ([#48](https://github.com/kornia/kornia-slam/issues/48))
+- Appearance-robust relocalization ([#68](https://github.com/kornia/kornia-slam/issues/68))
+- Egocentric evaluation on LaMAria ([#78](https://github.com/kornia/kornia-slam/issues/78))
+- Multi-camera + IMU ([#138](https://github.com/kornia/kornia-slam/issues/138))
 
-- [ ] Pluggable feature frontend for non-ORB and learned features, e.g. XFeat ([#49](https://github.com/kornia/kornia-slam/issues/49))
-- [ ] Pluggable place recognition, including learned global descriptors such as DINOv3
-      ([#48](https://github.com/kornia/kornia-slam/issues/48))
-- [ ] Multi-camera rigs (2+ cameras), ported from Rerun's
-      [slam-rs](https://github.com/rerun-io/examples-monorepo/tree/main/packages/slam-rs)
-- [ ] Explore [Atlas](https://github.com/kornia/kornia-slam/issues/59), a manifold-native estimation and factor-graph foundation, as
-      the base for BA, VI-BA and pose-graph optimization
-- [ ] Split `SlamSystem` into tracking, mapping, inertial, and loop-closing subsystems
-- [x] Sliding-window stereo-inertial odometry as its own pipeline, `pipeline: Vio(..)` beside
-      `OrbSlam(..)` (`kornia_slam::odometry`); not yet scored on datasets
+## Goal
 
-## Tooling and integrations
+EuRoC first, then LaMAria ([#78](https://github.com/kornia/kornia-slam/issues/78)).
 
-- [ ] Pixi environment and tasks for reproducible cross-platform builds
-      ([#77](https://github.com/kornia/kornia-slam/issues/77), [#79](https://github.com/kornia/kornia-slam/pull/79))
-- [ ] ROS 2 integration via [ros2_rust](https://github.com/ros2-rust/ros2_rust)
-      ([#75](https://github.com/kornia/kornia-slam/issues/75))
+On all 11 EuRoC sequences: causal error at half of Basalt's, and faster than Basalt.
+Causal means paced replay: frames are fed at sensor rate on 2 cores, and each pose is
+written once, when its frame is tracked. Comparisons are like for like: VIO against VIO,
+SLAM against SLAM.
 
-## Experimental — sensors, maps, agents
+## Lanes
 
-- [ ] RGB-D, LiDAR and GNSS estimators, estimator fusion in odometry
-- [ ] Map representations beyond sparse landmarks — dense, TSDF, voxel, Gaussian splats ([#141](https://github.com/kornia/kornia-slam/issues/141))
-- [ ] Embedded compute targets alongside desktop/server
-- [ ] Map server exposing pose and map queries over MCP
-- [ ] Agentic SLAM — agents monitoring subsystems at runtime, switching strategies and tuning parameters
+Each lane links its open issues. Status, owner and dependencies are on the issues.
+
+- **Reviewable code** ([open](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Alane%3Areviewable)).
+  Code that people and agents can review and change safely: small modules, clear state
+  ownership, tests for every review follow-up. Why: every other lane lands faster on it.
+- **Accuracy** ([open](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Alane%3Aaccuracy)).
+  Lower causal error on EuRoC: preintegration, tracking safety, sensor-model noise,
+  thresholds from the sensor model. Why: the goal is half of Basalt's error.
+- **Real time** ([open](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Alane%3Arealtime)).
+  Hold the frame budget on 2 cores: workers off the tracking thread, no hot-path
+  allocations, a fair speed protocol. Why: an accurate result that misses the frame rate
+  is not causal.
+- **LaMAria** ([open](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Alane%3Alamaria)).
+  Raw fisheye rigs, calibration over time, and a global stage that joins segments.
+  Why: egocentric data breaks assumptions that EuRoC does not test.
+- **Upstream** ([kornia-slam](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Alane%3Aupstream),
+  [kornia-rs](https://github.com/kornia/kornia-rs/issues?q=is%3Aopen+label%3Alane%3Aupstream)).
+  General kernels (solvers, camera models, image ops) move to
+  [kornia-rs](https://github.com/kornia/kornia-rs). Why: one implementation, shared by
+  every kornia user.
+
+## How we work
+
+- **Theory first.** Before any SLAM behaviour change, write the theory and a numeric
+  prediction in the issue. A better number without a reason is not a fix.
+- **Opt-in knobs.** New behaviour ships behind a config knob that defaults to the old
+  behaviour. Defaults stay bit-identical.
+- **Promotion via [#226](https://github.com/kornia/kornia-slam/issues/226).** A knob is
+  promoted into a shipped config, or deleted, only after dataset runs tracked there.
+- **General purpose.** A new rig or dataset needs only its sensor model (calibration, IMU
+  noise, frame rate). Thresholds come from the sensor model, not from per-dataset tuning.
+
+## Longer term
+
+- GPU acceleration of the per-frame hot paths (feature extraction, matching, KLT), starting
+  with the KLT frontend from Rerun's
+  [slam-rs](https://github.com/rerun-io/examples-monorepo/tree/main/packages/slam-rs)
+- Match ORB-SLAM3 on trajectory accuracy and tracking robustness
+- Pluggable feature frontend for non-ORB and learned features, e.g. XFeat ([#49](https://github.com/kornia/kornia-slam/issues/49))
+- Pluggable place recognition, including learned global descriptors such as DINOv3 ([#48](https://github.com/kornia/kornia-slam/issues/48))
+- Multi-camera rigs (2+ cameras) ([#138](https://github.com/kornia/kornia-slam/issues/138))
+- [Atlas](https://github.com/kornia/kornia-slam/issues/59), a manifold-native estimation and
+  factor-graph foundation for BA, VI-BA and pose-graph optimization
+- Per-sensor input API ([#163](https://github.com/kornia/kornia-slam/issues/163))
+- Pixi environment for reproducible builds ([#77](https://github.com/kornia/kornia-slam/issues/77))
+- ROS 2 integration via [ros2_rust](https://github.com/ros2-rust/ros2_rust) ([#75](https://github.com/kornia/kornia-slam/issues/75))
+- RGB-D, LiDAR and GNSS estimators, and estimator fusion in odometry ([#186](https://github.com/kornia/kornia-slam/issues/186))
+- Map representations beyond sparse landmarks: dense, TSDF, voxel, Gaussian splats ([#141](https://github.com/kornia/kornia-slam/issues/141))
+- Embedded compute targets alongside desktop and server
+- A map server that exposes pose and map queries over MCP
+- Agentic SLAM: agents that monitor subsystems at runtime, switch strategies and tune parameters
+
+## Done
+
+The [#180 stack](https://github.com/kornia/kornia-slam/pull/180) (PRs [#209](https://github.com/kornia/kornia-slam/pull/209) to [#247](https://github.com/kornia/kornia-slam/pull/247)) landed on main:
+
+- [#180](https://github.com/kornia/kornia-slam/pull/180) split into stacked, reviewable PRs
+- General kernels moved to kornia-rs: Fisheye624, `Pose3d::camera_centre`, two-camera
+  triangulation, rig PnP, analytic pose refine, dense Cholesky and Schur complement, table
+  remap, GFTT and sub-pixel corners, window-only LK
+- Opt-in, awaiting promotion in [#226](https://github.com/kornia/kornia-slam/issues/226):
+  pose-inertial tracking, coast-speed gate, background loop closing, keyframe growth on the
+  mapping worker, flow-first tracking, relocalization while lost and into an older segment,
+  online and offline calibration states, rig tracking on raw fisheye cameras
+- Sliding-window stereo-inertial odometry as its own pipeline (`pipeline: Vio(..)`)
+- Wheel odometry factors in the local VI-BA
+
+See the closing comment on [#180](https://github.com/kornia/kornia-slam/pull/180) for details.
