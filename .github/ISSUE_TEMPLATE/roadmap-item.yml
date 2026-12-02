@@ -1,0 +1,88 @@
+name: Roadmap item
+description: A unit of roadmap work that an agent or a maintainer can pick up.
+title: "<area>: <short outcome>"
+body:
+  - type: markdown
+    attributes:
+      value: |
+        One concern per issue. Write so that someone new can start without asking.
+        See [CONTRIBUTING.md](https://github.com/kornia/kornia-slam/blob/main/CONTRIBUTING.md) and [ROADMAP.md](https://github.com/kornia/kornia-slam/blob/main/ROADMAP.md).
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What is wrong or missing, with evidence (numbers, logs, sequence names).
+    validations:
+      required: true
+  - type: textarea
+    id: current
+    attributes:
+      label: Current state
+      description: Paths on main (file and function names, line numbers if stable).
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: The change. For a SLAM behaviour change, state the theory and a numeric prediction.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: Tests to add, identity or golden checks, and a dataset A/B if behaviour changes.
+      placeholder: |
+        - [ ] Unit test: ...
+        - [ ] Default output bit-identical (or goldens re-pinned, numbers stated)
+        - [ ] EuRoC A/B on the 11 sequences, inside the baseline band (behaviour changes only)
+    validations:
+      required: true
+  - type: textarea
+    id: verify
+    attributes:
+      label: How to verify
+      description: Exact commands a reviewer runs.
+      render: bash
+      placeholder: |
+        cargo test -p kornia-slam <test_name>
+    validations:
+      required: true
+  - type: checkboxes
+    id: constraints
+    attributes:
+      label: Constraints
+      options:
+        - label: Defaults stay bit-identical unless this issue says otherwise.
+        - label: Theory and a numeric prediction come before any SLAM behaviour change.
+        - label: New behaviour ships as an opt-in knob first. Promotion only after dataset runs, tracked in #226.
+  - type: dropdown
+    id: lane
+    attributes:
+      label: Lane
+      options:
+        - reviewable
+        - accuracy
+        - realtime
+        - lamaria
+        - upstream
+    validations:
+      required: true
+  - type: textarea
+    id: blocked
+    attributes:
+      label: Blocked by
+      description: "One `Blocked by: #N` line per dependency. Leave empty if none."
+      placeholder: "Blocked by: #N"
+  - type: dropdown
+    id: size
+    attributes:
+      label: Size
+      description: "S: under a day. M: a few days. L: a week or more, or a stack of PRs."
+      options:
+        - S
+        - M
+        - L
+    validations:
+      required: true
