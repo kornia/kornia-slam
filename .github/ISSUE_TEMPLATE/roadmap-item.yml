@@ -73,7 +73,7 @@ body:
     id: blocked
     attributes:
       label: Blocked by
-      description: "One `Blocked by: #N` line per dependency. Leave empty if none."
+      description: "One `Blocked by: #N` line per dependency (`owner/repo#N` for another repository). Leave empty if none. Also add each one as a native GitHub dependency (issue sidebar, Relationships, Mark as blocked by), so `is:blocked` finds it."
       placeholder: "Blocked by: #N"
   - type: dropdown
     id: size
