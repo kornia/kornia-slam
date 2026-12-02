@@ -58,6 +58,8 @@ Sensors each source can provide:
 
 Command-line options are only about output and display: `--trajectory-out FILE` and its companions, and the visualizer flags below. The app does not score itself: `scripts/eval/evaluate.py` scores the `--trajectory-out` file against ground truth.
 
+`--trace-out FILE` writes one line per processed frame, as `key=value` fields: `frame timestamp_ns status skip kf pts frame_ms fe_ms x y z` (`x y z` in the frame of `--trajectory-out`), then the cumulative fields of the run's `[summary]` counter lines. `--trace-frames FROM..TO` keeps the source frames `FROM` to `TO - 1` (the index of the `[  idx]` status line); `FROM..`, `..TO` and a bare `N` also work. Neither flag is taken by `pipeline: Vio` or the subcommands.
+
 `--session-out FILE` records the run for an offline pass: the file is created at startup and written at shutdown (CBOR). `offline-ba --session FILE --trajectory-out FILE [--report FILE]` then runs one global visual-inertial BA over that recording with the run file's `offline_ba` settings, instead of an online run, and writes each keyframe's solved body pose as `timestamp_ns tx ty tz qx qy qz qw` (for EuRoC and Hilti, the dataset's own stamp). The online-only flags are refused with `offline-ba`:
 
 ```bash
