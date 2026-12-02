@@ -17,6 +17,7 @@ mod session;
 mod session_build;
 mod source;
 mod summary;
+mod trace;
 mod trajectory;
 mod tui;
 mod utils;
@@ -88,6 +89,18 @@ struct Args {
     /// shutdown to this file (CBOR), for `offline-ba`
     #[argh(option)]
     session_out: Option<String>,
+
+    /// write one `key=value` line per processed frame to this file: status,
+    /// skip reason, keyframe, map points, times, the position written by
+    /// --trajectory-out, and the cumulative fields of the [summary] counter
+    /// lines
+    #[argh(option)]
+    trace_out: Option<String>,
+
+    /// trace only the source frames FROM..TO (TO excluded); FROM.., ..TO
+    /// and a single N also work; needs --trace-out
+    #[argh(option)]
+    trace_frames: Option<trace::FrameRange>,
 
     #[argh(subcommand)]
     command: Option<Command>,
@@ -202,7 +215,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "viz")]
     let rerun = spawn_rerun(&args, &system)?;
     let scored = scored_outputs(&args, system.rig().camera_to_body())?;
+    let trace = open_trace(&args, system.rig().camera_to_body(), groups)?;
     let mut outputs = open_outputs(&args, tui_active, n_frames_hint, session_recorder, scored)?;
+    outputs.trace = trace;
     #[cfg(feature = "viz")]
     {
         outputs.rerun = rerun;
@@ -354,6 +369,25 @@ fn scored_outputs(
     })
 }
 
+/// `--trace-out`, created before the run so a path that cannot be written
+/// fails first; `--trace-frames` alone is refused rather than ignored.
+fn open_trace(
+    args: &Args,
+    camera_to_body: Option<kornia_3d::pose::Pose3d>,
+    groups: summary::SummaryGroups,
+) -> Result<Option<trace::TraceWriter>, String> {
+    let Some(path) = args.trace_out.as_deref() else {
+        return match args.trace_frames {
+            Some(_) => Err("--trace-frames needs --trace-out".into()),
+            None => Ok(None),
+        };
+    };
+    let frames = args.trace_frames.unwrap_or_default();
+    trace::TraceWriter::create(std::path::Path::new(path), frames, camera_to_body, groups)
+        .map(Some)
+        .map_err(|error| format!("--trace-out {path}: {error}"))
+}
+
 /// `offline-ba`: one global VI-BA over a recorded session, with the run
 /// file's `offline_ba` settings and its local-BA visual error model.
 fn run_offline_ba(run: &RunConfig, args: &OfflineBaArgs) -> Result<(), Box<dyn std::error::Error>> {
@@ -442,6 +476,8 @@ fn refuse_online_flags(args: &Args) -> Result<(), String> {
         ("--trajectory-smoothed", args.trajectory_smoothed.is_some()),
         ("--vio-states", args.vio_states.is_some()),
         ("--pace-timestamps", args.pace_timestamps),
+        ("--trace-out", args.trace_out.is_some()),
+        ("--trace-frames", args.trace_frames.is_some()),
         (
             "--write-rig-calibration",
             args.write_rig_calibration.is_some(),
@@ -580,6 +616,58 @@ mod cli_tests {
         assert_eq!(offline.trajectory_out, "t.txt");
         assert!(offline.report.is_none());
         assert!(parse(&["--config", "r.ron", "offline-ba", "--session", "s.cbor"]).is_err());
+    }
+
+    #[test]
+    fn trace_frames_parse_from_the_command_line() {
+        let args = parse(&[
+            "--config",
+            "r.ron",
+            "--trace-out",
+            "t.txt",
+            "--trace-frames",
+            "5..9",
+        ]);
+        let range = args.unwrap().trace_frames.unwrap();
+        assert!(!range.contains(4) && range.contains(5) && range.contains(8) && !range.contains(9));
+        assert!(parse(&["--config", "r.ron", "--trace-frames", "9..5"]).is_err());
+    }
+
+    #[test]
+    fn trace_frames_without_trace_out_are_refused() {
+        let args = parse(&["--config", "r.ron", "--trace-frames", "5..9"]).unwrap();
+        let Err(error) = open_trace(&args, None, summary::SummaryGroups::default()) else {
+            panic!("--trace-frames alone was accepted");
+        };
+        assert!(error.contains("--trace-out"), "{error}");
+        let none = parse(&["--config", "r.ron"]).unwrap();
+        assert!(
+            open_trace(&none, None, summary::SummaryGroups::default())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// Neither a Vio run nor a subcommand traces OrbSlam frames.
+    #[test]
+    fn trace_flags_are_refused_by_vio_and_the_subcommands() {
+        let vio = kornia_slam::system::PipelineDefinition::Vio(Default::default());
+        let offline = [
+            "offline-ba",
+            "--session",
+            "s.cbor",
+            "--trajectory-out",
+            "t.txt",
+        ];
+        for flags in [&["--trace-out", "t.txt"][..], &["--trace-frames", "1..2"]] {
+            let mut all = vec!["--config", "r.ron"];
+            all.extend_from_slice(flags);
+            let error = vio::refuse_pipeline_flags(&parse(&all).unwrap(), &vio).unwrap_err();
+            assert!(error.contains(flags[0]), "{error}");
+            all.extend_from_slice(&offline);
+            let error = refuse_online_flags(&parse(&all).unwrap()).unwrap_err();
+            assert!(error.contains(flags[0]), "{error}");
+        }
     }
 
     #[test]
