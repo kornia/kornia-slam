@@ -108,7 +108,7 @@ pub fn counter_lines(
 /// `relocalizations_while_lost` and `relocalizations_after_give_up` only count
 /// with their knobs, so each is printed only when set and a default run's line
 /// is unchanged.
-fn tracking_summary(c: &RunCounters) -> String {
+fn tracking_summary(c: &kornia_slam::system::RunCounters) -> String {
     let mut line = format!(
         "[summary] tracking pose_inertial_solves={} pose_inertial_keyframe_anchored={} \
          pose_inertial_prior_dropped={} pose_inertial_rejects={} imu_trust_lost={} \
@@ -161,7 +161,7 @@ fn stillness_summary(c: &kornia_slam::system::StillnessCounters) -> String {
 }
 
 /// The `[summary] flow` line of a `flow.first` run.
-fn flow_summary(c: &FlowCounters) -> String {
+fn flow_summary(c: &kornia_slam::system::FlowCounters) -> String {
     format!(
         "[summary] flow flow_frames={} flow_keyframe_due={} flow_refused={} flow_unavailable={} \
          flow_due_orb_rejected={} flow_seeds={} flow_inliers={} klt_errors={} snap_errors={}",
