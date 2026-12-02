@@ -5,12 +5,12 @@ Direction and lanes live in [ROADMAP.md](ROADMAP.md). This file says how to take
 
 ## Agents and maintainers
 
-Agents and people follow the same rules. GitHub issues and the project board are the
+Agents and people follow the same rules. GitHub issues and their labels are the
 single source of truth for what is open, claimed or blocked.
 
 ### Find work
 
-Open the board (link in [ROADMAP.md](ROADMAP.md)) or list issues:
+Open the work queues (links in [ROADMAP.md](ROADMAP.md)) or list issues:
 
 ```bash
 gh issue list --repo kornia/kornia-slam --label agent-ready --label status:ready

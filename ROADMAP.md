@@ -1,9 +1,9 @@
 # Roadmap
 
 This roadmap sets a direction, not a commitment. It holds goals, lanes and how we work.
-Per-item status lives in GitHub issues and on the project board, not here.
+Per-item status lives in GitHub issue labels, not here.
 
-**Board:** PROJECT_URL
+**Work queues:** [ready for agents](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Aagent-ready+label%3Astatus%3Aready) · [ready](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Astatus%3Aready) · [blocked](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Astatus%3Ablocked) · [in progress](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Astatus%3Ain-progress) · [needs dataset runs](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Astatus%3Aneeds-data)
 
 How to pick up and land work: [CONTRIBUTING.md](CONTRIBUTING.md).
 
