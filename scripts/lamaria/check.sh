@@ -7,7 +7,7 @@
 # points seen inside the window, and prints:
 #   <seq> <start>-<end>s cp_score=.. cps=.. frames_without_pose=.. segments=.. worlds=.. resets=.. p95_ms=.. wall=..s
 # A `pipeline: Vio` run also writes --vio-states, adds links_p10= (cross-camera links per frame) and,
-# with pseudo-GT, speed_err_3s= and speed_err_med=.
+# with pseudo-GT, the speed_check.py columns (speed, tilt, scale, fwd_err_max, yaw_rate); TRAJ= gets the pose-only ones.
 # Env: TRAJ (score this world_from_imu file instead of running), BIN (binary), CONFIG (run-file template; @SEQ@ @DATA@ @START@ @END@ are filled in),
 #      LAMARIA_DATA, LAMARIA_EVAL (cvg/lamaria checkout), LAMARIA_PY, CPUS, OUT.
 set -euo pipefail
@@ -58,6 +58,9 @@ pgt=$data/ground_truth/pseudo_dense/$seq.txt
 if [ -s "$out/states.txt" ] && [ -s "$pgt" ]; then
   "$LAMARIA_PY" -I "$here/pgt_to_imu.py" "$pgt" "$data/aria_calibrations/$seq.json" "$out/pgt_imu.txt"
   speed="$speed $("$LAMARIA_PY" -I "$here/speed_check.py" "$out/states.txt" "$out/pgt_imu.txt")"
+elif [ -n "${TRAJ:-}" ] && [ -s "$pgt" ]; then  # pose-only columns (tilt, scale, fwd_err, yaw_rate)
+  "$LAMARIA_PY" -I "$here/pgt_to_imu.py" "$pgt" "$data/aria_calibrations/$seq.json" "$out/pgt_imu.txt"
+  speed="$speed $("$LAMARIA_PY" -I "$here/speed_check.py" "$out/traj.txt" "$out/pgt_imu.txt")"
 fi
 line="$seq ${start}-${end}s cp_score=$score cps=$cps cps_with_height=$cps_h $stats resets=${resets:-NA} p95_ms=${p95:-NA}$speed wall=${wall}s sha=$sha md5=$md5 out=$out"
 echo "$line" | tee "$out/result.txt"
