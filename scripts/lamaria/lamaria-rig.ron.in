@@ -1,0 +1,16 @@
+// check.sh template: configs/lamaria-rig-imu.ron (main's shipped LaMAria rig preset)
+// with the sequence and window filled in.
+(
+    source: Lamaria((
+        data: "@DATA@/@SEQ@/asl/@SEQ@",
+        calib: "@DATA@/@SEQ@/pinhole_calibrations/@SEQ@.json",
+        factory_calib: "@DATA@/../factory/@SEQ@.factory.json",
+        start_sec: @START@,
+        end_sec: @END@,
+    )),
+    system: (
+        version: 1,
+        sensors: ( cameras: Rig, imu: true ),
+        pipeline: OrbSlam(()),
+    ),
+)
