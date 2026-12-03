@@ -378,3 +378,29 @@ Bit-identity: REF=/home/edgar/data/runs/s7-euroc/step0-a scripts/eval/check-euro
 - The start pixel is not what kills fb tracks. The fix moved the start (F1: 4.11 to 1.64 px median against the tracked pixel; the T3 replay measures 1.34 px from the exact start), but the fb hazard did not move anywhere: total 0.0734 vs 0.0729, the 45° ratio 1.59 vs 1.59, every θ × roll × cross cell within ± 0.01 of D2 a2. A 3-level pyramid with an 11x11 window has a basin of several pixels at level 2, so a 4 px start error was already inside it.
 - The new death columns point at the forward solve: 80.4 % of fb deaths ran the forward solve to its 5-iteration cap (it did not reach the 0.01 px step), and 58.5 % of them miss the round trip by more than 0.5 px. A forward solve that is still moving when it stops leaves the backward solve (level 0 only, 5 iterations, from the original pixel) nothing consistent to return to. No D2 baseline for this share exists (the column is new), so whether the cap is also the cause is open; T3's replay can measure it against iteration counts.
 - The judge columns got worse in this one run (along_ate 0.705 to 1.123, vcp 67.8 to 61.6, yaw_span 0.90 to 1.30, visual_chi2 +5 %). With the flow unchanged in aggregate and only 6.3 % of spawns (those past 80°) removed, the trajectory change is most likely run divergence after the first behavioural difference (one run, provisional), but a cost of the 80° spawn cap (fewer edge tracks constraining yaw) is not excluded. K1 needs an edge-hazard fall it did not get, so it does not fire. Per K2 the fix stays (it is the correct geometry for raw fisheye, and the bit-identity checks hold) and T1 claims nothing.
+
+**S7 redesign 9 step T2 card (2026-12-03): raw fisheye against the pinhole crop on 4 windows.**
+```
+Stage: S7 redesign 9 step T2 (RON only, T1's binary md5 196f1c96)   Base: 562c06b
+Mechanism: the crop (lamaria-rig-vio-g2.ron.in) resamples the Aria fisheye into a 758x572 pinhole,
+  stretching patches 2x at 45 deg; untextured, out_of_image and flow_fail deaths have hazard ratios
+  30-130 there (D2). The raw arm (lamaria-rig-vio-g2-raw.ron.in) tracks on the 640x480 fisheye with
+  T1's lens start and 80 deg cap. D2 a2 on R_11 0-240: along_ate 1.52 -> 0.71, vcp 62.2 -> 67.8.
+Theory: raw images keep the patch shape (stretch 1.1x at 45 deg), as Basalt and OKVIS2 track raw
+  fisheye; one window is not evidence, so test it on four.
+Knob: RON template only (images: RawFisheye). Raw stays opt-in unless it passes.
+Arms and windows: crop then raw, back to back on cores 6,7 per window: R_01_easy 0 145,
+  R_03_easy 0 158, R_11_5cp 240 477 (new runs); R_11_5cp 0 240 reuses the T1 pair (crop bit-identity
+  run, then the T1 raw run, same cores).
+Judge: BIN=lamaria-r9/bin/kornia-slam-196f1c96 CONFIG=<arm> OUT=/home/edgar/data/runs/lamaria-r9
+  CPUS=6,7 scripts/lamaria/check.sh <seq> <start> <end> t2-<arm>
+Predictions:
+  P1 vcp raw - crop >= 0 on >= 3 of 4 windows, mean >= +2
+  P2 geometric mean of along_ate raw / crop <= 0.85
+  P3 cross_bin_std raw <= crop + 0.15 deg (each window)
+  P4 resets 0
+  P5 p95 raw <= crop + 5 ms in the same batch
+Kill: vcp raw - crop <= -4 on >= 2 windows, or a reset -> raw stays opt-in.
+Pass: raw becomes the base template for R_01, R_03 and R_11 (templates only).
+Bit-identity: no code change.
+```
