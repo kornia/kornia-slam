@@ -14,6 +14,7 @@ only the first MAX_S seconds of states. Prints
   yaw_rate=<linear drift of the yaw of R_est R_pgt^T, deg/min> ba_p90=<|accel bias| p90, m/s^2>
   scale_med= scale_std=<median, std (%) of the 10 s bin scale after the bin's own rotation>
   ate2d_med= along_ate= cross_ate=<median 2D Sim3 ATE, m: full, along-track and cross-track errors only>
+  cross_bin_std=<std over 20 s bins of atan2(sum of signed cross-track increment errors, path), deg>
   path_yaw_rate=<Theil-Sen slope of the 2D increment yaw of 30 s windows stepped 15 s, deg/min>
   yaw_span=<max - min of the 30 s window means of the orientation yaw error, deg>
   yaw_rw=<rms difference of consecutive non-overlapping 30 s path yaws / sqrt(0.5 min), deg/sqrt(min)>
@@ -47,6 +48,7 @@ YAW_WIN_S, YAW_STEP_S = 30.0, 15.0
 FAST_MPS, SPEED_CHORD = 1.0, 4
 VCP_FIRST_S, VCP_EVERY_S, VCP_SPAN_S, VCP_MIN = 5.0, 40.0, 20.0, 4
 BG_SKIP_S, BG_SKIP_LATE_S = 20.0, 60.0
+CROSS_BIN_S = 20.0
 # lamaria/utils/metrics.py piecewise_linear_scoring
 SCORE_X = [0.00, 0.05, 0.20, 0.50, 1.00, 2.00, 5.00, 10.00]
 SCORE_Y = [20, 20, 18, 15, 12, 8, 4, 0]
@@ -153,6 +155,13 @@ def window_columns(tc, p, g, seg, q_est, q_ref):
         q = g.copy()
         q[1:, :2] += np.cumsum(err, axis=0)
         parts.append(np.median(np.linalg.norm((sim3_apply(q, g) - g)[:, :2], axis=1)))
+    # Heading error gained per 20 s bin: signed cross-track error over the path walked. Its std,
+    # unlike cross_ate, is not re-aligned away by the run's Sim3 (S7 redesign 9, F6).
+    cross = u[:, 0] * e[:, 1] - u[:, 1] * e[:, 0]
+    walked = np.linalg.norm(dg, axis=1) * same
+    heading = [np.degrees(np.arctan2(cross[k[:-1]].sum(), walked[k[:-1]].sum()))
+               for _, k in windows(0.0, CROSS_BIN_S, CROSS_BIN_S) if len(k) >= 2]
+    cbs = f"{np.std(heading):.2f}" if len(heading) >= 2 else "NA"
     # Heading of the path itself: the 2D rotation that best maps the pseudo-GT increments of a
     # 30 s window onto the estimate's, beside the window mean of the orientation yaw error.
     oyaw = np.degrees(np.unwrap((Rotation.from_quat(q_est) * Rotation.from_quat(q_ref).inv()).as_euler("ZYX")[:, 0]))
@@ -200,7 +209,7 @@ def window_columns(tc, p, g, seg, q_est, q_ref):
         vp, vg = np.array(vp), np.array(vg)
         vcp = f"{cp_score(np.linalg.norm((sim3_apply(vp, vg) - vg)[:, :2], axis=1)):.1f}"
     return (
-        f"{scale} ate2d_med={ate:.3f} along_ate={parts[0]:.3f} cross_ate={parts[1]:.3f} "
+        f"{scale} ate2d_med={ate:.3f} along_ate={parts[0]:.3f} cross_ate={parts[1]:.3f} cross_bin_std={cbs} "
         f"{yaw} {split} scale_speed_corr={corr} vcp={vcp}"
     )
 

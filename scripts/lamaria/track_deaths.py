@@ -7,23 +7,16 @@ hazard = own deaths at a pixel / own observations at it (the chance an observed 
 ratio = hazard at theta > 45 deg over hazard at theta <= 45 deg.
 """
 import json
+import os
 import sys
 from collections import Counter
 import numpy as np
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from theta import theta_fn  # noqa: E402
+
 tracks, calib = sys.argv[1], json.load(open(sys.argv[2]))
 LIMIT = np.radians(45.0)
-
-
-def theta_fn(cam):
-    p = cam["params"]
-    if cam["model"] == "PINHOLE":
-        fx, fy, cx, cy = p[:4]
-        return lambda u, v: np.arctan(np.hypot((u - cx) / fx, (v - cy) / fy))
-    fx, fy, cx, cy, k = p[0], p[1], p[2], p[3], p[4:10]
-    t = np.linspace(0.0, 1.7, 4000)
-    r = t * (1 + sum(ki * t ** (2 * i + 2) for i, ki in enumerate(k)))
-    return lambda u, v: np.interp(np.hypot((u - cx) / fx, (v - cy) / fy), r, t)
 
 
 thetas = [theta_fn(calib["cam0"]), theta_fn(calib["cam1"])]
