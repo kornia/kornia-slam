@@ -18,7 +18,7 @@
                 gyro_bias_noise: 2.2e-5,
                 accel_bias_noise: 8.6e-4,
             )),
-        )),
             visual_jacobians: BasaltHybrid,
+        )),
     ),
 )
