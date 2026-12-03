@@ -29,6 +29,12 @@ def table(path, width=None):
     return np.array([int(r[0]) for r in rows], dtype=np.int64), np.array([[float(x) for x in r[1:]] for r in rows])
 
 
+def pgt_speed(path):
+    """Pseudo-GT speed: central finite difference of its positions (also used by still_spans.py)."""
+    t, g = table(path, width=8)
+    return t, np.linalg.norm(np.gradient(g[:, 0:3], t.astype(np.float64) * 1e-9, axis=0), axis=1)
+
+
 def interp(t_query, t, values):
     return np.stack([np.interp(t_query, t, values[:, i]) for i in range(values.shape[1])], axis=1)
 
@@ -51,6 +57,7 @@ def scale_bins(ts, pos, seg, tg, pg):
 def main(states_path, pgt_path, max_s=None):
     t, s = table(states_path)
     tg, g = table(pgt_path, width=8)
+    _, speed_ref = pgt_speed(pgt_path)
     keep = (t >= tg[0]) & (t <= tg[-1])
     if max_s is not None:
         keep &= t <= t[0] + int(float(max_s) * 1e9)
@@ -59,7 +66,6 @@ def main(states_path, pgt_path, max_s=None):
         return
     t, s = t[keep], s[keep]
     ts, tgs = t.astype(np.float64) * 1e-9, tg.astype(np.float64) * 1e-9
-    speed_ref = np.linalg.norm(np.gradient(g[:, 0:3], tgs, axis=0), axis=1)
     err = np.abs(np.linalg.norm(s[:, 7:10], axis=1) - np.interp(ts, tgs, speed_ref))
     at = np.searchsorted(t, t[0] + int(AT_S * 1e9))
     e3 = f"{err[at]:.3f}" if at < len(t) else "NA"
