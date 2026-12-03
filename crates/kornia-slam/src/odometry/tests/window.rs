@@ -15,8 +15,10 @@ use crate::odometry::config::{VioTuning, VisualJacobians};
 use crate::odometry::keyframes::{KeyframeCounts, MargPlan, is_keyframe, plan_marginalization};
 use crate::odometry::linearize::{VarKind, cost};
 use crate::odometry::state::{FrameId, PoseWithLin, StateWithLin};
-use crate::odometry::synthetic::{StereoWalk, camera_to_body, gravity, stereo_views};
-use crate::odometry::window::{FrameInput, FrameReport, Observation, Window};
+use crate::odometry::synthetic::{
+    StereoWalk, camera_to_body, fisheye_views, gravity, stereo_views,
+};
+use crate::odometry::window::{FrameInput, FrameReport, Observation, StereoView, Window};
 
 fn biased() -> ImuBias {
     ImuBias {
@@ -43,16 +45,38 @@ fn drive(
     frames: usize,
     pixel_noise: Option<f64>,
     ledger: bool,
+    each: impl FnMut(usize, &Window, &FrameReport),
+) -> Window {
+    let views = stereo_views();
+    drive_in(
+        &views,
+        walk,
+        tuning,
+        (start, frames),
+        pixel_noise,
+        ledger,
+        each,
+    )
+}
+
+/// [`drive`] through the cameras `views`.
+fn drive_in(
+    views: &[StereoView; 2],
+    walk: &StereoWalk,
+    tuning: &VioTuning,
+    (start, frames): (usize, usize),
+    pixel_noise: Option<f64>,
+    ledger: bool,
     mut each: impl FnMut(usize, &Window, &FrameReport),
 ) -> Window {
-    let mut window = Window::new(tuning, stereo_views(), camera_to_body(), gravity());
+    let mut window = Window::new(tuning, views.clone(), camera_to_body(), gravity());
     if ledger {
         window.ledger = Some(Ledger::default());
     }
     let mut gauss = Gauss(0x5eed);
     for k in start..start + frames {
         let t = StereoWalk::time(k);
-        let observations = walk.observations(k, pixel_noise.map(|s| (&mut gauss, s)));
+        let observations = walk.observations_in(views, k, pixel_noise.map(|s| (&mut gauss, s)));
         let id = StereoWalk::id(k);
         let imu = if k == start {
             window.initialize(id, walk.accel_at(t)).unwrap();
@@ -141,57 +165,60 @@ const ARMS: [VisualJacobians; 3] = [
 fn walk_run(arm: VisualJacobians) -> &'static WalkRun {
     static RUNS: [OnceLock<WalkRun>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
     let slot = ARMS.iter().position(|a| *a == arm).unwrap_or(0);
-    RUNS[slot].get_or_init(|| {
-        let walk = StereoWalk::new(20.0, biased(), None);
-        let frames = walk.frames();
-        let mut run = WalkRun {
-            accel_error_10s: f64::NAN,
-            gyro_error_10s: f64::NAN,
-            tilt_10s_deg: f64::NAN,
-            position_error_20s: f64::NAN,
-            nullspace_final: [f64::NAN; 6],
-            nullspace_worst_gauge: 0.0,
-            attempts_max: 0,
-            failed_solves: 0,
-            landmarks_fixed: 0,
-        };
-        let (mut est, mut truth) = (Vec::new(), Vec::new());
-        let tuning = VioTuning {
-            visual_jacobians: arm,
-            ..VioTuning::default()
-        };
-        drive(
-            &walk,
-            &tuning,
-            0,
-            frames,
-            None,
-            false,
-            |k, window, report| {
-                let state = window.newest().unwrap().1.value();
-                est.push(body_position(&state));
-                truth.push(body_position(&walk.truth(k)));
-                if let Some(solve) = report.solve {
-                    run.attempts_max = run.attempts_max.max(solve.attempts);
-                    run.failed_solves += usize::from(solve.failed);
-                    run.landmarks_fixed += solve.landmarks_fixed;
+    RUNS[slot].get_or_init(|| run_walk(arm, &stereo_views()))
+}
+
+/// One 20 s run from rest through `views`.
+fn run_walk(arm: VisualJacobians, views: &[StereoView; 2]) -> WalkRun {
+    let walk = StereoWalk::new(20.0, biased(), None);
+    let frames = walk.frames();
+    let mut run = WalkRun {
+        accel_error_10s: f64::NAN,
+        gyro_error_10s: f64::NAN,
+        tilt_10s_deg: f64::NAN,
+        position_error_20s: f64::NAN,
+        nullspace_final: [f64::NAN; 6],
+        nullspace_worst_gauge: 0.0,
+        attempts_max: 0,
+        failed_solves: 0,
+        landmarks_fixed: 0,
+    };
+    let (mut est, mut truth) = (Vec::new(), Vec::new());
+    let tuning = VioTuning {
+        visual_jacobians: arm,
+        ..VioTuning::default()
+    };
+    drive_in(
+        views,
+        &walk,
+        &tuning,
+        (0, frames),
+        None,
+        false,
+        |k, window, report| {
+            let state = window.newest().unwrap().1.value();
+            est.push(body_position(&state));
+            truth.push(body_position(&walk.truth(k)));
+            if let Some(solve) = report.solve {
+                run.attempts_max = run.attempts_max.max(solve.attempts);
+                run.failed_solves += usize::from(solve.failed);
+                run.landmarks_fixed += solve.landmarks_fixed;
+            }
+            if let Some(n) = report.nullspace {
+                run.nullspace_final = n;
+                for d in [0, 1, 2, 5] {
+                    run.nullspace_worst_gauge = run.nullspace_worst_gauge.max(n[d]);
                 }
-                if let Some(n) = report.nullspace {
-                    run.nullspace_final = n;
-                    for d in [0, 1, 2, 5] {
-                        run.nullspace_worst_gauge = run.nullspace_worst_gauge.max(n[d]);
-                    }
-                }
-                if k == 200 {
-                    run.accel_error_10s = (state.bias.accel - walk.bias.accel).length();
-                    run.gyro_error_10s = (state.bias.gyro - walk.bias.gyro).length();
-                    run.tilt_10s_deg = tilt_deg(&state, &walk.truth(k));
-                }
-            },
-        );
-        run.position_error_20s = aligned_last_error(&est, &truth);
-        run
-    })
+            }
+            if k == 200 {
+                run.accel_error_10s = (state.bias.accel - walk.bias.accel).length();
+                run.gyro_error_10s = (state.bias.gyro - walk.bias.gyro).length();
+                run.tilt_10s_deg = tilt_deg(&state, &walk.truth(k));
+            }
+        },
+    );
+    run.position_error_20s = aligned_last_error(&est, &truth);
+    run
 }
 
 /// From rest and zero biases, exact pixels and IMU, the window finds
@@ -281,6 +308,39 @@ fn the_prior_keeps_the_four_dof_nullspace() {
             n[5]
         );
     }
+}
+
+/// A non-rectified Fisheye624 pair with raw pixels converges as the
+/// rectified pair does, at the same tolerances, and its prior keeps the
+/// four-DOF nullspace.
+#[test]
+fn a_fisheye_pair_recovers_bias_gravity_and_path() {
+    let run = run_walk(VisualJacobians::FirstEstimate, &fisheye_views());
+    let n = run.nullspace_final;
+    eprintln!(
+        "fisheye walk: accel bias error {:.5} m/s², gyro {:.2e} rad/s, tilt {:.4} deg at 10 s; \
+         position {:.4} m at 20 s; nullspace x {:.2e} y {:.2e} z {:.2e} roll {:.2e} pitch {:.2e} \
+         yaw {:.2e}, worst gauge {:.2e}",
+        run.accel_error_10s,
+        run.gyro_error_10s,
+        run.tilt_10s_deg,
+        run.position_error_20s,
+        n[0],
+        n[1],
+        n[2],
+        n[3],
+        n[4],
+        n[5],
+        run.nullspace_worst_gauge
+    );
+    assert!(run.accel_error_10s <= 0.01, "{}", run.accel_error_10s);
+    assert!(run.gyro_error_10s <= 1e-4, "{}", run.gyro_error_10s);
+    assert!(run.tilt_10s_deg <= 0.1, "{}", run.tilt_10s_deg);
+    assert!(run.position_error_20s <= 0.02, "{}", run.position_error_20s);
+    assert_eq!(run.failed_solves, 0);
+    assert_eq!(run.landmarks_fixed, 0);
+    assert!(run.nullspace_worst_gauge <= 1e-9, "{n:?}");
+    assert!(n[3] >= 1e-7 && n[4] >= 1e-7, "{n:?}");
 }
 
 /// The 8-attempt cap holds on every solve of the walk.

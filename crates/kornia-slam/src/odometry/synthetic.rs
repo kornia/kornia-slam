@@ -1,8 +1,9 @@
 //! A stereo-inertial head walk with exact pixels, for the window's tests:
-//! `HeadWalk` turned into the window's z-up world, a stereo pair
-//! looking along the body's +Z, and points 2-8 m around the path.
+//! `HeadWalk` turned into the window's z-up world, a rectified stereo pair
+//! or a non-rectified Fisheye624 pair looking along the body's +Z, and
+//! points 2-8 m around the path.
 
-use kornia_3d::camera::PinholeCamera;
+use kornia_3d::camera::{Camera, CameraModel, PinholeCamera};
 use kornia_3d::pose::Pose3d;
 use kornia_algebra::{Mat3F64, SO3F64, Vec3F64};
 use kornia_sensors::imu::{GRAVITY_MAGNITUDE, ImuBias, ImuMeasurement, ImuNoise};
@@ -16,6 +17,9 @@ pub(crate) const FRAME_DT: f64 = 0.05;
 pub(crate) const WIDTH: f64 = 752.0;
 pub(crate) const HEIGHT: f64 = 480.0;
 pub(crate) const BASELINE_M: f64 = 0.11;
+/// Raw image size of the fisheye pair ([`crate::rig::tests::aria_lens`]).
+const FISHEYE_WIDTH: f64 = 640.0;
+const FISHEYE_HEIGHT: f64 = 480.0;
 /// `HeadWalk`'s gravity, on +Y.
 const WALK_GRAVITY: [f64; 3] = [0.0, GRAVITY_MAGNITUDE, 0.0];
 const POINTS: usize = 2000;
@@ -47,6 +51,25 @@ pub(crate) fn stereo_views() -> [StereoView; 2] {
                 Mat3F64::IDENTITY,
                 Vec3F64::new(-BASELINE_M, 0.0, 0.0),
             ),
+        },
+    ]
+}
+
+/// A non-rectified Fisheye624 pair: the Aria lens in both, the second
+/// 0.11 m to the right, turned 25° outward about its y axis and 3° about
+/// x, so neither rows nor the pinhole model line them up.
+pub(crate) fn fisheye_views() -> [StereoView; 2] {
+    let lens = || ViewCamera::Model(Camera::from(crate::rig::tests::aria_lens()));
+    let turn = SO3F64::exp(Vec3F64::new(3f64.to_radians(), 25f64.to_radians(), 0.0)).matrix();
+    let primary_from_right = Pose3d::new(turn, Vec3F64::new(BASELINE_M, 0.0, 0.0));
+    [
+        StereoView {
+            camera: lens(),
+            camera_from_primary: Pose3d::IDENTITY,
+        },
+        StereoView {
+            camera: lens(),
+            camera_from_primary: primary_from_right.inverse(),
         },
     ]
 }
@@ -164,8 +187,17 @@ impl StereoWalk {
         frame: usize,
         noise: Option<(&mut Gauss, f64)>,
     ) -> Vec<Observation> {
+        self.observations_in(&stereo_views(), frame, noise)
+    }
+
+    /// [`Self::observations`] through `views`.
+    pub(crate) fn observations_in(
+        &self,
+        views: &[StereoView; 2],
+        frame: usize,
+        noise: Option<(&mut Gauss, f64)>,
+    ) -> Vec<Observation> {
         let truth = self.truth(frame);
-        let views = stereo_views();
         let mut noise = noise;
         let mut out: Vec<Observation> = Vec::new();
         let mut right: Vec<Observation> = Vec::new();
@@ -203,9 +235,20 @@ fn project(view: &StereoView, pose_cw: &Pose3d, point: &Vec3F64) -> Option<[f64;
     if p.z < 0.5 {
         return None;
     }
-    let c = view.camera.pinhole();
-    let (u, v) = (c.fx * p.x / p.z + c.cx, c.fy * p.y / p.z + c.cy);
-    (u >= BORDER_PX && v >= BORDER_PX && u <= WIDTH - BORDER_PX && v <= HEIGHT - BORDER_PX)
+    let ([u, v], (width, height)) = match &view.camera {
+        ViewCamera::Rectified(c) => {
+            let c = &c.0;
+            (
+                [c.fx * p.x / p.z + c.cx, c.fy * p.y / p.z + c.cy],
+                (WIDTH, HEIGHT),
+            )
+        }
+        ViewCamera::Model(c) => {
+            let pixel = c.project(&p)?;
+            ([pixel.x, pixel.y], (FISHEYE_WIDTH, FISHEYE_HEIGHT))
+        }
+    };
+    (u >= BORDER_PX && v >= BORDER_PX && u <= width - BORDER_PX && v <= height - BORDER_PX)
         .then_some([u, v])
 }
 
