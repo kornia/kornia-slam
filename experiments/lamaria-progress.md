@@ -176,3 +176,30 @@ Plan: [lamaria-plan.md](lamaria-plan.md). Target: top category mean 81.1 (board,
 
 **S7 R5 G1b orchestrator decision (2026-12-03):** the K3 tilt clause that fired on 1_19 400-500 (tilt_med 0.61 against 0.6, by 0.01) does not block. g2 does not move tilt there (w1 baseline 0.60; 1_20 0.61 to 0.59), and the clause targets regressions caused by the change. The rule stays as written. g2 (lamaria-rig-vio-g2.ron.in) is the tracker template for the LaMAria on-device milestone M1 (full length, R_11_5cp and sequence_1_19), card on feat/lamaria-on-device a08ea50.
 | 2026-12-03 | S7-R6.J4 (no build) | S7 redesign 6 step J4: gyro_truth.py `--bias-ref --late-from --late-to` prints bg_up_late (mean of (tracker bias − ref) · up over the span, deg/min, up = mean pGT world +z in the IMU frame, not renormalised) | M1 g2 full runs (lamaria-m1), 180-240 s | self-test (planner value ± 0.03) | R_11 ref [0.55, 8.61, 0.33]: 0.87 (0.87); 1_19 ref [−4.43, 4.27, −0.96]: 0.77 (0.77). The planner's values match only with the unnormalised mean up (|mean up| 0.80 / 0.79 over the span; renormalised gives 1.09 / 0.97): the pGT up axis in the IMU frame spreads 21-49° (p10-p90, R_11 full run) around its mean, so the column is the mean of the per-stamp up-projection | as predicted |
+
+**S7 redesign 6 step T1 card (before the runs):**
+```
+Stage: S7 redesign 6 step T1 (from-start walk dose, RON only)   Base: 168f98b
+Mechanism: the 1.4e-6 gyro bias walk (g2, the M1 tracker template) cannot follow the
+  first-minute bias excursion; the offset it is left with is then held for minutes. On
+  the M1 g2 full runs the up-projected bias error over 180-240 s is still 0.87 (R_11)
+  and 0.77 (1_19) deg/min against the full-run constants (J4), and 1_19's bias error per
+  minute runs 2.75, 1.14, 0.85, then 0.8 falling to 0.35 (redesign 6, section A).
+Theory: a loose walk from the start (w1, 2.2e-5) lets the estimate follow the start
+  transient, so by 180-240 s it sits near the constant. Allan-variance practice
+  (OpenVINS / Kalibr) inflates the bias random walk when the bias is not yet settled.
+  This step measures the from-start dose only; the schedule knob is T2.
+Knob: none (templates lamaria-rig-vio-w1.ron.in, lamaria-rig-vio-g2.ron.in); binary
+  L2BIN /home/edgar/data/runs/s7-bins/l2/kornia-slam md5 27d621bd.
+Judge: BIN=L2BIN CONFIG=scripts/lamaria/<template> OUT=/home/edgar/data/runs/lamaria-t1
+  scripts/lamaria/check.sh <seq> 0 240 t1-<arm>, then gyro_truth.py <states> DATA <seq>
+  --bias-ref=<ref> --late-from 180 --late-to 240 (R_11 0.55,8.61,0.33; 1_19 -4.43,4.27,-0.96).
+Predictions (assumed), R_11_5cp and sequence_1_19, window 0-240:
+  P1 g2 repeats M1's prefix: bg_up_late 0.87 +- 0.15 (R_11), 0.77 +- 0.15 (1_19)
+  P2 w1: |bg_up_late| <= 0.45 on both (g2 baseline 0.87 / 0.77)
+  P3 R_11 w1: along_ate 1.52 -> <= 1.0
+  w1 is judged on the bias columns, not CP.
+Kill: K1 w1 bg_up_late >= 0.6 on both -> cancel T2.
+      K2 bg_up_late falls but R_11 along_ate stays >= 1.3 -> the burst belongs to the scale lane.
+Bit-identity: no code change; no Rust build.
+```
