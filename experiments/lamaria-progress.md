@@ -217,3 +217,31 @@ Bit-identity: no code change; no Rust build.
 - Along-track does not follow the bias (K2 letter): R_11 along_ate 1.52 to 1.46 while cross_ate fell 0.158 to 0.097. This agrees with section A (along-track per-bin correlation with bias error −0.04): the R_11 burst belongs to S-diag / the scale lane, not the walk.
 - What this leaves for T2: the w1 blocks show that a loose walk in the first 60-90 s removes the held offset. A schedule that tightens after that (T2's shape) is not refuted by these numbers, but K1 was written to cancel it and I did not run it. Orchestrator's call.
 - Provisional: one run per arm, but runs are deterministic (see the control).
+
+**S7 redesign 7 step D card (2026-12-03): dump tracker tracks.**
+```
+Stage: S7 redesign 7 step D (tracker track life, output only)   Base: 52b72cc
+Mechanism: the refiner's tracks are short (2.61 observations per landmark, span p50 0.40 s,
+  p90 2.25 s; redesign 7 finding 5) and the tracker's own track life is assumed, not measured
+  (KLT life 0.6-0.85 s; a keyframe every 6 frames on 91-95 % of intervals, window about 2.1 s).
+  The frame's flow observations (`SlidingWindowOdometry::observations`,
+  crates/kornia-slam/src/odometry/mod.rs:357-392) carry the own track id per camera, but no
+  output writes them.
+Theory: a per-frame dump of (stamp, camera, track id, u, v, has-landmark, own) gives the life
+  of each tracker track. If tracker tracks live long, KLT track ids alone (K1) lengthen the
+  refiner's tracks; if they die young, the span must come from geometry-guided re-link (K2).
+Knob: `--vio-tracks <file>` (output only, off by default); check.sh env VIO_TRACKS=1.
+Judge: CONFIG=scripts/lamaria/lamaria-rig-vio-g2.ron.in VIO_TRACKS=1 OUT=/home/edgar/data/runs/lamaria-d
+  scripts/lamaria/check.sh <seq> 0 240 d on R_11_5cp and sequence_1_19, then a numpy
+  histogram of own-track life (last stamp - first stamp per own track).
+Predictions (assumed), both windows:
+  P1 mean life 0.6-0.85 s
+  P2 median life 0.4-0.6 s
+  P3 share of tracks alive >= 2 s under 10 %
+  Also reported: p90 life, keyframes per track (keyframe column of --vio-states joined by stamp).
+Rule: median >= 1.5 s -> build K1 alone first; otherwise build K1 and K2 together.
+Kill: none (measurement); the bit-identity checks below gate the commit.
+Bit-identity: REF=/home/edgar/data/runs/s7-euroc/step0-a check-euroc.sh vio cmp=identical on
+  3 sequences; cargo test --release -p kornia-slam defaults_reproduce passes; R_11_5cp 0-240
+  g2 traj.txt cmp-identical to L2BIN's (/home/edgar/data/runs/lamaria-t1/R_11_5cp-0-240-t1-g2-18bde5d).
+```
