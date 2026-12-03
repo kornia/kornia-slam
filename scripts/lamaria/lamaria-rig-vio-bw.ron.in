@@ -1,0 +1,25 @@
+// check.sh template for S7 R2 step 2: lamaria-rig-vio.ron.in with OpenVINS's TUM-VI bias walks
+// (kalibr_imu_chain.yaml:9-12) instead of the calibration JSON's (2.44e-4, 6.45e-3). The white
+// noise stays the JSON's. In a mono window vision cannot veto a common drift of tilt, bias and
+// scale; the JSON walk lets that drift grow 10x faster than the TUM-VI one (σ·T^1.5/√3).
+(
+    source: Lamaria((
+        data: "@DATA@/@SEQ@/asl/@SEQ@",
+        calib: "@DATA@/@SEQ@/pinhole_calibrations/@SEQ@.json",
+        factory_calib: "@DATA@/../factory/@SEQ@.factory.json",
+        start_sec: @START@,
+        end_sec: @END@,
+    )),
+    system: (
+        version: 1,
+        sensors: ( cameras: Rig, imu: true ),
+        pipeline: Vio((
+            imu_noise: Explicit((
+                gyro_noise: 1.7453e-4,
+                accel_noise: 7.8448e-4,
+                gyro_bias_noise: 2.2e-5,
+                accel_bias_noise: 8.6e-4,
+            )),
+        )),
+    ),
+)
