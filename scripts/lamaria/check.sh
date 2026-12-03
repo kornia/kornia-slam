@@ -10,7 +10,7 @@
 # with pseudo-GT, the speed_check.py columns (speed, tilt, scale, fwd_err_max, yaw_rate) and the gyro_truth.py ones
 # (bg_off, yaw_dr_gap, gyro_floor, turn_slope); TRAJ= gets the pose-only ones.
 # Env: TRAJ (score this world_from_imu file instead of running), BIN (binary), CONFIG (run-file template; @SEQ@ @DATA@ @START@ @END@ are filled in),
-#      LAMARIA_DATA, LAMARIA_EVAL (cvg/lamaria checkout), LAMARIA_PY, CPUS, OUT,
+#      LAMARIA_DATA, LAMARIA_EVAL (cvg/lamaria checkout), LAMARIA_PY, CPUS, OUT, VIO_TRACKS (set: a Vio run also writes --vio-tracks),
 #      PGT_CALIB (calibration whose cam0 T_b_s turns pseudo-GT into world_from_imu; default the factory one).
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd); repo=$(cd "$here/../.." && pwd)
@@ -35,6 +35,7 @@ if [ -n "${TRAJ:-}" ]; then  # score an existing world_from_imu trajectory, no r
   cp "$TRAJ" "$out/traj.txt"; echo "traj=$TRAJ" >> "$out/meta.txt"
 else
   vio=(); grep -q 'pipeline: *Vio' "$out/run.ron" && vio=(--vio-states "$out/states.txt")
+  [ -n "${VIO_TRACKS:-}" ] && [ ${#vio[@]} -gt 0 ] && vio+=(--vio-tracks "$out/tracks.txt")
   taskset -c "$CPUS" "$BIN" --config "$out/run.ron" --no-tui --trajectory-out "$out/traj.txt" "${vio[@]}" \
     > "$out/stdout.txt" 2> "$out/stderr.txt" < /dev/null || echo "exit=$?" >> "$out/meta.txt"
 fi

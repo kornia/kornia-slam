@@ -97,6 +97,20 @@ pub struct OdometryOutput {
     pub links: usize,
 }
 
+/// One flow observation of the last frame, for `--vio-tracks`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrackPoint {
+    /// The own track's id; a link carries the id of the track it links to.
+    pub track: u64,
+    pub camera: u8,
+    /// Image pixel of the camera the window projects through.
+    pub pixel: [f64; 2],
+    /// The track's own camera, not a link from the other camera.
+    pub own: bool,
+    /// The track hosts a landmark of the window after the frame.
+    pub has_landmark: bool,
+}
+
 /// Count, sum, largest value and 1 ms histogram of a per-frame duration, ms.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TimingStats {
@@ -340,6 +354,17 @@ impl SlidingWindowOdometry {
 
     pub fn counters(&self) -> &OdometryCounters {
         &self.counters
+    }
+
+    /// The last frame's flow observations, sorted by (camera, track).
+    pub fn tracks(&self) -> impl Iterator<Item = TrackPoint> + '_ {
+        self.observations.iter().map(|o| TrackPoint {
+            track: o.landmark,
+            camera: o.camera,
+            pixel: o.pixel,
+            own: o.own,
+            has_landmark: self.window.landmarks.contains(o.landmark),
+        })
     }
 
     /// The first accelerometer reading at or after `t`, else the latest.

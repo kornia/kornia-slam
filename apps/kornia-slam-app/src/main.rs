@@ -57,6 +57,11 @@ struct Args {
     #[argh(option)]
     vio_states: Option<String>,
 
+    /// every estimated frame's flow observations, one row each: `stamp_ns
+    /// camera track u v has_landmark own`; needs `pipeline: Vio(..)`
+    #[argh(option)]
+    vio_tracks: Option<String>,
+
     /// spawn a Rerun viewer and stream to it (requires `--features viz`)
     #[argh(switch)]
     #[cfg(feature = "viz")]
@@ -419,6 +424,7 @@ fn refuse_online_flags(args: &Args) -> Result<(), String> {
         ),
         ("--trajectory-smoothed", args.trajectory_smoothed.is_some()),
         ("--vio-states", args.vio_states.is_some()),
+        ("--vio-tracks", args.vio_tracks.is_some()),
         ("--pace-timestamps", args.pace_timestamps),
         (
             "--write-rig-calibration",

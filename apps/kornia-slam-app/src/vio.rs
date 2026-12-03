@@ -1,11 +1,12 @@
 //! The `pipeline: Vio(..)` run: the source's stereo pairs or two-camera rig
 //! frames and IMU through [`VioSystem`], its poses to `--trajectory-out` and
-//! `--vio-states`.
+//! `--vio-states`, its flow observations to `--vio-tracks`.
 
+use std::io::{BufWriter, Write};
 use std::time::{Duration, Instant};
 
 use kornia_sensors::SensorRig;
-use kornia_slam::odometry::{OdometryOutput, VioError, VioSystem};
+use kornia_slam::odometry::{OdometryOutput, TrackPoint, VioError, VioSystem};
 use kornia_slam::system::PipelineDefinition;
 use kornia_slam::{ProcessError, SystemConfig};
 
@@ -23,6 +24,9 @@ struct VioOutputs {
     trajectory: Option<TrajectoryWriter>,
     /// `--vio-states`: the same rows, each followed by [`state_columns`].
     states: Option<TrajectoryWriter>,
+    /// `--vio-tracks`: every estimated frame's flow observations, written
+    /// by [`write_tracks`].
+    tracks: Option<BufWriter<std::fs::File>>,
 }
 
 #[derive(Default)]
@@ -63,6 +67,18 @@ pub fn run(
             .vio_states
             .as_deref()
             .map(|path| open("--vio-states", path))
+            .transpose()?,
+        tracks: args
+            .vio_tracks
+            .as_deref()
+            .map(|path| -> Result<_, Error> {
+                let mut file = BufWriter::new(
+                    std::fs::File::create(path)
+                        .map_err(|error| format!("--vio-tracks {path}: {error}"))?,
+                );
+                writeln!(file, "# stamp_ns camera track u v has_landmark own")?;
+                Ok(file)
+            })
             .transpose()?,
     };
     let mut report = run_loop(source, &mut system, &mut outputs, args.pace_timestamps);
@@ -177,6 +193,9 @@ fn step(
             &state_columns(&output),
         )?;
     }
+    if let Some(file) = outputs.tracks.as_mut() {
+        write_tracks(file, timestamp_ns, system.tracks())?;
+    }
     Ok(())
 }
 
@@ -203,6 +222,31 @@ fn finish(system: &VioSystem, outputs: VioOutputs, report: &VioReport) -> Result
             writer.non_finite()
         );
         writer.finish()?;
+    }
+    if let Some(mut file) = outputs.tracks {
+        file.flush()?;
+    }
+    Ok(())
+}
+
+/// One `--vio-tracks` row per observation: `stamp_ns camera track u v
+/// has_landmark own`. Output only; the estimator does not read it.
+fn write_tracks(
+    out: &mut impl Write,
+    timestamp_ns: i64,
+    tracks: impl Iterator<Item = TrackPoint>,
+) -> std::io::Result<()> {
+    for t in tracks {
+        writeln!(
+            out,
+            "{timestamp_ns} {} {} {:.2} {:.2} {} {}",
+            t.camera,
+            t.track,
+            t.pixel[0],
+            t.pixel[1],
+            u8::from(t.has_landmark),
+            u8::from(t.own)
+        )?;
     }
     Ok(())
 }
@@ -238,9 +282,10 @@ fn state_columns(vio: &OdometryOutput) -> String {
 /// `--vio-states` under OrbSlam, the flags that read OrbSlam state under Vio.
 pub fn refuse_pipeline_flags(args: &Args, pipeline: &PipelineDefinition) -> Result<(), String> {
     if pipeline.orb().is_some() {
-        return match args.vio_states {
-            Some(_) => Err("--vio-states needs pipeline: Vio(..)".into()),
-            None => Ok(()),
+        return match (&args.vio_states, &args.vio_tracks) {
+            (Some(_), _) => Err("--vio-states needs pipeline: Vio(..)".into()),
+            (_, Some(_)) => Err("--vio-tracks needs pipeline: Vio(..)".into()),
+            (None, None) => Ok(()),
         };
     }
     #[cfg(feature = "viz")]
@@ -369,6 +414,7 @@ mod tests {
         let mut outputs = VioOutputs {
             trajectory: Some(TrajectoryWriter::create(&path, None).unwrap()),
             states: None,
+            tracks: None,
         };
         let report = run_loop(&mut stream, &mut system, &mut outputs, false);
         outputs.trajectory.take().unwrap().finish().unwrap();
@@ -398,6 +444,7 @@ mod tests {
         let mut outputs = VioOutputs {
             trajectory: None,
             states: None,
+            tracks: None,
         };
         let report = run_loop(&mut stream, &mut system(), &mut outputs, false);
         assert_eq!(report.processed, 1);
@@ -423,6 +470,32 @@ mod tests {
             state_columns(&output),
             " 1.000000 0.000000 0.000000 0.0000000 0.0000000 0.0000000 \
              0.000000 0.000000 0.000000 40 50 30 80 60 1 2 25"
+        );
+    }
+
+    #[test]
+    fn the_track_rows_carry_the_stamp_and_both_flags() {
+        let points = [
+            TrackPoint {
+                track: 7,
+                camera: 0,
+                pixel: [10.0, 20.25],
+                own: true,
+                has_landmark: true,
+            },
+            TrackPoint {
+                track: 7,
+                camera: 1,
+                pixel: [3.5, 4.0],
+                own: false,
+                has_landmark: false,
+            },
+        ];
+        let mut out = Vec::new();
+        write_tracks(&mut out, 1_050_000_000, points.into_iter()).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "1050000000 0 7 10.00 20.25 1 1\n1050000000 1 7 3.50 4.00 0 0\n"
         );
     }
 }
