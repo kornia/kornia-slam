@@ -19,14 +19,26 @@ pub(crate) struct DerotatedView {
     cameras: [ViewCamera; 2],
     /// `R_10`: camera-0 directions in camera 1.
     one_from_zero: Mat3F64,
-    /// Camera 1's image size.
-    real_size: ImageSize,
+    /// The two cameras' image sizes.
+    sizes: [ImageSize; 2],
     table: RemapTable,
     image: Image<u8, 1>,
     frame: Option<LkFrame>,
     /// The LK window, px.
     window: usize,
     templates: AcrossTemplates,
+}
+
+/// Whether the rig turns a template's corner, `(window - 1) / 2 · √2` px
+/// from its centre, by more than 1 px between the views: 8.1° at window 11.
+pub(crate) fn needs_derotation(views: &[StereoView; 2], window: usize) -> bool {
+    let rotation = views[1]
+        .camera_from_primary
+        .compose(&views[0].camera_from_primary.inverse())
+        .rotation;
+    let trace = rotation.x_axis.x + rotation.y_axis.y + rotation.z_axis.z;
+    let angle = ((trace - 1.0) / 2.0).clamp(-1.0, 1.0).acos();
+    angle * (window.saturating_sub(1) as f64 / 2.0) * std::f64::consts::SQRT_2 > 1.0
 }
 
 fn image_error(error: ImageError) -> FlowPoolError {
@@ -66,13 +78,17 @@ impl DerotatedView {
         Ok(Self {
             cameras,
             one_from_zero,
-            real_size: sizes[1],
+            sizes,
             table,
             image: Image::from_size_val(sizes[0], 0).map_err(image_error)?,
             frame: None,
             window,
             templates: AcrossTemplates::default(),
         })
+    }
+
+    pub(crate) fn sizes(&self) -> [ImageSize; 2] {
+        self.sizes
     }
 
     /// Camera 1's pixel `real` in the virtual camera.
@@ -96,8 +112,8 @@ impl DerotatedView {
         // Half the window plus the bilinear tap.
         let r = (self.window / 2 + 1) as f32;
         let (w, h) = (
-            self.real_size.width as f32 - 1.0,
-            self.real_size.height as f32 - 1.0,
+            self.sizes[1].width as f32 - 1.0,
+            self.sizes[1].height as f32 - 1.0,
         );
         [[-r, -r], [r, -r], [-r, r], [r, r]].iter().all(|[dx, dy]| {
             self.to_real([virt[0] + dx, virt[1] + dy])

@@ -127,7 +127,8 @@ pub fn format_vio(c: &OdometryCounters, errors: usize) -> String {
         "[summary] vio frames={} poses={} keyframes={} solves={} solve_failures={} resets={} \
          errors={errors} iterations_mean={:.3} rejected_steps={} landmarks_mean={:.1} \
          rows_left_mean={:.1} rows_right_mean={:.1} stereo_links={} fb_rejects={} \
-         row_gate_rejects={} movement_rejects={} landmarks_fixed={} marg_pinv={} \
+         row_gate_rejects={} movement_rejects={} link_flow_failures={} link_gate_rejects={} \
+         link_epi_med={:.1} link_derotated={} landmarks_fixed={} marg_pinv={} \
          marg_indefinite={} imu_chi2_nav={:.4} imu_chi2_marg={:.4} bias_walk_chi2={:.4} \
          visual_chi2={:.4}\n\
          [summary] vio_ms {}\n\
@@ -148,6 +149,10 @@ pub fn format_vio(c: &OdometryCounters, errors: usize) -> String {
         c.fb_rejects,
         c.row_gate_rejects,
         c.movement_rejects,
+        c.link_flow_failures,
+        c.link_gate_rejects,
+        c.link_epi_med_mrad,
+        u8::from(c.link_derotated),
         c.landmarks_fixed,
         c.marg_pinv,
         c.marg_indefinite,

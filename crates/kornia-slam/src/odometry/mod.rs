@@ -6,8 +6,6 @@
 //! as the `pipeline: Vio(..)` of a system configuration.
 
 mod config;
-// Wired into the frontend by S7 L2.
-#[allow(dead_code)]
 mod derotate;
 mod frontend;
 mod init;
@@ -163,6 +161,14 @@ pub struct OdometryCounters {
     pub row_gate_rejects: u64,
     /// Forward solves or survivor-filter rejects (the 60 px cap among them).
     pub movement_rejects: u64,
+    /// New cross-camera links whose KLT failed from every start.
+    pub link_flow_failures: u64,
+    /// New cross-camera links that tracked but failed the gate.
+    pub link_gate_rejects: u64,
+    /// Median |epipolar residual| of the tracked link candidates, mrad.
+    pub link_epi_med_mrad: f64,
+    /// Whether camera 1 is linked through its derotated view.
+    pub link_derotated: bool,
     pub landmarks_fixed: u64,
     pub marg_pinv: u64,
     /// Marginalizations refused because the marginalized block was
@@ -483,6 +489,10 @@ impl SlidingWindowOdometry {
         self.counters.fb_rejects = counts.fb_rejects;
         self.counters.row_gate_rejects = counts.row_gate_rejects;
         self.counters.movement_rejects = counts.flow_failures;
+        self.counters.link_flow_failures = counts.link_flow_failures;
+        self.counters.link_gate_rejects = counts.link_gate_rejects;
+        self.counters.link_epi_med_mrad = self.frontend.link_epipolar_median_mrad();
+        self.counters.link_derotated = self.frontend.derotates();
     }
 
     fn record(&mut self, report: &FrameReport) {

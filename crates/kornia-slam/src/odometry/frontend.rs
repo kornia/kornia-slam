@@ -13,6 +13,7 @@ use kornia_image::Image;
 
 use super::OdometryError;
 use super::config::VioTuning;
+use super::derotate::{DerotatedView, needs_derotation};
 use super::window::{Observation, StereoView};
 use crate::tracking::TrackingTimings;
 use crate::tracking::flow_config::{ForwardBackward, GyroGuess, KltRetry, TrackRefill};
@@ -26,8 +27,12 @@ use crate::tracking::optical_flow::{FlowSurvivor, TrackSet};
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct FrontendCounts {
     pub stereo_links: u64,
-    pub stereo_link_failures: u64,
+    /// New links whose KLT failed from every start.
+    pub link_flow_failures: u64,
+    /// New links that tracked but failed the gate from every start.
+    pub link_gate_rejects: u64,
     pub fb_rejects: u64,
+    /// Gate rejects of new links and of linked tracks after each step.
     pub row_gate_rejects: u64,
     /// Tracks the forward solve or the survivor filter dropped (the 60 px
     /// movement cap among them).
@@ -49,6 +54,8 @@ pub(crate) enum CrossLink {
 /// Inverse distances (1/m) a link's start pixel is projected at.
 pub(crate) const LINK_START_INVERSE_DISTANCES: [f64; 3] = [0.0, 0.5, 2.0];
 
+const EPIPOLAR_BINS: usize = 500;
+
 /// The cross-camera link's geometry and gate.
 struct LinkGate {
     link: CrossLink,
@@ -62,6 +69,12 @@ pub(crate) struct FlowFrontend {
     flow: RigFlow,
     tracks: TrackSet,
     gate: LinkGate,
+    /// The LK window when camera 1 is linked through its derotated view.
+    derotate: Option<usize>,
+    derotated: Option<DerotatedView>,
+    /// Tracked link candidates per 0.1 mrad of epipolar residual; the last
+    /// bin holds every one from [`EPIPOLAR_BINS`]` / 10` mrad up.
+    epipolar_residuals: Vec<u64>,
     /// The landmark (own track) of each linked track.
     links: BTreeMap<u64, u64>,
     /// Largest stereo disparity a landmark may have, `fx · b · ρ_max`, px.
@@ -131,6 +144,10 @@ impl FlowFrontend {
                 row_gate_px: tuning.row_gate_fy_fraction * cameras[0].camera.pinhole().fy,
                 epipolar_gate: tuning.row_gate_fy_fraction,
             },
+            derotate: (link == CrossLink::Epipolar && needs_derotation(cameras, tuning.klt_window))
+                .then_some(tuning.klt_window),
+            derotated: None,
+            epipolar_residuals: vec![0; EPIPOLAR_BINS + 1],
             links: BTreeMap::new(),
             max_disparity_px: (cameras[0].camera.pinhole().fx
                 * cameras[1].camera_from_primary.translation.length()
@@ -144,6 +161,49 @@ impl FlowFrontend {
 
     pub(crate) fn counts(&self) -> &FrontendCounts {
         &self.counts
+    }
+
+    /// Median |epipolar residual| of the tracked link candidates, mrad (upper
+    /// edge of its 0.1 mrad bin); 0 before any.
+    pub(crate) fn link_epipolar_median_mrad(&self) -> f64 {
+        let total: u64 = self.epipolar_residuals.iter().sum();
+        let mut seen = 0;
+        for (bin, &n) in self.epipolar_residuals.iter().enumerate() {
+            seen += n;
+            if total > 0 && 2 * seen >= total {
+                return (bin + 1) as f64 / 10.0;
+            }
+        }
+        0.0
+    }
+
+    /// Whether camera 1 is linked through its derotated view.
+    pub(crate) fn derotates(&self) -> bool {
+        self.derotate.is_some()
+    }
+
+    /// Resamples `right` into the derotated view, built on the first pair
+    /// or when the sizes change.
+    fn prepare_derotated(
+        &mut self,
+        left: &Image<u8, 1>,
+        right: &Image<u8, 1>,
+        frame_idx: u64,
+    ) -> Result<(), FlowPoolError> {
+        let Some(window) = self.derotate else {
+            return Ok(());
+        };
+        let sizes = [left.size(), right.size()];
+        let view = match self.derotated.take() {
+            Some(view) if view.sizes() == sizes => view,
+            _ => DerotatedView::new(&self.gate.views, sizes, window)?,
+        };
+        let view = self.derotated.insert(view);
+        view.prepare(
+            right,
+            frame_idx,
+            self.flow.across_search(f32::INFINITY).max_level,
+        )
     }
 
     /// Tracks the pair; `rotation` is the left camera's `R_cur_prev` from the
@@ -160,6 +220,7 @@ impl FlowFrontend {
         if let Err(error) = self
             .flow
             .prepare(&[left, right], frame_idx, &mut self.timings)
+            .and_then(|()| self.prepare_derotated(left, right, frame_idx))
         {
             // The next pair would track from itself: keep no association.
             self.tracks.clear();
@@ -276,23 +337,35 @@ impl FlowFrontend {
             CrossLink::RowGate => self.max_disparity_px,
             CrossLink::Epipolar => f32::INFINITY,
         };
+        let search = self.flow.across_search(max_move);
         let mut tracked = false;
         for start in starts.into_iter().flatten() {
-            let Some(found) = self
-                .flow
-                .track_across(camera, other, pixel, start, max_move)
-            else {
+            let found = match self.derotated.as_mut() {
+                Some(view) => self.flow.across_frame(0).and_then(|primary| match camera {
+                    0 => view.link_from_primary(primary, pixel, start, &search),
+                    _ => view.link_to_primary(primary, pixel, start, &search),
+                }),
+                None => self
+                    .flow
+                    .track_across(camera, other, pixel, start, max_move),
+            };
+            let Some(found) = found else {
                 continue;
             };
             tracked = true;
+            if let Some(residual) = self.gate.epipolar_residual((camera, pixel), (other, found)) {
+                let bin = (residual * 1e4) as usize;
+                self.epipolar_residuals[bin.min(EPIPOLAR_BINS)] += 1;
+            }
             if self.gate.holds((camera, pixel), (other, found)) {
                 return Some(found);
             }
         }
         if tracked {
             self.counts.row_gate_rejects += 1;
+            self.counts.link_gate_rejects += 1;
         } else {
-            self.counts.stereo_link_failures += 1;
+            self.counts.link_flow_failures += 1;
         }
         None
     }
@@ -322,6 +395,22 @@ impl LinkGate {
             .compose(&self.views[camera].camera_from_primary.inverse())
     }
 
+    /// |angle| of `b`'s bearing off the epipolar plane of `a`'s (each
+    /// `(camera, pixel)`), rad; `None` for an Epipolar-free gate or a pixel
+    /// with no bearing.
+    fn epipolar_residual(&self, a: (usize, [f32; 2]), b: (usize, [f32; 2])) -> Option<f64> {
+        if self.link != CrossLink::Epipolar {
+            return None;
+        }
+        epipolar_residual(&self.other_from(a.0), self.ray(a)?, self.ray(b)?)
+    }
+
+    fn ray(&self, (camera, pixel): (usize, [f32; 2])) -> Option<Vec3F64> {
+        self.views[camera]
+            .camera
+            .unproject(&Vec2F64::new(f64::from(pixel[0]), f64::from(pixel[1])))
+    }
+
     /// Whether `a`'s pixel and its link `b` (each `(camera, pixel)`) pass
     /// the cross-link gate.
     fn holds(&self, a: (usize, [f32; 2]), b: (usize, [f32; 2])) -> bool {
@@ -330,19 +419,12 @@ impl LinkGate {
                 f64::from((a.1[1] - b.1[1]).abs()).partial_cmp(&self.row_gate_px)
                     != Some(std::cmp::Ordering::Greater)
             }
-            CrossLink::Epipolar => {
-                let ray = |(camera, pixel): (usize, [f32; 2])| {
-                    self.views[camera]
-                        .camera
-                        .unproject(&Vec2F64::new(f64::from(pixel[0]), f64::from(pixel[1])))
-                };
-                match (ray(a), ray(b)) {
-                    (Some(ray_a), Some(ray_b)) => {
-                        epipolar_holds(&self.other_from(a.0), ray_a, ray_b, self.epipolar_gate)
-                    }
-                    _ => false,
+            CrossLink::Epipolar => match (self.ray(a), self.ray(b)) {
+                (Some(ray_a), Some(ray_b)) => {
+                    epipolar_holds(&self.other_from(a.0), ray_a, ray_b, self.epipolar_gate)
                 }
-            }
+                _ => false,
+            },
         }
     }
 }
@@ -352,13 +434,11 @@ impl LinkGate {
 /// both rays meeting in front of their cameras; rays parallel within the
 /// gate are a point at infinity and pass.
 pub(crate) fn epipolar_holds(b_from_a: &Pose3d, ray_a: Vec3F64, ray_b: Vec3F64, gate: f64) -> bool {
-    let d = b_from_a.rotation * ray_a;
-    let t = b_from_a.translation;
-    let normal = t.cross(d);
-    let normal_length = normal.length();
-    if normal_length <= 0.0 || (ray_b.dot(normal) / normal_length).abs() > gate {
+    if epipolar_residual(b_from_a, ray_a, ray_b).is_none_or(|r| r > gate) {
         return false;
     }
+    let d = b_from_a.rotation * ray_a;
+    let t = b_from_a.translation;
     if d.cross(ray_b).length() <= gate {
         return d.dot(ray_b) > 0.0;
     }
@@ -369,4 +449,12 @@ pub(crate) fn epipolar_holds(b_from_a: &Pose3d, ray_a: Vec3F64, ray_b: Vec3F64, 
     let depth_b = (dd * bt - db * dt) / det;
     let depth_a = (db * bt - bb * dt) / det;
     depth_a > 0.0 && depth_b > 0.0
+}
+
+/// |sine of unit `ray_b`'s angle off the epipolar plane of `ray_a`|
+/// (`b_from_a` = `T_BA`); `None` when `ray_a` points along the baseline.
+fn epipolar_residual(b_from_a: &Pose3d, ray_a: Vec3F64, ray_b: Vec3F64) -> Option<f64> {
+    let normal = b_from_a.translation.cross(b_from_a.rotation * ray_a);
+    let normal_length = normal.length();
+    (normal_length > 0.0).then(|| (ray_b.dot(normal) / normal_length).abs())
 }

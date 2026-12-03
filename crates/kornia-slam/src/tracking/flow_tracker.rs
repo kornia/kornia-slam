@@ -881,7 +881,6 @@ impl RigFlow {
     /// `camera`'s current frame with the coarse levels of
     /// [`Self::across_search`] built, for [`track_between`] against a frame
     /// the caller holds.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn across_frame(&mut self, camera: usize) -> Option<&LkFrame> {
         let (max_level, _) = self.settings.unpredicted;
         self.build_coarse(max_level).ok()?;

@@ -164,7 +164,7 @@ fn an_occluded_patch_fails_the_round_trip() {
         occluded_links, 0,
         "{occluded_links} links into the occluded patch"
     );
-    assert!(g.counts().stereo_link_failures as usize >= clear_links);
+    assert!(g.counts().link_flow_failures as usize >= clear_links);
 }
 
 /// A right image 3 px lower than the left (above 0.005 fy = 2.2 px)
@@ -334,9 +334,9 @@ fn rig_frontend() -> FlowFrontend {
 
 /// Two raw fisheye cameras 75° apart: camera 0's corners on the shared part
 /// of the plane are linked into camera 1 near where the plane puts them,
-/// from bearing-projected starts. The translational KLT is biased by the
-/// patch's rotation between the views, which grows away from the horizon
-/// row: 0.02 px on it, up to 1.6 px at its top and bottom (S7 7b.2 log).
+/// from bearing-projected starts. Straight across, the patch's turn between
+/// the views biased them up to 1.6 px (S7 7b.2); through the derotated
+/// view 54 links land within 0.13 px (S7 L2).
 #[test]
 fn a_link_across_a_turned_rig_lands_on_the_plane() {
     let mut f = rig_frontend();
@@ -651,4 +651,48 @@ fn the_derotated_aria_pair_links_on_the_plane() {
             }
         }
     }
+}
+
+/// The frontend on the Aria pinhole pair links through the derotated view:
+/// most of camera 0's shared corners, on the plane, with a small epipolar
+/// residual.
+#[test]
+fn the_frontend_links_the_aria_pair_through_the_derotated_view() {
+    let (views, sizes) = aria_pinhole_views();
+    let tuning = VioTuning::default();
+    let corners = crate::odometry::corners_per_frame(sizes[0], tuning.detection_grid_px);
+    let mut f = FlowFrontend::new(&tuning, &views, corners, CrossLink::Epipolar).unwrap();
+    assert!(f.derotates());
+    let normal = between_axes(&views);
+    let images = [0, 1].map(|c| render_plane(&views[c], sizes[c], normal));
+    let obs = f.process(&images[0], &images[1], None).unwrap().to_vec();
+    let links = pairs(&obs);
+    let mut errors: Vec<f64> = links
+        .iter()
+        .map(|(l, r)| {
+            let ray = views[0]
+                .camera
+                .unproject(&Vec2F64::new(l.pixel[0], l.pixel[1]))
+                .unwrap();
+            let x = hit(normal, Vec3F64::ZERO, ray).unwrap();
+            let want = views[1]
+                .camera
+                .project(&views[1].camera_from_primary.transform_point(&x))
+                .unwrap();
+            (r.pixel[0] - want.x).hypot(r.pixel[1] - want.y)
+        })
+        .collect();
+    errors.sort_by(f64::total_cmp);
+    eprintln!(
+        "{} links, error median {:.3} px, max {:.3} px, epipolar median {} mrad, {:?}",
+        errors.len(),
+        errors[errors.len() / 2],
+        errors[errors.len() - 1],
+        f.link_epipolar_median_mrad(),
+        f.counts()
+    );
+    assert!(errors.len() >= 20);
+    assert!(errors[errors.len() / 2] <= 0.3, "{errors:?}");
+    assert!(errors.iter().all(|e| *e <= 1.0), "{errors:?}");
+    assert!(f.link_epipolar_median_mrad() <= 1.0);
 }
