@@ -1,0 +1,24 @@
+// check.sh template for S7 R4 step X0 (diagnostic): lamaria-rig-vio-w1.ron.in with cam0's extrinsic
+// turned by θ fitted from the gyro against pseudo-GT (handeye_rot.py --write), cam1 unchanged.
+// θ comes from pGT, so a pass proves the mechanism only; run with PGT_CALIB = the same file.
+(
+    source: Lamaria((
+        data: "@DATA@/@SEQ@/asl/@SEQ@",
+        calib: "/home/edgar/data/runs/s7-lamaria/calib-x0/@SEQ@.json",
+        factory_calib: "@DATA@/../factory/@SEQ@.factory.json",
+        start_sec: @START@,
+        end_sec: @END@,
+    )),
+    system: (
+        version: 1,
+        sensors: ( cameras: Rig, imu: true ),
+        pipeline: Vio((
+            imu_noise: Explicit((
+                gyro_noise: 1.7453e-4,
+                accel_noise: 1.6e-2,
+                gyro_bias_noise: 2.2e-5,
+                accel_bias_noise: 8.6e-4,
+            )),
+        )),
+    ),
+)
