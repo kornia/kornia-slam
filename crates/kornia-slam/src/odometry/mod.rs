@@ -92,24 +92,47 @@ pub struct OdometryOutput {
     pub rows: [usize; 2],
 }
 
-/// Count, sum and largest value of a per-frame duration, ms.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+/// Count, sum, largest value and 1 ms histogram of a per-frame duration, ms.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct TimingStats {
     pub count: u64,
     pub sum_ms: f64,
     pub max_ms: f64,
+    /// Frames per whole millisecond; the last bucket holds every frame of
+    /// [`Self::HISTOGRAM_MS`] or more.
+    histogram: Vec<u32>,
 }
 
 impl TimingStats {
+    pub const HISTOGRAM_MS: usize = 1000;
+
     fn add(&mut self, d: Duration) {
         let ms = d.as_secs_f64() * 1e3;
         self.count += 1;
         self.sum_ms += ms;
         self.max_ms = self.max_ms.max(ms);
+        let bucket = (ms as usize).min(Self::HISTOGRAM_MS);
+        if bucket >= self.histogram.len() {
+            self.histogram.resize(bucket + 1, 0);
+        }
+        self.histogram[bucket] += 1;
     }
 
     pub fn mean_ms(&self) -> f64 {
         OdometryCounters::mean(self.sum_ms, self.count)
+    }
+
+    /// Upper edge (ms) of the bucket holding the `q` quantile, 0 when empty.
+    pub fn quantile_ms(&self, q: f64) -> f64 {
+        let rank = (q * self.count as f64).ceil().max(1.0) as u64;
+        let mut seen = 0;
+        for (ms, &n) in self.histogram.iter().enumerate() {
+            seen += u64::from(n);
+            if seen >= rank {
+                return (ms + 1) as f64;
+            }
+        }
+        0.0
     }
 }
 

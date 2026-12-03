@@ -5,7 +5,8 @@
 #
 # Runs the release binary on the window (2 cores, unpaced), keeps only the control
 # points seen inside the window, and prints:
-#   <seq> <start>-<end>s cp_score=.. cps=.. frames_without_pose=.. segments=.. wall=..s
+#   <seq> <start>-<end>s cp_score=.. cps=.. frames_without_pose=.. segments=.. worlds=.. resets=.. p95_ms=.. wall=..s
+# A `pipeline: Vio` run also writes --vio-states and, with pseudo-GT, adds speed_err_3s= and speed_err_med=.
 # Env: TRAJ (score this world_from_imu file instead of running), BIN (binary), CONFIG (run-file template; @SEQ@ @DATA@ @START@ @END@ are filled in),
 #      LAMARIA_DATA, LAMARIA_EVAL (cvg/lamaria checkout), LAMARIA_PY, CPUS, OUT.
 set -euo pipefail
@@ -30,7 +31,8 @@ t0=$(date +%s)
 if [ -n "${TRAJ:-}" ]; then  # score an existing world_from_imu trajectory, no run
   cp "$TRAJ" "$out/traj.txt"; echo "traj=$TRAJ" >> "$out/meta.txt"
 else
-  taskset -c "$CPUS" "$BIN" --config "$out/run.ron" --no-tui --trajectory-out "$out/traj.txt" \
+  vio=(); grep -q 'pipeline: *Vio' "$out/run.ron" && vio=(--vio-states "$out/states.txt")
+  taskset -c "$CPUS" "$BIN" --config "$out/run.ron" --no-tui --trajectory-out "$out/traj.txt" "${vio[@]}" \
     > "$out/stdout.txt" 2> "$out/stderr.txt" < /dev/null || echo "exit=$?" >> "$out/meta.txt"
 fi
 wall=$(( $(date +%s) - t0 ))
@@ -44,5 +46,14 @@ if [ "$cps_h" -ge 3 ] && [ -s "$out/traj.txt" ]; then
      --corresponding_sensor imu --output_path "$out/eval") > "$out/eval.log" 2>&1 || true
   score=$(grep -o 'CP Score: [0-9.]*' "$out/eval.log" | awk '{print $3}' || true); score=${score:-FAIL}
 fi
-line="$seq ${start}-${end}s cp_score=$score cps=$cps cps_with_height=$cps_h $stats wall=${wall}s sha=$sha md5=$md5 out=$out"
+# Vio counters from the [summary] lines; NA for a run that prints none.
+field() { grep -ho "^\[summary\] $1 .*" "$out/stderr.txt" 2>/dev/null | grep -o " $2=[0-9.]*" | head -1 | cut -d= -f2 || true; }
+resets=$(field vio resets); p95=$(field vio_ms p95)
+speed=""
+pgt=$data/ground_truth/pseudo_dense/$seq.txt
+if [ -s "$out/states.txt" ] && [ -s "$pgt" ]; then
+  "$LAMARIA_PY" -I "$here/pgt_to_imu.py" "$pgt" "$data/aria_calibrations/$seq.json" "$out/pgt_imu.txt"
+  speed=" $("$LAMARIA_PY" -I "$here/speed_check.py" "$out/states.txt" "$out/pgt_imu.txt")"
+fi
+line="$seq ${start}-${end}s cp_score=$score cps=$cps cps_with_height=$cps_h $stats resets=${resets:-NA} p95_ms=${p95:-NA}$speed wall=${wall}s sha=$sha md5=$md5 out=$out"
 echo "$line" | tee "$out/result.txt"

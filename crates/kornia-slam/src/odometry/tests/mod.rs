@@ -251,3 +251,21 @@ impl Window {
         Some(LedgerEntry { vars, h, g })
     }
 }
+
+/// p95 is the upper edge of the 1 ms bucket holding the 95th of 100 frames;
+/// a frame past the histogram's end still counts.
+#[test]
+fn timing_p95_reads_the_histogram() {
+    use std::time::Duration;
+    let mut t = super::TimingStats::default();
+    assert_eq!(t.quantile_ms(0.95), 0.0);
+    for k in 0..100u64 {
+        t.add(Duration::from_micros(k * 100 + 50));
+    }
+    assert_eq!(t.quantile_ms(0.95), 10.0);
+    t.add(Duration::from_secs(5));
+    assert_eq!(
+        t.quantile_ms(1.0),
+        (super::TimingStats::HISTOGRAM_MS + 1) as f64
+    );
+}

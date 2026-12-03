@@ -1,0 +1,10 @@
+// EuRoC stereo visual-inertial through the sliding-window VIO (Basalt-style
+// fixed-lag smoother on the rectified pair).
+(
+    source: Euroc(( data: "../data/euroc/MH_01_easy" )),
+    system: (
+        version: 1,
+        sensors: ( cameras: Stereo, imu: true ),
+        pipeline: Vio(()),
+    ),
+)

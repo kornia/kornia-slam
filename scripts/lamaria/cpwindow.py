@@ -10,7 +10,9 @@ spans CP_JSON CAM0_CSV
       to pick windows.
 stats CAM0_CSV START END TRAJ
       Frames in the window without a pose within 1 ms (the evaluator's
-      association), and segments: 1 + gaps over 1 s between poses.
+      association), segments: 1 + gaps over 1 s between poses, and worlds:
+      1 + `# segment` lines (a restart with continuous poses is one segment
+      but a new world).
 """
 
 import bisect
@@ -62,11 +64,9 @@ def stats(csv, start, end, traj):
     stamps = cam0_stamps(csv)
     lo, hi = window_ns(stamps, start, end)
     frames = [t for t in stamps if lo <= t <= hi]
-    poses = sorted(
-        int(float(line.split()[0]))
-        for line in open(traj)
-        if line.strip() and not line.startswith("#")
-    )
+    lines = open(traj).read().splitlines()
+    poses = sorted(int(float(line.split()[0])) for line in lines if line.strip() and not line.startswith("#"))
+    worlds = 1 + sum(line.startswith("# segment") for line in lines) if poses else 0
 
     def posed(t):
         i = bisect.bisect_left(poses, t)
@@ -75,7 +75,7 @@ def stats(csv, start, end, traj):
     missing = sum(not posed(t) for t in frames)
     inside = [t for t in poses if lo <= t <= hi]
     gaps = sum(1 for a, b in zip(inside, inside[1:]) if b - a > GAP_NS)
-    print(f"frames={len(frames)} frames_without_pose={missing} segments={1 + gaps if inside else 0}")
+    print(f"frames={len(frames)} frames_without_pose={missing} segments={1 + gaps if inside else 0} worlds={worlds}")
 
 
 if __name__ == "__main__":

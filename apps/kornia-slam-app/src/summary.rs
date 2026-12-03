@@ -115,7 +115,14 @@ pub fn pacing(p: &PacingReport) -> String {
 /// The `[summary] vio` lines of a `pipeline: Vio` run; `errors` counts the
 /// pairs the estimator saw and gave no estimate for.
 pub fn format_vio(c: &OdometryCounters, errors: usize) -> String {
-    let timing = |t: &TimingStats| format!("mean={:.1} max={:.1}", t.mean_ms(), t.max_ms);
+    let timing = |t: &TimingStats| {
+        format!(
+            "mean={:.1} max={:.1} p95={:.1}",
+            t.mean_ms(),
+            t.max_ms,
+            t.quantile_ms(0.95)
+        )
+    };
     format!(
         "[summary] vio frames={} poses={} keyframes={} solves={} solve_failures={} resets={} \
          errors={errors} iterations_mean={:.3} rejected_steps={} landmarks_mean={:.1} \
@@ -166,7 +173,10 @@ mod tests {
         assert!(text.starts_with("[summary] vio frames=0 poses=0"), "{text}");
         assert!(text.contains(" errors=0 "), "{text}");
         assert!(text.contains("imu_chi2_marg=0.0000"), "{text}");
-        assert!(text.contains("[summary] vio_ms mean=0.0 max=0.0"), "{text}");
+        assert!(
+            text.contains("[summary] vio_ms mean=0.0 max=0.0 p95=0.0"),
+            "{text}"
+        );
         assert!(!text.contains("nullspace"), "{text}");
         assert!(!text.contains("NaN") && !text.contains("inf"), "{text}");
     }
