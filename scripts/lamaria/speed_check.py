@@ -14,7 +14,11 @@ only the first MAX_S seconds of states. Prints
   yaw_rate=<linear drift of the yaw of R_est R_pgt^T, deg/min> ba_p90=<|accel bias| p90, m/s^2>
   scale_med= scale_std=<median, std (%) of the 10 s bin scale after the bin's own rotation>
   ate2d_med= along_ate= cross_ate=<median 2D Sim3 ATE, m: full, along-track and cross-track errors only>
-  path_yaw_rate=<linear fit of the yaw of 30 s Umeyama rotations, deg/min>
+  path_yaw_rate=<Theil-Sen slope of the 2D increment yaw of 30 s windows stepped 15 s, deg/min>
+  yaw_span=<max - min of the 30 s window means of the orientation yaw error, deg>
+  yaw_rw=<rms difference of consecutive non-overlapping 30 s path yaws / sqrt(0.5 min), deg/sqrt(min)>
+  scale_fast= scale_slow= scale_speed_corr=<10 s bin ratio of summed 4-sample chord lengths, mean over
+    bins whose pseudo-GT speed is above / at most 1.0 m/s, and its correlation with that speed>
   vcp=<score of virtual control points: 20 s position means every 40 s, Sim3, the evaluator's curve>
   bg_std=<largest per-axis std of the gyro bias after 20 s, deg/min>
 Pseudo-GT is gravity-aligned, so tilt is the gravity error of the estimate; scale drift shows as a
@@ -23,6 +27,10 @@ pseudo-GT stamp: pseudo-GT has gaps up to 1 s, and a slerp across a head turn re
 on a still start that is 0.77° at the exact stamps (S7 redesign 3, step J).
 The evaluator fits a Sim3 and scores 2D errors, so a constant scale costs nothing; the columns
 from scale_med on judge dispersion and drift rates instead (S7 redesign 4, step J2).
+A tracker's path yaw over 240 s is a few steps, not a line: a least-squares fit read -0.09 to -1.45
+deg/min on one R_11 run depending on the windowing, so the rate is a Theil-Sen slope and the
+steps show as yaw_span and yaw_rw. Refined scale splits by walking speed, not by convergence
+(fast 1.059, slow 1.004 on R_11 100-340), hence the fast / slow columns (S7 redesign 5, step J3).
 """
 
 import sys
@@ -35,6 +43,7 @@ BIN_S, CHORD_S, BIN_MIN_PATH_M = 10.0, 1.0, 3.0
 FWD_BIN_S, FWD_MIN_SAMPLES, FWD_MIN_SPEED = 5.0, 5, 0.8
 BIN_MIN_SAMPLES = 8
 YAW_WIN_S, YAW_STEP_S = 30.0, 15.0
+FAST_MPS, SPEED_CHORD = 1.0, 4
 VCP_FIRST_S, VCP_EVERY_S, VCP_SPAN_S, VCP_MIN = 5.0, 40.0, 20.0, 4
 BG_SKIP_S = 20.0
 # lamaria/utils/metrics.py piecewise_linear_scoring
@@ -95,8 +104,14 @@ def cp_score(err):
     return float(np.mean(np.interp(err, SCORE_X, SCORE_Y, right=0.0))) * 5.0
 
 
-def window_columns(tc, p, g, seg):
-    """Dispersion and drift columns at exact pseudo-GT stamps: tc s, p estimate, g pseudo-GT."""
+def theil_sen(x, y):
+    """Median of the pairwise slopes."""
+    i, j = np.triu_indices(len(x), 1)
+    return float(np.median((y[j] - y[i]) / (x[j] - x[i])))
+
+
+def window_columns(tc, p, g, seg, q_est, q_ref):
+    """Dispersion and drift columns at exact pseudo-GT stamps: tc s, p estimate, g pseudo-GT, q xyzw."""
     same = seg[1:] == seg[:-1]
     path = np.linalg.norm(np.diff(g, axis=0), axis=1)
 
@@ -137,16 +152,42 @@ def window_columns(tc, p, g, seg):
         q = g.copy()
         q[1:, :2] += np.cumsum(err, axis=0)
         parts.append(np.median(np.linalg.norm((sim3_apply(q, g) - g)[:, :2], axis=1)))
-    # Heading drift of the path itself: yaw of the 30 s Umeyama rotation (pseudo-GT to estimate).
-    tw, yw = [], []
-    for lo, k in windows(0.0, YAW_STEP_S, YAW_WIN_S):
+    # Heading of the path itself: the 2D rotation that best maps the pseudo-GT increments of a
+    # 30 s window onto the estimate's, beside the window mean of the orientation yaw error.
+    oyaw = np.degrees(np.unwrap((Rotation.from_quat(q_est) * Rotation.from_quat(q_ref).inv()).as_euler("ZYX")[:, 0]))
+    nw, tw, yw, ow = [], [], [], []
+    for n, (lo, k) in enumerate(windows(0.0, YAW_STEP_S, YAW_WIN_S)):
         if rich(k):
-            _, r, _ = umeyama(g[k], p[k])
+            keep = same[k[:-1]]
+            dp, dg = np.diff(p[k, :2], axis=0)[keep], np.diff(g[k, :2], axis=0)[keep]
+            nw.append(n)
             tw.append((lo + YAW_WIN_S / 2) / 60.0)
-            yw.append(np.arctan2(r[1, 0], r[0, 0]))
-    yaw = "NA"
+            yw.append(np.arctan2((dg[:, 0] * dp[:, 1] - dg[:, 1] * dp[:, 0]).sum(), (dg * dp).sum()))
+            ow.append(oyaw[k].mean())
+    yaw = "path_yaw_rate=NA yaw_span=NA yaw_rw=NA"
     if len(tw) >= 2:
-        yaw = f"{np.polyfit(tw, np.degrees(np.unwrap(yw)), 1)[0]:.3f}"
+        nw, yw = np.array(nw), np.degrees(np.unwrap(yw))
+        # Windows 30 s apart do not overlap: their yaw difference is the 30 s heading random walk.
+        e = np.flatnonzero(nw % 2 == 0)
+        d = np.diff(yw[e])[np.diff(nw[e]) == 2]
+        rw = f"{np.sqrt((d**2).mean()) / np.sqrt(0.5):.2f}" if len(d) else "NA"
+        yaw = (
+            f"path_yaw_rate={theil_sen(np.array(tw), yw):.3f} yaw_span={max(ow) - min(ow):.2f} yaw_rw={rw}"
+        )
+    # Rotation-free scale on 1 s chords per 10 s bin, split by the bin's pseudo-GT speed.
+    sf, ss, sv = [], [], []
+    c = SPEED_CHORD
+    for _, k in windows(0.0, BIN_S, BIN_S):
+        if not rich(k) or len(k) <= c:
+            continue
+        ok = seg[k[c:]] == seg[k[:-c]]
+        ratio = (np.linalg.norm(p[k[c:]] - p[k[:-c]], axis=1)[ok].sum()
+                 / np.linalg.norm(g[k[c:]] - g[k[:-c]], axis=1)[ok].sum())
+        v = path[k[:-1]][same[k[:-1]]].sum() / (tc[k[-1]] - tc[k[0]])
+        (sf if v > FAST_MPS else ss).append(ratio)
+        sv.append((ratio, v))
+    split = " ".join(f"{name}={np.mean(r):.3f}" if r else f"{name}=NA" for name, r in (("scale_fast", sf), ("scale_slow", ss)))
+    corr = f"{np.corrcoef(np.array(sv).T)[0, 1]:.2f}" if len(sv) >= 3 else "NA"
     # Virtual control points: position means, Sim3, the evaluator's 2D error and curve.
     vp, vg = [], []
     for _, k in windows(VCP_FIRST_S, VCP_EVERY_S, VCP_SPAN_S):
@@ -159,7 +200,7 @@ def window_columns(tc, p, g, seg):
         vcp = f"{cp_score(np.linalg.norm((sim3_apply(vp, vg) - vg)[:, :2], axis=1)):.1f}"
     return (
         f"{scale} ate2d_med={ate:.3f} along_ate={parts[0]:.3f} cross_ate={parts[1]:.3f} "
-        f"path_yaw_rate={yaw} vcp={vcp}"
+        f"{yaw} {split} scale_speed_corr={corr} vcp={vcp}"
     )
 
 
@@ -225,7 +266,7 @@ def main(states_path, pgt_path, max_s=None):
     )
     common, i, j = np.intersect1d(t, tg, return_indices=True)
     if len(common) >= BIN_MIN_SAMPLES:
-        pose += " " + window_columns(common.astype(np.float64) * 1e-9, s[i, 0:3], g[j, 0:3], seg[i])
+        pose += " " + window_columns(common.astype(np.float64) * 1e-9, s[i, 0:3], g[j, 0:3], seg[i], s[i, 3:7], g[j, 3:7])
     if pose_only:
         print(pose)
         return

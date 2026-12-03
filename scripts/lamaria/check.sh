@@ -7,7 +7,8 @@
 # points seen inside the window, and prints:
 #   <seq> <start>-<end>s cp_score=.. cps=.. frames_without_pose=.. segments=.. worlds=.. resets=.. p95_ms=.. wall=..s
 # A `pipeline: Vio` run also writes --vio-states, adds links_p10= (cross-camera links per frame) and,
-# with pseudo-GT, the speed_check.py columns (speed, tilt, scale, fwd_err_max, yaw_rate); TRAJ= gets the pose-only ones.
+# with pseudo-GT, the speed_check.py columns (speed, tilt, scale, fwd_err_max, yaw_rate) and the gyro_truth.py ones
+# (bg_off, yaw_dr_gap, gyro_floor, turn_slope); TRAJ= gets the pose-only ones.
 # Env: TRAJ (score this world_from_imu file instead of running), BIN (binary), CONFIG (run-file template; @SEQ@ @DATA@ @START@ @END@ are filled in),
 #      LAMARIA_DATA, LAMARIA_EVAL (cvg/lamaria checkout), LAMARIA_PY, CPUS, OUT,
 #      PGT_CALIB (calibration whose cam0 T_b_s turns pseudo-GT into world_from_imu; default the factory one).
@@ -59,6 +60,7 @@ pgt=$data/ground_truth/pseudo_dense/$seq.txt; pgt_calib=${PGT_CALIB:-$data/aria_
 if [ -s "$out/states.txt" ] && [ -s "$pgt" ]; then
   "$LAMARIA_PY" -I "$here/pgt_to_imu.py" "$pgt" "$pgt_calib" "$out/pgt_imu.txt"
   speed="$speed $("$LAMARIA_PY" -I "$here/speed_check.py" "$out/states.txt" "$out/pgt_imu.txt")"
+  speed="$speed $("$LAMARIA_PY" -I "$here/gyro_truth.py" "$out/states.txt" "$LAMARIA_DATA" "$seq" --calib "$pgt_calib")"
 elif [ -n "${TRAJ:-}" ] && [ -s "$pgt" ]; then  # pose-only columns (tilt, scale, fwd_err, yaw_rate)
   "$LAMARIA_PY" -I "$here/pgt_to_imu.py" "$pgt" "$pgt_calib" "$out/pgt_imu.txt"
   speed="$speed $("$LAMARIA_PY" -I "$here/speed_check.py" "$out/traj.txt" "$out/pgt_imu.txt")"
