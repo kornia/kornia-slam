@@ -9,6 +9,7 @@ use super::window::datasheet;
 use crate::odometry::SlidingWindowOdometry;
 use crate::odometry::config::VioTuning;
 use crate::odometry::corners_per_frame;
+use crate::odometry::frontend::CrossLink;
 use crate::odometry::keyframes::{KeyframeCounts, plan_marginalization};
 use crate::odometry::linearize::{Order, VarKind};
 use crate::odometry::marginalize::{Fate, marginalize_system};
@@ -31,6 +32,7 @@ fn estimator(tuning: &VioTuning) -> SlidingWindowOdometry {
         camera_to_body(),
         datasheet(),
         corners,
+        CrossLink::RowGate,
     )
     .unwrap()
 }

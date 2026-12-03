@@ -36,7 +36,7 @@ use kornia_sensors::imu::{GRAVITY_MAGNITUDE, ImuBias, ImuMeasurement, ImuNoise, 
 
 use crate::tracking::flow_pool::FlowPoolError;
 use crate::tracking::optical_flow::TrackSetError;
-use frontend::FlowFrontend;
+use frontend::{CrossLink, FlowFrontend};
 use state::FrameId;
 use window::{FrameInput, FrameReport, Observation, StereoView, ViewCamera, Window};
 
@@ -262,7 +262,15 @@ impl SlidingWindowOdometry {
             ..config.tuning
         };
         let corners = corners_per_frame(left.size, tuning.detection_grid_px);
-        Self::from_views(&tuning, [view(left), view(right)], t_bc, noise, corners).map(Some)
+        Self::from_views(
+            &tuning,
+            [view(left), view(right)],
+            t_bc,
+            noise,
+            corners,
+            CrossLink::RowGate,
+        )
+        .map(Some)
     }
 
     fn from_views(
@@ -271,6 +279,7 @@ impl SlidingWindowOdometry {
         t_bc: Pose3d,
         noise: ImuNoise,
         corners: usize,
+        link: CrossLink,
     ) -> Result<Self, OdometryError> {
         let gravity = Vec3F64::new(0.0, 0.0, -GRAVITY_MAGNITUDE);
         Ok(Self {
@@ -278,7 +287,7 @@ impl SlidingWindowOdometry {
             t_bc,
             imu: VecDeque::new(),
             imu_pruned_to: f64::NEG_INFINITY,
-            frontend: FlowFrontend::new(tuning, &cameras, corners)?,
+            frontend: FlowFrontend::new(tuning, &cameras, corners, link)?,
             window: Window::new(tuning, cameras, t_bc, gravity),
             last: None,
             segment: 0,

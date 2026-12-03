@@ -1,11 +1,14 @@
-//! Two-camera KLT over the rectified pair for the window: left temporal and
-//! right temporal tracks with a 0.2 px round trip, new left corners linked
-//! into the right image, and the stereo row gate (Basalt
-//! `frame_to_frame_optical_flow.h:161-386`).
+//! Two-camera KLT for the window: temporal tracks in both cameras with a
+//! 0.2 px round trip, and each camera's own tracks linked into the other.
+//! A rectified pair refills camera 0 only and gates links by row (Basalt
+//! `frame_to_frame_optical_flow.h:161-386`); a general rig refills both
+//! cameras in turn and gates links by the epipolar plane of their bearings.
 
 use std::collections::BTreeMap;
 
-use kornia_algebra::Mat3F64;
+use kornia_3d::camera::CameraModel;
+use kornia_3d::pose::Pose3d;
+use kornia_algebra::{Mat3F64, Vec2F64, Vec3F64};
 use kornia_image::Image;
 
 use super::OdometryError;
@@ -31,12 +34,36 @@ pub(crate) struct FrontendCounts {
     pub flow_failures: u64,
 }
 
+/// How a track is linked into the other camera and the link checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CrossLink {
+    /// A rectified pair: camera 0 links into camera 1 from its own pixel,
+    /// kept within `row_gate_fy_fraction · fy` of the row.
+    RowGate,
+    /// Any rig: each camera links into the other from the bearing projected
+    /// at a few inverse distances, kept within `row_gate_fy_fraction` rad of
+    /// the epipolar plane with both rays in front.
+    Epipolar,
+}
+
+/// Inverse distances (1/m) a link's start pixel is projected at.
+const LINK_START_INVERSE_DISTANCES: [f64; 3] = [0.0, 0.5, 2.0];
+
+/// The cross-camera link's geometry and gate.
+struct LinkGate {
+    link: CrossLink,
+    views: [StereoView; 2],
+    row_gate_px: f64,
+    /// The epipolar gate, rad.
+    epipolar_gate: f64,
+}
+
 pub(crate) struct FlowFrontend {
     flow: RigFlow,
     tracks: TrackSet,
-    /// Left track of each right track.
-    partner: BTreeMap<u64, u64>,
-    row_gate_px: f64,
+    gate: LinkGate,
+    /// The landmark (own track) of each linked track.
+    links: BTreeMap<u64, u64>,
     /// Largest stereo disparity a landmark may have, `fx · b · ρ_max`, px.
     max_disparity_px: f32,
     frame_idx: u64,
@@ -46,7 +73,7 @@ pub(crate) struct FlowFrontend {
 }
 
 /// The flow settings of Basalt's frame-to-frame optical flow.
-fn settings(tuning: &VioTuning, corners: usize) -> RigFlowSettings {
+fn settings(tuning: &VioTuning, corners: usize, link: CrossLink) -> RigFlowSettings {
     let default = kornia_imgproc::optical_flow_pyr_lk::PyrLKParams::default();
     let search = (tuning.klt_levels, tuning.klt_iterations);
     RigFlowSettings {
@@ -68,7 +95,10 @@ fn settings(tuning: &VioTuning, corners: usize) -> RigFlowSettings {
             border_px: 10,
         },
         gyro_guess: GyroGuess::RotatedRay,
-        refill_cameras: RefillCameras::PrimaryOnly,
+        refill_cameras: match link {
+            CrossLink::RowGate => RefillCameras::PrimaryOnly,
+            CrossLink::Epipolar => RefillCameras::RoundRobin,
+        },
     }
 }
 
@@ -77,9 +107,10 @@ impl FlowFrontend {
         tuning: &VioTuning,
         cameras: &[StereoView; 2],
         corners: usize,
+        link: CrossLink,
     ) -> Result<Self, FlowPoolError> {
         let flow = RigFlow::new(
-            settings(tuning, corners),
+            settings(tuning, corners, link),
             vec![
                 RigFlowCamera {
                     camera: cameras[0].camera.pinhole(),
@@ -94,8 +125,13 @@ impl FlowFrontend {
         Ok(Self {
             flow,
             tracks: TrackSet::with_flow_threads(1, 2).with_monotonic_ids(),
-            partner: BTreeMap::new(),
-            row_gate_px: tuning.row_gate_fy_fraction * cameras[0].camera.pinhole().fy,
+            gate: LinkGate {
+                link,
+                views: cameras.clone(),
+                row_gate_px: tuning.row_gate_fy_fraction * cameras[0].camera.pinhole().fy,
+                epipolar_gate: tuning.row_gate_fy_fraction,
+            },
+            links: BTreeMap::new(),
             max_disparity_px: (cameras[0].camera.pinhole().fx
                 * cameras[1].camera_from_primary.translation.length()
                 * tuning.max_inverse_distance) as f32,
@@ -112,7 +148,7 @@ impl FlowFrontend {
 
     /// Tracks the pair; `rotation` is the left camera's `R_cur_prev` from the
     /// gyro. Returns the frame's observations sorted by (camera, landmark),
-    /// the landmark being the left track's id.
+    /// the landmark being the own track's id.
     pub(crate) fn process(
         &mut self,
         left: &Image<u8, 1>,
@@ -127,10 +163,10 @@ impl FlowFrontend {
         {
             // The next pair would track from itself: keep no association.
             self.tracks.clear();
-            self.partner.clear();
+            self.links.clear();
             return Err(error.into());
         }
-        let mut spawned: Vec<[f32; 2]> = Vec::new();
+        let mut spawned: Vec<(usize, [f32; 2])> = Vec::new();
         if !self.tracks.is_empty() {
             let input = FlowStepInput {
                 frame_idx,
@@ -143,31 +179,27 @@ impl FlowFrontend {
                 .counts
                 .tracks_tried
                 .saturating_sub(output.survivors.len() as u64 + output.counts.fb_rejects);
-            spawned.extend(
-                output
-                    .spawned
-                    .iter()
-                    .filter(|(c, _)| *c == 0)
-                    .map(|(_, p)| *p),
-            );
-            let left: BTreeMap<u64, [f32; 2]> = output
+            spawned.extend(output.spawned.iter().copied());
+            let own: BTreeMap<u64, (usize, [f32; 2])> = output
                 .survivors
                 .iter()
                 .zip(&output.cameras)
-                .filter(|(_, c)| **c == 0)
-                .map(|(s, _)| (s.track_id.as_u64(), s.pixel))
+                .filter(|(s, _)| !self.links.contains_key(&s.track_id.as_u64()))
+                .map(|(s, c)| (s.track_id.as_u64(), (*c, s.pixel)))
                 .collect();
             let mut kept: Vec<FlowSurvivor> = Vec::with_capacity(output.survivors.len());
             for (survivor, camera) in output.survivors.iter().zip(&output.cameras) {
-                if *camera == 0 {
+                let Some(landmark) = self.links.get(&survivor.track_id.as_u64()) else {
                     kept.push(*survivor);
                     continue;
-                }
-                let partner = self.partner.get(&survivor.track_id.as_u64());
-                let Some(left_pixel) = partner.and_then(|p| left.get(p)) else {
+                };
+                let Some(&(own_camera, own_pixel)) = own.get(landmark) else {
                     continue;
                 };
-                if f64::from((left_pixel[1] - survivor.pixel[1]).abs()) > self.row_gate_px {
+                if !self
+                    .gate
+                    .holds((own_camera, own_pixel), (*camera, survivor.pixel))
+                {
                     self.counts.row_gate_rejects += 1;
                     continue;
                 }
@@ -180,63 +212,158 @@ impl FlowFrontend {
                 .iter()
                 .map(|t| t.id().as_u64())
                 .collect();
-            self.partner.retain(|right, _| alive.contains(right));
+            self.links.retain(|linked, _| alive.contains(linked));
         } else {
-            spawned.extend(
-                self.flow
-                    .seed(0)?
-                    .iter()
-                    .filter(|(c, _)| *c == 0)
-                    .map(|(_, p)| *p),
-            );
+            spawned.extend(self.flow.seed(0)?.iter().copied());
         }
-        // Left tracks without a right partner (an earlier link failed) are
-        // linked again with the new ones.
-        let linked: std::collections::BTreeSet<u64> = self.partner.values().copied().collect();
-        let mut unlinked: Vec<(u64, [f32; 2])> = self
+        // Own tracks without a link (an earlier link failed) are linked
+        // again with the new ones.
+        let linked: std::collections::BTreeSet<u64> = self.links.values().copied().collect();
+        let mut unlinked: Vec<(u64, usize, [f32; 2])> = self
             .tracks
             .tracks()
             .iter()
-            .filter(|t| t.camera() == 0 && !linked.contains(&t.id().as_u64()))
-            .map(|t| (t.id().as_u64(), t.pixel()))
+            .filter(|t| {
+                let id = t.id().as_u64();
+                !self.links.contains_key(&id) && !linked.contains(&id)
+            })
+            .map(|t| (t.id().as_u64(), t.camera(), t.pixel()))
             .collect();
-        for pixel in spawned {
-            unlinked.push((self.tracks.spawn_on(pixel, 0).as_u64(), pixel));
+        for (camera, pixel) in spawned {
+            unlinked.push((self.tracks.spawn_on(pixel, camera).as_u64(), camera, pixel));
         }
-        for (left_id, pixel) in unlinked {
-            match self
-                .flow
-                .track_across(0, 1, pixel, pixel, self.max_disparity_px)
-            {
-                Some(right) if f64::from((right[1] - pixel[1]).abs()) <= self.row_gate_px => {
-                    let right_id = self.tracks.spawn_on(right, 1).as_u64();
-                    self.partner.insert(right_id, left_id);
-                    self.counts.stereo_links += 1;
-                }
-                Some(_) => self.counts.row_gate_rejects += 1,
-                None => self.counts.stereo_link_failures += 1,
+        for (own_id, camera, pixel) in unlinked {
+            if self.gate.link == CrossLink::RowGate && camera != 0 {
+                continue;
+            }
+            if let Some(other) = self.link_across(camera, pixel) {
+                let linked_id = self.tracks.spawn_on(other, 1 - camera).as_u64();
+                self.links.insert(linked_id, own_id);
+                self.counts.stereo_links += 1;
             }
         }
         self.observations.clear();
         for track in self.tracks.tracks() {
             let id = track.id().as_u64();
-            let landmark = match track.camera() {
-                0 => id,
-                _ => match self.partner.get(&id) {
-                    Some(left) => *left,
-                    None => continue,
-                },
+            let (landmark, own) = match self.links.get(&id) {
+                Some(landmark) => (*landmark, false),
+                None => (id, true),
             };
             let [x, y] = track.pixel();
             self.observations.push(Observation {
                 landmark,
                 camera: track.camera() as u8,
                 pixel: [f64::from(x), f64::from(y)],
-                own: track.camera() == 0,
+                own,
             });
         }
         self.observations
             .sort_unstable_by_key(|o| (o.camera, o.landmark));
         Ok(&self.observations)
     }
+
+    /// The pixel in the other camera of `camera`'s `pixel`, tracked across
+    /// and gated; counts a failure or a gate reject.
+    fn link_across(&mut self, camera: usize, pixel: [f32; 2]) -> Option<[f32; 2]> {
+        let other = 1 - camera;
+        let starts = match self.gate.link {
+            CrossLink::RowGate => [Some(pixel), None, None],
+            CrossLink::Epipolar => self.gate.starts(camera, pixel),
+        };
+        // A link moves by the rig's geometry, not by motion: the gate judges
+        // it, so the Epipolar link has no movement cap.
+        let max_move = match self.gate.link {
+            CrossLink::RowGate => self.max_disparity_px,
+            CrossLink::Epipolar => f32::INFINITY,
+        };
+        let mut tracked = false;
+        for start in starts.into_iter().flatten() {
+            let Some(found) = self
+                .flow
+                .track_across(camera, other, pixel, start, max_move)
+            else {
+                continue;
+            };
+            tracked = true;
+            if self.gate.holds((camera, pixel), (other, found)) {
+                return Some(found);
+            }
+        }
+        if tracked {
+            self.counts.row_gate_rejects += 1;
+        } else {
+            self.counts.stereo_link_failures += 1;
+        }
+        None
+    }
+}
+
+impl LinkGate {
+    /// Where `camera`'s `pixel` lands in the other camera for its bearing
+    /// at each of [`LINK_START_INVERSE_DISTANCES`], in front of it.
+    fn starts(&self, camera: usize, pixel: [f32; 2]) -> [Option<[f32; 2]>; 3] {
+        let other = 1 - camera;
+        let other_from_camera = self.other_from(camera);
+        let bearing = self.views[camera]
+            .camera
+            .unproject(&Vec2F64::new(f64::from(pixel[0]), f64::from(pixel[1])));
+        LINK_START_INVERSE_DISTANCES.map(|rho| {
+            let s = other_from_camera.rotation * bearing? + other_from_camera.translation * rho;
+            let p = self.views[other].camera.project(&s)?;
+            Some([p.x as f32, p.y as f32])
+        })
+    }
+
+    /// `T_other,camera` of the two cameras.
+    fn other_from(&self, camera: usize) -> Pose3d {
+        let other = 1 - camera;
+        self.views[other]
+            .camera_from_primary
+            .compose(&self.views[camera].camera_from_primary.inverse())
+    }
+
+    /// Whether `a`'s pixel and its link `b` (each `(camera, pixel)`) pass
+    /// the cross-link gate.
+    fn holds(&self, a: (usize, [f32; 2]), b: (usize, [f32; 2])) -> bool {
+        match self.link {
+            CrossLink::RowGate => !(f64::from((a.1[1] - b.1[1]).abs()) > self.row_gate_px),
+            CrossLink::Epipolar => {
+                let ray = |(camera, pixel): (usize, [f32; 2])| {
+                    self.views[camera]
+                        .camera
+                        .unproject(&Vec2F64::new(f64::from(pixel[0]), f64::from(pixel[1])))
+                };
+                match (ray(a), ray(b)) {
+                    (Some(ray_a), Some(ray_b)) => {
+                        epipolar_holds(&self.other_from(a.0), ray_a, ray_b, self.epipolar_gate)
+                    }
+                    _ => false,
+                }
+            }
+        }
+    }
+}
+
+/// Whether bearing `ray_b` of camera B lies within `gate` rad of the
+/// epipolar plane of bearing `ray_a` of camera A (`b_from_a` = `T_BA`), with
+/// both rays meeting in front of their cameras; rays parallel within the
+/// gate are a point at infinity and pass.
+pub(crate) fn epipolar_holds(b_from_a: &Pose3d, ray_a: Vec3F64, ray_b: Vec3F64, gate: f64) -> bool {
+    let d = b_from_a.rotation * ray_a;
+    let t = b_from_a.translation;
+    let normal = t.cross(d);
+    let normal_length = normal.length();
+    if normal_length <= 0.0 || (ray_b.dot(normal) / normal_length).abs() > gate {
+        return false;
+    }
+    if d.cross(ray_b).length() <= gate {
+        return d.dot(ray_b) > 0.0;
+    }
+    // Depths of `λ_b ray_b = λ_a d + t`, least squares.
+    let (dd, bb, db) = (d.dot(d), ray_b.dot(ray_b), d.dot(ray_b));
+    let (bt, dt) = (ray_b.dot(t), d.dot(t));
+    let det = bb * dd - db * db;
+    let depth_b = (dd * bt - db * dt) / det;
+    let depth_a = (db * bt - bb * dt) / det;
+    depth_a > 0.0 && depth_b > 0.0
 }

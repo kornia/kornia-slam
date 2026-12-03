@@ -1,11 +1,13 @@
 //! The two-camera flow frontend on synthetic shifted pairs.
 
+use kornia_3d::camera::{Camera, CameraModel};
 use kornia_3d::pose::Pose3d;
-use kornia_algebra::{Mat3F64, Vec3F64};
+use kornia_algebra::{Mat3F64, SO3F64, Vec2F64, Vec3F64};
 use kornia_image::{Image, ImageSize};
 
 use crate::odometry::config::VioTuning;
-use crate::odometry::frontend::FlowFrontend;
+use crate::odometry::frontend::epipolar_holds;
+use crate::odometry::frontend::{CrossLink, FlowFrontend};
 use crate::odometry::window::{Observation, StereoView, ViewCamera};
 use kornia_factors::reprojection::RectifiedPinhole;
 
@@ -77,7 +79,7 @@ fn frontend() -> FlowFrontend {
         height: H,
     };
     let corners = crate::odometry::corners_per_frame(size, tuning.detection_grid_px);
-    FlowFrontend::new(&tuning, &views(), corners).unwrap()
+    FlowFrontend::new(&tuning, &views(), corners, CrossLink::RowGate).unwrap()
 }
 
 fn pairs(obs: &[Observation]) -> Vec<(Observation, Observation)> {
@@ -249,4 +251,161 @@ fn a_failed_preparation_starts_fresh_tracks() {
     let newest = before.iter().map(|o| o.landmark).max().unwrap();
     assert!(!after.is_empty());
     assert!(after.iter().all(|o| o.landmark > newest));
+}
+
+/// The Aria lens on 640×480 raw images (about ±70° across): two of them
+/// 75° apart share about 65° of view.
+fn lens() -> Camera {
+    Camera::from(crate::rig::tests::aria_lens())
+}
+
+const LENS_SIZE: ImageSize = ImageSize {
+    width: 640,
+    height: 480,
+};
+
+/// `T_PC` of a camera 0.11 m right of the primary, turned `yaw` about y
+/// (towards +x) and `pitch` about x, degrees.
+fn turned(yaw: f64, pitch: f64) -> Pose3d {
+    let rotation = SO3F64::exp(Vec3F64::new(pitch.to_radians(), yaw.to_radians(), 0.0)).matrix();
+    Pose3d::new(rotation, Vec3F64::new(0.11, 0.0, 0.0))
+}
+
+/// The point a primary-frame ray from `origin` hits on the textured plane
+/// 3 m out along azimuth 37.5°, facing the cameras.
+fn plane_hit(origin: Vec3F64, ray: Vec3F64) -> Option<Vec3F64> {
+    let a = 37.5f64.to_radians();
+    let normal = Vec3F64::new(a.sin(), 0.0, a.cos());
+    let along = ray.dot(normal);
+    let depth = (normal * 3.0 - origin).dot(normal) / along;
+    (along > 1e-6 && depth > 0.0).then(|| origin + ray * depth)
+}
+
+/// The plane seen through `camera` at `primary_from_camera`: texture cells
+/// of 0.1 m.
+fn render(camera: &Camera, primary_from_camera: &Pose3d) -> Image<u8, 1> {
+    let a = 37.5f64.to_radians();
+    let (u_axis, v_axis) = (
+        Vec3F64::new(a.cos(), 0.0, -a.sin()),
+        Vec3F64::new(0.0, 1.0, 0.0),
+    );
+    let centre = Vec3F64::new(a.sin(), 0.0, a.cos()) * 3.0;
+    let (w, h) = (LENS_SIZE.width, LENS_SIZE.height);
+    let data = (0..w * h)
+        .map(|k| {
+            let pixel = Vec2F64::new((k % w) as f64, (k / w) as f64);
+            let v = camera
+                .unproject(&pixel)
+                .and_then(|ray| {
+                    plane_hit(
+                        primary_from_camera.translation,
+                        primary_from_camera.rotation * ray,
+                    )
+                })
+                .map_or(0.0, |x| {
+                    let d = x - centre;
+                    value(d.dot(u_axis) * 80.0, d.dot(v_axis) * 80.0)
+                });
+            (30.0 + 200.0 * v).round() as u8
+        })
+        .collect();
+    Image::new(LENS_SIZE, data).unwrap()
+}
+
+/// An Epipolar frontend on raw Aria-lens images that believes camera 1 is
+/// at `turned(75°, 0°)`.
+fn rig_frontend() -> FlowFrontend {
+    let tuning = VioTuning::default();
+    let views = [
+        StereoView {
+            camera: ViewCamera::Model(lens()),
+            camera_from_primary: Pose3d::IDENTITY,
+        },
+        StereoView {
+            camera: ViewCamera::Model(lens()),
+            camera_from_primary: turned(75.0, 0.0).inverse(),
+        },
+    ];
+    let corners = crate::odometry::corners_per_frame(LENS_SIZE, tuning.detection_grid_px);
+    FlowFrontend::new(&tuning, &views, corners, CrossLink::Epipolar).unwrap()
+}
+
+/// Two raw fisheye cameras 75° apart: camera 0's corners on the shared part
+/// of the plane are linked into camera 1 near where the plane puts them,
+/// from bearing-projected starts. The translational KLT is biased by the
+/// patch's rotation between the views, which grows away from the horizon
+/// row: 0.02 px on it, up to 1.6 px at its top and bottom (S7 7b.2 log).
+#[test]
+fn a_link_across_a_turned_rig_lands_on_the_plane() {
+    let mut f = rig_frontend();
+    let primary_from_1 = turned(75.0, 0.0);
+    let obs = f
+        .process(
+            &render(&lens(), &Pose3d::IDENTITY),
+            &render(&lens(), &primary_from_1),
+            None,
+        )
+        .unwrap()
+        .to_vec();
+    let links = pairs(&obs);
+    assert!(links.len() >= 10, "{} links, {:?}", links.len(), f.counts());
+    let camera = lens();
+    let mut errors: Vec<f64> = links
+        .iter()
+        .map(|(l, r)| {
+            let ray = camera
+                .unproject(&Vec2F64::new(l.pixel[0], l.pixel[1]))
+                .unwrap();
+            let x = plane_hit(Vec3F64::ZERO, ray).unwrap();
+            let want = camera
+                .project(&primary_from_1.inverse().transform_point(&x))
+                .unwrap();
+            ((r.pixel[0] - want.x).powi(2) + (r.pixel[1] - want.y).powi(2)).sqrt()
+        })
+        .collect();
+    errors.sort_by(f64::total_cmp);
+    let median = errors[errors.len() / 2];
+    eprintln!(
+        "{} links, error median {median:.3} px, max {:.3} px",
+        errors.len(),
+        errors[errors.len() - 1]
+    );
+    assert!(median < 1.0, "{errors:?}");
+    assert!(errors.iter().all(|e| *e < 2.0), "{errors:?}");
+    assert!(obs.iter().filter(|o| o.camera == 1).all(|o| !o.own));
+}
+
+/// Camera 1 actually pitched 2° off what the frontend believes: KLT finds
+/// every match about 8 px off its epipolar line, and the gate refuses all.
+#[test]
+fn an_off_epipolar_link_is_refused() {
+    let mut f = rig_frontend();
+    let obs = f
+        .process(
+            &render(&lens(), &Pose3d::IDENTITY),
+            &render(&lens(), &turned(75.0, 2.0)),
+            None,
+        )
+        .unwrap()
+        .to_vec();
+    assert_eq!(pairs(&obs).len(), 0);
+    assert!(f.counts().row_gate_rejects >= 10, "{:?}", f.counts());
+}
+/// The gate's geometry on its own: a bearing on the epipolar plane passes,
+/// one 0.01 rad off fails, and rays that meet behind a camera fail.
+#[test]
+fn the_epipolar_gate() {
+    let b_from_a = turned(75.0, 0.0).inverse();
+    let point_a = Vec3F64::new(1.5, 0.2, 2.0);
+    let ray_a = point_a.normalize();
+    let ray_b = b_from_a.transform_point(&point_a).normalize();
+    assert!(epipolar_holds(&b_from_a, ray_a, ray_b, 0.005));
+    let off = (ray_b + Vec3F64::new(0.0, 0.01, 0.0)).normalize();
+    assert!(!epipolar_holds(&b_from_a, ray_a, off, 0.005));
+    assert!(!epipolar_holds(
+        &b_from_a,
+        ray_a * -1.0,
+        ray_b * -1.0,
+        0.005
+    ));
 }
