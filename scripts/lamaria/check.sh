@@ -41,7 +41,9 @@ else
 fi
 wall=$(( $(date +%s) - t0 ))
 
-read -r cps cps_h < <(python3 -I "$here/cpwindow.py" cut "$data/ground_truth/sparse/$seq.json" "$cam0" "$start" "$end" "$out/cp.json")
+# R_01_easy and R_03_easy ship pseudo-GT but no control points: score NA, the pseudo-GT columns still run.
+cps=NA; cps_h=0; sparse=$data/ground_truth/sparse/$seq.json
+[ -s "$sparse" ] && read -r cps cps_h < <(python3 -I "$here/cpwindow.py" cut "$sparse" "$cam0" "$start" "$end" "$out/cp.json")
 stats=$(python3 -I "$here/cpwindow.py" stats "$cam0" "$start" "$end" "$out/traj.txt")
 score=NA
 if [ "$cps_h" -ge 3 ] && [ -s "$out/traj.txt" ]; then
