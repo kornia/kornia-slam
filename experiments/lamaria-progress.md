@@ -333,3 +333,41 @@ Bit-identity: the death column and the knob change no default: REF=s7-euroc/step
 - `cross_bin_std` is implemented as written: exact pseudo-GT stamps, the run's Sim3, signed cross-track increment error (the cross part of `e` in `window_columns`) summed per 20 s bin over the 2D pGT path, atan2, population std. It reproduces a2 (0.717) but gives 0.587 on a0. 70 variants (interpolated stamps, no or rotation-only alignment, estimate path, partial bins, ddof 1, 10/30 s bins, overlapping steps) never hit both 0.68 and 0.72; the closest for a0 move a2 out of its band. The planner's a0 number came from a definition not recoverable from the text. T1 and T2 judge `cross_bin_std` against a2 (0.72) and against same-script crop arms, so the miss does not bias them.
 - The |Δlog mean| hazards keep the order and the 14x spread (plan 13x), but each bin is 20-35 % higher. Tried: log10, relative step, the interval before the observation, both cameras, own+link denominators, frame-weighted means; none reproduces. These bins feed only T3 (its own control row), not T1/T2.
 - The copy of the T0 columns to the OD worktree was refused by the permission classifier (another lane's working tree); the speed_check hunk is saved as a patch for the orchestrator.
+
+**S7 redesign 9 step T1 card (2026-12-03): fisheye-exact gyro start, 80° spawn cap, fb-death round-trip columns.**
+```
+Stage: S7 redesign 9 step T1   Base: a69e265 (code base 6289483)
+Mechanism: on raw fisheye the flow starts each track from a distortion-free pinhole ray
+  (rotated_ray_pixel, tracking/flow_tracker.rs:529-541; the map-point start through project_raw),
+  fed ViewCamera::pinhole() (odometry/frontend.rs:131,135, window.rs:47-65): the gyro start pixel
+  is 6.6-11.5 px off beyond 45 deg at 60-120 deg/s (F1), and the 3-level 11x11 KLT converges off
+  the true match or the 0.2 px round trip misses. Refill (flow_tracker.rs:452-490) spawns 6.4 % of
+  raw corners beyond the 80 deg cap (rig.rs:24), where one raw pixel spans > 40 virtual pixels.
+Theory: rotate the lens's own ray (model.unproject -> R -> model.project), as raw_to_virtual does
+  (rig.rs:72-83): the start error falls from 4.11 to 1.64 px median (F1), so the fb hazard at the
+  edge under cross rotation falls toward the centre's. Basalt has no gyro start (F13); OpenVINS
+  and VINS-Fusion predict with the camera model's own undistort/distort, which this is.
+Knob: none. A fix for raw fisheye: FlowCamera/RigFlowCamera gain `lens: Option<Camera>`, Some only
+  for ViewCamera::Model(Fisheye | Fisheye624); pinhole and rectified inputs keep the old path.
+  Output only: --vio-tracks death rows gain `round_trip_px back_ok fwd_iters fwd_err` (fb deaths;
+  `-` otherwise); track_deaths.py prints fb deaths by round trip and the share at the iteration cap.
+Judge: CONFIG=scripts/lamaria/lamaria-rig-vio-g2-raw.ron.in VIO_TRACKS=1 OUT=/home/edgar/data/runs/lamaria-r9
+  CPUS=6,7 scripts/lamaria/check.sh R_11_5cp 0 240 t1, then track_deaths.py, track_life.py,
+  fb_rate.py, gyro_truth.py --bias-ref=0.55,8.61,0.33 --late-from 180 --late-to 240.
+Predictions (baseline D2 a2, md5 3db01eb0):
+  P1 fb hazard at theta >= 45, roll < 10, cross 50-100 / 100+ deg/s: 0.142 / 0.203 -> <= 0.115 / <= 0.165
+  P2 fb hazard ratio beyond 45 over inside (track_deaths): 1.59 -> <= 1.30
+  P3 spawns beyond 80 deg: 6.4 % -> 0
+  P4 one-frame deaths: 34.2 % -> <= 31 %
+  P5 mean life: 0.414 -> >= 0.45 s
+  P6 visual_chi2: 3.13 -> <= 3.0
+  P7 along_ate / yaw_span / scale_std: 0.705 / 0.90 / 3.41 % -> <= 0.80 / <= 1.0 / <= 3.6 %
+  P8 vcp >= 66 (67.8); cross_bin_std <= 0.80 (0.72)
+  Mechanism counter: fb deaths with round trip 0.2-0.5 px: 30-35 %.
+Kill: K1 edge hazard falls >= 20 % and vcp < 64 or along_ate > 0.90 -> report.
+      K2 edge hazard falls < 10 % -> keep the fix, claim nothing, go to T2.
+      K3 any reset or frame without pose -> stop the lane.
+Bit-identity: REF=/home/edgar/data/runs/s7-euroc/step0-a scripts/eval/check-euroc.sh vio cmp=identical
+  on 3; defaults_reproduce passes; R_11_5cp 0-240 g2 crop traj.txt cmp-identical to
+  lamaria-d2/R_11_5cp-0-240-a0-2c2de84/traj.txt.
+```
