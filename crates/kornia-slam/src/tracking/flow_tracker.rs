@@ -619,6 +619,89 @@ impl FlowOutput {
     }
 }
 
+/// The search of a [`track_between`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct AcrossSearch {
+    pub max_level: usize,
+    pub max_iter: usize,
+    pub epsilon: f32,
+    pub window: usize,
+    /// The survivor filter's movement cap in place of the temporal one.
+    pub max_move_px: f32,
+    /// `(max_round_trip_px, max_iter)` of the round trip back, when on.
+    pub round_trip: Option<(f32, usize)>,
+}
+
+/// Level-0 and coarse templates of [`track_between`], reused.
+#[derive(Default)]
+pub(crate) struct AcrossTemplates {
+    fine: LkTemplate,
+    coarse: LkTemplate,
+}
+
+/// Where `pixel` of `source` is in `target`: its template tracked coarse to
+/// fine from `start` (as the forward solve), kept when it passes the
+/// survivor filter with `search.max_move_px` in place of the temporal
+/// movement cap (a stereo link moves by its disparity) and its round trip
+/// back lands within the forward-backward bound (as `keep`). Both frames
+/// need their coarse levels built.
+pub(crate) fn track_between(
+    source: &LkFrame,
+    target: &LkFrame,
+    pixel: [f32; 2],
+    start: [f32; 2],
+    search: &AcrossSearch,
+    templates: &mut AcrossTemplates,
+) -> Option<[f32; 2]> {
+    let &AcrossSearch {
+        max_level,
+        max_iter,
+        epsilon,
+        window,
+        max_move_px,
+        round_trip,
+    } = search;
+    if !extract_template(source, pixel, 0, window, &mut templates.fine) {
+        return None;
+    }
+    let mut guess = start;
+    let levels = max_level.min(source.levels().min(target.levels()).saturating_sub(1));
+    for level in (1..=levels).rev() {
+        if !extract_template(source, pixel, level, window, &mut templates.coarse) {
+            continue;
+        }
+        let coarse = track_template(&templates.coarse, target, guess, max_iter, epsilon);
+        if coarse.status {
+            guess = coarse.pixel;
+        }
+    }
+    let result = track_template(&templates.fine, target, guess, max_iter, epsilon);
+    let size = target.plane().size();
+    if !KltTracker::accepts(
+        &Track::at(pixel),
+        u8::from(result.status),
+        result.error,
+        result.pixel,
+        [size.width as f32, size.height as f32],
+        &SurvivorFilterConfig {
+            max_movement_px: max_move_px,
+            ..SurvivorFilterConfig::default()
+        },
+    ) {
+        return None;
+    }
+    if let Some((max_round_trip_px, max_iter)) = round_trip {
+        if !extract_template(target, result.pixel, 0, window, &mut templates.fine) {
+            return None;
+        }
+        let back = track_template(&templates.fine, source, pixel, max_iter, epsilon);
+        if !back.status || distance(back.pixel, pixel) > max_round_trip_px {
+            return None;
+        }
+    }
+    Some(result.pixel)
+}
+
 /// The `WindowedU8` optical flow of every rig camera: a padded level-0 frame
 /// pair per camera, one shard per flow thread, and the pool that runs them.
 pub struct RigFlow {
@@ -634,9 +717,7 @@ pub struct RigFlow {
     keyframe: Vec<LkFrame>,
     /// Template a landmark is adopted with.
     adopted: LkTemplate,
-    /// Level-0 and coarse templates of [`Self::track_across`].
-    across: LkTemplate,
-    across_coarse: LkTemplate,
+    across: AcrossTemplates,
 }
 
 impl RigFlow {
@@ -681,8 +762,7 @@ impl RigFlow {
             output: FlowOutput::default(),
             keyframe: Vec::new(),
             adopted: LkTemplate::default(),
-            across: LkTemplate::default(),
-            across_coarse: LkTemplate::default(),
+            across: AcrossTemplates::default(),
         })
     }
 
@@ -761,11 +841,7 @@ impl RigFlow {
     }
 
     /// Where `pixel` of camera `from`'s current frame is in camera `to`'s
-    /// current frame: its template tracked coarse to fine from `start` (as
-    /// the forward solve), kept when it passes the survivor filter with
-    /// `max_move_px` in place of the temporal movement cap (a stereo link
-    /// moves by its disparity) and its round trip back lands within the
-    /// forward-backward bound (as `keep`).
+    /// current frame: [`track_between`] the two.
     pub(crate) fn track_across(
         &mut self,
         from: usize,
@@ -774,56 +850,42 @@ impl RigFlow {
         start: [f32; 2],
         max_move_px: f32,
     ) -> Option<[f32; 2]> {
-        let (max_level, max_iter) = self.settings.unpredicted;
-        self.build_coarse(max_level).ok()?;
+        let search = self.across_search(max_move_px);
+        self.build_coarse(search.max_level).ok()?;
         let frames = self.frames.as_ref()?;
         let (source, target) = (frames.current.get(from)?, frames.current.get(to)?);
-        let window = self.settings.window;
-        let epsilon = self.settings.epsilon;
-        if !extract_template(source, pixel, 0, window, &mut self.across) {
-            return None;
-        }
-        let mut guess = start;
-        let levels = max_level.min(source.levels().min(target.levels()).saturating_sub(1));
-        for level in (1..=levels).rev() {
-            if !extract_template(source, pixel, level, window, &mut self.across_coarse) {
-                continue;
-            }
-            let coarse = track_template(&self.across_coarse, target, guess, max_iter, epsilon);
-            if coarse.status {
-                guess = coarse.pixel;
-            }
-        }
-        let result = track_template(&self.across, target, guess, max_iter, epsilon);
-        let size = target.plane().size();
-        if !KltTracker::accepts(
-            &Track::at(pixel),
-            u8::from(result.status),
-            result.error,
-            result.pixel,
-            [size.width as f32, size.height as f32],
-            &SurvivorFilterConfig {
-                max_movement_px: max_move_px,
-                ..SurvivorFilterConfig::default()
-            },
-        ) {
-            return None;
-        }
-        if let ForwardBackward::Enabled {
-            max_round_trip_px,
+        track_between(source, target, pixel, start, &search, &mut self.across)
+    }
+
+    /// The search of [`Self::track_across`], for a link that may move up to
+    /// `max_move_px`.
+    pub(crate) fn across_search(&self, max_move_px: f32) -> AcrossSearch {
+        let (max_level, max_iter) = self.settings.unpredicted;
+        AcrossSearch {
+            max_level,
             max_iter,
-            ..
-        } = self.settings.forward_backward
-        {
-            if !extract_template(target, result.pixel, 0, window, &mut self.across) {
-                return None;
-            }
-            let back = track_template(&self.across, source, pixel, max_iter, epsilon);
-            if !back.status || distance(back.pixel, pixel) > max_round_trip_px {
-                return None;
-            }
+            epsilon: self.settings.epsilon,
+            window: self.settings.window,
+            max_move_px,
+            round_trip: match self.settings.forward_backward {
+                ForwardBackward::Enabled {
+                    max_round_trip_px,
+                    max_iter,
+                    ..
+                } => Some((max_round_trip_px, max_iter)),
+                ForwardBackward::Off => None,
+            },
         }
-        Some(result.pixel)
+    }
+
+    /// `camera`'s current frame with the coarse levels of
+    /// [`Self::across_search`] built, for [`track_between`] against a frame
+    /// the caller holds.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn across_frame(&mut self, camera: usize) -> Option<&LkFrame> {
+        let (max_level, _) = self.settings.unpredicted;
+        self.build_coarse(max_level).ok()?;
+        self.frames.as_ref()?.current.get(camera).map(|f| &**f)
     }
 
     pub fn threads(&self) -> usize {

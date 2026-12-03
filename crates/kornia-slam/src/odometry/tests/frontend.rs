@@ -6,9 +6,11 @@ use kornia_algebra::{Mat3F64, SO3F64, Vec2F64, Vec3F64};
 use kornia_image::{Image, ImageSize};
 
 use crate::odometry::config::VioTuning;
+use crate::odometry::derotate::DerotatedView;
 use crate::odometry::frontend::epipolar_holds;
 use crate::odometry::frontend::{CrossLink, FlowFrontend};
 use crate::odometry::window::{Observation, StereoView, ViewCamera};
+use crate::tracking::flow_tracker::{RigFlow, RigFlowCamera};
 use kornia_factors::reprojection::RectifiedPinhole;
 
 const W: usize = 752;
@@ -408,4 +410,245 @@ fn the_epipolar_gate() {
         ray_b * -1.0,
         0.005
     ));
+}
+
+/// The `sequence_1_19` pinhole crops (`pinhole_calibrations`, `T_b_s` qvec
+/// xyzw): optical axes 75.4° apart, turned about camera 0's x axis, so
+/// they share a band at camera 0's top.
+fn aria_pinhole_views() -> ([StereoView; 2], [ImageSize; 2]) {
+    let pinhole = |f, cx, cy| {
+        ViewCamera::Rectified(RectifiedPinhole(kornia_3d::camera::PinholeCamera {
+            fx: f,
+            fy: f,
+            cx,
+            cy,
+            k1: 0.0,
+            k2: 0.0,
+            p1: 0.0,
+            p2: 0.0,
+        }))
+    };
+    let body_from = |q: [f64; 4], t: [f64; 3]| {
+        Pose3d::new(SO3F64::from_array(q).matrix(), Vec3F64::from_array(t))
+    };
+    let body_from_0 = body_from(
+        [
+            0.785484332996896,
+            0.06834115187357948,
+            -0.06565881203951283,
+            0.6115821857923707,
+        ],
+        [
+            0.01173384764470355,
+            -0.10854187086144126,
+            0.07667146912572737,
+        ],
+    );
+    let body_from_1 = body_from(
+        [
+            0.9973572005690616,
+            -0.004313812926744275,
+            -0.07237611811632952,
+            0.004658649749533244,
+        ],
+        [
+            -0.0022460667743122997,
+            0.00018810257274892717,
+            -0.006452807591555643,
+        ],
+    );
+    let size = |width, height| ImageSize { width, height };
+    (
+        [
+            StereoView {
+                camera: pinhole(242.0631302984492, 388.54488965547887, 292.59625228101345),
+                camera_from_primary: Pose3d::IDENTITY,
+            },
+            StereoView {
+                camera: pinhole(241.6782697161874, 385.56552970474553, 296.33203320670515),
+                camera_from_primary: body_from_1.inverse().compose(&body_from_0),
+            },
+        ],
+        [size(780, 584), size(776, 590)],
+    )
+}
+
+/// The direction halfway between the two optical axes, primary frame.
+fn between_axes(views: &[StereoView; 2]) -> Vec3F64 {
+    let axis = Vec3F64::new(0.0, 0.0, 1.0);
+    (axis + views[1].camera_from_primary.inverse().rotation * axis).normalize()
+}
+
+/// A textured plane 3 m out along `normal` (primary frame), facing the
+/// cameras: where a ray from `origin` hits it.
+fn hit(normal: Vec3F64, origin: Vec3F64, ray: Vec3F64) -> Option<Vec3F64> {
+    let along = ray.dot(normal);
+    let depth = (normal * 3.0 - origin).dot(normal) / along;
+    (along > 1e-6 && depth > 0.0).then(|| origin + ray * depth)
+}
+
+/// That plane seen by `view`, texture cells of 0.1 m.
+fn render_plane(view: &StereoView, size: ImageSize, normal: Vec3F64) -> Image<u8, 1> {
+    let u_axis = normal.cross(Vec3F64::new(1.0, 0.0, 0.0)).normalize();
+    let v_axis = normal.cross(u_axis);
+    let primary_from_camera = view.camera_from_primary.inverse();
+    let data = (0..size.width * size.height)
+        .map(|k| {
+            let pixel = Vec2F64::new((k % size.width) as f64, (k / size.width) as f64);
+            let v = view
+                .camera
+                .unproject(&pixel)
+                .and_then(|ray| {
+                    hit(
+                        normal,
+                        primary_from_camera.translation,
+                        primary_from_camera.rotation * ray,
+                    )
+                })
+                .map_or(0.0, |x| {
+                    let d = x - normal * 3.0;
+                    value(d.dot(u_axis) * 80.0, d.dot(v_axis) * 80.0)
+                });
+            (30.0 + 200.0 * v).round() as u8
+        })
+        .collect();
+    Image::new(size, data).unwrap()
+}
+
+/// Camera 0's pixel and camera 1's start to a camera-1 pixel.
+type LinkFn<'a> = dyn FnMut(&mut RigFlow, [f32; 2], [f32; 2]) -> Option<[f32; 2]> + 'a;
+
+/// Links of camera 0's first 30 corners that the plane shows in camera 1,
+/// tracked from the bearing-projected starts with `track`, kept by the
+/// epipolar gate; each with its error against the plane, px.
+fn aria_links(track: &mut LinkFn) -> (usize, Vec<([f32; 2], f64)>) {
+    use crate::odometry::frontend::{LINK_START_INVERSE_DISTANCES, settings};
+    let (views, sizes) = aria_pinhole_views();
+    let normal = between_axes(&views);
+    let images = [0, 1].map(|c| render_plane(&views[c], sizes[c], normal));
+    let tuning = VioTuning::default();
+    let corners = crate::odometry::corners_per_frame(sizes[0], tuning.detection_grid_px);
+    let mut flow = RigFlow::new(
+        settings(&tuning, corners, CrossLink::Epipolar),
+        views
+            .iter()
+            .enumerate()
+            .map(|(c, v)| RigFlowCamera {
+                camera: v.camera.pinhole(),
+                camera_from_primary: (c > 0).then_some(v.camera_from_primary),
+            })
+            .collect(),
+    )
+    .unwrap();
+    flow.prepare(&[&images[0], &images[1]], 0, &mut Default::default())
+        .unwrap();
+    let seeds = flow.seed(0).unwrap().to_vec();
+    let one_from_zero = views[1].camera_from_primary;
+    let (w, h) = (sizes[1].width as f64, sizes[1].height as f64);
+    let truth = |pixel: [f32; 2]| {
+        let ray = views[0]
+            .camera
+            .unproject(&Vec2F64::new(f64::from(pixel[0]), f64::from(pixel[1])))?;
+        let x = hit(normal, Vec3F64::ZERO, ray)?;
+        let p = views[1]
+            .camera
+            .project(&one_from_zero.transform_point(&x))?;
+        (p.x >= 10.0 && p.y >= 10.0 && p.x < w - 10.0 && p.y < h - 10.0).then_some(p)
+    };
+    let candidates: Vec<([f32; 2], Vec2F64)> = seeds
+        .iter()
+        .filter_map(|&(_, pixel)| truth(pixel).map(|t| (pixel, t)))
+        .take(30)
+        .collect();
+    let mut links = Vec::new();
+    for (pixel, want) in &candidates {
+        let ray = |c: usize, p: [f32; 2]| {
+            views[c]
+                .camera
+                .unproject(&Vec2F64::new(f64::from(p[0]), f64::from(p[1])))
+                .unwrap()
+        };
+        let bearing = ray(0, *pixel);
+        for rho in LINK_START_INVERSE_DISTANCES {
+            let s = one_from_zero.rotation * bearing + one_from_zero.translation * rho;
+            let Some(start) = views[1].camera.project(&s) else {
+                continue;
+            };
+            let Some(found) = track(&mut flow, *pixel, [start.x as f32, start.y as f32]) else {
+                continue;
+            };
+            if epipolar_holds(
+                &one_from_zero,
+                bearing,
+                ray(1, found),
+                tuning.row_gate_fy_fraction,
+            ) {
+                let e = (f64::from(found[0]) - want.x).hypot(f64::from(found[1]) - want.y);
+                links.push((found, e));
+                break;
+            }
+        }
+    }
+    (candidates.len(), links)
+}
+
+/// Translation-only KLT straight across the 75° Aria pair: the turn
+/// scales and shears the patches, and it links 8 of the 30 shared corners,
+/// up to 1.4 px off (S7 L1 log; the plan's ≤ 2 assumed a roll, not this
+/// tilt). Fewer than the derotated view's 20.
+#[test]
+fn the_aria_pair_links_few_without_derotation() {
+    let (tried, links) =
+        aria_links(&mut |flow, pixel, start| flow.track_across(0, 1, pixel, start, f32::INFINITY));
+    eprintln!("control: {} links of {tried}", links.len());
+    assert_eq!(tried, 30);
+    assert!(links.len() < 20, "{links:?}");
+}
+
+/// Camera 1 resampled with camera 0's orientation: the same corners link
+/// through the virtual view, on the plane within 0.3 px median, 1 px max,
+/// and no link's template touches the zero fill.
+#[test]
+fn the_derotated_aria_pair_links_on_the_plane() {
+    let (views, sizes) = aria_pinhole_views();
+    let window = VioTuning::default().klt_window;
+    let mut view = DerotatedView::new(&views, sizes, window).unwrap();
+    let mut prepared = false;
+    let mut virtuals = Vec::new();
+    let (tried, links) = aria_links(&mut |flow, pixel, start| {
+        let search = flow.across_search(f32::INFINITY);
+        if !prepared {
+            let right = render_plane(&views[1], sizes[1], between_axes(&views));
+            view.prepare(&right, 0, search.max_level).unwrap();
+            prepared = true;
+        }
+        let found = view.link_from_primary(flow.across_frame(0)?, pixel, start, &search)?;
+        virtuals.push(view.to_virtual(found)?);
+        Some(found)
+    });
+    let mut errors: Vec<f64> = links.iter().map(|(_, e)| *e).collect();
+    errors.sort_by(f64::total_cmp);
+    let median = errors.get(errors.len() / 2).copied().unwrap_or(f64::NAN);
+    eprintln!(
+        "derotated: {} links of {tried}, error median {median:.3} px, max {:.3} px",
+        errors.len(),
+        errors.last().copied().unwrap_or(f64::NAN)
+    );
+    assert_eq!(tried, 30);
+    assert!(links.len() >= 20, "{errors:?}");
+    assert!(median <= 0.3, "{errors:?}");
+    assert!(errors.iter().all(|e| *e <= 1.0), "{errors:?}");
+    let image = view.image();
+    for [x, y] in virtuals {
+        let (x, y) = (x.round() as i64, y.round() as i64);
+        for dy in -6..=6 {
+            for dx in -6..=6 {
+                let (u, v) = ((x + dx) as usize, (y + dy) as usize);
+                assert!(
+                    image.as_slice()[v * image.width() + u] > 0,
+                    "fill at {x},{y}"
+                );
+            }
+        }
+    }
 }

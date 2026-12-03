@@ -47,7 +47,7 @@ pub(crate) enum CrossLink {
 }
 
 /// Inverse distances (1/m) a link's start pixel is projected at.
-const LINK_START_INVERSE_DISTANCES: [f64; 3] = [0.0, 0.5, 2.0];
+pub(crate) const LINK_START_INVERSE_DISTANCES: [f64; 3] = [0.0, 0.5, 2.0];
 
 /// The cross-camera link's geometry and gate.
 struct LinkGate {
@@ -73,7 +73,7 @@ pub(crate) struct FlowFrontend {
 }
 
 /// The flow settings of Basalt's frame-to-frame optical flow.
-fn settings(tuning: &VioTuning, corners: usize, link: CrossLink) -> RigFlowSettings {
+pub(crate) fn settings(tuning: &VioTuning, corners: usize, link: CrossLink) -> RigFlowSettings {
     let default = kornia_imgproc::optical_flow_pyr_lk::PyrLKParams::default();
     let search = (tuning.klt_levels, tuning.klt_iterations);
     RigFlowSettings {

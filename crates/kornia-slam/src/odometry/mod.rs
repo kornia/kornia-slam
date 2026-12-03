@@ -6,6 +6,9 @@
 //! as the `pipeline: Vio(..)` of a system configuration.
 
 mod config;
+// Wired into the frontend by S7 L2.
+#[allow(dead_code)]
+mod derotate;
 mod frontend;
 mod init;
 mod keyframes;
