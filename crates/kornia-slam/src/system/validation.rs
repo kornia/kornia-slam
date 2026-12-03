@@ -161,15 +161,19 @@ impl SystemConfig {
     }
 }
 
-/// The sliding window tracks a rectified pair and preintegrates the IMU.
+/// The sliding window tracks two cameras (a rectified pair or a rig) and
+/// preintegrates the IMU.
 fn validate_vio(vio: &VioPipeline, sensors: &SensorSelection) -> Result<(), ConfigError> {
     if !sensors.imu {
         return Err(ConfigError::InertialKnobWithoutImu("pipeline Vio"));
     }
-    if sensors.cameras != CameraSelection::Stereo {
+    if !matches!(
+        sensors.cameras,
+        CameraSelection::Stereo | CameraSelection::Rig
+    ) {
         return Err(ConfigError::PipelineNeeds {
             pipeline: "Vio",
-            needs: "sensors.cameras: Stereo (a rectified pair)",
+            needs: "sensors.cameras: Stereo (a rectified pair) or Rig (two cameras)",
         });
     }
     if let OdometryImuNoise::Explicit(noise) = vio.imu_noise {

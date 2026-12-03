@@ -27,6 +27,7 @@ pub use system::{VioError, VioSystem};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+use kornia_3d::camera::Camera;
 use kornia_3d::pose::Pose3d;
 use kornia_algebra::Vec3F64;
 use kornia_factors::reprojection::RectifiedPinhole;
@@ -91,6 +92,8 @@ pub struct OdometryOutput {
     pub observations: [usize; 2],
     /// Visual rows of the last accepted linearization, left and right.
     pub rows: [usize; 2],
+    /// The frame's observations that link a track into the other camera.
+    pub links: usize,
 }
 
 /// Count, sum, largest value and 1 ms histogram of a per-frame duration, ms.
@@ -237,20 +240,32 @@ pub struct SlidingWindowOdometry {
     counters: OdometryCounters,
 }
 
+/// A distortion-free pinhole keeps the rectified arithmetic; any other
+/// model is projected through itself, on raw pixels.
+fn view_camera(c: &kornia_sensors::RigCamera) -> ViewCamera {
+    match &c.model {
+        Camera::Pinhole(p) if [p.k1, p.k2, p.p1, p.p2] == [0.0; 4] => {
+            ViewCamera::Rectified(RectifiedPinhole(p.clone()))
+        }
+        model => ViewCamera::Model(model.clone()),
+    }
+}
+
 impl SlidingWindowOdometry {
-    /// The estimator for `rig`, `None` unless the rig is a rectified stereo
-    /// pair (`SensorRig::rectified_stereo_baseline_m`) with an IMU. Camera 0
-    /// is the left (primary) camera.
+    /// The estimator for a two-camera `rig` with an IMU, `None` for any
+    /// other. Camera 0 is the primary. A rectified pair
+    /// (`SensorRig::rectified_stereo_baseline_m`) links its tracks by row,
+    /// any other pair by the epipolar gate.
     pub fn new(config: &VioPipeline, rig: &SensorRig) -> Result<Option<Self>, OdometryError> {
-        let (Some(t_bc), Some(_)) = (rig.camera_to_body(), rig.rectified_stereo_baseline_m())
-        else {
+        let (Some(t_bc), [left, right]) = (rig.camera_to_body(), rig.cameras()) else {
             return Ok(None);
         };
-        let [left, right] = rig.cameras() else {
-            return Ok(None);
+        let link = match rig.rectified_stereo_baseline_m() {
+            Some(_) => CrossLink::RowGate,
+            None => CrossLink::Epipolar,
         };
         let view = |c: &kornia_sensors::RigCamera| StereoView {
-            camera: ViewCamera::Rectified(RectifiedPinhole(c.pinhole())),
+            camera: view_camera(c),
             camera_from_primary: c.primary_from_camera.inverse(),
         };
         let noise = match config.imu_noise {
@@ -268,7 +283,7 @@ impl SlidingWindowOdometry {
             t_bc,
             noise,
             corners,
-            CrossLink::RowGate,
+            link,
         )
         .map(Some)
     }
@@ -327,13 +342,12 @@ impl SlidingWindowOdometry {
             .map(|s| s.accel)
     }
 
-    /// One rectified stereo pair at `timestamp_sec`: tracks it, adds it to
-    /// the window and returns the newest state.
+    /// One image per camera at `timestamp_sec`, the primary first: tracks
+    /// them, adds the frame to the window and returns the newest state.
     pub fn process_pair(
         &mut self,
         timestamp_sec: f64,
-        left: &Image<u8, 1>,
-        right: &Image<u8, 1>,
+        images: [&Image<u8, 1>; 2],
     ) -> Result<OdometryOutput, OdometryError> {
         if !timestamp_sec.is_finite() {
             return Err(OdometryError::NonFiniteTimestamp);
@@ -348,7 +362,7 @@ impl SlidingWindowOdometry {
             .map(|p| r_bc.transpose() * p.delta_rotation.transpose() * r_bc);
         self.observations.clear();
         self.observations
-            .extend_from_slice(self.frontend.process(left, right, rotation)?);
+            .extend_from_slice(self.frontend.process(images[0], images[1], rotation)?);
         let flow_done = Instant::now();
         self.counters.flow.add(flow_done - started);
         self.update_frontend_counts();
@@ -516,6 +530,7 @@ impl SlidingWindowOdometry {
             observations: [0u8, 1]
                 .map(|c| self.observations.iter().filter(|o| o.camera == c).count()),
             rows: report.solve.map_or([0; 2], |s| s.rows),
+            links: self.observations.iter().filter(|o| !o.own).count(),
         })
     }
 }

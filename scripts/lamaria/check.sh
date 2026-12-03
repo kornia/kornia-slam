@@ -6,7 +6,8 @@
 # Runs the release binary on the window (2 cores, unpaced), keeps only the control
 # points seen inside the window, and prints:
 #   <seq> <start>-<end>s cp_score=.. cps=.. frames_without_pose=.. segments=.. worlds=.. resets=.. p95_ms=.. wall=..s
-# A `pipeline: Vio` run also writes --vio-states and, with pseudo-GT, adds speed_err_3s= and speed_err_med=.
+# A `pipeline: Vio` run also writes --vio-states, adds links_p10= (cross-camera links per frame) and,
+# with pseudo-GT, speed_err_3s= and speed_err_med=.
 # Env: TRAJ (score this world_from_imu file instead of running), BIN (binary), CONFIG (run-file template; @SEQ@ @DATA@ @START@ @END@ are filled in),
 #      LAMARIA_DATA, LAMARIA_EVAL (cvg/lamaria checkout), LAMARIA_PY, CPUS, OUT.
 set -euo pipefail
@@ -50,10 +51,13 @@ fi
 field() { grep -ho "^\[summary\] $1 .*" "$out/stderr.txt" 2>/dev/null | grep -o " $2=[0-9.]*" | head -1 | cut -d= -f2 || true; }
 resets=$(field vio resets); p95=$(field vio_ms p95)
 speed=""
+if [ -s "$out/states.txt" ]; then  # 10th percentile of the per-frame cross-camera links (last column)
+  speed=" links_p10=$(python3 -I -c 'import sys; v=sorted(int(l.split()[-1]) for l in open(sys.argv[1]) if l[0] != "#"); print(v[len(v)//10] if v else "NA")' "$out/states.txt")"
+fi
 pgt=$data/ground_truth/pseudo_dense/$seq.txt
 if [ -s "$out/states.txt" ] && [ -s "$pgt" ]; then
   "$LAMARIA_PY" -I "$here/pgt_to_imu.py" "$pgt" "$data/aria_calibrations/$seq.json" "$out/pgt_imu.txt"
-  speed=" $("$LAMARIA_PY" -I "$here/speed_check.py" "$out/states.txt" "$out/pgt_imu.txt")"
+  speed="$speed $("$LAMARIA_PY" -I "$here/speed_check.py" "$out/states.txt" "$out/pgt_imu.txt")"
 fi
 line="$seq ${start}-${end}s cp_score=$score cps=$cps cps_with_height=$cps_h $stats resets=${resets:-NA} p95_ms=${p95:-NA}$speed wall=${wall}s sha=$sha md5=$md5 out=$out"
 echo "$line" | tee "$out/result.txt"

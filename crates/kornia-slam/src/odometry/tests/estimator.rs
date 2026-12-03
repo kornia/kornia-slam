@@ -147,7 +147,7 @@ fn a_non_finite_timestamp_is_refused() {
     };
     let image = Image::<u8, 1>::new(size, vec![0; size.width * size.height]).unwrap();
     assert!(matches!(
-        odo.process_pair(f64::NAN, &image, &image),
+        odo.process_pair(f64::NAN, [&image, &image]),
         Err(crate::odometry::OdometryError::NonFiniteTimestamp)
     ));
     assert_eq!(odo.counters.frames, 0);

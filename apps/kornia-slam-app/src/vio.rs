@@ -1,5 +1,6 @@
-//! The `pipeline: Vio(..)` run: the source's stereo pairs and IMU through
-//! [`VioSystem`], its poses to `--trajectory-out` and `--vio-states`.
+//! The `pipeline: Vio(..)` run: the source's stereo pairs or two-camera rig
+//! frames and IMU through [`VioSystem`], its poses to `--trajectory-out` and
+//! `--vio-states`.
 
 use std::time::{Duration, Instant};
 
@@ -131,14 +132,16 @@ fn step(
         timestamp_ns,
         image,
         right_image,
+        rig_images,
         imu_samples,
-        ..
     } = item;
     system.process_imu(&imu_samples);
-    let Some(right) = right_image else {
-        return Err("pipeline Vio needs a rectified stereo pair from the source".into());
+    let result = match (right_image, rig_images.as_slice()) {
+        (Some(right), _) => system.process_stereo(timestamp_sec, &image, &right),
+        (None, [other]) => system.process_rig(timestamp_sec, &[&image, other]),
+        _ => return Err("pipeline Vio needs a stereo pair or a two-camera rig frame".into()),
     };
-    let output = match system.process_stereo(timestamp_sec, &image, &right) {
+    let output = match result {
         Ok(output) => output,
         Err(VioError::Input(ProcessError::NonMonotonicTimestamp { .. })) => {
             report.repeated_stamps += 1;
@@ -205,12 +208,12 @@ fn finish(system: &VioSystem, outputs: VioOutputs, report: &VioReport) -> Result
 }
 
 /// The `--vio-states` columns after the pose: `vx vy vz bgx bgy bgz bax bay
-/// baz landmarks obs_left obs_right rows_left rows_right keyframe segment`,
-/// velocity in the world frame (m/s), biases in rad/s and m/s².
+/// baz landmarks obs_left obs_right rows_left rows_right keyframe segment
+/// links`, velocity in the world frame (m/s), biases in rad/s and m/s².
 fn state_columns(vio: &OdometryOutput) -> String {
     let (v, g, a) = (vio.velocity_world, vio.bias.gyro, vio.bias.accel);
     format!(
-        " {:.6} {:.6} {:.6} {:.7} {:.7} {:.7} {:.6} {:.6} {:.6} {} {} {} {} {} {} {}",
+        " {:.6} {:.6} {:.6} {:.7} {:.7} {:.7} {:.6} {:.6} {:.6} {} {} {} {} {} {} {} {}",
         v.x,
         v.y,
         v.z,
@@ -226,7 +229,8 @@ fn state_columns(vio: &OdometryOutput) -> String {
         vio.rows[0],
         vio.rows[1],
         u8::from(vio.keyframe),
-        vio.segment
+        vio.segment,
+        vio.links
     )
 }
 
@@ -401,7 +405,7 @@ mod tests {
     }
 
     #[test]
-    fn the_state_columns_end_with_the_segment() {
+    fn the_state_columns_end_with_the_segment_and_links() {
         let output = OdometryOutput {
             timestamp_sec: 1.0,
             pose_world_to_cam: Pose3d::IDENTITY,
@@ -413,11 +417,12 @@ mod tests {
             landmarks: 40,
             observations: [50, 30],
             rows: [80, 60],
+            links: 25,
         };
         assert_eq!(
             state_columns(&output),
             " 1.000000 0.000000 0.000000 0.0000000 0.0000000 0.0000000 \
-             0.000000 0.000000 0.000000 40 50 30 80 60 1 2"
+             0.000000 0.000000 0.000000 40 50 30 80 60 1 2 25"
         );
     }
 }

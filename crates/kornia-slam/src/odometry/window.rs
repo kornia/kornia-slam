@@ -39,8 +39,6 @@ pub(crate) struct StereoView {
 #[derive(Debug, Clone)]
 pub(crate) enum ViewCamera {
     Rectified(RectifiedPinhole),
-    // Only the tests build a raw-lens window until S7 7b.
-    #[cfg_attr(not(test), allow(dead_code))]
     Model(Camera),
 }
 

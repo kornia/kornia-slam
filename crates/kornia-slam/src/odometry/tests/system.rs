@@ -3,7 +3,7 @@
 use kornia_3d::camera::PinholeCamera;
 use kornia_3d::pose::Pose3d;
 use kornia_image::{Image, ImageSize};
-use kornia_sensors::SensorRig;
+use kornia_sensors::{RigCamera, SensorRig};
 
 use crate::odometry::{VioError, VioPipeline, VioSystem};
 use crate::system::{
@@ -118,4 +118,63 @@ fn a_pair_off_the_calibrated_resolution_is_refused() {
         }))
     ));
     assert_eq!(system.counters().frames, 0);
+}
+
+/// Two cameras 60° apart, the second of another resolution, with an IMU.
+fn turned_rig() -> SensorRig {
+    let turn = kornia_algebra::SO3F64::exp(kornia_algebra::Vec3F64::new(0.0, 1.05, 0.0)).matrix();
+    let Ok(rig) = SensorRig::from_cameras(vec![
+        RigCamera::primary(camera(), SIZE),
+        RigCamera::new(
+            camera(),
+            OTHER,
+            Pose3d::new(turn, kornia_algebra::Vec3F64::new(0.1, 0.0, 0.0)),
+        ),
+    ]) else {
+        unreachable!()
+    };
+    rig.with_imu(Pose3d::IDENTITY)
+}
+
+const OTHER: ImageSize = ImageSize {
+    width: 320,
+    height: 200,
+};
+
+/// A non-rectified two-camera rig runs under `cameras: Rig`; each image is
+/// checked against its own camera's resolution before the estimator sees it.
+#[test]
+fn a_two_camera_rig_takes_one_image_per_camera() {
+    let config = SystemConfig {
+        sensors: SensorSelection {
+            cameras: CameraSelection::Rig,
+            imu: true,
+        },
+        ..vio_config()
+    };
+    let Ok(mut system) = VioSystem::build(config, turned_rig()) else {
+        unreachable!()
+    };
+    let (primary, other) = (black(SIZE), black(OTHER));
+    assert!(matches!(
+        system.process_rig(1.0, &[&primary]),
+        Err(VioError::Input(ProcessError::RigImageCount {
+            expected: 2,
+            got: 1
+        }))
+    ));
+    assert!(matches!(
+        system.process_rig(1.0, &[&primary, &primary]),
+        Err(VioError::Input(ProcessError::RigSizeMismatch {
+            camera: 1,
+            ..
+        }))
+    ));
+    assert_eq!(system.counters().frames, 0);
+    // No IMU yet: the estimator sees the frame and gives no estimate.
+    assert!(matches!(
+        system.process_rig(1.0, &[&primary, &other]),
+        Err(VioError::Odometry(_))
+    ));
+    assert_eq!(system.counters().frames, 1);
 }

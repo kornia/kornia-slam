@@ -5,7 +5,7 @@ use kornia_sensors::SensorRig;
 use kornia_sensors::imu::ImuMeasurement;
 
 use super::{OdometryCounters, OdometryError, OdometryOutput, SlidingWindowOdometry};
-use crate::system::input::validate_stereo_pair;
+use crate::system::input::{validate_rig_images, validate_stereo_pair};
 use crate::system::{BuildError, ConfigError, PipelineDefinition, ProcessError, SystemConfig};
 
 /// Why a stereo pair got no estimate.
@@ -22,7 +22,8 @@ pub enum VioError {
 }
 
 /// The sliding-window odometry a `pipeline: Vio(..)` configuration
-/// describes, on the rectified stereo pair and IMU of the source's rig.
+/// describes, on the two cameras and IMU of the source's rig: a rectified
+/// stereo pair or any two-camera rig.
 pub struct VioSystem {
     rig: SensorRig,
     odometry: SlidingWindowOdometry,
@@ -41,7 +42,7 @@ impl VioSystem {
         config.validate()?;
         let rig = config.sensors.select_rig(rig)?;
         let odometry = SlidingWindowOdometry::new(vio, &rig)?.ok_or(ConfigError::MissingSensor(
-            "a rectified stereo pair with the camera-to-body extrinsic",
+            "two cameras with the camera-to-body extrinsic",
         ))?;
         Ok(Self {
             rig,
@@ -88,7 +89,40 @@ impl VioSystem {
             .into());
         }
         self.last_pair_sec = Some(timestamp_sec);
-        let output = self.odometry.process_pair(timestamp_sec, left, right);
+        let output = self.odometry.process_pair(timestamp_sec, [left, right]);
+        self.output = output.as_ref().ok().copied();
+        Ok(output?)
+    }
+
+    /// Tracks one image per rig camera taken at `timestamp_sec`, the primary
+    /// first, and returns the newest state of the window.
+    ///
+    /// # Errors
+    ///
+    /// [`VioError::Input`] for a wrong image count, an empty image, one off
+    /// its camera's calibrated resolution or a stamp not later than the
+    /// previous frame's; the estimator is untouched.
+    /// [`VioError::Odometry`] when the estimator gave no estimate for it.
+    pub fn process_rig(
+        &mut self,
+        timestamp_sec: f64,
+        images: &[&Image<u8, 1>],
+    ) -> Result<OdometryOutput, VioError> {
+        validate_rig_images(
+            timestamp_sec,
+            self.last_pair_sec,
+            images,
+            self.rig.cameras(),
+        )?;
+        let &[first, second] = images else {
+            return Err(ProcessError::RigImageCount {
+                expected: 2,
+                got: images.len(),
+            }
+            .into());
+        };
+        self.last_pair_sec = Some(timestamp_sec);
+        let output = self.odometry.process_pair(timestamp_sec, [first, second]);
         self.output = output.as_ref().ok().copied();
         Ok(output?)
     }
