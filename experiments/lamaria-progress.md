@@ -173,3 +173,5 @@ Plan: [lamaria-plan.md](lamaria-plan.md). Target: top category mean 81.1 (board,
 - Other K3 clauses are silent: resets 0, counters 0, scale_std 1.34 / 2.17 / 2.60 % against baselines 1.55 / 2.16 / 5.37 %.
 - yaw_dr_gap is 0.36 (1_20) and 0.41 (1_19), just above the 0.35 silent-failure line, but the w1 baselines are 0.33 and 0.88, so on 1_19 vision adds less yaw than at w1, not more. 1_19's bg_err_p90 4.36 and bg_off 1.87 are dominated by its moving start (tilt0 21.9°, first scale bin 1.199); bg_std60 is 0.24.
 - Provisional, one run per window.
+
+**S7 R5 G1b orchestrator decision (2026-12-03):** the K3 tilt clause that fired on 1_19 400-500 (tilt_med 0.61 against 0.6, by 0.01) does not block. g2 does not move tilt there (w1 baseline 0.60; 1_20 0.61 to 0.59), and the clause targets regressions caused by the change. The rule stays as written. g2 (lamaria-rig-vio-g2.ron.in) is the tracker template for the LaMAria on-device milestone M1 (full length, R_11_5cp and sequence_1_19), card on feat/lamaria-on-device a08ea50.
