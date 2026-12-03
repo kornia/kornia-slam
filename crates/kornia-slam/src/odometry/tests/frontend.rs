@@ -696,3 +696,45 @@ fn the_frontend_links_the_aria_pair_through_the_derotated_view() {
     assert!(errors.iter().all(|e| *e <= 1.0), "{errors:?}");
     assert!(f.link_epipolar_median_mrad() <= 1.0);
 }
+
+/// Camera 1 believed 0.55° off its true turn (1_19's size, S2b): the gate
+/// refuses most links until the refine, from the first tracked candidates,
+/// turns camera 1 back; then the pair links as with the true calibration.
+#[test]
+fn the_rig_refine_restores_links_of_a_mis_turned_camera_1() {
+    let (views, sizes) = aria_pinhole_views();
+    let normal = between_axes(&views);
+    let images = [0, 1].map(|c| render_plane(&views[c], sizes[c], normal));
+    let offset = SO3F64::exp(Vec3F64::new(0.3, -0.7, 0.5).normalize() * 0.55f64.to_radians());
+    let mut believed = views.clone();
+    believed[1].camera_from_primary =
+        Pose3d::new(offset.matrix(), Vec3F64::ZERO).compose(&views[1].camera_from_primary);
+    let tuning = VioTuning::default();
+    let corners = crate::odometry::corners_per_frame(sizes[0], tuning.detection_grid_px);
+    let mut f = FlowFrontend::new(&tuning, &believed, corners, CrossLink::Epipolar).unwrap();
+    let first = pairs(f.process(&images[0], &images[1], None).unwrap()).len();
+    let mut frames = 1;
+    while f.rig_refine().is_none() && frames < 200 {
+        f.process(&images[0], &images[1], None).unwrap();
+        f.refine_rig();
+        frames += 1;
+    }
+    let (refined, applied) = f.rig_refine().unwrap();
+    let refined = refined.unwrap();
+    let error = crate::odometry::rig_refine::rotation_angle(
+        &(f.camera_1_from_primary().rotation.transpose() * views[1].camera_from_primary.rotation),
+    );
+    let after = pairs(f.process(&images[0], &images[1], None).unwrap()).len();
+    eprintln!(
+        "links {first} before, {after} after; refine at frame {frames}: {:.3}°, \
+         median {:.2} -> {:.2} mrad, error {:.3}°",
+        refined.angle().to_degrees(),
+        refined.median_before * 1e3,
+        refined.median_after * 1e3,
+        error.to_degrees()
+    );
+    assert!(applied);
+    assert!(first <= 5, "{first}");
+    assert!(after >= 20, "{after}");
+    assert!(error.to_degrees() < 0.25);
+}

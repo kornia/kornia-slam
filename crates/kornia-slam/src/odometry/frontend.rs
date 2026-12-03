@@ -14,6 +14,7 @@ use kornia_image::Image;
 use super::OdometryError;
 use super::config::VioTuning;
 use super::derotate::{DerotatedView, needs_derotation};
+use super::rig_refine::{Candidate, MIN_CANDIDATES, Refined, refine_rotation};
 use super::window::{Observation, StereoView};
 use crate::tracking::TrackingTimings;
 use crate::tracking::flow_config::{ForwardBackward, GyroGuess, KltRetry, TrackRefill};
@@ -56,6 +57,14 @@ pub(crate) const LINK_START_INVERSE_DISTANCES: [f64; 3] = [0.0, 0.5, 2.0];
 
 const EPIPOLAR_BINS: usize = 500;
 
+/// Camera 1's rotation refine of a derotated rig (S7 L3): collecting the
+/// first tracked link candidates, then its outcome.
+enum RigRefine {
+    Off,
+    Collecting(Vec<Candidate>),
+    Done(Option<Refined>, bool),
+}
+
 /// The cross-camera link's geometry and gate.
 struct LinkGate {
     link: CrossLink,
@@ -72,6 +81,7 @@ pub(crate) struct FlowFrontend {
     /// The LK window when camera 1 is linked through its derotated view.
     derotate: Option<usize>,
     derotated: Option<DerotatedView>,
+    rig_refine: RigRefine,
     /// Tracked link candidates per 0.1 mrad of epipolar residual; the last
     /// bin holds every one from [`EPIPOLAR_BINS`]` / 10` mrad up.
     epipolar_residuals: Vec<u64>,
@@ -147,6 +157,13 @@ impl FlowFrontend {
             derotate: (link == CrossLink::Epipolar && needs_derotation(cameras, tuning.klt_window))
                 .then_some(tuning.klt_window),
             derotated: None,
+            rig_refine: if link == CrossLink::Epipolar
+                && needs_derotation(cameras, tuning.klt_window)
+            {
+                RigRefine::Collecting(Vec::with_capacity(MIN_CANDIDATES))
+            } else {
+                RigRefine::Off
+            },
             epipolar_residuals: vec![0; EPIPOLAR_BINS + 1],
             links: BTreeMap::new(),
             max_disparity_px: (cameras[0].camera.pinhole().fx
@@ -175,6 +192,43 @@ impl FlowFrontend {
             }
         }
         0.0
+    }
+
+    /// The refine of camera 1's rotation once it has run, and whether it was
+    /// applied.
+    pub(crate) fn rig_refine(&self) -> Option<(Option<Refined>, bool)> {
+        match self.rig_refine {
+            RigRefine::Done(refined, applied) => Some((refined, applied)),
+            _ => None,
+        }
+    }
+
+    /// `T_c1,c0` the links work with.
+    pub(crate) fn camera_1_from_primary(&self) -> Pose3d {
+        self.gate.views[1].camera_from_primary
+    }
+
+    /// Refines camera 1's rotation once enough candidates are in; applies it
+    /// when the median off-plane residual falls to half the gate. Returns
+    /// whether it was applied.
+    pub(crate) fn refine_rig(&mut self) -> bool {
+        let RigRefine::Collecting(candidates) = &self.rig_refine else {
+            return false;
+        };
+        if candidates.len() < MIN_CANDIDATES {
+            return false;
+        }
+        let refined = refine_rotation(candidates, self.gate.epipolar_gate);
+        let applied = refined.is_some_and(|r| r.median_after <= self.gate.epipolar_gate / 2.0);
+        if let (Some(r), true) = (refined, applied) {
+            let one_from_zero = r.apply(&self.gate.other_from(0));
+            self.gate.views[1].camera_from_primary =
+                one_from_zero.compose(&self.gate.views[0].camera_from_primary);
+            // Rebuilt with the new rotation on the next pair.
+            self.derotated = None;
+        }
+        self.rig_refine = RigRefine::Done(refined, applied);
+        applied
     }
 
     /// Whether camera 1 is linked through its derotated view.
@@ -353,6 +407,16 @@ impl FlowFrontend {
                 continue;
             };
             tracked = true;
+            if let RigRefine::Collecting(candidates) = &mut self.rig_refine {
+                let (zero, one) = if camera == 0 {
+                    ((camera, pixel), (other, found))
+                } else {
+                    ((other, found), (camera, pixel))
+                };
+                if let (Some(ray_0), Some(ray_1)) = (self.gate.ray(zero), self.gate.ray(one)) {
+                    candidates.extend(Candidate::new(&self.gate.other_from(0), ray_0, ray_1));
+                }
+            }
             if let Some(residual) = self.gate.epipolar_residual((camera, pixel), (other, found)) {
                 let bin = (residual * 1e4) as usize;
                 self.epipolar_residuals[bin.min(EPIPOLAR_BINS)] += 1;
