@@ -13,7 +13,6 @@ mod keyframes;
 mod landmarks;
 mod linearize;
 mod marginalize;
-mod rig_refine;
 mod solve;
 mod state;
 #[cfg(test)]
@@ -170,14 +169,6 @@ pub struct OdometryCounters {
     pub link_epi_med_mrad: f64,
     /// Whether camera 1 is linked through its derotated view.
     pub link_derotated: bool,
-    /// Camera 1's rotation refine: its angle (deg), the candidates' median
-    /// off-plane residual before and after (mrad), whether it was applied
-    /// and at which frame (0 when not).
-    pub rig_refine_deg: f64,
-    pub rig_refine_med_before_mrad: f64,
-    pub rig_refine_med_after_mrad: f64,
-    pub rig_refine_applied: bool,
-    pub rig_refine_frame: u64,
     pub landmarks_fixed: u64,
     pub marg_pinv: u64,
     /// Marginalizations refused because the marginalized block was
@@ -381,10 +372,6 @@ impl SlidingWindowOdometry {
         self.observations.clear();
         self.observations
             .extend_from_slice(self.frontend.process(images[0], images[1], rotation)?);
-        if self.frontend.refine_rig() {
-            self.window.cameras[1].camera_from_primary = self.frontend.camera_1_from_primary();
-            self.counters.rig_refine_frame = self.counters.frames;
-        }
         let flow_done = Instant::now();
         self.counters.flow.add(flow_done - started);
         self.update_frontend_counts();
@@ -506,12 +493,6 @@ impl SlidingWindowOdometry {
         self.counters.link_gate_rejects = counts.link_gate_rejects;
         self.counters.link_epi_med_mrad = self.frontend.link_epipolar_median_mrad();
         self.counters.link_derotated = self.frontend.derotates();
-        if let Some((Some(refined), applied)) = self.frontend.rig_refine() {
-            self.counters.rig_refine_deg = refined.angle().to_degrees();
-            self.counters.rig_refine_med_before_mrad = refined.median_before * 1e3;
-            self.counters.rig_refine_med_after_mrad = refined.median_after * 1e3;
-            self.counters.rig_refine_applied = applied;
-        }
     }
 
     fn record(&mut self, report: &FrameReport) {

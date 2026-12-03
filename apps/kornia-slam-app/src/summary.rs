@@ -128,9 +128,7 @@ pub fn format_vio(c: &OdometryCounters, errors: usize) -> String {
          errors={errors} iterations_mean={:.3} rejected_steps={} landmarks_mean={:.1} \
          rows_left_mean={:.1} rows_right_mean={:.1} stereo_links={} fb_rejects={} \
          row_gate_rejects={} movement_rejects={} link_flow_failures={} link_gate_rejects={} \
-         link_epi_med={:.1} link_derotated={} rig_refine_deg={:.3} rig_refine_med_before={:.2} \
-         rig_refine_med_after={:.2} rig_refine_applied={} rig_refine_frame={} \
-         landmarks_fixed={} marg_pinv={} \
+         link_epi_med={:.1} link_derotated={} landmarks_fixed={} marg_pinv={} \
          marg_indefinite={} imu_chi2_nav={:.4} imu_chi2_marg={:.4} bias_walk_chi2={:.4} \
          visual_chi2={:.4}\n\
          [summary] vio_ms {}\n\
@@ -155,11 +153,6 @@ pub fn format_vio(c: &OdometryCounters, errors: usize) -> String {
         c.link_gate_rejects,
         c.link_epi_med_mrad,
         u8::from(c.link_derotated),
-        c.rig_refine_deg,
-        c.rig_refine_med_before_mrad,
-        c.rig_refine_med_after_mrad,
-        u8::from(c.rig_refine_applied),
-        c.rig_refine_frame,
         c.landmarks_fixed,
         c.marg_pinv,
         c.marg_indefinite,
