@@ -978,8 +978,11 @@ fn write_vio(f: &mut fmt::Formatter<'_>, version: u32, vio: &VioPipeline) -> fmt
             n.gyro_noise, n.accel_noise, n.gyro_bias_noise, n.accel_bias_noise
         )?,
     }
-    match vio.max_states {
-        Some(states) => writeln!(f, "  frame states in the window: {states}"),
+    if let Some(states) = vio.max_states {
+        writeln!(f, "  frame states in the window: {states}")?;
+    }
+    match vio.max_round_trip_px {
+        Some(px) => writeln!(f, "  klt round trip: {px} px"),
         None => Ok(()),
     }
 }

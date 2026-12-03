@@ -229,6 +229,8 @@ pub(crate) struct FlowShard {
     /// Tracks that failed at the first pass's level, for `flow.kernel`'s `retry`.
     pub retry: Vec<TrackId>,
     pub spawned: Vec<(usize, [f32; 2])>,
+    /// Why each dropped track was dropped, in the order of `tracks`.
+    pub deaths: Vec<(TrackId, TrackDeath)>,
     pub fb_rejects: u32,
     pub template_rebuilds: u32,
     /// Each track's template, cut where it ended in the last frame.
@@ -270,6 +272,7 @@ impl FlowShard {
         self.survivors.clear();
         self.undistorted.clear();
         self.spawned.clear();
+        self.deaths.clear();
         self.fb_rejects = 0;
         self.template_rebuilds = 0;
         if !guess.retry {
@@ -294,10 +297,14 @@ impl FlowShard {
             let Some(slot) = slot else {
                 continue;
             };
-            let Some(result) = self.forward(slot, &track, previous, current, model, guess, timings)
-            else {
-                self.retry.push(track.id());
-                continue;
+            let result = match self.forward(slot, &track, previous, current, model, guess, timings)
+            {
+                Ok(result) => result,
+                Err(death) => {
+                    self.retry.push(track.id());
+                    self.deaths.push((track.id(), death));
+                    continue;
+                }
             };
             self.keep(
                 slot, &track, result, previous, current, model, guess, timings,
@@ -310,8 +317,8 @@ impl FlowShard {
     }
 
     /// The forward solve of `track` from its cached template, recut when
-    /// it came from another frame or another pixel; `None` when it fails the
-    /// survivor filter.
+    /// it came from another frame or another pixel; the reason when it fails
+    /// the survivor filter.
     #[allow(clippy::too_many_arguments)]
     fn forward(
         &mut self,
@@ -322,7 +329,7 @@ impl FlowShard {
         model: &FlowCamera,
         guess: &ShardGuess,
         timings: &mut ShardTimings,
-    ) -> Option<LkTrack> {
+    ) -> Result<LkTrack, TrackDeath> {
         let started = Instant::now();
         let start = start_pixel(track, model, guess);
         let (_, frame_id, source, template) = &mut self.templates.entries[slot];
@@ -338,7 +345,7 @@ impl FlowShard {
         let cut = *frame_id != NO_TEMPLATE;
         timings.flow_template += started.elapsed();
         if !cut {
-            return None;
+            return Err(TrackDeath::OutOfImage);
         }
 
         let started = Instant::now();
@@ -366,15 +373,19 @@ impl FlowShard {
         let result = track_template(template, current, start, guess.max_iter, guess.epsilon);
         timings.flow_forward += started.elapsed();
         let size = current.plane().size();
-        KltTracker::accepts(
+        match KltTracker::rejects(
             track,
             u8::from(result.status),
             result.error,
             result.pixel,
             [size.width as f32, size.height as f32],
             &SurvivorFilterConfig::default(),
-        )
-        .then_some(result)
+        ) {
+            // No iteration ran: the template's tensor is ill-conditioned.
+            Some(TrackDeath::FlowFail) if result.iterations == 0 => Err(TrackDeath::Untextured),
+            Some(death) => Err(death),
+            None => Ok(result),
+        }
     }
     /// Records a forward result as a survivor, with its next template cut
     /// at the new pixel and its undistorted pixel; drops it instead when its
@@ -417,6 +428,7 @@ impl FlowShard {
                 // A re-matched track must not start from the rejected patch.
                 self.templates.entries[slot].1 = NO_TEMPLATE;
                 self.fb_rejects += 1;
+                self.deaths.push((track.id(), TrackDeath::ForwardBackward));
                 return;
             }
         }
@@ -581,6 +593,42 @@ pub struct FlowStepInput {
     pub primary_rotation: Option<Mat3F64>,
 }
 
+/// Why a track left the tracker, for `--vio-tracks`. Output only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackDeath {
+    /// The round trip back missed (`ForwardBackward`).
+    ForwardBackward,
+    /// It moved more than the survivor filter's cap.
+    Movement,
+    /// The solve failed: its window left the image while iterating.
+    FlowFail,
+    /// The template's structure tensor is ill-conditioned; no iteration ran.
+    Untextured,
+    /// Photometric error above the survivor filter's cap.
+    Error,
+    /// The template could not be cut, or the result is inside the border.
+    OutOfImage,
+    /// A link that failed the cross-camera gate.
+    RowGate,
+    /// Anything else: a link whose own track died, a cleared track set.
+    Other,
+}
+
+impl TrackDeath {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ForwardBackward => "fb",
+            Self::Movement => "movement",
+            Self::FlowFail => "flow_fail",
+            Self::Untextured => "untextured",
+            Self::Error => "error",
+            Self::OutOfImage => "out_of_image",
+            Self::RowGate => "row_gate",
+            Self::Other => "other",
+        }
+    }
+}
+
 /// Tallies of one flow step.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FlowStepCounts {
@@ -603,6 +651,8 @@ pub struct FlowOutput {
     pub undistorted: Vec<[f32; 2]>,
     /// `(camera, pixel)` of each refill corner, current frame, in order.
     pub spawned: Vec<(usize, [f32; 2])>,
+    /// Why each track that did not survive was dropped, in shard order.
+    pub deaths: Vec<(TrackId, TrackDeath)>,
     pub counts: FlowStepCounts,
     /// Tracks each shard ran in the first pass (shard imbalance).
     pub shard_tracks: [usize; MAX_FLOW_SHARDS],
@@ -614,6 +664,7 @@ impl FlowOutput {
         self.cameras.clear();
         self.undistorted.clear();
         self.spawned.clear();
+        self.deaths.clear();
         self.counts = FlowStepCounts::default();
         self.shard_tracks = [0; MAX_FLOW_SHARDS];
     }
@@ -1117,6 +1168,12 @@ impl RigFlow {
         }
         self.pool.step(&mut self.shards, frames, &self.guess)?;
         self.pool.add_timings(timings);
+        if self.guess.retry {
+            // The first pass's forward failures are the retried tracks.
+            self.output
+                .deaths
+                .retain(|&(_, death)| death == TrackDeath::ForwardBackward);
+        }
         for shard in &self.shards {
             let counts = &mut self.output.counts;
             counts.fb_rejects += u64::from(shard.fb_rejects);
@@ -1125,6 +1182,7 @@ impl RigFlow {
                 counts.retries += shard.tracks.len() as u64;
             }
             self.output.spawned.extend_from_slice(&shard.spawned);
+            self.output.deaths.extend_from_slice(&shard.deaths);
             // Survivors are a subsequence of the shard's tracks.
             let mut tracks = shard.tracks.iter();
             for (survivor, undistorted) in shard.survivors.iter().zip(&shard.undistorted) {

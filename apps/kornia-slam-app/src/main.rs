@@ -58,7 +58,8 @@ struct Args {
     vio_states: Option<String>,
 
     /// every estimated frame's flow observations, one row each: `stamp_ns
-    /// camera track u v has_landmark own`; needs `pipeline: Vio(..)`
+    /// camera track u v has_landmark own death`, plus a row per dropped track
+    /// with its reason; needs `pipeline: Vio(..)`
     #[argh(option)]
     vio_tracks: Option<String>,
 

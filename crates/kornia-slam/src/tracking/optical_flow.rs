@@ -21,7 +21,7 @@ use crate::tracking::timings::{TrackingTimings, timed};
 #[doc(hidden)]
 pub use crate::tracking::flow_tracker::{
     FlowOutput, FlowSeeds, FlowStepCounts, FlowStepInput, RefillCameras, RigFlow, RigFlowCamera,
-    RigFlowSettings,
+    RigFlowSettings, TrackDeath,
 };
 
 /// Stable identity for a feature track.
@@ -890,11 +890,27 @@ impl KltTracker {
         image_size: [f32; 2],
         filter: &SurvivorFilterConfig,
     ) -> bool {
-        if status == 0 || !error.is_finite() || error > filter.max_error {
-            return false;
+        Self::rejects(track, status, error, next_pixel, image_size, filter).is_none()
+    }
+
+    /// The first test of [`Self::accepts`] a flow result fails, `None` when
+    /// it survives.
+    pub(crate) fn rejects(
+        track: &Track,
+        status: u8,
+        error: f32,
+        next_pixel: [f32; 2],
+        image_size: [f32; 2],
+        filter: &SurvivorFilterConfig,
+    ) -> Option<TrackDeath> {
+        if status == 0 {
+            return Some(TrackDeath::FlowFail);
+        }
+        if !error.is_finite() || error > filter.max_error {
+            return Some(TrackDeath::Error);
         }
         if !next_pixel[0].is_finite() || !next_pixel[1].is_finite() {
-            return false;
+            return Some(TrackDeath::FlowFail);
         }
         let margin = filter.border_margin_px;
         if next_pixel[0] < margin
@@ -902,12 +918,12 @@ impl KltTracker {
             || next_pixel[0] > image_size[0] - margin
             || next_pixel[1] > image_size[1] - margin
         {
-            return false;
+            return Some(TrackDeath::OutOfImage);
         }
         let dx = next_pixel[0] - track.pixel[0];
         let dy = next_pixel[1] - track.pixel[1];
         let max_movement_sq = filter.max_movement_px * filter.max_movement_px;
-        dx * dx + dy * dy <= max_movement_sq
+        (dx * dx + dy * dy > max_movement_sq).then_some(TrackDeath::Movement)
     }
 }
 
@@ -1797,6 +1813,38 @@ mod tests {
             [100.0, 100.0],
             &filter,
         ));
+    }
+
+    #[test]
+    fn survivor_filter_names_the_test_a_result_fails() {
+        let filter = SurvivorFilterConfig::default();
+        let track = Track {
+            id: TrackId(0),
+            pixel: [50.0, 50.0],
+            map_point_idx: None,
+            age: 1,
+            position: None,
+            camera: 0,
+            shard: 0,
+        };
+        let reject = |status, error, pixel, size| {
+            KltTracker::rejects(&track, status, error, pixel, size, &filter)
+        };
+        let far = [50.0 + filter.max_movement_px + 1.0, 50.0];
+        assert_eq!(
+            reject(0, 0.0, [51.0, 51.0], [100.0; 2]),
+            Some(TrackDeath::FlowFail)
+        );
+        assert_eq!(
+            reject(1, f32::NAN, [51.0, 51.0], [100.0; 2]),
+            Some(TrackDeath::Error)
+        );
+        assert_eq!(
+            reject(1, 0.0, [5.0, 50.0], [100.0; 2]),
+            Some(TrackDeath::OutOfImage)
+        );
+        assert_eq!(reject(1, 0.0, far, [200.0; 2]), Some(TrackDeath::Movement));
+        assert_eq!(reject(1, 0.0, [51.0, 51.0], [100.0; 2]), None);
     }
 
     fn associated_tracks() -> TrackSet {

@@ -1,0 +1,24 @@
+// check.sh template for S7 R7 step D2 arm a1: lamaria-rig-vio-g2.ron.in with one change, KLT round trip
+// 0.5 px against 0.2 (Basalt's optical_flow_max_recovered_dist2 0.04).
+(
+    source: Lamaria((
+        data: "@DATA@/@SEQ@/asl/@SEQ@",
+        calib: "@DATA@/@SEQ@/pinhole_calibrations/@SEQ@.json",
+        factory_calib: "@DATA@/../factory/@SEQ@.factory.json",
+        start_sec: @START@,
+        end_sec: @END@,
+    )),
+    system: (
+        version: 1,
+        sensors: ( cameras: Rig, imu: true ),
+        pipeline: Vio((
+            imu_noise: Explicit((
+                gyro_noise: 1.7453e-4,
+                accel_noise: 1.6e-2,
+                gyro_bias_noise: 1.4e-6,
+                accel_bias_noise: 8.6e-4,
+            )),
+            max_round_trip_px: Some(0.5),
+        )),
+    ),
+)

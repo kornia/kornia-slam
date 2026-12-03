@@ -5,7 +5,7 @@ use kornia_sensors::SensorRig;
 use kornia_sensors::imu::ImuMeasurement;
 
 use super::{
-    OdometryCounters, OdometryError, OdometryOutput, SlidingWindowOdometry, TrackPoint,
+    OdometryCounters, OdometryError, OdometryOutput, SlidingWindowOdometry, TrackDeath, TrackPoint,
 };
 use crate::system::input::{validate_rig_images, validate_stereo_pair};
 use crate::system::{BuildError, ConfigError, PipelineDefinition, ProcessError, SystemConfig};
@@ -142,5 +142,10 @@ impl VioSystem {
     /// The flow observations of the last pair the estimator saw.
     pub fn tracks(&self) -> impl Iterator<Item = TrackPoint> + '_ {
         self.odometry.tracks()
+    }
+
+    /// The tracks the last pair dropped, at their last pixel, and why.
+    pub fn track_deaths(&self) -> impl Iterator<Item = (TrackPoint, TrackDeath)> + '_ {
+        self.odometry.track_deaths()
     }
 }

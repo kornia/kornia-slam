@@ -1,0 +1,27 @@
+// check.sh template for S7 R7 step D2 arm a2: lamaria-rig-vio-g2.ron.in with one change, the raw 640x480
+// Aria fisheye images (aria_calibrations, asl_raw) in place of the pinhole crop; the IMU still from asl.
+(
+    source: Lamaria((
+        data: "@DATA@/@SEQ@/asl/@SEQ@",
+        calib: "@DATA@/@SEQ@/pinhole_calibrations/@SEQ@.json",
+        factory_calib: "@DATA@/../factory/@SEQ@.factory.json",
+        start_sec: @START@,
+        end_sec: @END@,
+        images: RawFisheye(
+            calib: "@DATA@/@SEQ@/aria_calibrations/@SEQ@.json",
+            root: "@DATA@/@SEQ@/asl_raw/@SEQ@",
+        ),
+    )),
+    system: (
+        version: 1,
+        sensors: ( cameras: Rig, imu: true ),
+        pipeline: Vio((
+            imu_noise: Explicit((
+                gyro_noise: 1.7453e-4,
+                accel_noise: 1.6e-2,
+                gyro_bias_noise: 1.4e-6,
+                accel_bias_noise: 8.6e-4,
+            )),
+        )),
+    ),
+)

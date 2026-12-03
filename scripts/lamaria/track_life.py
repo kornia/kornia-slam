@@ -8,7 +8,9 @@ import sys
 import numpy as np
 
 tracks, states = sys.argv[1], sys.argv[2]
-a = np.loadtxt(tracks, comments="#", dtype=np.int64, usecols=(0, 1, 2, 5, 6))
+# Observation rows only: a death row (8th column not "-") repeats the track's last pixel.
+rows = (l for l in open(tracks) if l[0] != "#" and l.split()[7:8] in ([], ["-"]))
+a = np.loadtxt(rows, dtype=np.int64, usecols=(0, 1, 2, 5, 6))
 stamp, cam, tid, lm, own = a.T
 kf_stamps = set()
 for line in open(states):

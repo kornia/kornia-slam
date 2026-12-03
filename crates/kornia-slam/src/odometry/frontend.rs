@@ -4,7 +4,7 @@
 //! `frame_to_frame_optical_flow.h:161-386`); a general rig refills both
 //! cameras in turn and gates links by the epipolar plane of their bearings.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use kornia_3d::camera::CameraModel;
 use kornia_3d::pose::Pose3d;
@@ -19,7 +19,7 @@ use crate::tracking::TrackingTimings;
 use crate::tracking::flow_config::{ForwardBackward, GyroGuess, KltRetry, TrackRefill};
 use crate::tracking::flow_pool::FlowPoolError;
 use crate::tracking::flow_tracker::{
-    FlowStepInput, RefillCameras, RigFlow, RigFlowCamera, RigFlowSettings,
+    FlowStepInput, RefillCameras, RigFlow, RigFlowCamera, RigFlowSettings, TrackDeath,
 };
 use crate::tracking::optical_flow::{FlowSurvivor, TrackSet};
 
@@ -35,7 +35,7 @@ pub(crate) struct FrontendCounts {
     /// Gate rejects of new links and of linked tracks after each step.
     pub row_gate_rejects: u64,
     /// Tracks the forward solve or the survivor filter dropped (the 60 px
-    /// movement cap among them).
+    /// movement cap among them; `TrackDeath` tells them apart).
     pub flow_failures: u64,
 }
 
@@ -82,6 +82,8 @@ pub(crate) struct FlowFrontend {
     frame_idx: u64,
     timings: TrackingTimings,
     observations: Vec<Observation>,
+    /// The tracks the last pair dropped, at their last pixel, and why.
+    deaths: Vec<(Observation, TrackDeath)>,
     counts: FrontendCounts,
 }
 
@@ -155,12 +157,61 @@ impl FlowFrontend {
             frame_idx: 0,
             timings: TrackingTimings::default(),
             observations: Vec::new(),
+            deaths: Vec::new(),
             counts: FrontendCounts::default(),
         })
     }
 
     pub(crate) fn counts(&self) -> &FrontendCounts {
         &self.counts
+    }
+
+    /// The tracks the last pair dropped; output only.
+    pub(crate) fn deaths(&self) -> &[(Observation, TrackDeath)] {
+        &self.deaths
+    }
+
+    /// Records every track not in `kept` as dropped: the last flow step's
+    /// reason when `stepped`, a gate reject, else `Other`.
+    fn record_deaths(&mut self, kept: &[FlowSurvivor], gated: &[u64], stepped: bool) {
+        let kept: BTreeSet<u64> = kept.iter().map(|s| s.track_id.as_u64()).collect();
+        let flow: BTreeMap<u64, TrackDeath> = match stepped {
+            true => self
+                .flow
+                .output()
+                .deaths
+                .iter()
+                .map(|&(id, d)| (id.as_u64(), d))
+                .collect(),
+            false => BTreeMap::new(),
+        };
+        for track in self.tracks.tracks() {
+            let id = track.id().as_u64();
+            if kept.contains(&id) {
+                continue;
+            }
+            let death = match flow.get(&id) {
+                Some(&death) => death,
+                None if gated.contains(&id) => TrackDeath::RowGate,
+                None => TrackDeath::Other,
+            };
+            let observation = self.observation(track.camera(), id, track.pixel());
+            self.deaths.push((observation, death));
+        }
+    }
+
+    /// The window's observation of track `id`: a link carries its own track's id.
+    fn observation(&self, camera: usize, id: u64, [x, y]: [f32; 2]) -> Observation {
+        let (landmark, own) = match self.links.get(&id) {
+            Some(landmark) => (*landmark, false),
+            None => (id, true),
+        };
+        Observation {
+            landmark,
+            camera: camera as u8,
+            pixel: [f64::from(x), f64::from(y)],
+            own,
+        }
     }
 
     /// Median |epipolar residual| of the tracked link candidates, mrad (upper
@@ -217,12 +268,14 @@ impl FlowFrontend {
     ) -> Result<&[Observation], OdometryError> {
         let frame_idx = self.frame_idx;
         self.frame_idx += 1;
+        self.deaths.clear();
         if let Err(error) = self
             .flow
             .prepare(&[left, right], frame_idx, &mut self.timings)
             .and_then(|()| self.prepare_derotated(left, right, frame_idx))
         {
             // The next pair would track from itself: keep no association.
+            self.record_deaths(&[], &[], false);
             self.tracks.clear();
             self.links.clear();
             return Err(error.into());
@@ -249,6 +302,7 @@ impl FlowFrontend {
                 .map(|(s, c)| (s.track_id.as_u64(), (*c, s.pixel)))
                 .collect();
             let mut kept: Vec<FlowSurvivor> = Vec::with_capacity(output.survivors.len());
+            let mut gated: Vec<u64> = Vec::new();
             for (survivor, camera) in output.survivors.iter().zip(&output.cameras) {
                 let Some(landmark) = self.links.get(&survivor.track_id.as_u64()) else {
                     kept.push(*survivor);
@@ -262,10 +316,12 @@ impl FlowFrontend {
                     .holds((own_camera, own_pixel), (*camera, survivor.pixel))
                 {
                     self.counts.row_gate_rejects += 1;
+                    gated.push(survivor.track_id.as_u64());
                     continue;
                 }
                 kept.push(*survivor);
             }
+            self.record_deaths(&kept, &gated, true);
             self.tracks.advance(kept)?;
             let alive: std::collections::BTreeSet<u64> = self
                 .tracks
@@ -305,18 +361,8 @@ impl FlowFrontend {
         }
         self.observations.clear();
         for track in self.tracks.tracks() {
-            let id = track.id().as_u64();
-            let (landmark, own) = match self.links.get(&id) {
-                Some(landmark) => (*landmark, false),
-                None => (id, true),
-            };
-            let [x, y] = track.pixel();
-            self.observations.push(Observation {
-                landmark,
-                camera: track.camera() as u8,
-                pixel: [f64::from(x), f64::from(y)],
-                own,
-            });
+            let observation = self.observation(track.camera(), track.id().as_u64(), track.pixel());
+            self.observations.push(observation);
         }
         self.observations
             .sort_unstable_by_key(|o| (o.camera, o.landmark));

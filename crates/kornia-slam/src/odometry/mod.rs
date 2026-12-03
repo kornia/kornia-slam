@@ -22,6 +22,7 @@ mod system;
 mod tests;
 mod window;
 
+pub use crate::tracking::optical_flow::TrackDeath;
 pub use config::{OdometryImuNoise, VioPipeline, VioTuning, VisualJacobians, corners_per_frame};
 pub use system::{VioError, VioSystem};
 
@@ -298,6 +299,9 @@ impl SlidingWindowOdometry {
         let tuning = VioTuning {
             visual_jacobians: config.visual_jacobians,
             max_states: config.max_states.unwrap_or(config.tuning.max_states),
+            max_round_trip_px: config
+                .max_round_trip_px
+                .unwrap_or(config.tuning.max_round_trip_px),
             ..config.tuning
         };
         let corners = corners_per_frame(left.size, tuning.detection_grid_px);
@@ -358,13 +362,25 @@ impl SlidingWindowOdometry {
 
     /// The last frame's flow observations, sorted by (camera, track).
     pub fn tracks(&self) -> impl Iterator<Item = TrackPoint> + '_ {
-        self.observations.iter().map(|o| TrackPoint {
+        self.observations.iter().map(|o| self.track_point(o))
+    }
+
+    /// The tracks the last frame dropped, at their last pixel, and why.
+    pub fn track_deaths(&self) -> impl Iterator<Item = (TrackPoint, TrackDeath)> + '_ {
+        self.frontend
+            .deaths()
+            .iter()
+            .map(|(o, death)| (self.track_point(o), *death))
+    }
+
+    fn track_point(&self, o: &Observation) -> TrackPoint {
+        TrackPoint {
             track: o.landmark,
             camera: o.camera,
             pixel: o.pixel,
             own: o.own,
             has_landmark: self.window.landmarks.contains(o.landmark),
-        })
+        }
     }
 
     /// The first accelerometer reading at or after `t`, else the latest.

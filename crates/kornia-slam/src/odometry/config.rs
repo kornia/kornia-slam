@@ -15,6 +15,9 @@ pub struct VioPipeline {
     /// (Basalt's 3). More states keep the mono scale out of the marginal
     /// prior for longer (S7 R2 step 2b).
     pub max_states: Option<usize>,
+    /// KLT round trip, px; `None` keeps [`VioTuning::max_round_trip_px`]
+    /// (Basalt's 0.2).
+    pub max_round_trip_px: Option<f32>,
     #[cfg_attr(feature = "serde", serde(skip))]
     pub tuning: VioTuning,
 }

@@ -10,7 +10,7 @@ use crate::odometry::derotate::DerotatedView;
 use crate::odometry::frontend::epipolar_holds;
 use crate::odometry::frontend::{CrossLink, FlowFrontend};
 use crate::odometry::window::{Observation, StereoView, ViewCamera};
-use crate::tracking::flow_tracker::{RigFlow, RigFlowCamera};
+use crate::tracking::flow_tracker::{RigFlow, RigFlowCamera, TrackDeath};
 use kornia_factors::reprojection::RectifiedPinhole;
 
 const W: usize = 752;
@@ -253,6 +253,39 @@ fn a_failed_preparation_starts_fresh_tracks() {
     let newest = before.iter().map(|o| o.landmark).max().unwrap();
     assert!(!after.is_empty());
     assert!(after.iter().all(|o| o.landmark > newest));
+}
+
+/// Every own track a pair drops is recorded once, at its last pixel, with
+/// the flow's reason; a patch replaced in the left image drops its tracks.
+#[test]
+fn every_dropped_track_is_recorded_with_its_reason() {
+    let mut f = frontend();
+    let before = f
+        .process(&image(0.0, 0.0, None), &image(-12.0, 0.0, None), None)
+        .unwrap()
+        .to_vec();
+    let after = f
+        .process(
+            &image(0.0, 0.0, Some((200, 100, 200))),
+            &image(-12.0, 0.0, None),
+            None,
+        )
+        .unwrap()
+        .to_vec();
+    let alive = |o: &Observation| after.iter().any(|a| a.own && a.landmark == o.landmark);
+    let dropped: Vec<Observation> = before
+        .iter()
+        .filter(|o| o.own && !alive(o))
+        .copied()
+        .collect();
+    let own_deaths: Vec<_> = f.deaths().iter().filter(|(o, _)| o.own).collect();
+    assert!(!dropped.is_empty());
+    assert_eq!(own_deaths.len(), dropped.len());
+    for (o, death) in own_deaths {
+        assert!(dropped.contains(o), "{o:?}");
+        assert_ne!(*death, TrackDeath::Other, "{o:?}");
+        assert_ne!(*death, TrackDeath::RowGate, "{o:?}");
+    }
 }
 
 /// The Aria lens on 640×480 raw images (about ±70° across): two of them

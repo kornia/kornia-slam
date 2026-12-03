@@ -6,7 +6,7 @@ use std::io::{BufWriter, Write};
 use std::time::{Duration, Instant};
 
 use kornia_sensors::SensorRig;
-use kornia_slam::odometry::{OdometryOutput, TrackPoint, VioError, VioSystem};
+use kornia_slam::odometry::{OdometryOutput, TrackDeath, TrackPoint, VioError, VioSystem};
 use kornia_slam::system::PipelineDefinition;
 use kornia_slam::{ProcessError, SystemConfig};
 
@@ -76,7 +76,7 @@ pub fn run(
                     std::fs::File::create(path)
                         .map_err(|error| format!("--vio-tracks {path}: {error}"))?,
                 );
-                writeln!(file, "# stamp_ns camera track u v has_landmark own")?;
+                writeln!(file, "# stamp_ns camera track u v has_landmark own death")?;
                 Ok(file)
             })
             .transpose()?,
@@ -194,7 +194,7 @@ fn step(
         )?;
     }
     if let Some(file) = outputs.tracks.as_mut() {
-        write_tracks(file, timestamp_ns, system.tracks())?;
+        write_tracks(file, timestamp_ns, system.tracks(), system.track_deaths())?;
     }
     Ok(())
 }
@@ -230,16 +230,22 @@ fn finish(system: &VioSystem, outputs: VioOutputs, report: &VioReport) -> Result
 }
 
 /// One `--vio-tracks` row per observation: `stamp_ns camera track u v
-/// has_landmark own`. Output only; the estimator does not read it.
+/// has_landmark own death`, `death` `-`; then one row per track the frame
+/// dropped, at its last pixel, `death` the reason. Output only; the
+/// estimator does not read it.
 fn write_tracks(
     out: &mut impl Write,
     timestamp_ns: i64,
     tracks: impl Iterator<Item = TrackPoint>,
+    deaths: impl Iterator<Item = (TrackPoint, TrackDeath)>,
 ) -> std::io::Result<()> {
-    for t in tracks {
+    let rows = tracks
+        .map(|t| (t, "-"))
+        .chain(deaths.map(|(t, death)| (t, death.as_str())));
+    for (t, death) in rows {
         writeln!(
             out,
-            "{timestamp_ns} {} {} {:.2} {:.2} {} {}",
+            "{timestamp_ns} {} {} {:.2} {:.2} {} {} {death}",
             t.camera,
             t.track,
             t.pixel[0],
@@ -492,10 +498,18 @@ mod tests {
             },
         ];
         let mut out = Vec::new();
-        write_tracks(&mut out, 1_050_000_000, points.into_iter()).unwrap();
+        let deaths = [(points[0], TrackDeath::ForwardBackward)];
+        write_tracks(
+            &mut out,
+            1_050_000_000,
+            points.into_iter(),
+            deaths.into_iter(),
+        )
+        .unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "1050000000 0 7 10.00 20.25 1 1\n1050000000 1 7 3.50 4.00 0 0\n"
+            "1050000000 0 7 10.00 20.25 1 1 -\n1050000000 1 7 3.50 4.00 0 0 -\n\
+             1050000000 0 7 10.00 20.25 1 1 fb\n"
         );
     }
 }
