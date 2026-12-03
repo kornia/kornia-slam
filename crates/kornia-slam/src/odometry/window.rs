@@ -4,10 +4,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use kornia_3d::camera::PinholeCamera;
+use kornia_3d::camera::{Camera, CameraModel, PinholeCamera};
 use kornia_3d::pose::Pose3d;
-use kornia_algebra::{Mat15F64, SVecF64, Vec3F64};
+use kornia_algebra::{Mat15F64, SVecF64, Vec2F64, Vec3F64};
 use kornia_factors::inertial::preintegration::information;
+use kornia_factors::reprojection::RectifiedPinhole;
 use kornia_sensors::imu::PreintegratedImu;
 
 use super::OdometryError;
@@ -24,13 +25,78 @@ use super::state::{FrameId, POSE_DOF, PoseWithLin, StateWithLin};
 use crate::inertial::nav_state::FrameNavState;
 use crate::solver::dense_system::DenseSystem;
 use crate::solver::landmark_schur::LandmarkBlock;
-use crate::solver::triangulation::triangulate_from_host;
+use crate::solver::triangulation::{DltCamera, triangulate_from_host};
 
-/// One camera of the rectified pair: intrinsics and `T_c,c0`.
+/// One camera of the window: its model and `T_c,c0`.
 #[derive(Debug, Clone)]
 pub(crate) struct StereoView {
-    pub camera: PinholeCamera,
+    pub camera: ViewCamera,
     pub camera_from_primary: Pose3d,
+}
+
+/// The model a window camera's pixels are in: a rectified pinhole, or the
+/// lens of raw images.
+#[derive(Debug, Clone)]
+pub(crate) enum ViewCamera {
+    Rectified(RectifiedPinhole),
+    // No rig builds a raw-lens window yet (S7 7b).
+    #[allow(dead_code)]
+    Model(Camera),
+}
+
+impl ViewCamera {
+    /// The distortion-free pinhole the flow frontend works with: the
+    /// rectified one, or the model's focal lengths and principal point.
+    pub(crate) fn pinhole(&self) -> PinholeCamera {
+        let (fx, fy, cx, cy) = match self {
+            Self::Rectified(c) => return c.0.clone(),
+            Self::Model(Camera::Pinhole(c)) => return c.clone(),
+            Self::Model(Camera::Fisheye(c)) => (c.fx, c.fy, c.cx, c.cy),
+            Self::Model(Camera::Fisheye624(c)) => (c.f, c.f, c.cx, c.cy),
+        };
+        PinholeCamera {
+            fx,
+            fy,
+            cx,
+            cy,
+            k1: 0.0,
+            k2: 0.0,
+            p1: 0.0,
+            p2: 0.0,
+        }
+    }
+}
+
+impl CameraModel for ViewCamera {
+    fn project(&self, p: &Vec3F64) -> Option<Vec2F64> {
+        match self {
+            Self::Rectified(c) => c.project(p),
+            Self::Model(c) => c.project(p),
+        }
+    }
+
+    fn project_with_jacobian(&self, p: &Vec3F64) -> Option<(Vec2F64, [Vec3F64; 2])> {
+        match self {
+            Self::Rectified(c) => c.project_with_jacobian(p),
+            Self::Model(c) => c.project_with_jacobian(p),
+        }
+    }
+
+    fn unproject(&self, pixel: &Vec2F64) -> Option<Vec3F64> {
+        match self {
+            Self::Rectified(c) => c.unproject(pixel),
+            Self::Model(c) => c.unproject(pixel),
+        }
+    }
+}
+
+impl DltCamera for ViewCamera {
+    fn dlt_view(&self, pose_cw: &Pose3d, pixel: [f64; 2]) -> Option<([f64; 12], Vec2F64)> {
+        match self {
+            Self::Rectified(c) => c.0.dlt_view(pose_cw, pixel),
+            Self::Model(c) => c.dlt_view(pose_cw, pixel),
+        }
+    }
 }
 
 /// A rectified pixel of landmark (track) `landmark` in camera `camera`.
@@ -352,13 +418,12 @@ impl Window {
                 .iter()
                 .filter_map(|(&(frame, camera), &pixel)| {
                     let pose = self.camera_pose(frame, camera)?;
-                    Some((pose, pixel))
+                    Some((pose, &self.cameras.get(usize::from(camera))?.camera, pixel))
                 });
             let Some(value) = triangulate_from_host(
                 &host_cw,
-                o.pixel,
+                (&self.cameras[0].camera, o.pixel),
                 candidates,
-                &self.cameras[0].camera,
                 self.tuning.min_triangulation_m,
                 self.tuning.max_inverse_distance,
             ) else {

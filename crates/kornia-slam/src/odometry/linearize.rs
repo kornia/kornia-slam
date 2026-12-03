@@ -5,15 +5,15 @@ use kornia_3d::pose::Pose3d;
 use kornia_algebra::{Mat15F64, SE3F64, SMatF64, Vec3F64, Vec15F64};
 use kornia_factors::inertial::preintegration::residual_and_jacobians;
 use kornia_factors::reprojection::{
-    AnchoredLandmark, AnchoredRow, RectifiedPinhole, anchored_residual,
-    anchored_residual_and_jacobians, anchored_residual_and_jacobians_split,
+    AnchoredLandmark, AnchoredRow, anchored_residual, anchored_residual_and_jacobians,
+    anchored_residual_and_jacobians_split,
 };
 
 use super::config::VisualJacobians;
 use super::landmarks::{Landmark, LandmarkId, ObservationKey};
 use super::marginalize::MissingVariable;
 use super::state::{FrameId, POSE_DOF, STATE_DOF};
-use super::window::{ImuEdge, Window};
+use super::window::{ImuEdge, ViewCamera, Window};
 use crate::solver::dense_system::DenseSystem;
 use crate::solver::landmark_schur::{LandmarkBlock, huber};
 
@@ -172,7 +172,7 @@ pub(crate) fn landmark_rows_keyed(
             &view.camera_from_primary.compose(&target),
             &lm.value,
             pixel,
-            &RectifiedPinhole(view.camera.clone()),
+            &view.camera,
             MIN_DEPTH_M,
         );
         let (target_cam, target_cam_lin) = (to_camera(&target), to_camera(&target_lin));
@@ -182,7 +182,7 @@ pub(crate) fn landmark_rows_keyed(
             (&host_lin, &target_cam_lin),
             &lm.value,
             pixel,
-            &RectifiedPinhole(view.camera.clone()),
+            &view.camera,
         );
         let (Some(residual), Some(row)) = (residual, jacobians) else {
             cost.skipped += 1;
@@ -225,7 +225,7 @@ fn jacobians_of(
     first: (&Pose3d, &Pose3d),
     lm: &AnchoredLandmark,
     pixel: [f64; 2],
-    camera: &RectifiedPinhole,
+    camera: &ViewCamera,
 ) -> Option<AnchoredRow> {
     match arm {
         VisualJacobians::FirstEstimate => {
@@ -273,14 +273,7 @@ fn landmark_cost(window: &Window, lm: &Landmark, cost: &mut Cost) {
             continue;
         };
         let target = view.camera_from_primary.compose(&target);
-        match anchored_residual(
-            &host,
-            &target,
-            &lm.value,
-            pixel,
-            &RectifiedPinhole(view.camera.clone()),
-            MIN_DEPTH_M,
-        ) {
+        match anchored_residual(&host, &target, &lm.value, pixel, &view.camera, MIN_DEPTH_M) {
             Some(residual) => {
                 cost.vision += huber(&residual, tuning.pixel_sigma, tuning.huber_px).1;
                 cost.rows[usize::from(camera).min(1)] += 1;
@@ -446,14 +439,7 @@ pub(crate) fn trial_cost(window: &Window, lin: &Linearization, delta: &mut Vec<f
                 continue;
             };
             let target = view.camera_from_primary.compose(&target);
-            match anchored_residual(
-                &host,
-                &target,
-                &lm.value,
-                *pixel,
-                &RectifiedPinhole(view.camera.clone()),
-                MIN_DEPTH_M,
-            ) {
+            match anchored_residual(&host, &target, &lm.value, *pixel, &view.camera, MIN_DEPTH_M) {
                 Some(residual) => {
                     cost.vision += huber(&residual, tuning.pixel_sigma, tuning.huber_px).1;
                     cost.rows[usize::from(camera).min(1)] += 1;

@@ -82,11 +82,11 @@ impl FlowFrontend {
             settings(tuning, corners),
             vec![
                 RigFlowCamera {
-                    camera: cameras[0].camera.clone(),
+                    camera: cameras[0].camera.pinhole(),
                     camera_from_primary: None,
                 },
                 RigFlowCamera {
-                    camera: cameras[1].camera.clone(),
+                    camera: cameras[1].camera.pinhole(),
                     camera_from_primary: Some(cameras[1].camera_from_primary),
                 },
             ],
@@ -95,8 +95,8 @@ impl FlowFrontend {
             flow,
             tracks: TrackSet::with_flow_threads(1, 2).with_monotonic_ids(),
             partner: BTreeMap::new(),
-            row_gate_px: tuning.row_gate_fy_fraction * cameras[0].camera.fy,
-            max_disparity_px: (cameras[0].camera.fx
+            row_gate_px: tuning.row_gate_fy_fraction * cameras[0].camera.pinhole().fy,
+            max_disparity_px: (cameras[0].camera.pinhole().fx
                 * cameras[1].camera_from_primary.translation.length()
                 * tuning.max_inverse_distance) as f32,
             frame_idx: 0,

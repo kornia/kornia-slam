@@ -6,7 +6,8 @@ use kornia_image::{Image, ImageSize};
 
 use crate::odometry::config::VioTuning;
 use crate::odometry::frontend::FlowFrontend;
-use crate::odometry::window::{Observation, StereoView};
+use crate::odometry::window::{Observation, StereoView, ViewCamera};
+use kornia_factors::reprojection::RectifiedPinhole;
 
 const W: usize = 752;
 const H: usize = 480;
@@ -59,11 +60,11 @@ fn views() -> [StereoView; 2] {
     let camera = crate::odometry::synthetic::camera();
     [
         StereoView {
-            camera: camera.clone(),
+            camera: ViewCamera::Rectified(RectifiedPinhole(camera.clone())),
             camera_from_primary: Pose3d::IDENTITY,
         },
         StereoView {
-            camera,
+            camera: ViewCamera::Rectified(RectifiedPinhole(camera)),
             camera_from_primary: Pose3d::new(Mat3F64::IDENTITY, Vec3F64::new(-0.11, 0.0, 0.0)),
         },
     ]

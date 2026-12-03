@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 
 use kornia_3d::pose::Pose3d;
 use kornia_algebra::Vec3F64;
+use kornia_factors::reprojection::RectifiedPinhole;
 use kornia_image::Image;
 use kornia_sensors::SensorRig;
 use kornia_sensors::imu::{GRAVITY_MAGNITUDE, ImuBias, ImuMeasurement, ImuNoise, PreintegratedImu};
@@ -37,7 +38,7 @@ use crate::tracking::flow_pool::FlowPoolError;
 use crate::tracking::optical_flow::TrackSetError;
 use frontend::FlowFrontend;
 use state::FrameId;
-use window::{FrameInput, FrameReport, Observation, StereoView, Window};
+use window::{FrameInput, FrameReport, Observation, StereoView, ViewCamera, Window};
 
 /// IMU samples kept behind the latest frame, s.
 const IMU_KEEP_SEC: f64 = 1.0;
@@ -249,7 +250,7 @@ impl SlidingWindowOdometry {
             return Ok(None);
         };
         let view = |c: &kornia_sensors::RigCamera| StereoView {
-            camera: c.pinhole(),
+            camera: ViewCamera::Rectified(RectifiedPinhole(c.pinhole())),
             camera_from_primary: c.primary_from_camera.inverse(),
         };
         let noise = match config.imu_noise {

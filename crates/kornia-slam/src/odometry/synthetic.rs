@@ -8,8 +8,9 @@ use kornia_algebra::{Mat3F64, SO3F64, Vec3F64};
 use kornia_sensors::imu::{GRAVITY_MAGNITUDE, ImuBias, ImuMeasurement, ImuNoise};
 
 use super::state::FrameId;
-use super::window::{Observation, StereoView};
+use super::window::{Observation, StereoView, ViewCamera};
 use crate::inertial::nav_state::FrameNavState;
+use kornia_factors::reprojection::RectifiedPinhole;
 
 pub(crate) const FRAME_DT: f64 = 0.05;
 pub(crate) const WIDTH: f64 = 752.0;
@@ -37,11 +38,11 @@ pub(crate) fn camera() -> PinholeCamera {
 pub(crate) fn stereo_views() -> [StereoView; 2] {
     [
         StereoView {
-            camera: camera(),
+            camera: ViewCamera::Rectified(RectifiedPinhole(camera())),
             camera_from_primary: Pose3d::IDENTITY,
         },
         StereoView {
-            camera: camera(),
+            camera: ViewCamera::Rectified(RectifiedPinhole(camera())),
             camera_from_primary: Pose3d::new(
                 Mat3F64::IDENTITY,
                 Vec3F64::new(-BASELINE_M, 0.0, 0.0),
@@ -202,7 +203,7 @@ fn project(view: &StereoView, pose_cw: &Pose3d, point: &Vec3F64) -> Option<[f64;
     if p.z < 0.5 {
         return None;
     }
-    let c = &view.camera;
+    let c = view.camera.pinhole();
     let (u, v) = (c.fx * p.x / p.z + c.cx, c.fy * p.y / p.z + c.cy);
     (u >= BORDER_PX && v >= BORDER_PX && u <= WIDTH - BORDER_PX && v <= HEIGHT - BORDER_PX)
         .then_some([u, v])
