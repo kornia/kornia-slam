@@ -65,6 +65,34 @@ pub struct RigFeatures {
 }
 
 impl<D> Frame<D> {
+    /// Builds a frame from the fields a downstream caller could set before
+    /// the cached raw fisheye keypoints were added. The cache starts empty,
+    /// so flow keypoints come from `features.keypoints_xy`.
+    ///
+    /// `Frame` used to be constructible with a struct literal outside this
+    /// crate. The new `keypoints_raw` field is crate private, so those callers
+    /// should call this constructor and then assign the other public fields
+    /// instead of naming the cache.
+    pub fn new(
+        idx: usize,
+        features: Features<D>,
+        pose_world_to_cam: Pose3d,
+        image_size: ImageSize,
+    ) -> Self {
+        Self {
+            idx,
+            features,
+            pose_world_to_cam,
+            image_size,
+            keypoint_colors: Vec::new(),
+            u_right: Vec::new(),
+            depth: Vec::new(),
+            keypoints_undist: Vec::new(),
+            keypoints_raw: Vec::new(),
+            rig: RigFeatures::default(),
+        }
+    }
+
     /// Whether the frame comes from a capture that can supply metric depth:
     /// rectified stereo or a multi-camera rig. A rig frame may still hold no
     /// overlap points; callers needing depth count them.
