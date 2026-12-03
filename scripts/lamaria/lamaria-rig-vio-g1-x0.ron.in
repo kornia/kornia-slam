@@ -1,0 +1,24 @@
+// check.sh template for S7 R5 step G1 arm g1-x0: lamaria-rig-vio-w1-x0.ron.in with one change, gyro_bias_noise
+// 5.6e-6 against 2.2e-5; the Aria gyro's real walk is about 2e-6 to 5e-6 (redesign 5, fact 5).
+// cam0's extrinsic is the pGT-fitted calib-x0 copy (diagnostic): run with PGT_CALIB = the same file.
+(
+    source: Lamaria((
+        data: "@DATA@/@SEQ@/asl/@SEQ@",
+        calib: "/home/edgar/data/runs/s7-lamaria/calib-x0/@SEQ@.json",
+        factory_calib: "@DATA@/../factory/@SEQ@.factory.json",
+        start_sec: @START@,
+        end_sec: @END@,
+    )),
+    system: (
+        version: 1,
+        sensors: ( cameras: Rig, imu: true ),
+        pipeline: Vio((
+            imu_noise: Explicit((
+                gyro_noise: 1.7453e-4,
+                accel_noise: 1.6e-2,
+                gyro_bias_noise: 5.6e-6,
+                accel_bias_noise: 8.6e-4,
+            )),
+        )),
+    ),
+)
