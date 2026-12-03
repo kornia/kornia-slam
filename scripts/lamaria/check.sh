@@ -9,7 +9,8 @@
 # A `pipeline: Vio` run also writes --vio-states, adds links_p10= (cross-camera links per frame) and,
 # with pseudo-GT, the speed_check.py columns (speed, tilt, scale, fwd_err_max, yaw_rate); TRAJ= gets the pose-only ones.
 # Env: TRAJ (score this world_from_imu file instead of running), BIN (binary), CONFIG (run-file template; @SEQ@ @DATA@ @START@ @END@ are filled in),
-#      LAMARIA_DATA, LAMARIA_EVAL (cvg/lamaria checkout), LAMARIA_PY, CPUS, OUT.
+#      LAMARIA_DATA, LAMARIA_EVAL (cvg/lamaria checkout), LAMARIA_PY, CPUS, OUT,
+#      PGT_CALIB (calibration whose cam0 T_b_s turns pseudo-GT into world_from_imu; default the factory one).
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd); repo=$(cd "$here/../.." && pwd)
 seq=${1:?usage: check.sh <seq> [start_s end_s|end] [tag]}; start=${2:-0}; end=${3:-end}; tag=${4:-run}
@@ -54,12 +55,12 @@ speed=""
 if [ -s "$out/states.txt" ]; then  # 10th percentile of the per-frame cross-camera links (last column)
   speed=" links_p10=$(python3 -I -c 'import sys; v=sorted(int(l.split()[-1]) for l in open(sys.argv[1]) if l[0] != "#"); print(v[len(v)//10] if v else "NA")' "$out/states.txt")"
 fi
-pgt=$data/ground_truth/pseudo_dense/$seq.txt
+pgt=$data/ground_truth/pseudo_dense/$seq.txt; pgt_calib=${PGT_CALIB:-$data/aria_calibrations/$seq.json}
 if [ -s "$out/states.txt" ] && [ -s "$pgt" ]; then
-  "$LAMARIA_PY" -I "$here/pgt_to_imu.py" "$pgt" "$data/aria_calibrations/$seq.json" "$out/pgt_imu.txt"
+  "$LAMARIA_PY" -I "$here/pgt_to_imu.py" "$pgt" "$pgt_calib" "$out/pgt_imu.txt"
   speed="$speed $("$LAMARIA_PY" -I "$here/speed_check.py" "$out/states.txt" "$out/pgt_imu.txt")"
 elif [ -n "${TRAJ:-}" ] && [ -s "$pgt" ]; then  # pose-only columns (tilt, scale, fwd_err, yaw_rate)
-  "$LAMARIA_PY" -I "$here/pgt_to_imu.py" "$pgt" "$data/aria_calibrations/$seq.json" "$out/pgt_imu.txt"
+  "$LAMARIA_PY" -I "$here/pgt_to_imu.py" "$pgt" "$pgt_calib" "$out/pgt_imu.txt"
   speed="$speed $("$LAMARIA_PY" -I "$here/speed_check.py" "$out/traj.txt" "$out/pgt_imu.txt")"
 fi
 line="$seq ${start}-${end}s cp_score=$score cps=$cps cps_with_height=$cps_h $stats resets=${resets:-NA} p95_ms=${p95:-NA}$speed wall=${wall}s sha=$sha md5=$md5 out=$out"

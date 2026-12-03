@@ -12,10 +12,17 @@ only the first MAX_S seconds of states. Prints
   scale_min= scale_max= scale_bins=a/b/..<estimated / pseudo-GT path over 10 s bins of 1 s chords>
   fwd_err_max=<largest 5 s bin mean of the forward body-velocity error, m/s>
   yaw_rate=<linear drift of the yaw of R_est R_pgt^T, deg/min> ba_p90=<|accel bias| p90, m/s^2>
+  scale_med= scale_std=<median, std (%) of the 10 s bin scale after the bin's own rotation>
+  ate2d_med= along_ate= cross_ate=<median 2D Sim3 ATE, m: full, along-track and cross-track errors only>
+  path_yaw_rate=<linear fit of the yaw of 30 s Umeyama rotations, deg/min>
+  vcp=<score of virtual control points: 20 s position means every 40 s, Sim3, the evaluator's curve>
+  bg_std=<largest per-axis std of the gyro bias after 20 s, deg/min>
 Pseudo-GT is gravity-aligned, so tilt is the gravity error of the estimate; scale drift shows as a
 path ratio away from 1 (S7 redesign 2). Pose columns use only states whose stamp equals a
 pseudo-GT stamp: pseudo-GT has gaps up to 1 s, and a slerp across a head turn read 4.9° of tilt
 on a still start that is 0.77° at the exact stamps (S7 redesign 3, step J).
+The evaluator fits a Sim3 and scores 2D errors, so a constant scale costs nothing; the columns
+from scale_med on judge dispersion and drift rates instead (S7 redesign 4, step J2).
 """
 
 import sys
@@ -26,6 +33,13 @@ from scipy.spatial.transform import Rotation
 AT_S = 3.0
 BIN_S, CHORD_S, BIN_MIN_PATH_M = 10.0, 1.0, 3.0
 FWD_BIN_S, FWD_MIN_SAMPLES, FWD_MIN_SPEED = 5.0, 5, 0.8
+BIN_MIN_SAMPLES = 8
+YAW_WIN_S, YAW_STEP_S = 30.0, 15.0
+VCP_FIRST_S, VCP_EVERY_S, VCP_SPAN_S, VCP_MIN = 5.0, 40.0, 20.0, 4
+BG_SKIP_S = 20.0
+# lamaria/utils/metrics.py piecewise_linear_scoring
+SCORE_X = [0.00, 0.05, 0.20, 0.50, 1.00, 2.00, 5.00, 10.00]
+SCORE_Y = [20, 20, 18, 15, 12, 8, 4, 0]
 
 
 def table(path, width=None):
@@ -57,6 +71,96 @@ def scale_bins(ts, pos, seg, tg, pg):
         if ref >= BIN_MIN_PATH_M:
             ratios.append(est / ref)
     return ratios
+
+
+def umeyama(src, dst):
+    """Scale, rotation and translation with dst ~ c R src + t (least squares)."""
+    ms, md = src.mean(axis=0), dst.mean(axis=0)
+    a, b = src - ms, dst - md
+    u, d, vt = np.linalg.svd(b.T @ a / len(src))
+    e = np.eye(3)
+    e[2, 2] = np.sign(np.linalg.det(u @ vt))
+    r = u @ e @ vt
+    c = (d * np.diag(e)).sum() / (a * a).sum(axis=1).mean()
+    return c, r, md - c * r @ ms
+
+
+def sim3_apply(src, dst):
+    c, r, t = umeyama(src, dst)
+    return c * src @ r.T + t
+
+
+def cp_score(err):
+    """Mean score of 2D errors on the evaluator's curve, 0-100."""
+    return float(np.mean(np.interp(err, SCORE_X, SCORE_Y, right=0.0))) * 5.0
+
+
+def window_columns(tc, p, g, seg):
+    """Dispersion and drift columns at exact pseudo-GT stamps: tc s, p estimate, g pseudo-GT."""
+    same = seg[1:] == seg[:-1]
+    path = np.linalg.norm(np.diff(g, axis=0), axis=1)
+
+    def windows(first, every, span):
+        lo = tc[0] + first
+        while lo + span <= tc[-1]:
+            k = (tc >= lo) & (tc < lo + span)
+            yield lo, np.flatnonzero(k)
+            lo += every
+
+    def rich(k):
+        return len(k) >= BIN_MIN_SAMPLES and path[k[:-1]][same[k[:-1]]].sum() >= BIN_MIN_PATH_M
+
+    # Scale per 10 s bin after the bin's own rotation, so heading drift does not read as scale.
+    ratios = []
+    for _, k in windows(0.0, BIN_S, BIN_S):
+        if not rich(k):
+            continue
+        _, r, _ = umeyama(p[k], g[k])
+        keep = same[k[:-1]]
+        dp, dg = (np.diff(p[k], axis=0) @ r.T)[keep], np.diff(g[k], axis=0)[keep]
+        ratios.append((dp * dg).sum() / (dg * dg).sum())
+    if ratios:
+        med = np.median(ratios)
+        scale = f"scale_med={med:.3f} scale_std={100.0 * np.std(ratios) / med:.2f}%"
+    else:
+        scale = "scale_med=NA scale_std=NA"
+    # Sim3 over the run; the increment errors split along / across the pseudo-GT heading and
+    # re-integrated tell a scale error (along) from a heading error (cross).
+    a = sim3_apply(p, g)
+    ate = np.median(np.linalg.norm((a - g)[:, :2], axis=1))
+    e = (np.diff(a, axis=0) - np.diff(g, axis=0))[:, :2] * same[:, None]
+    dg = np.diff(g, axis=0)[:, :2]
+    u = dg / np.maximum(np.linalg.norm(dg, axis=1), 1e-9)[:, None]
+    along = (e * u).sum(axis=1)[:, None] * u
+    parts = []
+    for err in (along, e - along):
+        q = g.copy()
+        q[1:, :2] += np.cumsum(err, axis=0)
+        parts.append(np.median(np.linalg.norm((sim3_apply(q, g) - g)[:, :2], axis=1)))
+    # Heading drift of the path itself: yaw of the 30 s Umeyama rotation (pseudo-GT to estimate).
+    tw, yw = [], []
+    for lo, k in windows(0.0, YAW_STEP_S, YAW_WIN_S):
+        if rich(k):
+            _, r, _ = umeyama(g[k], p[k])
+            tw.append((lo + YAW_WIN_S / 2) / 60.0)
+            yw.append(np.arctan2(r[1, 0], r[0, 0]))
+    yaw = "NA"
+    if len(tw) >= 2:
+        yaw = f"{np.polyfit(tw, np.degrees(np.unwrap(yw)), 1)[0]:.3f}"
+    # Virtual control points: position means, Sim3, the evaluator's 2D error and curve.
+    vp, vg = [], []
+    for _, k in windows(VCP_FIRST_S, VCP_EVERY_S, VCP_SPAN_S):
+        if len(k):
+            vp.append(p[k].mean(axis=0))
+            vg.append(g[k].mean(axis=0))
+    vcp = "NA"
+    if len(vp) >= VCP_MIN:
+        vp, vg = np.array(vp), np.array(vg)
+        vcp = f"{cp_score(np.linalg.norm((sim3_apply(vp, vg) - vg)[:, :2], axis=1)):.1f}"
+    return (
+        f"{scale} ate2d_med={ate:.3f} along_ate={parts[0]:.3f} cross_ate={parts[1]:.3f} "
+        f"path_yaw_rate={yaw} vcp={vcp}"
+    )
 
 
 def exact_columns(t, s, seg, tg, g):
@@ -119,14 +223,19 @@ def main(states_path, pgt_path, max_s=None):
         f"{exact_columns(t, s, seg, tg, g)} scale_min={smin} scale_max={smax} "
         f"scale_bins={'/'.join(f'{r:.3f}' for r in ratios) or 'NA'}"
     )
+    common, i, j = np.intersect1d(t, tg, return_indices=True)
+    if len(common) >= BIN_MIN_SAMPLES:
+        pose += " " + window_columns(common.astype(np.float64) * 1e-9, s[i, 0:3], g[j, 0:3], seg[i])
     if pose_only:
         print(pose)
         return
+    late = ts >= ts[0] + BG_SKIP_S
+    bg = f"{np.degrees(s[late, 10:13].std(axis=0).max()) * 60.0:.2f}" if late.sum() > 1 else "NA"
     err = np.abs(np.linalg.norm(s[:, 7:10], axis=1) - np.interp(ts, tgs, speed_ref))
     at = np.searchsorted(t, t[0] + int(AT_S * 1e9))
     e3 = f"{err[at]:.3f}" if at < len(t) else "NA"
     ba = np.linalg.norm(s[:, 13:16], axis=1)
-    print(f"speed_err_3s={e3} speed_err_med={np.median(err):.3f} {pose} ba_p90={np.percentile(ba, 90):.3f}")
+    print(f"speed_err_3s={e3} speed_err_med={np.median(err):.3f} {pose} ba_p90={np.percentile(ba, 90):.3f} bg_std={bg}")
 
 
 if __name__ == "__main__":
