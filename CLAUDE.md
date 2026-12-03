@@ -99,6 +99,19 @@ Refactors should be behavior-preserving.
 
 ---
 
+### Accuracy checks (one command each)
+
+```bash
+CARGO_BUILD_RUSTC_WRAPPER= cargo build --release -j2 -p kornia-slam-app  # sccache ignores taskset
+scripts/lamaria/check.sh <seq> [window]   # LaMAria: CP score, CPs triangulated, frames without pose, segments, wall
+scripts/eval/check-euroc.sh               # EuRoC regression, 3 short sequences, ≤ 10 min
+```
+
+`experiments/lamaria-plan.md` is the plan; log every result in `experiments/lamaria-progress.md`.
+Judge a change only by these commands: predictions before, verdicts after (no tuning to the number).
+
+---
+
 ## Contributing
 
 1. **Keep PRs focused** — one concern per PR; large changes land as stacked PRs.
