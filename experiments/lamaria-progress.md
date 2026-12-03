@@ -256,3 +256,49 @@ Bit-identity: REF=/home/edgar/data/runs/s7-euroc/step0-a check-euroc.sh vio cmp=
 - Their keyframe count (2.72 R_11, 3.35 1_19 per landmark-hosting track) is the size of the refiner's 2.61 observations per landmark (finding 5). So the refiner's short tracks are the tracker's short tracks; KLT ids alone (K1) give about the same span, as redesign 7 expected. The span has to come from re-link (K2).
 - Both misses point the same way (shorter), and the rule's 1.5 s threshold is 3-30 times above every median, so the K1 + K2 decision stands under either reading of the card.
 - Cross-camera links are rare (8 376 link rows on R_11, 5 153 on 1_19 over 4 800 frames; links_p10 0), so own tracks of camera 1 (57 365 / 50 921) are their own landmarks, not stereo extensions.
+
+**S7 redesign 7 step D2, step 1 (2026-12-03): what the tracker's KLT is and what "movement" counts (code read, base 819d822).**
+- Translation only. `track_template` (kornia-rs 1740a10, crates/kornia-imgproc/src/optical_flow_pyr_lk/window.rs:379-470) solves a 2-vector step from the template's 2x2 structure tensor (`tensor` :403, `delta` :418); there is no rotation, scale or affine term. The template is an axis-aligned 11x11 window (`klt_window` 11, odometry/config.rs:115) of raw intensities, OpenCV's LK (`error` = mean absolute difference, no mean/gain normalisation). Basalt's patch tracks SE2 (rotation + translation, `frame_to_frame_optical_flow.h:251-299`, `SE2::exp(inc)`) on a 51-point pattern with mean-normalised residuals.
+- Frame to frame, as Basalt: the template is recut at the forward result each frame (flow_tracker.rs:400-403); coarse levels are cut at the previous pixel (:350), so a track's appearance can drift over frames but each solve only has to follow one frame of warp.
+- Forward-backward (flow_tracker.rs:405-422): the backward solve runs on level 0 only, from the original pixel, `max_iter` 5, and drops the track when it fails or lands > `max_round_trip_px` 0.2 px (odometry/config.rs:142, Basalt's `optical_flow_max_recovered_dist2` 0.04). Basalt's recovered solve is pyramidal and starts from the forward result. `max_round_trip_px` is set from Rust only (`VioTuning`, serde skip).
+- "movement_rejects" is not a movement test. The summary's `movement_rejects` is `FrontendCounts::flow_failures` (odometry/mod.rs:517) = tracks tried − survivors − fb rejects (odometry/frontend.rs:239-242): every track `FlowShard::forward` returns `None` for (flow_tracker.rs:316-380). That is: the level-0 template cannot be cut (window leaves the previous image or a non-finite pixel, :332-342), or `KltTracker::accepts` (optical_flow.rs:885-911) refuses the result: status false (template ill-conditioned, min eigenvalue < 1e-4, or the window leaves the image while iterating), photometric error > 20 or not finite, pixel within 10 px of the border, or a move > 60 px. The 60 px cap is one of five tests under that name.
+- No own track dies from the window: the frontend's `TrackSet` is changed only inside `FlowFrontend::process` (frontend.rs:226-301), so "marginalised" is not a death cause. An own track dies by the flow (the reasons above) or by a failed `prepare` (all tracks cleared). A link track dies by the row/epipolar gate or with its own track.
+
+**S7 redesign 7 step D2 card (2026-12-03): why KLT tracks die.**
+```
+Stage: S7 redesign 7 step D2 (tracker track death)   Base: 819d822
+Mechanism: 37-43 % of own tracks die one frame after spawn (step D). On R_11 0-240 the flow's
+  rejects (fb 72 765 + "movement" 41 791) match the tracks (113 524). The KLT is translation-only
+  (window.rs:379-470) on an 11x11 raw-intensity window, cut on the 758x572 pinhole crop of a
+  fisheye (f 241.6, corner eccentricity about 63 deg), and its round trip is held to 0.2 px
+  (flow_tracker.rs:416, config.rs:142). "movement" is every forward failure (step 1 above).
+Theory: a pinhole crop of a fisheye stretches a patch radially by 1/cos^2(theta) (2x at 45 deg);
+  a translation-only window cannot follow the change of that stretch and of in-plane rotation
+  between frames, so the forward solve converges off-centre and the 0.2 px round trip misses.
+  Basalt solves SE2 on the raw fisheye (frame_to_frame_optical_flow.h:72,251-299). If the warp is
+  the cause, deaths concentrate at high eccentricity, a looser round trip keeps tracks the warp
+  bends, and the raw fisheye (stretch about 1.1x at 45 deg) removes the eccentricity asymmetry.
+Knob: output only: an 8th --vio-tracks column `death` (- for an observation; a death row per
+  track at the frame it dies, its last pixel, reason fb | movement | flow_fail | untextured |
+  error | out_of_image | row_gate | other). a1: `pipeline: Vio((max_round_trip_px: Some(0.5)))`,
+  None keeps 0.2. a2: LaMAria `images: RawFisheye(calib: aria_calibrations, root: asl_raw)`.
+Arms (g2 template, window 0-240, R_11_5cp and sequence_1_19; a2 R_11 only, 1_19 has no raw):
+  a0 baseline with death reasons; a1 round trip 0.5 px; a2 raw fisheye.
+Judge: CONFIG=<arm template> VIO_TRACKS=1 OUT=/home/edgar/data/runs/lamaria-d2 check.sh <seq> 0 240 <arm>,
+  then gyro_truth.py --bias-ref --late-from 180 --late-to 240 (bg_up_late), track_life.py and
+  track_deaths.py (reason shares, one-frame deaths, death hazard per observation at theta > 45 deg
+  over theta <= 45 deg; theta from the run's own camera model).
+Predictions (assumed):
+  P0 a0: deaths beyond theta = 45 deg are >= 1.5x more likely per track-frame than inside it.
+  P1 a1 R_11: one-frame deaths 43 % -> <= 30 %; median life >= 2x a0 (both seqs); visual_chi2
+     rises <= 20 % over a0.
+  P2 a2 R_11: median life >= 2x a0; eccentricity hazard ratio <= 1.2.
+  Every arm also judged on yaw_span, scale_std, cross_ate, vcp, bg_up_late (J3/J4), because longer
+  but worse tracks are not a fix.
+Kill: K1 a1: track life up and yaw_span or scale_std worse by > 20 % -> the loose gate admits
+        drifting tracks; report.
+      K2 a2: raw fisheye fails to run or resets -> report why, no workaround.
+Bit-identity: the death column and the knob change no default: REF=s7-euroc/step0-a check-euroc.sh
+  vio cmp=identical on 3; defaults_reproduce passes; R_11_5cp 0-240 g2 traj.txt cmp-identical to
+  lamaria-d/R_11_5cp-0-240-d-6158946.
+```
