@@ -76,7 +76,11 @@ pub fn run(
                     std::fs::File::create(path)
                         .map_err(|error| format!("--vio-tracks {path}: {error}"))?,
                 );
-                writeln!(file, "# stamp_ns camera track u v has_landmark own death")?;
+                writeln!(
+                    file,
+                    "# stamp_ns camera track u v has_landmark own death \
+                     [death rows: round_trip_px back_ok fwd_iters fwd_err]"
+                )?;
                 Ok(file)
             })
             .transpose()?,
@@ -231,8 +235,9 @@ fn finish(system: &VioSystem, outputs: VioOutputs, report: &VioReport) -> Result
 
 /// One `--vio-tracks` row per observation: `stamp_ns camera track u v
 /// has_landmark own death`, `death` `-`; then one row per track the frame
-/// dropped, at its last pixel, `death` the reason. Output only; the
-/// estimator does not read it.
+/// dropped, at its last pixel, `death` the reason, followed by the failed
+/// round trip `round_trip_px back_ok fwd_iters fwd_err` (`-` unless `fb`).
+/// Output only; the estimator does not read it.
 fn write_tracks(
     out: &mut impl Write,
     timestamp_ns: i64,
@@ -240,19 +245,32 @@ fn write_tracks(
     deaths: impl Iterator<Item = (TrackPoint, TrackDeath)>,
 ) -> std::io::Result<()> {
     let rows = tracks
-        .map(|t| (t, "-"))
-        .chain(deaths.map(|(t, death)| (t, death.as_str())));
+        .map(|t| (t, None))
+        .chain(deaths.map(|(t, death)| (t, Some(death))));
     for (t, death) in rows {
-        writeln!(
+        write!(
             out,
-            "{timestamp_ns} {} {} {:.2} {:.2} {} {} {death}",
+            "{timestamp_ns} {} {} {:.2} {:.2} {} {} {}",
             t.camera,
             t.track,
             t.pixel[0],
             t.pixel[1],
             u8::from(t.has_landmark),
-            u8::from(t.own)
+            u8::from(t.own),
+            death.map_or("-", TrackDeath::as_str)
         )?;
+        match (death, death.and_then(TrackDeath::round_trip)) {
+            (None, _) => writeln!(out)?,
+            (Some(_), Some(r)) => writeln!(
+                out,
+                " {:.3} {} {} {:.2}",
+                r.distance_px,
+                u8::from(r.back_ok),
+                r.forward_iterations,
+                r.forward_error
+            )?,
+            (Some(_), None) => writeln!(out, " - - - -")?,
+        }
     }
     Ok(())
 }
@@ -498,7 +516,16 @@ mod tests {
             },
         ];
         let mut out = Vec::new();
-        let deaths = [(points[0], TrackDeath::ForwardBackward)];
+        let round_trip = kornia_slam::odometry::RoundTrip {
+            distance_px: 0.7341,
+            back_ok: true,
+            forward_iterations: 5,
+            forward_error: 3.254,
+        };
+        let deaths = [
+            (points[0], TrackDeath::ForwardBackward(round_trip)),
+            (points[1], TrackDeath::RowGate),
+        ];
         write_tracks(
             &mut out,
             1_050_000_000,
@@ -509,7 +536,8 @@ mod tests {
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "1050000000 0 7 10.00 20.25 1 1 -\n1050000000 1 7 3.50 4.00 0 0 -\n\
-             1050000000 0 7 10.00 20.25 1 1 fb\n"
+             1050000000 0 7 10.00 20.25 1 1 fb 0.734 1 5 3.25\n\
+             1050000000 1 7 3.50 4.00 0 0 row_gate - - - -\n"
         );
     }
 }

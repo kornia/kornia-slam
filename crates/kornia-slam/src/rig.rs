@@ -82,7 +82,7 @@ impl<'a> RigView<'a> {
     }
 }
 
-fn within_raw_cap(p_cam: &Vec3F64) -> bool {
+pub(crate) fn within_raw_cap(p_cam: &Vec3F64) -> bool {
     p_cam.z > p_cam.length() * RAW_MAX_INCIDENCE_DEG.to_radians().cos()
 }
 

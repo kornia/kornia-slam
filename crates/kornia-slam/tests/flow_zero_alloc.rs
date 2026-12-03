@@ -131,6 +131,7 @@ fn cameras() -> Vec<RigFlowCamera> {
         .map(|c| RigFlowCamera {
             camera: camera.clone(),
             camera_from_primary: (c > 0).then_some(Pose3d::IDENTITY),
+            lens: None,
         })
         .collect()
 }

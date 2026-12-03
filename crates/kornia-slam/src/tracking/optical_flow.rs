@@ -21,7 +21,7 @@ use crate::tracking::timings::{TrackingTimings, timed};
 #[doc(hidden)]
 pub use crate::tracking::flow_tracker::{
     FlowOutput, FlowSeeds, FlowStepCounts, FlowStepInput, RefillCameras, RigFlow, RigFlowCamera,
-    RigFlowSettings, TrackDeath,
+    RigFlowSettings, RoundTrip, TrackDeath,
 };
 
 /// Stable identity for a feature track.

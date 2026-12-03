@@ -569,6 +569,7 @@ fn aria_links(track: &mut LinkFn) -> (usize, Vec<([f32; 2], f64)>) {
             .map(|(c, v)| RigFlowCamera {
                 camera: v.camera.pinhole(),
                 camera_from_primary: (c > 0).then_some(v.camera_from_primary),
+                lens: v.camera.fisheye(),
             })
             .collect(),
     )

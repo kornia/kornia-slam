@@ -3977,11 +3977,13 @@ fn rig_flow_cameras(
             .map(|(camera, view)| RigFlowCamera {
                 camera: view.pinhole.clone(),
                 camera_from_primary: (camera > 0).then_some(*view.camera_from_primary),
+                lens: None,
             })
             .collect(),
         _ => vec![RigFlowCamera {
             camera: rig.primary().pinhole(),
             camera_from_primary: None,
+            lens: None,
         }],
     }
 }

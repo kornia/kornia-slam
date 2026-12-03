@@ -22,7 +22,7 @@ mod system;
 mod tests;
 mod window;
 
-pub use crate::tracking::optical_flow::TrackDeath;
+pub use crate::tracking::optical_flow::{RoundTrip, TrackDeath};
 pub use config::{OdometryImuNoise, VioPipeline, VioTuning, VisualJacobians, corners_per_frame};
 pub use system::{VioError, VioSystem};
 

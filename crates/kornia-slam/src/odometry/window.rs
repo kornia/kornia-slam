@@ -63,6 +63,16 @@ impl ViewCamera {
             p2: 0.0,
         }
     }
+
+    /// The fisheye model of raw fisheye images, which the flow starts its
+    /// tracks through; `None` for pinhole and rectified images, which keep
+    /// the distortion-free path.
+    pub(crate) fn fisheye(&self) -> Option<Camera> {
+        match self {
+            Self::Model(lens @ (Camera::Fisheye(_) | Camera::Fisheye624(_))) => Some(lens.clone()),
+            _ => None,
+        }
+    }
 }
 
 impl CameraModel for ViewCamera {

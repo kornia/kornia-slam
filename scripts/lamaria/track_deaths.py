@@ -5,6 +5,9 @@ calib: pinhole_calibrations/<seq>.json (PINHOLE) or aria_calibrations/<seq>.json
 its radial polynomial alone). theta = angle of the pixel's ray from the optical axis.
 hazard = own deaths at a pixel / own observations at it (the chance an observed track dies on the next frame);
 ratio = hazard at theta > 45 deg over hazard at theta <= 45 deg.
+spawns_beyond_80 = own tracks whose first observation lies past the 80 deg raw cap (rig.rs).
+fb deaths by round trip (death rows carry round_trip_px back_ok fwd_iters fwd_err since S7 R9 T1):
+back failed, 0.2-0.5, 0.5-2, > 2 px; at_cap = share whose forward solve ran the most iterations seen.
 """
 import json
 import os
@@ -21,12 +24,15 @@ LIMIT = np.radians(45.0)
 
 thetas = [theta_fn(calib["cam0"]), theta_fn(calib["cam1"])]
 stamp, cam, tid, u, v, own, death = [], [], [], [], [], [], []
+round_trip = []  # (px, back_ok, fwd_iters) of own fb deaths
 for line in open(tracks):
     if line[0] == "#":
         continue
     f = line.split()
     stamp.append(int(f[0])); cam.append(int(f[1])); tid.append(int(f[2]))
     u.append(float(f[3])); v.append(float(f[4])); own.append(f[6] == "1"); death.append(f[7])
+    if f[7] == "fb" and f[6] == "1" and len(f) >= 12:
+        round_trip.append((float(f[8]), f[9] == "1", int(f[10])))
 stamp, cam, tid, u, v, own = map(np.array, (stamp, cam, tid, u, v, own))
 death = np.array(death)
 theta = np.where(cam == 0, thetas[0](u, v), thetas[1](u, v))
@@ -56,3 +62,16 @@ print("ratio by reason: " + " ".join(line))
 edges = np.radians([0, 15, 30, 45, 60, 90])
 hb = [((dead & (theta >= a) & (theta < b)).sum() / max((obs & (theta >= a) & (theta < b)).sum(), 1)) for a, b in zip(edges[:-1], edges[1:])]
 print("hazard by theta: " + " ".join(f"[{np.degrees(a):.0f},{np.degrees(b):.0f}):{h:.4f}" for a, b, h in zip(edges[:-1], edges[1:], hb)))
+first = {}
+for t, th in zip(tid[obs], theta[obs]):
+    first.setdefault(t, th)
+spawn = np.fromiter(first.values(), float)
+print(f"spawns_beyond_80={np.mean(spawn > np.radians(80.0)) * 100:.1f}% spawns_45_60="
+      f"{np.mean((spawn > np.radians(45.0)) & (spawn <= np.radians(60.0))) * 100:.1f}%")
+if round_trip:
+    px, ok, iters = (np.array(c) for c in zip(*round_trip))
+    cap = iters.max()
+    bins = [~ok, ok & (px <= 0.5), ok & (px > 0.5) & (px <= 2.0), ok & (px > 2.0)]
+    print(f"fb_round_trip n={len(px)}: " + " ".join(
+        f"{name}={b.mean() * 100:.1f}%" for name, b in zip(["back_failed", "0.2-0.5", "0.5-2", ">2"], bins))
+        + f" at_cap={np.mean(iters == cap) * 100:.1f}% (cap {cap})")

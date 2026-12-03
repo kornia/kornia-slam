@@ -5,9 +5,9 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use kornia_3d::camera::PinholeCamera;
+use kornia_3d::camera::{Camera, CameraModel, PinholeCamera};
 use kornia_3d::pose::Pose3d;
-use kornia_algebra::{Mat3F64, Vec3F64};
+use kornia_algebra::{Mat3F64, Vec2F64, Vec3F64};
 use kornia_image::Image;
 use kornia_imgproc::features::{
     GoodFeaturesParams, GoodFeaturesScratch, corner_sub_pix, good_features_to_track,
@@ -18,6 +18,7 @@ use kornia_imgproc::optical_flow_pyr_lk::{
 
 use crate::Frame;
 use crate::mapping::Map;
+use crate::rig::within_raw_cap;
 use crate::system::MAX_KLT_WINDOW;
 use crate::tracking::flow_config::{ForwardBackward, GyroGuess, KltRetry, TrackRefill};
 use crate::tracking::flow_pool::{FlowFrames, FlowPool, FlowPoolError};
@@ -98,6 +99,8 @@ pub(crate) struct FlowCamera {
     pub camera_from_primary: Option<Pose3d>,
     /// `R_cur_prev` of this camera from the gyro (`GyroGuess::RotatedRay`).
     pub gyro_rotation: Option<Mat3F64>,
+    /// [`RigFlowCamera::lens`].
+    pub lens: Option<Camera>,
 }
 
 /// What every shard needs to start its tracks; filled by the tracking core.
@@ -424,11 +427,19 @@ impl FlowShard {
             let template = &self.templates.entries[slot].3;
             let back = track_template(template, previous, track.pixel(), max_iter, guess.epsilon);
             timings.flow_backward += started.elapsed();
-            if !back.status || distance(back.pixel, track.pixel()) > max_round_trip_px {
+            let round_trip_px = distance(back.pixel, track.pixel());
+            if !back.status || round_trip_px > max_round_trip_px {
                 // A re-matched track must not start from the rejected patch.
                 self.templates.entries[slot].1 = NO_TEMPLATE;
                 self.fb_rejects += 1;
-                self.deaths.push((track.id(), TrackDeath::ForwardBackward));
+                let round_trip = RoundTrip {
+                    distance_px: round_trip_px,
+                    back_ok: back.status,
+                    forward_iterations: result.iterations,
+                    forward_error: result.error,
+                };
+                self.deaths
+                    .push((track.id(), TrackDeath::ForwardBackward(round_trip)));
                 return;
             }
         }
@@ -502,6 +513,13 @@ impl FlowShard {
         let (max_x, max_y) = (size.width as f32 - margin, size.height as f32 - margin);
         self.corners
             .retain(|&[x, y]| (margin..=max_x).contains(&x) && (margin..=max_y).contains(&y));
+        // Past the 80° cap a raw pixel spans over 40 virtual pixels (rig.rs).
+        if let Some(lens) = &guess.cameras[camera].lens {
+            self.corners.retain(|&[x, y]| {
+                lens.unproject(&Vec2F64::new(f64::from(x), f64::from(y)))
+                    .is_some_and(|ray| within_raw_cap(&ray))
+            });
+        }
         self.spawned
             .extend(self.corners.iter().map(|&corner| (camera, corner)));
         timings.flow_refill += started.elapsed();
@@ -511,7 +529,7 @@ impl FlowShard {
 /// Where `track` starts in the current frame: its map point at the trusted
 /// prediction, carried into raw pixels by the distortion offset at its last
 /// pixel; else its last ray rotated by the gyro (`GyroGuess::RotatedRay`);
-/// else its last pixel.
+/// else its last pixel. A raw fisheye camera projects through its lens.
 fn start_pixel(track: &Track, model: &FlowCamera, guess: &ShardGuess) -> [f32; 2] {
     let raw = track.pixel();
     if let (Some(pose), Some(position)) = (guess.pose_world_to_primary, track.position()) {
@@ -519,14 +537,42 @@ fn start_pixel(track: &Track, model: &FlowCamera, guess: &ShardGuess) -> [f32; 2
         let p_camera = model
             .camera_from_primary
             .map_or(p_primary, |t| t.transform_point(&p_primary));
-        if let Some(pixel) = project_raw(&model.camera, &p_camera, raw) {
+        let pixel = match &model.lens {
+            Some(lens) => lens_pixel(lens, &p_camera),
+            None => project_raw(&model.camera, &p_camera, raw),
+        };
+        if let Some(pixel) = pixel {
             return pixel;
         }
     }
     model
         .gyro_rotation
-        .and_then(|rotation| rotated_ray_pixel(&model.camera, &rotation, raw))
+        .and_then(|rotation| match &model.lens {
+            Some(lens) => rotated_lens_pixel(lens, &rotation, raw),
+            None => rotated_ray_pixel(&model.camera, &rotation, raw),
+        })
         .unwrap_or(raw)
+}
+
+/// Raw pixel of a camera-frame point in front of the lens.
+fn lens_pixel(lens: &Camera, p_camera: &Vec3F64) -> Option<[f32; 2]> {
+    if p_camera.z <= 1e-6 {
+        return None;
+    }
+    let pixel = lens.project(p_camera)?;
+    Some([pixel.x as f32, pixel.y as f32])
+}
+
+/// The lens's own ray through `raw` rotated by `R_cur_prev`, as
+/// `RigView::raw_to_virtual` maps rays; a distortion-free pinhole ray puts
+/// the start 6.6-11.5 px off beyond 45° on the Aria fisheye at 60-120 °/s.
+pub(crate) fn rotated_lens_pixel(
+    lens: &Camera,
+    rotation: &Mat3F64,
+    raw: [f32; 2],
+) -> Option<[f32; 2]> {
+    let ray = lens.unproject(&Vec2F64::new(f64::from(raw[0]), f64::from(raw[1])))?;
+    lens_pixel(lens, &(*rotation * ray))
 }
 
 /// The ray through `raw` rotated by `R_cur_prev`, back in raw pixels.
@@ -550,6 +596,10 @@ pub struct RigFlowCamera {
     pub camera: PinholeCamera,
     /// `T_CP`; `None` for the primary camera.
     pub camera_from_primary: Option<Pose3d>,
+    /// The fisheye model of raw fisheye images: tracks start from its own
+    /// rotated rays and refill keeps its corners within the 80° cap.
+    /// `None` for pinhole and rectified images.
+    pub lens: Option<Camera>,
 }
 
 /// Which camera a frame's refill detects in.
@@ -594,10 +644,10 @@ pub struct FlowStepInput {
 }
 
 /// Why a track left the tracker, for `--vio-tracks`. Output only.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TrackDeath {
     /// The round trip back missed (`ForwardBackward`).
-    ForwardBackward,
+    ForwardBackward(RoundTrip),
     /// It moved more than the survivor filter's cap.
     Movement,
     /// The solve failed: its window left the image while iterating.
@@ -617,7 +667,7 @@ pub enum TrackDeath {
 impl TrackDeath {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::ForwardBackward => "fb",
+            Self::ForwardBackward(_) => "fb",
             Self::Movement => "movement",
             Self::FlowFail => "flow_fail",
             Self::Untextured => "untextured",
@@ -627,6 +677,27 @@ impl TrackDeath {
             Self::Other => "other",
         }
     }
+
+    /// The failed round trip of a `ForwardBackward` death.
+    pub fn round_trip(self) -> Option<RoundTrip> {
+        match self {
+            Self::ForwardBackward(round_trip) => Some(round_trip),
+            _ => None,
+        }
+    }
+}
+
+/// A round trip that dropped its track, for `--vio-tracks`. Output only.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RoundTrip {
+    /// Backward result to the track's previous pixel, pixels.
+    pub distance_px: f32,
+    /// Whether the backward solve succeeded.
+    pub back_ok: bool,
+    /// Level-0 iterations of the forward solve.
+    pub forward_iterations: u32,
+    /// Photometric error of the forward result.
+    pub forward_error: f32,
 }
 
 /// Tallies of one flow step.
@@ -795,6 +866,7 @@ impl RigFlow {
                     camera: camera.camera,
                     camera_from_primary: camera.camera_from_primary,
                     gyro_rotation: None,
+                    lens: camera.lens,
                 })
                 .collect(),
             window: settings.window,
@@ -1172,7 +1244,7 @@ impl RigFlow {
             // The first pass's forward failures are the retried tracks.
             self.output
                 .deaths
-                .retain(|&(_, death)| death == TrackDeath::ForwardBackward);
+                .retain(|&(_, death)| matches!(death, TrackDeath::ForwardBackward(_)));
         }
         for shard in &self.shards {
             let counts = &mut self.output.counts;
@@ -1376,6 +1448,7 @@ mod tests {
                 camera: pinhole(),
                 camera_from_primary: None,
                 gyro_rotation: None,
+                lens: None,
             }],
             max_level: 0,
             max_iter: 20,
@@ -1448,6 +1521,7 @@ mod tests {
         let camera = RigFlowCamera {
             camera: pinhole(),
             camera_from_primary: None,
+            lens: None,
         };
         RigFlow::new(settings, vec![camera]).unwrap()
     }
@@ -1485,6 +1559,7 @@ mod tests {
         let camera = || RigFlowCamera {
             camera: pinhole(),
             camera_from_primary: None,
+            lens: None,
         };
         let settings = rig_flow(GyroGuess::Off).settings;
         let mut flow = RigFlow::new(settings, vec![camera(), camera()]).unwrap();
@@ -1515,6 +1590,7 @@ mod tests {
         let camera = || RigFlowCamera {
             camera: pinhole(),
             camera_from_primary: None,
+            lens: None,
         };
         let threads = RigFlowSettings {
             threads: usize::MAX,
@@ -1541,6 +1617,7 @@ mod tests {
         let camera = || RigFlowCamera {
             camera: pinhole(),
             camera_from_primary: None,
+            lens: None,
         };
         let tracks = TrackSet::new();
         for (refill_cameras, expected) in [
@@ -1567,6 +1644,7 @@ mod tests {
         let camera = || RigFlowCamera {
             camera: pinhole(),
             camera_from_primary: None,
+            lens: None,
         };
         let settings = RigFlowSettings {
             unpredicted: (2, 20),
@@ -1595,6 +1673,7 @@ mod tests {
         let camera = || RigFlowCamera {
             camera: pinhole(),
             camera_from_primary: None,
+            lens: None,
         };
         let settings = RigFlowSettings {
             unpredicted: (3, 30),
@@ -1665,6 +1744,53 @@ mod tests {
         let want = camera.cx - camera.fx * yaw.tan();
         assert!((f64::from(moved[0]) - want).abs() < 1e-3, "{moved:?}");
         assert!((f64::from(moved[1]) - camera.cy).abs() < 1e-3, "{moved:?}");
+    }
+
+    /// On a fisheye lens the gyro start is the lens's own ray rotated: a
+    /// point 55° off axis lands where the lens images it after a 4° yaw,
+    /// where the distortion-free pinhole ray misses by pixels.
+    #[test]
+    fn a_fisheye_start_rotates_the_lens_ray() {
+        let lens = Camera::Fisheye(kornia_3d::camera::FisheyeCamera {
+            fx: 200.0,
+            fy: 200.0,
+            cx: 100.0,
+            cy: 80.0,
+            k1: -0.02,
+            k2: 0.1,
+            k3: -0.06,
+            k4: 0.006,
+        });
+        let yaw = 4f64.to_radians();
+        let (sin, cos) = yaw.sin_cos();
+        let cur_from_prev = Mat3F64::from_cols(
+            Vec3F64::new(cos, 0.0, sin),
+            Vec3F64::new(0.0, 1.0, 0.0),
+            Vec3F64::new(-sin, 0.0, cos),
+        );
+        let off_axis = 55f64.to_radians();
+        let point = Vec3F64::new(off_axis.sin() * 0.8, off_axis.sin() * 0.6, off_axis.cos());
+        let raw = lens_pixel(&lens, &point).unwrap();
+        let want = lens_pixel(&lens, &(cur_from_prev * point)).unwrap();
+        let mut model = FlowCamera {
+            camera: pinhole(),
+            camera_from_primary: None,
+            gyro_rotation: Some(cur_from_prev),
+            lens: None,
+        };
+        let mut track = TrackSet::new();
+        track.spawn(raw);
+        let track = &track.tracks()[0];
+
+        let pinhole_start = start_pixel(track, &model, &ShardGuess::default());
+        model.lens = Some(lens);
+        let lens_start = start_pixel(track, &model, &ShardGuess::default());
+
+        assert!(distance(lens_start, want) < 1e-3, "{lens_start:?} {want:?}");
+        assert!(
+            distance(pinhole_start, want) > 2.0,
+            "{pinhole_start:?} {want:?}"
+        );
     }
 
     /// An adopted landmark is tracked from the kept keyframe into the

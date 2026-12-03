@@ -130,10 +130,12 @@ impl FlowFrontend {
                 RigFlowCamera {
                     camera: cameras[0].camera.pinhole(),
                     camera_from_primary: None,
+                    lens: cameras[0].camera.fisheye(),
                 },
                 RigFlowCamera {
                     camera: cameras[1].camera.pinhole(),
                     camera_from_primary: Some(cameras[1].camera_from_primary),
+                    lens: cameras[1].camera.fisheye(),
                 },
             ],
         )?;
