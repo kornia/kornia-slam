@@ -1,6 +1,7 @@
 """The tracker's gyro bias and yaw against the raw gyro and pseudo-GT, for scripts/lamaria/check.sh.
 
 usage: gyro_truth.py STATES DATA SEQ [--calib CALIB_JSON] [--write-factory OUT_JSON]
+                     [--bias-ref X,Y,Z --late-from S --late-to S]
 
 STATES is the app's `--vio-states` file (bias columns 10-12, rad/s). Over the pseudo-GT stamps
 inside the run, the rectified gyro (handeye_rot.gyro) is dead-reckoned from the first pseudo-GT
@@ -14,11 +15,18 @@ rotation error by least squares: that is the bias the gyro wanted. Prints, in de
   turn_slope= turn_corr=<15 s blocks: slope and correlation of the tracker's yaw-error step on the
     pseudo-GT net turn; a gyro scale error shows as a slope>
   e_sym=<symmetric part of a 3x3 gyro scale E fitted with the constant bias, x1e-3, xx yy zz xy xz yz>
+  bg_up_late=<with --bias-ref=X,Y,Z (deg/min, IMU frame, e.g. a full-run constant; "=" lets X be
+    negative): mean over [late-from, late-to] s since the first state of (tracker bias - ref) . up,
+    up the mean pseudo-GT world +z in the IMU frame over the span, not renormalised (|mean| is
+    about 0.8), so the column is the mean up-projected bias error, the part that turns into yaw
+    (S7 redesign 6, step J4)>
 `--write-factory` saves a copy of the factory record (DATA/../factory/SEQ.factory.json) with the
 imu-right gyro RectificationMatrix' = Rect (I + E_sym): the gyro model is
 w_meas = (I + E) w_true + b in the rectified frame (S7 redesign 5, step J3). E comes from pseudo-GT:
 diagnostics only, never a production calibration.
 Fitted on one run window: R_11 100-340 w1 gives bg_off 0.75, gyro_floor 0.33, yaw_dr_gap 0.21.
+On the M1 g2 full runs over 180-240 s: R_11 [0.55, 8.61, 0.33] gives bg_up_late 0.87, 1_19
+[-4.43, 4.27, -0.96] gives 0.77.
 """
 
 import argparse
@@ -66,6 +74,9 @@ def main():
     ap.add_argument("seq")
     ap.add_argument("--calib")
     ap.add_argument("--write-factory")
+    ap.add_argument("--bias-ref", help="x,y,z deg/min")
+    ap.add_argument("--late-from", type=float, default=180.0)
+    ap.add_argument("--late-to", type=float, default=240.0)
     o = ap.parse_args()
     calib = json.load(open(o.calib or os.path.join(o.data, o.seq, "pinhole_calibrations", f"{o.seq}.json")))
     tgy, w = gyro(o.data, o.seq)
@@ -111,9 +122,15 @@ def main():
     if len(step) > 3:
         turn_cols = f"turn_slope={np.polyfit(net, step, 1)[0]:.2e} turn_corr={np.corrcoef(step, net)[0, 1]:.2f}"
     sym = (e_sym[0, 0], e_sym[1, 1], e_sym[2, 2], e_sym[0, 1], e_sym[0, 2], e_sym[1, 2])
+    up_col = ""
+    if o.bias_ref:
+        ref = np.array([float(v) for v in o.bias_ref.split(",")])
+        span = lambda tt: ((tt - t[0]) * 1e-9 >= o.late_from) & ((tt - t[0]) * 1e-9 <= o.late_to)  # noqa: E731
+        up = rg[np.flatnonzero(span(tg))].inv().apply([0.0, 0.0, 1.0]).mean(axis=0)
+        up_col = f" bg_up_late={((bg[span(t)] * DEG_MIN - ref) @ up).mean():.2f}"
     print(
         f"bg_off={off:.2f} bg_err_p90={p90:.2f} yaw_dr_gap={gap:.2f} gyro_floor={floor:.2f} {turn_cols} "
-        f"e_sym={','.join(f'{v * 1e3:.2f}' for v in sym)}"
+        f"e_sym={','.join(f'{v * 1e3:.2f}' for v in sym)}{up_col}"
     )
     if o.write_factory:
         path = os.path.join(o.data, "..", "factory", f"{o.seq}.factory.json")
