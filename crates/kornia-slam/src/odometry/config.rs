@@ -11,6 +11,10 @@ pub struct VioPipeline {
     pub imu_noise: OdometryImuNoise,
     /// Where the visual rows' Jacobians are evaluated.
     pub visual_jacobians: VisualJacobians,
+    /// Frame states in the window; `None` keeps [`VioTuning::max_states`]
+    /// (Basalt's 3). More states keep the mono scale out of the marginal
+    /// prior for longer (S7 R2 step 2b).
+    pub max_states: Option<usize>,
     #[cfg_attr(feature = "serde", serde(skip))]
     pub tuning: VioTuning,
 }

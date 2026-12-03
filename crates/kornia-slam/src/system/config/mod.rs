@@ -971,12 +971,16 @@ fn write_vio(f: &mut fmt::Formatter<'_>, version: u32, vio: &VioPipeline) -> fmt
         vio.visual_jacobians
     )?;
     match vio.imu_noise {
-        OdometryImuNoise::Rig => writeln!(f, "from the rig"),
+        OdometryImuNoise::Rig => writeln!(f, "from the rig")?,
         OdometryImuNoise::Explicit(n) => writeln!(
             f,
             "gyro {} accel {} gyro walk {} accel walk {}",
             n.gyro_noise, n.accel_noise, n.gyro_bias_noise, n.accel_bias_noise
-        ),
+        )?,
+    }
+    match vio.max_states {
+        Some(states) => writeln!(f, "  frame states in the window: {states}"),
+        None => Ok(()),
     }
 }
 

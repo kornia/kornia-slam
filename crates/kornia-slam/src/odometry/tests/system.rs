@@ -74,6 +74,23 @@ fn vio_system_builds_only_a_vio_pipeline_on_a_stereo_imu_rig() {
 }
 
 #[test]
+fn max_states_is_basalts_unless_the_run_file_sets_it() {
+    use crate::odometry::SlidingWindowOdometry;
+    let states = |max_states| {
+        let config = VioPipeline {
+            max_states,
+            ..VioPipeline::default()
+        };
+        let Ok(Some(odometry)) = SlidingWindowOdometry::new(&config, &stereo_imu_rig()) else {
+            unreachable!()
+        };
+        odometry.window.tuning.max_states
+    };
+    assert_eq!(states(None), 3);
+    assert_eq!(states(Some(20)), 20);
+}
+
+#[test]
 fn a_refused_pair_never_reaches_the_estimator() {
     let Ok(mut system) = VioSystem::build(vio_config(), stereo_imu_rig()) else {
         unreachable!()

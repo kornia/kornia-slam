@@ -283,6 +283,7 @@ impl SlidingWindowOdometry {
         };
         let tuning = VioTuning {
             visual_jacobians: config.visual_jacobians,
+            max_states: config.max_states.unwrap_or(config.tuning.max_states),
             ..config.tuning
         };
         let corners = corners_per_frame(left.size, tuning.detection_grid_px);
