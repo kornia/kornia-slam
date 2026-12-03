@@ -215,6 +215,7 @@ impl StereoWalk {
                     landmark: id as u64,
                     camera,
                     pixel,
+                    own: camera == 0,
                 });
             };
             push(&mut out, 0, left);

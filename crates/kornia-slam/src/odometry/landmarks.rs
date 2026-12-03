@@ -1,4 +1,4 @@
-//! Window-owned landmarks, host-anchored in a keyframe's camera 0, after
+//! Window-owned landmarks, host-anchored in one camera of a keyframe, after
 //! Basalt's landmark database (`landmark_database.h`, `.cpp:70-93`); they are
 //! never shared with the map.
 
@@ -8,7 +8,7 @@ use kornia_factors::reprojection::AnchoredLandmark;
 
 use super::state::FrameId;
 
-/// A landmark's identity: the camera-0 flow track it was created from.
+/// A landmark's identity: the flow track it was created from.
 pub(crate) type LandmarkId = u64;
 
 /// Where an observation was made: frame and camera (0 left, 1 right).
@@ -17,6 +17,8 @@ pub(crate) type ObservationKey = (FrameId, u8);
 #[derive(Debug, Clone)]
 pub(crate) struct Landmark {
     pub host: FrameId,
+    /// The host frame's camera the landmark is anchored in.
+    pub host_camera: u8,
     pub value: AnchoredLandmark,
     /// Rectified pixels by (frame, camera), the host's own included.
     pub observations: BTreeMap<ObservationKey, [f64; 2]>,

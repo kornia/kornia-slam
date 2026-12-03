@@ -8,18 +8,19 @@ use kornia_algebra::Vec3F64;
 use super::config::VioTuning;
 use super::state::FrameId;
 
-/// A frame is a keyframe when under `keyframe_tracked_share` of its
-/// camera-0 tracks have a landmark and more than `keyframe_min_frames`
-/// frames passed since the last keyframe (`:370-373`).
+/// A frame is a keyframe when under `keyframe_tracked_share` of its own
+/// tracks (camera 0's on a rectified pair, every camera's on a general rig)
+/// have a landmark and more than `keyframe_min_frames` frames passed since
+/// the last keyframe (`:370-373`).
 pub(crate) fn is_keyframe(
-    connected0: usize,
-    unconnected0: usize,
+    connected: usize,
+    unconnected: usize,
     frames_after_keyframe: usize,
     tuning: &VioTuning,
 ) -> bool {
-    let total = connected0 + unconnected0;
+    let total = connected + unconnected;
     total > 0
-        && (connected0 as f64) < tuning.keyframe_tracked_share * total as f64
+        && (connected as f64) < tuning.keyframe_tracked_share * total as f64
         && frames_after_keyframe > tuning.keyframe_min_frames
 }
 

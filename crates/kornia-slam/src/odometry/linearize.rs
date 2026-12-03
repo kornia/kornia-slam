@@ -139,9 +139,9 @@ pub(crate) fn landmark_rows_keyed(
     mut keys: Option<&mut Vec<ObservationKey>>,
 ) -> Option<()> {
     let host_offset = order.pose_offset(lm.host)?;
-    let host = window.frame_pose(lm.host)?;
+    let host = window.camera_pose(lm.host, lm.host_camera)?;
     let arm = window.tuning.visual_jacobians;
-    let host_lin = window.frame_jacobian_pose(lm.host)?;
+    let host_lin = window.camera_jacobian_pose(lm.host, lm.host_camera)?;
     let host_tangent = tangent_jacobian(window, arm, lm.host);
     let allowed = |frame: FrameId| match rows {
         Rows::All => true,
@@ -261,7 +261,7 @@ fn tangent_jacobian(window: &Window, arm: VisualJacobians, id: FrameId) -> Optio
 /// The cost of landmark `lm`'s rows at the current values.
 #[cfg(test)]
 fn landmark_cost(window: &Window, lm: &Landmark, cost: &mut Cost) {
-    let Some(host) = window.frame_pose(lm.host) else {
+    let Some(host) = window.camera_pose(lm.host, lm.host_camera) else {
         return;
     };
     let tuning = &window.tuning;
@@ -427,7 +427,7 @@ pub(crate) fn trial_cost(window: &Window, lin: &Linearization, delta: &mut Vec<f
         let (Some(lm), true) = (window.landmarks.get(*id), !keys.is_empty()) else {
             continue;
         };
-        let Some(host) = window.frame_pose(lm.host) else {
+        let Some(host) = window.camera_pose(lm.host, lm.host_camera) else {
             continue;
         };
         for &(frame, camera) in keys {

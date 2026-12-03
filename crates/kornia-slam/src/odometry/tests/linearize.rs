@@ -63,6 +63,12 @@ fn project(view: &StereoView, pose_cw: &Pose3d, point: &Vec3F64) -> [f64; 2] {
 /// truth, the second free; landmarks hosted in the first, seen by both
 /// cameras of both frames with a little pixel error.
 fn two_state_window() -> Window {
+    two_state_window_in(0, &[0, 1])
+}
+
+/// [`two_state_window`] with the landmarks hosted in the first frame's
+/// `host_camera` and seen by `cameras` only.
+fn two_state_window_in(host_camera: u8, cameras: &[u8]) -> Window {
     let t_bc = crate::odometry::synthetic::camera_to_body();
     let gravity = Vec3F64::new(0.0, 0.0, -kornia_sensors::imu::GRAVITY_MAGNITUDE);
     let mut window = Window::new(&VioTuning::default(), views(), t_bc, gravity);
@@ -121,18 +127,22 @@ fn two_state_window() -> Window {
         );
         let mut observations = BTreeMap::new();
         for (frame, pose) in [(0, pose0), (id1, pose1)] {
-            for camera in 0..2u8 {
+            for &camera in cameras {
                 let mut pixel = project(&views[usize::from(camera)], &pose, &point);
                 pixel[0] += 0.3 * ((k + u64::from(camera)) % 3) as f64 - 0.3;
                 pixel[1] -= 0.2 * (k % 2) as f64;
                 observations.insert((frame, camera), pixel);
             }
         }
-        let value = AnchoredLandmark::from_host_point(&pose0.transform_point(&point)).unwrap();
+        let host_cw = views[usize::from(host_camera)]
+            .camera_from_primary
+            .compose(&pose0);
+        let value = AnchoredLandmark::from_host_point(&host_cw.transform_point(&point)).unwrap();
         window.landmarks.insert(
             k,
             Landmark {
                 host: 0,
+                host_camera,
                 value,
                 observations,
             },
@@ -181,6 +191,46 @@ fn the_system_gradient_is_the_cost_derivative() {
         );
     }
     assert!(lin.cost.rows[0] > 0 && lin.cost.rows[1] > 0);
+}
+
+/// Landmarks hosted in camera 1 and seen only by camera 1: the gradient
+/// along both states, the host's included, is the cost's derivative, the
+/// rows land in camera 1, and the solve lowers the cost.
+#[test]
+fn a_camera_one_host_has_the_cost_derivative_and_solves() {
+    let window = two_state_window_in(1, &[1]);
+    let mut lin = Linearization::default();
+    linearize(&window, &mut lin).unwrap();
+    assert_eq!(lin.cost.rows[0], 0);
+    assert!(lin.cost.rows[1] > 0);
+    let h = 1e-5;
+    for id in [0, 100_000_000] {
+        let entry = *lin
+            .order
+            .entries()
+            .iter()
+            .find(|e| e.id == id && e.kind == VarKind::State)
+            .unwrap();
+        for d in 0..6 {
+            let at = |step: f64| {
+                let mut moved = two_state_window_in(1, &[1]);
+                let mut inc = SVecF64::<STATE_DOF>::zeros();
+                inc[d] = step;
+                moved.states.get_mut(&id).unwrap().apply_increment(&inc);
+                cost(&moved).total()
+            };
+            let numeric = (at(h) - at(-h)) / (2.0 * h);
+            let analytic = gradient_without_landmark_elimination(&window, entry.offset + d);
+            assert!(
+                (analytic - numeric).abs() <= 1e-5 * numeric.abs().max(1.0),
+                "frame {id} dof {d}: system {analytic:.6e}, cost derivative {numeric:.6e}"
+            );
+        }
+    }
+    let mut window = window;
+    let report = optimize(&mut window, &mut SolveScratch::default());
+    assert!(!report.failed);
+    assert!(report.final_cost < report.initial_cost, "{report:?}");
 }
 
 /// The full gradient at index `i` with every landmark held: the reduced
@@ -249,6 +299,7 @@ fn the_landmark_store_follows_removed_frames() {
             id,
             Landmark {
                 host: 10,
+                host_camera: 0,
                 value,
                 observations,
             },
@@ -425,6 +476,7 @@ fn a_landmark_without_rows_leaves_after_the_solve() {
         99,
         Landmark {
             host: 0,
+            host_camera: 0,
             value: AnchoredLandmark::from_host_point(&behind).unwrap(),
             observations,
         },
@@ -505,6 +557,7 @@ fn a_point_behind_the_target_camera_has_no_row() {
         50,
         Landmark {
             host: 0,
+            host_camera: 0,
             value: AnchoredLandmark::from_host_point(&point_h).unwrap(),
             observations,
         },
@@ -542,6 +595,7 @@ fn an_overshooting_landmark_does_not_stall_the_solve() {
         77,
         Landmark {
             host: 0,
+            host_camera: 0,
             value: AnchoredLandmark::from_host_point(&point_h).unwrap(),
             observations,
         },
@@ -596,6 +650,7 @@ fn the_trial_cost_counts_the_linearized_rows_only() {
         60,
         Landmark {
             host: 0,
+            host_camera: 0,
             value: AnchoredLandmark::from_host_point(&point_h).unwrap(),
             observations,
         },

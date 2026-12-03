@@ -804,11 +804,13 @@ fn a_stereo_landmark_counts_once_for_its_host() {
             landmark: id,
             camera: 0,
             pixel: [300.0, 200.0],
+            own: true,
         },
         Observation {
             landmark: id,
             camera: 1,
             pixel: [280.0, 200.0],
+            own: false,
         },
     ];
     window.add_observations(StereoWalk::id(2), &observations);

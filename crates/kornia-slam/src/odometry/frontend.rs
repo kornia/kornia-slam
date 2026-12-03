@@ -232,6 +232,7 @@ impl FlowFrontend {
                 landmark,
                 camera: track.camera() as u8,
                 pixel: [f64::from(x), f64::from(y)],
+                own: track.camera() == 0,
             });
         }
         self.observations

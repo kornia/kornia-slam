@@ -99,12 +99,16 @@ impl DltCamera for ViewCamera {
     }
 }
 
-/// A rectified pixel of landmark (track) `landmark` in camera `camera`.
+/// A pixel of landmark (track) `landmark` in camera `camera`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Observation {
     pub landmark: LandmarkId,
     pub camera: u8,
     pub pixel: [f64; 2],
+    /// The landmark's own track, not a link from another camera's track:
+    /// only own observations host a landmark and count for the keyframe
+    /// rule (a link can outlive the track it was linked to).
+    pub own: bool,
 }
 
 /// One frame for the window: its id, the IMU preintegrated from the
@@ -294,17 +298,17 @@ impl Window {
             None if input.id == newest_id => {}
             _ => return Err(OdometryError::ImuGap),
         }
-        let connected0 = self.add_observations(input.id, input.observations);
-        let unconnected0 = input
+        let connected = self.add_observations(input.id, input.observations);
+        let unconnected = input
             .observations
             .iter()
-            .filter(|o| o.camera == 0 && !self.landmarks.contains(o.landmark))
+            .filter(|o| o.own && !self.landmarks.contains(o.landmark))
             .count();
         self.frames_after_keyframe += 1;
         if self.keyframes.is_empty()
             || is_keyframe(
-                connected0,
-                unconnected0,
+                connected,
+                unconnected,
                 self.frames_after_keyframe,
                 &self.tuning,
             )
@@ -364,46 +368,52 @@ impl Window {
     }
 
     /// Stores the frame's observations and adds those of existing landmarks;
-    /// returns how many camera-0 ones have a landmark.
+    /// returns how many own ones have a landmark.
     pub(super) fn add_observations(&mut self, id: FrameId, observations: &[Observation]) -> usize {
         self.counts.connected.clear();
-        let mut connected0 = 0;
+        let mut connected = 0;
         for o in observations {
-            // Once per landmark: a right observation counts only when the
-            // left one is missing (`observations` is sorted by camera).
-            let left_seen = o.camera != 0
-                && observations
-                    .binary_search_by(|x| (x.camera, x.landmark).cmp(&(0, o.landmark)))
-                    .is_ok();
+            // Once per landmark: an observation counts only when no lower
+            // camera saw it (`observations` is sorted by camera).
+            let seen_lower = (0..o.camera).any(|camera| {
+                observations
+                    .binary_search_by(|x| (x.camera, x.landmark).cmp(&(camera, o.landmark)))
+                    .is_ok()
+            });
             if let Some(lm) = self.landmarks.get_mut(o.landmark) {
                 lm.observations.insert((id, o.camera), o.pixel);
-                if !left_seen {
+                if !seen_lower {
                     *self.counts.connected.entry(lm.host).or_insert(0) += 1;
                 }
-                connected0 += usize::from(o.camera == 0);
+                connected += usize::from(o.own);
             }
         }
         self.frame_observations.insert(id, observations.to_vec());
-        connected0
+        connected
     }
 
-    /// Landmarks for the keyframe's camera-0 tracks that have none, each
-    /// triangulated against its first window observation far enough from
-    /// the host, with all its window observations (`:380-465`).
+    /// Landmarks for the keyframe's own tracks that have none, in every
+    /// camera, each hosted in its track's camera and triangulated against its
+    /// first window observation far enough from the host, with all its
+    /// window observations (`:380-465`; Basalt hosts in camera 0 only).
     fn create_landmarks(&mut self, id: FrameId) -> usize {
-        let Some(host_cw) = self.frame_pose(id) else {
-            return 0;
-        };
         let Some(current) = self.frame_observations.get(&id) else {
             return 0;
         };
         let new: Vec<Observation> = current
             .iter()
-            .filter(|o| o.camera == 0 && !self.landmarks.contains(o.landmark))
+            .filter(|o| o.own && !self.landmarks.contains(o.landmark))
             .copied()
             .collect();
         let mut created = 0;
         for o in new {
+            let (Some(host_cw), Some(host_view), false) = (
+                self.camera_pose(id, o.camera),
+                self.cameras.get(usize::from(o.camera)),
+                self.landmarks.contains(o.landmark),
+            ) else {
+                continue;
+            };
             let mut observations = BTreeMap::new();
             for (&frame, list) in &self.frame_observations {
                 for camera in 0..2u8 {
@@ -422,7 +432,7 @@ impl Window {
                 });
             let Some(value) = triangulate_from_host(
                 &host_cw,
-                (&self.cameras[0].camera, o.pixel),
+                (&host_view.camera, o.pixel),
                 candidates,
                 self.tuning.min_triangulation_m,
                 self.tuning.max_inverse_distance,
@@ -433,6 +443,7 @@ impl Window {
                 o.landmark,
                 Landmark {
                     host: id,
+                    host_camera: o.camera,
                     value,
                     observations,
                 },
@@ -472,6 +483,15 @@ impl Window {
     pub(super) fn camera_pose(&self, id: FrameId, camera: u8) -> Option<Pose3d> {
         let view = self.cameras.get(usize::from(camera))?;
         Some(view.camera_from_primary.compose(&self.frame_pose(id)?))
+    }
+
+    /// Camera `camera`'s pose of frame `id` at its Jacobian point.
+    pub(super) fn camera_jacobian_pose(&self, id: FrameId, camera: u8) -> Option<Pose3d> {
+        let view = self.cameras.get(usize::from(camera))?;
+        Some(
+            view.camera_from_primary
+                .compose(&self.frame_jacobian_pose(id)?),
+        )
     }
 
     /// The body origin in the world of window frame `id`.
