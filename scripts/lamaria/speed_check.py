@@ -21,6 +21,7 @@ only the first MAX_S seconds of states. Prints
     bins whose pseudo-GT speed is above / at most 1.0 m/s, and its correlation with that speed>
   vcp=<score of virtual control points: 20 s position means every 40 s, Sim3, the evaluator's curve>
   bg_std=<largest per-axis std of the gyro bias after 20 s, deg/min>
+  bg_std60=<the same after 60 s: a tight bias walk is still settling over 20-60 s (S7 redesign 5, G1)>
 Pseudo-GT is gravity-aligned, so tilt is the gravity error of the estimate; scale drift shows as a
 path ratio away from 1 (S7 redesign 2). Pose columns use only states whose stamp equals a
 pseudo-GT stamp: pseudo-GT has gaps up to 1 s, and a slerp across a head turn read 4.9° of tilt
@@ -45,7 +46,7 @@ BIN_MIN_SAMPLES = 8
 YAW_WIN_S, YAW_STEP_S = 30.0, 15.0
 FAST_MPS, SPEED_CHORD = 1.0, 4
 VCP_FIRST_S, VCP_EVERY_S, VCP_SPAN_S, VCP_MIN = 5.0, 40.0, 20.0, 4
-BG_SKIP_S = 20.0
+BG_SKIP_S, BG_SKIP_LATE_S = 20.0, 60.0
 # lamaria/utils/metrics.py piecewise_linear_scoring
 SCORE_X = [0.00, 0.05, 0.20, 0.50, 1.00, 2.00, 5.00, 10.00]
 SCORE_Y = [20, 20, 18, 15, 12, 8, 4, 0]
@@ -270,13 +271,15 @@ def main(states_path, pgt_path, max_s=None):
     if pose_only:
         print(pose)
         return
-    late = ts >= ts[0] + BG_SKIP_S
-    bg = f"{np.degrees(s[late, 10:13].std(axis=0).max()) * 60.0:.2f}" if late.sum() > 1 else "NA"
+    def bg_std(skip):
+        late = ts >= ts[0] + skip
+        return f"{np.degrees(s[late, 10:13].std(axis=0).max()) * 60.0:.2f}" if late.sum() > 1 else "NA"
+
     err = np.abs(np.linalg.norm(s[:, 7:10], axis=1) - np.interp(ts, tgs, speed_ref))
     at = np.searchsorted(t, t[0] + int(AT_S * 1e9))
     e3 = f"{err[at]:.3f}" if at < len(t) else "NA"
     ba = np.linalg.norm(s[:, 13:16], axis=1)
-    print(f"speed_err_3s={e3} speed_err_med={np.median(err):.3f} {pose} ba_p90={np.percentile(ba, 90):.3f} bg_std={bg}")
+    print(f"speed_err_3s={e3} speed_err_med={np.median(err):.3f} {pose} ba_p90={np.percentile(ba, 90):.3f} bg_std={bg_std(BG_SKIP_S)} bg_std60={bg_std(BG_SKIP_LATE_S)}")
 
 
 if __name__ == "__main__":
