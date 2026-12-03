@@ -326,7 +326,10 @@ impl LinkGate {
     /// the cross-link gate.
     fn holds(&self, a: (usize, [f32; 2]), b: (usize, [f32; 2])) -> bool {
         match self.link {
-            CrossLink::RowGate => !(f64::from((a.1[1] - b.1[1]).abs()) > self.row_gate_px),
+            CrossLink::RowGate => {
+                f64::from((a.1[1] - b.1[1]).abs()).partial_cmp(&self.row_gate_px)
+                    != Some(std::cmp::Ordering::Greater)
+            }
             CrossLink::Epipolar => {
                 let ray = |(camera, pixel): (usize, [f32; 2])| {
                     self.views[camera]
