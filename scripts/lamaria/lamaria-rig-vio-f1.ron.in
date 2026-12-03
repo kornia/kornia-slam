@@ -1,0 +1,24 @@
+// check.sh template for S7 R3 step W arm f1: lamaria-rig-vio-bw.ron.in (N1) with one change,
+// visual_jacobians BasaltHybrid (linearization_abs_qr.cpp:206-221) against FirstEstimate.
+(
+    source: Lamaria((
+        data: "@DATA@/@SEQ@/asl/@SEQ@",
+        calib: "@DATA@/@SEQ@/pinhole_calibrations/@SEQ@.json",
+        factory_calib: "@DATA@/../factory/@SEQ@.factory.json",
+        start_sec: @START@,
+        end_sec: @END@,
+    )),
+    system: (
+        version: 1,
+        sensors: ( cameras: Rig, imu: true ),
+        pipeline: Vio((
+            imu_noise: Explicit((
+                gyro_noise: 1.7453e-4,
+                accel_noise: 7.8448e-4,
+                gyro_bias_noise: 2.2e-5,
+                accel_bias_noise: 8.6e-4,
+            )),
+        )),
+            visual_jacobians: BasaltHybrid,
+    ),
+)

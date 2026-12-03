@@ -1,0 +1,23 @@
+// check.sh template for S7 R3 step W arm w1: lamaria-rig-vio-bw.ron.in (N1) with one change,
+// accel_noise 1.6e-2 (Basalt tumvi_512_ds_calib.json:83) against the JSON's 7.8e-4.
+(
+    source: Lamaria((
+        data: "@DATA@/@SEQ@/asl/@SEQ@",
+        calib: "@DATA@/@SEQ@/pinhole_calibrations/@SEQ@.json",
+        factory_calib: "@DATA@/../factory/@SEQ@.factory.json",
+        start_sec: @START@,
+        end_sec: @END@,
+    )),
+    system: (
+        version: 1,
+        sensors: ( cameras: Rig, imu: true ),
+        pipeline: Vio((
+            imu_noise: Explicit((
+                gyro_noise: 1.7453e-4,
+                accel_noise: 1.6e-2,
+                gyro_bias_noise: 2.2e-5,
+                accel_bias_noise: 8.6e-4,
+            )),
+        )),
+    ),
+)
