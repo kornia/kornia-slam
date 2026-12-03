@@ -404,3 +404,29 @@ Kill: vcp raw - crop <= -4 on >= 2 windows, or a reset -> raw stays opt-in.
 Pass: raw becomes the base template for R_01, R_03 and R_11 (templates only).
 Bit-identity: no code change.
 ```
+
+**S7 redesign 9 step T3 card (2026-12-03): KLT replay, which residual model saves round-trip deaths.**
+```
+Stage: S7 redesign 9 step T3 (Python, no build)   Base: d0aaed8
+Mechanism: fb deaths are 66 % of own deaths on raw R_11 (D2 a2); their hazard at theta < 45 rises
+  13x with the frame-to-frame brightness step (F3: 0.023 / 0.034 / 0.084 / 0.294 by |dlog mean|
+  < 1 / 1-3 / 3-10 / >= 10 %), and roll explains <= 4 % of them (F2). track_template
+  (kornia-imgproc window.rs:379-470) solves raw intensity differences (OpenCV LK), so a global
+  gain/offset step biases b = sum diff * grad and the round trip misses.
+Theory: a zero-mean residual (Basalt's mean-normalised patch, frame_to_frame_optical_flow.h,
+  patch.h) removes the offset term; an SE2 warp adds nothing the data ask for (F2). Replaying the
+  kernel on saved frames separates the residual model from scene content (F3's confound).
+Knob: none (offline script scripts/lamaria/klt_replay.py on D2 a2 cam0 tracks.txt, every 4th pair,
+  exact gyro start, 11x11, 3 levels, 5 iterations, 0.2 px round trip).
+Arms: {translation, SE2} x {raw, zero-mean}, gain-normalised SE2.
+Control (K0): (translation, raw) reproduces fb hazard 0.073 +- 20 % relative, per-frame corr >= 0.6.
+Predictions:
+  P1 zero-mean (translation) cuts fb failures by 25-45 % at theta < 45, and by >= 60 % on frames
+     with |dlog mean| >= 3 % (theta < 45)
+  P2 SE2 (raw) cuts <= 8 % overall
+  P3 tracks saved only by zero-mean: residual to the exact start median 1.6 px +- 30 %
+Kill: K0 control misses -> stop.
+      K1 zero-mean cut < 15 % -> the brightness effect is the scene-content confound; no kernel change.
+      K2 saved tracks' residual median > 2.5 px -> they are wrong tracks; stop.
+Bit-identity: no code change.
+```
