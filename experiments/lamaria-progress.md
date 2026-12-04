@@ -444,3 +444,23 @@ Bit-identity: no code change.
 - SE2 costs: with 5 iterations a 3-parameter solve converges less often and adds 34 % fb failures on raw; with zero-mean or gain normalisation it keeps only part of the translation arm's cut (+3 to +5 % overall). F2's "no SE2 kernel" is confirmed.
 - The tracks zero-mean saves sit 2.98 px (median) from the exact gyro start, against 1.53 px for tracks both residuals keep, with a heavy tail (p90 10.5 px). Per the card that marks them as wrong tracks and stops the step. What the replay cannot tell apart: a saved track could be a wrong match that the zero-mean solve slid to, or a right match on a frame where the gyro start itself is worse (fast rotation, which is also where fb deaths concentrate). Only 128 of them were also kept by the real tracker; those lie 0.57 px (median) from its logged pixel. Telling the two apart needs a ground truth for the match (e.g. pGT-projected landmarks or an epipolar residual against pGT poses), which is a planner decision, not a T3 tweak.
 - T1's iteration-cap reading (80 % of fb deaths at the 5-iteration cap) is consistent with this: a brightness step biases b every iteration, so the solve keeps moving and stops at the cap.
+
+**Strategic review 10, step 0 log** (Fable planner, 2026-12-04; plan in the orchestrator's scratch `strategic-review-r10.md`). Logged in both worktrees (refiner `kornia-slam-lamaria-od`, tracker `kornia-slam-lamaria-s7`).
+- Root cause (review's reading): the refiner is not trapped by the solver; the cost does not prefer the truth. Final cost of the redesign 8/9 G arms (R_11_5cp 0-240, sequence_1_19 180-540; production outlier stages):
+
+| window | arm | along_ate | final cost | cost per observation |
+|---|---|---|---|---|
+| R_11 | G-TT | 1.435 | 86 716 | 0.2166 |
+| R_11 | G-PT | 0.062 | 86 837 | 0.2168 |
+| R_11 | G-TP | 1.340 | 86 633 | 0.2166 |
+| R_11 | G-PP | 0.063 | 90 982 | 0.2259 |
+| 1_19 | G-TT | 0.738 | 118 269 | 0.2045 |
+| 1_19 | G-PP | 0.202 | 114 835 | 0.2026 |
+
+- On R_11 a 23x along_ate difference (TT 1.435 against PT 0.062) costs 0.14 % (121 units of 86 716); PP sits 4.9 % above TT. The slow modes (scale wobble, yaw rate) are worth 10²-10³ cost units in 10⁵-10⁶, so systematics place the minimum. Tracks span 0.4 s at p50, shorter than the tracker's 2.1 s window: the batch solve has no information the tracker lacked. "BA seeded at pGT scores 93.6" shows only that pGT is a stationary point.
+- **Step H is closed as carded, not run**: its question (does the cost prefer T or P between the basins) is answered at the end points by the table above: the totals at T and at P differ by 0.1-4.9 % in both signs (R_11 PT +0.14 %, PP +4.9 %; 1_19 PP −2.9 %), so the cost does not separate the basins at the size of the drift (the review's reason for closing H).
+- Revisits (review): the largest revisit gaps on these sequences are 53 s and 47 s. Revisit / loop-closure levers are dead here, as are scale or yaw search and chunked scale states. Refiner speed work is frozen until step 4.
+- Field (review): our seed is Basalt-class. The visloc-rs Basalt port scores **52.3** on sequence_1_19 VIO-only (ours 44.4), and **72.0** with a fitted time offset and cam-IMU rotation; that fit did not transfer to sequence_1_20.
+- Real Basalt exists as local Docker images (checked 2026-12-04 with `docker images`): `bench-basalt2` (ba4714de7f23), `bench-basalt2-states` (0c57c7e2d09f), also `bench-basalt2-paced`, `bench-basalt`; runner `/home/edgar/dev/.flux-connect-scratch/bench/basalt/run_euroc.sh`. Step 3 (Basalt reference) waits for the owner.
+- Ceiling (review): under 2 cores, 10 %, no detector work and no GPS, the evidence supports 60-70 on walking sequences, not 81.1.
+- Next: step 1 (θ on 1_19, oracle calib-x0 arm) and step 2 (did T1 cost raw accuracy) in the tracker worktree, zero code. Steps 3-5 wait for the owner.
