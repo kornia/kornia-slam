@@ -464,3 +464,48 @@ Bit-identity: no code change.
 - Real Basalt exists as local Docker images (checked 2026-12-04 with `docker images`): `bench-basalt2` (ba4714de7f23), `bench-basalt2-states` (0c57c7e2d09f), also `bench-basalt2-paced`, `bench-basalt`; runner `/home/edgar/dev/.flux-connect-scratch/bench/basalt/run_euroc.sh`. Step 3 (Basalt reference) waits for the owner.
 - Ceiling (review): under 2 cores, 10 %, no detector work and no GPS, the evidence supports 60-70 on walking sequences, not 81.1.
 - Next: step 1 (θ on 1_19, oracle calib-x0 arm) and step 2 (did T1 cost raw accuracy) in the tracker worktree, zero code. Steps 3-5 wait for the owner.
+
+**S7 strategic review 10 steps 1 and 2 cards (2026-12-04; before the runs; zero code).**
+```
+Stage: S7 R10 step 1 (θ on 1_19, RON template only)   Base: c47e62b
+Mechanism: cam0's cam-IMU rotation in the factory pinhole calib is off by θ = [0.613, -0.304, 0.395]
+  deg (norm 0.790) on sequence_1_19 (handeye_rot.py fit on 400-500 s, calib-x0/sequence_1_19.fit;
+  gyro mismatch median 0.214 -> 0.071 deg). A fixed camera-IMU rotation error makes the visual
+  terms and the IMU disagree on gravity (tilt) and on the heading rate (yaw).
+Theory: on R_11 100-340 the same oracle fix moved tilt_med 0.52 -> 0.18, yaw_span 3.11 -> 1.95
+  (0.63x), cross_ate 0.631 -> 0.432 (0.68x), vcp 75.1 -> 78.7 (S7 R4 X0 / R5 G1 rows). The visloc-rs
+  Basalt port goes 52.3 -> 72.0 on 1_19 with a fitted time offset plus cam-IMU rotation (review 10).
+  If θ is the 1_19 yaw lever, the same file fixes tilt and yaw together on 1_19.
+Arms (one batch, cores 0-1 and 2-3, binary lamaria-r9/bin/kornia-slam-196f1c96):
+  c1-g2: CONFIG lamaria-rig-vio-g2.ron.in (factory pinhole calib; pGT converted with the factory calib)
+  c1-x0: CONFIG lamaria-rig-vio-g2-x0.ron.in, PGT_CALIB=/home/edgar/data/runs/s7-lamaria/calib-x0/sequence_1_19.json
+         (oracle: pGT-fitted; the template reads calib-x0/@SEQ@.json, checked; the file differs
+         from the factory pinhole JSON only in cam0's rotation quaternion)
+  Judge: check.sh sequence_1_19 240 540 c1-<arm>
+Knob: template only (calib file); no code.
+Predictions (x0 against the g2 arm of the same batch):
+  P1 tilt_med <= 0.30 (counter; g2 about 0.6)
+  P2 yaw_span <= 0.65x g2
+  P3 cross_ate <= 0.7x g2
+  P4 vcp >= g2 + 6
+Kill: K1 tilt_med <= 0.30 and yaw_span > 0.85x -> θ is not the 1_19 yaw lever; close it.
+      K2 yaw falls and tilt does not -> luck.
+      K3 a reset, or speed_err_med > 1 m/s -> stop.
+Bit-identity: no code change; one run per arm (provisional).
+```
+```
+Stage: S7 R10 step 2 (did T1 cost raw accuracy; zero code)   Base: c47e62b
+Mechanism: T1 (80a076c: raw fisheye tracks start through the lens, refill capped at 80 deg) moved
+  R_11 0-240 raw along_ate 0.705 (D2 a2, md5 3db01eb0) -> 1.123 (T1, md5 196f1c96). T1's diagnosis
+  left open whether that is run divergence (one run) or the 80 deg spawn cap removing edge tracks
+  that constrain yaw.
+Theory: if the cap costs accuracy, the pre-T1 binary is better on the other raw windows too.
+Arms (same batch as step 1, cores 4-5 and 6-7): BIN lamaria-d2/bin/kornia-slam-3db01eb0,
+  CONFIG lamaria-rig-vio-g2-raw.ron.in (unchanged since 2c6e89a, the D2 base), on
+  R_01_easy 0-145 and R_03_easy 0-158; tag s2-a2.
+Baseline: T2 raw rows (md5 196f1c96): along_ate 0.119 (R_01), 0.118 (R_03); R_11 0-240 known
+  (a2 0.705 against T1 1.123, a2 better by 37 %).
+Rule: a2 better by >= 20 % along_ate on >= 2 of 3 windows -> the 80 deg cap removed useful edge
+  tracks; write a bisect card (80a076c has two changes: lens start and cap). Otherwise no action.
+Bit-identity: no code change; one run per window (provisional).
+```
