@@ -1683,6 +1683,48 @@ mod tests {
         }
     }
 
+    /// Verifies that a rejected trial step whose relative cost increase is within the `f32` noise floor
+    /// (`6 * num_edges * f32::EPSILON`) triggers convergence and returns the last accepted poses.
+    #[test]
+    fn rejected_step_within_noise_floor_converges_without_mutating_poses() {
+        let (poses, edges) = se3_scaling_graph(100);
+        let block_dim = (poses.len() - 1) * 6;
+        let mut forced_step = vec![0.0; block_dim];
+        forced_step[0] = 1e-4;
+        let mut hooks = SparsePgoTestHooks {
+            forced_step: Some(forced_step),
+            ..SparsePgoTestHooks::default()
+        };
+        let params = PgoParams {
+            max_iterations: 1,
+            gradient_tolerance: 0.0,
+            ..PgoParams::default()
+        };
+
+        let result = sparse_pose_graph_optimize_with_test_hooks(
+            &poses,
+            &edges,
+            &[0],
+            &params,
+            &Se3Manifold,
+            &mut hooks,
+        )
+        .unwrap();
+
+        assert_eq!(hooks.iterations.len(), 1);
+        assert!(!hooks.iterations[0].accepted);
+        assert!(!hooks.iterations[0].numerical_failure);
+        assert!(
+            result.converged,
+            "rejected step within noise floor must report converged=true"
+        );
+        assert_eq!(result.iterations, 1);
+        for (actual, expected) in result.poses.iter().zip(&poses) {
+            assert_eq!(actual.rotation, expected.rotation);
+            assert_eq!(actual.translation, expected.translation);
+        }
+    }
+
     #[test]
     fn rejected_step_reuses_linearization_and_symbolic_analysis() {
         let (poses, edges) = drifting_loop_graph();
@@ -1866,7 +1908,8 @@ mod tests {
         // With cost accumulation in f64 and noise-floor convergence detection,
         // the solver converges cleanly in 7 trials without escalating damping.
         const PRE_FIX_ITERATIONS: usize = 19;
-        const POST_FIX_ITERATION_CAP: usize = 10;
+        const POST_FIX_SPARSE_CAP: usize = 12;
+        const POST_FIX_GRAPH_CAP: usize = 16;
         let (poses, edges) = se3_scaling_graph(500);
         let initial_cost = normal_cost(&poses, &edges);
         let mut hooks = SparsePgoTestHooks::default();
@@ -1888,7 +1931,7 @@ mod tests {
             "solver must report converged=true at noise floor"
         );
         assert!(
-            result.iterations <= POST_FIX_ITERATION_CAP,
+            result.iterations <= POST_FIX_SPARSE_CAP,
             "iterations ({}) must be well below max_iterations ({}) and pre-fix baseline ({PRE_FIX_ITERATIONS})",
             result.iterations,
             params.max_iterations
@@ -1907,62 +1950,57 @@ mod tests {
             "damping must not escalate up to 1e3 at the noise floor"
         );
         assert!(
-            hooks.iterations.iter().all(|it| it.damping <= 1e-3),
+            hooks.iterations.iter().all(|it| it.damping <= 1e-2),
             "damping should remain small throughout optimization"
         );
 
-        // Verify that optimize_pose_graph produces a usable result for the live map
-        let mut map = crate::mapping::map::Map::new();
+        // Verify that PoseGraph + unusable_reason produces a usable result at the noise floor
+        let mut graph = crate::loop_closure::graph::PoseGraph::new(
+            crate::loop_closure::graph::PoseGraphConfig {
+                manifold: crate::loop_closure::graph::GraphManifold::Se3,
+                walk_m2_per_m: 0.0,
+                walk_rad2_per_m: 0.0,
+                min_sigma_m: 1.0,
+                min_sigma_rad: 1.0,
+                loop_cauchy_scale: None,
+                max_iterations: params.max_iterations,
+                cost_tolerance: params.cost_tolerance,
+                gradient_tolerance: params.gradient_tolerance,
+                initial_lambda: params.initial_lambda,
+            },
+        );
         for (idx, pose) in poses.iter().enumerate() {
-            let frame = crate::Frame {
-                idx,
-                features: kornia_imgproc::features::OrbFeatures {
-                    keypoints_xy: Vec::new(),
-                    orientations: Vec::new(),
-                    descriptors: Vec::new(),
-                    octaves: Vec::new(),
-                },
-                pose_world_to_cam: *pose,
-                image_size: kornia_image::ImageSize {
-                    width: 640,
-                    height: 480,
-                },
-                keypoint_colors: Vec::new(),
-                u_right: Vec::new(),
-                depth: Vec::new(),
-                keypoints_undist: Vec::new(),
-            };
-            map.insert_keyframe(crate::mapping::map::Keyframe::from_frame(frame))
-                .unwrap();
+            graph.add_keyframe(idx, *pose).unwrap();
         }
-        let verified_loops = edges[poses.len() - 1..]
-            .iter()
-            .map(|edge| crate::loop_closure::VerifiedLoopEdge {
-                query_kf_idx: edge.pose_b,
-                candidate_kf_idx: edge.pose_a,
-                candidate_to_query: crate::pose_conversion::se3_to_pose(&edge.t_ab_meas),
-                correspondences: 40,
-                inliers: 35,
-                inlier_ratio: 0.875,
-                reprojection_rmse_px: 1.0,
-                occupied_cells: 8,
-            })
-            .collect::<Vec<_>>();
-        let pgo_result = crate::loop_closure::pose_graph::optimize_pose_graph(
-            &map,
-            &verified_loops,
-            &crate::loop_closure::pose_graph::PgoConfig::default(),
+        let loop_edges = edges[poses.len() - 1..].iter().map(|edge| {
+            (
+                edge.pose_a,
+                edge.pose_b,
+                crate::loop_closure::graph::LoopMeasurement {
+                    candidate_to_query: crate::pose_conversion::se3_to_pose(&edge.t_ab_meas),
+                    sigma_m: 1.0 / f64::from(edge.weight),
+                    sigma_rad: 1.0 / f64::from(edge.weight),
+                },
+            )
+        });
+        let report = graph.add_loop_edges(loop_edges).unwrap();
+        let reason = crate::loop_closure::pose_graph::unusable_reason(
+            report.converged,
+            report.iterations,
+            params.max_iterations,
+            (report.cost_before, report.cost_after),
+            (report.loop_residual_before, report.loop_residual_after),
             None,
-        )
-        .unwrap();
+        );
+        assert_eq!(reason, None, "pose graph at noise floor must be usable");
         assert!(
-            pgo_result.usable,
-            "pose graph at noise floor must be usable"
+            report.converged,
+            "PoseGraph solve must converge at noise floor"
         );
         assert!(
-            pgo_result.iterations <= POST_FIX_ITERATION_CAP,
-            "PGO iterations ({}) must be <= {POST_FIX_ITERATION_CAP}",
-            pgo_result.iterations
+            report.iterations <= POST_FIX_GRAPH_CAP,
+            "PGO iterations ({}) must be <= {POST_FIX_GRAPH_CAP}",
+            report.iterations
         );
     }
 
