@@ -1204,6 +1204,54 @@ fn false_loop_fixture() -> (Map, VerifiedLoopEdge) {
 }
 
 #[test]
+fn a_stale_ready_representative_is_rejected_and_the_episode_can_retry() {
+    let mut config = closing_config();
+    config.odometry_gate = LoopOdometryGate::sim_fitted();
+    config.episode.min_consistent_edges = 2;
+    let (mut closer, mut map) = closing_fixture(config, false);
+    // Keep the first detection inside the gate's budget.
+    let mut query = map.get_keyframe(10).unwrap().frame.pose_world_to_cam;
+    query.translation.x -= 0.5;
+    map.set_keyframe_pose_for_test(10, query);
+
+    let context = closing_context(&map);
+    let first = closer.on_keyframe(&mut map, &camera(), 10, context);
+    assert!(first.events.is_empty());
+    assert_eq!(closer.verified_loop_count(), 0);
+
+    // A correction from elsewhere moves the candidate keyframe. A freshly
+    // verified edge accounts for the move; the stored representative does not.
+    let mut candidate = map.get_keyframe(0).unwrap().frame.pose_world_to_cam;
+    candidate.translation.x += 2.0;
+    map.set_keyframe_pose_for_test(0, candidate);
+
+    let context = closing_context(&map);
+    let second = closer.on_keyframe(&mut map, &camera(), 10, context);
+    assert!(second.events.is_empty());
+    assert!(second.tracking_correction.is_none());
+    assert!(
+        second
+            .gate_messages
+            .iter()
+            .any(|line| line.contains("stage=odometry_gate representative")),
+        "the stale representative must be rejected, got {:?}",
+        second.gate_messages
+    );
+    assert_eq!(closer.verified_loop_count(), 0);
+
+    // The cleared episode is free to become ready again on the same revisit.
+    let context = closing_context(&map);
+    let third = closer.on_keyframe(&mut map, &camera(), 10, context);
+    assert!(third.events.is_empty());
+    let context = closing_context(&map);
+    let fourth = closer.on_keyframe(&mut map, &camera(), 10, context);
+    assert!(
+        !fourth.events.is_empty() || fourth.tracking_correction.is_some(),
+        "a fresh episode must be accepted after the stale representative was cleared"
+    );
+}
+
+#[test]
 fn false_loop_representative_is_rejected_by_sim_fitted_gate() {
     let (map, edge) = false_loop_fixture();
     let query = map.keyframes().last().unwrap().frame.pose_world_to_cam;
