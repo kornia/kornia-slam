@@ -1302,6 +1302,41 @@ mod windowed_flow {
 
     /// Frame `k` of a camera sliding sideways one pixel a frame over a
     /// textured plane 8 px of disparity away.
+    /// A landmark carried from an older keyframe starts in raw fisheye pixels,
+    /// not at the virtual-pinhole projection of the same world point.
+    #[test]
+    fn carried_landmarks_start_at_raw_fisheye_pixels() {
+        let rig = SensorRig::from_cameras(vec![kornia_sensors::RigCamera::primary(
+            crate::rig::tests::aria_lens(),
+            IMAGE_SIZE,
+        )])
+        .unwrap();
+        let system = SlamSystem::build(
+            windowed_with(CameraSelection::Mono, FlowConfig::default()),
+            rig,
+        )
+        .unwrap();
+        let point = Vec3F64::new(-0.6, -0.3, 5.0);
+        let raw = system.rig.primary().model.project(&point).unwrap();
+        let pinhole = system.camera.project_to_pixel(&point, 1e-6).unwrap();
+        let start = system.landmark_start_pixel(
+            0,
+            &Pose3d::IDENTITY,
+            &point,
+            [pinhole.x as f32, pinhole.y as f32],
+        );
+
+        let error = ((start[0] - raw.x as f32).powi(2) + (start[1] - raw.y as f32).powi(2)).sqrt();
+        assert!(
+            error < 0.01,
+            "carried start {start:?} must be the raw pixel ({:.1}, {:.1}), not the pinhole pixel ({:.1}, {:.1})",
+            raw.x,
+            raw.y,
+            pinhole.x,
+            pinhole.y
+        );
+    }
+
     fn sliding_pair(k: usize) -> (Image<u8, 1>, Image<u8, 1>) {
         (textured(k), textured(k + 8))
     }
