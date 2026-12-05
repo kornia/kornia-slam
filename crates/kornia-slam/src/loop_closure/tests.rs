@@ -607,9 +607,9 @@ fn inertial_pgo_uses_four_dof_and_preserves_gravity() {
     );
 }
 
-/// Verifies that an under-iterated PGO solve reports `usable: false` for live map update.
+/// Verifies that an under-iterated solve that still improves cost and loop residual is marked capped and usable.
 #[test]
-fn optimize_pose_graph_reports_unusable_when_max_iterations_too_low() {
+fn optimize_pose_graph_reports_capped_when_max_iterations_too_low_and_improved() {
     let mut map = Map::new();
     let pose_count = 50;
     for index in 0..pose_count {
@@ -640,10 +640,9 @@ fn optimize_pose_graph_reports_unusable_when_max_iterations_too_low() {
         None,
     )
     .unwrap();
-    assert!(
-        result.capped,
-        "under-iterated solve must report converged=false (capped=true) at max_iterations=1"
-    );
+    assert!(result.capped);
+    assert!(result.usable);
+    assert_eq!(result.unusable_reason, None);
     assert_eq!(result.iterations, 1);
 }
 
