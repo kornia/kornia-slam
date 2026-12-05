@@ -100,8 +100,11 @@ impl LamariaConfig {
         }
     }
 
-    pub(super) fn open(&self, sensors: SensorSelection) -> Result<OpenedSource, SourceError> {
-        let imu = sensors.imu;
+    /// The dataset and its rig, without a source over it (`session-build`).
+    pub(crate) fn open_dataset(
+        &self,
+        imu: bool,
+    ) -> Result<(LamariaDataset, SensorRig), SourceError> {
         let raw = match &self.images {
             LamariaImages::Pinhole => None,
             LamariaImages::RawFisheye { calib, root } => Some(RawImages { calib, root }),
@@ -114,6 +117,13 @@ impl LamariaConfig {
             self.imu_time_offset_ns,
         )
         .map_err(SourceError::other)?;
+        let rig = sensor_rig(&dataset, self.camera, imu)?;
+        Ok((dataset, rig))
+    }
+
+    pub(super) fn open(&self, sensors: SensorSelection) -> Result<OpenedSource, SourceError> {
+        let imu = sensors.imu;
+        let (dataset, rig) = self.open_dataset(imu)?;
         let total = dataset.len();
         let times: Vec<f64> = dataset.cameras[0]
             .iter()
@@ -135,7 +145,6 @@ impl LamariaConfig {
             true => imu_start(&times, &dataset.imu_samples, start),
             false => 0,
         };
-        let rig = sensor_rig(&dataset, self.camera, imu)?;
         let source = LamariaSource {
             dataset,
             sensor_rig: rig,
@@ -281,7 +290,7 @@ fn imu_start(frame_times: &[f64], imu: &[ImuSample], start: usize) -> usize {
     }
 }
 
-fn read_gray(path: &Path) -> Result<Image<u8, 1>, SourceError> {
+pub(crate) fn read_gray(path: &Path) -> Result<Image<u8, 1>, SourceError> {
     let jpeg = path
         .extension()
         .and_then(|ext| ext.to_str())

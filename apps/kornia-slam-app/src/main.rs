@@ -10,9 +10,11 @@
 
 mod config;
 mod datasets;
+mod densify;
 mod pace;
 mod run;
 mod session;
+mod session_build;
 mod source;
 mod summary;
 mod trajectory;
@@ -96,6 +98,8 @@ struct Args {
 enum Command {
     OfflineBa(OfflineBaArgs),
     SessionSlice(SessionSliceArgs),
+    SessionBuild(session_build::SessionBuildArgs),
+    Densify(densify::DensifyArgs),
 }
 
 /// Offline global visual-inertial BA over a recorded session, with the run
@@ -115,6 +119,11 @@ struct OfflineBaArgs {
     /// write the solve's counters to this JSON file
     #[argh(option)]
     report: Option<String>,
+
+    /// write `landmark cost active_observations` per session landmark at the
+    /// solution
+    #[argh(option)]
+    landmark_costs: Option<String>,
 }
 /// Cuts a time span out of a recorded session (break-case fixtures); the run
 /// file is not read.
@@ -150,10 +159,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         refuse_online_flags(&args)?;
         return run_session_slice(slice);
     }
+    if let Some(Command::Densify(densify)) = &args.command {
+        refuse_online_flags(&args)?;
+        return densify::run(densify);
+    }
     let run = RunConfig::from_ron_file(run_file(&args)?)?;
     if let Some(Command::OfflineBa(offline)) = &args.command {
         refuse_online_flags(&args)?;
         return run_offline_ba(&run, offline);
+    }
+    if let Some(Command::SessionBuild(build)) = &args.command {
+        refuse_online_flags(&args)?;
+        return session_build::run(&run, build);
     }
     let session_recorder = open_session(&args, &run)?;
     // Vio never starts the terminal UI, so its header always prints.
@@ -364,6 +381,9 @@ fn run_offline_ba(run: &RunConfig, args: &OfflineBaArgs) -> Result<(), Box<dyn s
     if let Some(path) = args.report.as_deref() {
         session::write_report(std::path::Path::new(path), &result.report)?;
     }
+    if let Some(path) = args.landmark_costs.as_deref() {
+        session::write_landmark_costs(std::path::Path::new(path), &result.landmark_costs)?;
+    }
     Ok(())
 }
 
@@ -402,12 +422,14 @@ fn run_session_slice(args: &SessionSliceArgs) -> Result<(), Box<dyn std::error::
 fn command_name(args: &Args) -> &'static str {
     match args.command {
         Some(Command::SessionSlice(_)) => "session-slice",
+        Some(Command::SessionBuild(_)) => "session-build",
+        Some(Command::Densify(_)) => "densify",
         _ => "offline-ba",
     }
 }
 
-/// `offline-ba` and `session-slice` run no online pass, so the flags that
-/// only shape one are refused rather than ignored.
+/// `offline-ba`, `session-slice`, `session-build` and `densify` run no online
+/// pass, so the flags that only shape one are refused rather than ignored.
 fn refuse_online_flags(args: &Args) -> Result<(), String> {
     let given = [
         ("--session-out", args.session_out.is_some()),

@@ -126,6 +126,17 @@ pub fn write_report(path: &Path, report: &OfflineBaReport) -> Result<(), Error> 
     Ok(())
 }
 
+/// Writes `landmark cost active_observations` per landmark, creating the
+/// parent directory.
+pub fn write_landmark_costs(path: &Path, costs: &[(f64, usize)]) -> Result<(), Error> {
+    let mut out = create_file(path)?;
+    for (l, (cost, active)) in costs.iter().enumerate() {
+        writeln!(out, "{l} {cost:.9e} {active}")?;
+    }
+    out.flush()?;
+    Ok(())
+}
+
 /// The keyframes of `dump` stamped in `from_sec..=to_sec`, the landmarks
 /// they observe, and the IMU samples from the stamp of the keyframe before
 /// the span (dropped from the slice) to its end. The first kept keyframe
