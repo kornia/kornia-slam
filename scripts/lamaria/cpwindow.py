@@ -1,0 +1,68 @@
+"""Window helpers for scripts/lamaria/check.sh (stdlib only).
+
+cut   CP_JSON CAM0_CSV START END OUT_JSON
+      Keep each control point's detections inside [START, END] s (seconds since
+      the first cam0 frame); drop points left with fewer than 2. Prints the
+      kept points and how many have a surveyed height ("<kept> <with_height>");
+      the evaluator's initial alignment needs at least 3 with height.
+stats CAM0_CSV START END TRAJ
+      Frames in the window without a pose within 1 ms (the evaluator's
+      association), and segments: 1 + gaps over 1 s between poses.
+"""
+
+import bisect
+import json
+import sys
+
+MATCH_NS = 1_000_000
+GAP_NS = 1_000_000_000
+
+
+def cam0_stamps(csv):
+    return [int(line.split(",")[0]) for line in open(csv) if line[0].isdigit()]
+
+
+def window_ns(stamps, start, end):
+    t0 = stamps[0]
+    lo = t0 + int(float(start) * 1e9)
+    hi = t0 + int(float(end) * 1e9) if end != "end" else stamps[-1]
+    return lo, hi
+
+
+def cut(cp_json, csv, start, end, out):
+    d = json.load(open(cp_json))
+    lo, hi = window_ns(cam0_stamps(csv), start, end)
+    kept = {}
+    for key, cp in d["control_points"].items():
+        names = [n for n in cp["image_names"] if lo <= d["images"][n]["timestamp"] <= hi]
+        if len(names) >= 2:
+            kept[key] = dict(cp, image_names=names)
+    d["control_points"] = kept
+    json.dump(d, open(out, "w"))
+    with_height = sum(cp["measurement"][2] is not None for cp in kept.values())
+    print(len(kept), with_height)
+
+
+def stats(csv, start, end, traj):
+    stamps = cam0_stamps(csv)
+    lo, hi = window_ns(stamps, start, end)
+    frames = [t for t in stamps if lo <= t <= hi]
+    poses = sorted(
+        int(float(line.split()[0]))
+        for line in open(traj)
+        if line.strip() and not line.startswith("#")
+    )
+
+    def posed(t):
+        i = bisect.bisect_left(poses, t)
+        return any(0 <= j < len(poses) and abs(poses[j] - t) <= MATCH_NS for j in (i - 1, i))
+
+    missing = sum(not posed(t) for t in frames)
+    inside = [t for t in poses if lo <= t <= hi]
+    gaps = sum(1 for a, b in zip(inside, inside[1:]) if b - a > GAP_NS)
+    print(f"frames={len(frames)} frames_without_pose={missing} segments={1 + gaps if inside else 0}")
+
+
+if __name__ == "__main__":
+    cmd, *args = sys.argv[1:]
+    {"cut": cut, "stats": stats}[cmd](*args)
