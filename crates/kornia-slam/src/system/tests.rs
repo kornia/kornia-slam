@@ -940,7 +940,11 @@ mod windowed_flow {
     /// `flow` on `WindowedU8` with an 11 px window, its other kernel knobs
     /// kept.
     fn windowed(flow: FlowConfig) -> SystemConfig {
-        let mut config = config(CameraSelection::Stereo, false, LoopClosingMode::Disabled);
+        windowed_with(CameraSelection::Stereo, flow)
+    }
+
+    fn windowed_with(cameras: CameraSelection, flow: FlowConfig) -> SystemConfig {
+        let mut config = config(cameras, false, LoopClosingMode::Disabled);
         let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline else {
             unreachable!()
         };
@@ -1226,6 +1230,54 @@ mod windowed_flow {
         assert_eq!(system.tracker.followed_baseline(), landmarks);
         system.adopt_landmarks();
         assert_eq!(system.tracker.tracks(), &tracks[..], "adopted once");
+    }
+
+    /// A keyframe on a raw fisheye primary keeps a raw pixel for the feature
+    /// whose virtual-pinhole pixel differs from it. Adoption must seed the
+    /// track at the raw pixel so it matches the flow tracker's pixel space.
+    #[test]
+    fn adoption_seeds_raw_pixels_on_a_fisheye_primary() {
+        use crate::mapping::map::{Keyframe, LandmarkSeed, Map, ObservationKey};
+
+        let rig = SensorRig::from_cameras(vec![kornia_sensors::RigCamera::primary(
+            crate::rig::tests::aria_lens(),
+            IMAGE_SIZE,
+        )])
+        .unwrap();
+        let mut system =
+            SlamSystem::build(windowed_with(CameraSelection::Mono, adopting()), rig).unwrap();
+        let point = Vec3F64::new(0.0, 0.0, 5.0);
+        let mut keyframe = frame_seeing_points(0, Pose3d::IDENTITY, &[point]);
+        let virtual_pixel = keyframe.features.keypoints_xy[0];
+        let raw_pixel = [virtual_pixel[0] + 40.0, virtual_pixel[1] + 25.0];
+        keyframe.keypoints_raw = vec![raw_pixel];
+        let mut map = Map::new();
+        map.insert_keyframe(Keyframe::from_frame(keyframe)).unwrap();
+        map.insert_landmark(LandmarkSeed {
+            position: point,
+            color: [0; 3],
+            reference: ObservationKey {
+                keyframe_idx: 0,
+                feature_idx: 0,
+            },
+        })
+        .unwrap();
+        *system.map.lock().unwrap() = map;
+        system.state.last_keyframe_idx = Some(0);
+        system.next_frame_idx = 2;
+
+        let image = Image::from_size_val(IMAGE_SIZE, 128u8).unwrap();
+        system.prepare_flow(&[&image], 0);
+        system.prepare_flow(&[&image], 1);
+        system.adopt_landmarks();
+
+        let tracks = system.tracker.tracks();
+        assert_eq!(tracks.len(), 1, "the keyframe landmark is adopted once");
+        assert_eq!(
+            tracks[0].pixel(),
+            raw_pixel,
+            "adoption must seed the raw pixel, not the virtual-pinhole pixel {virtual_pixel:?}"
+        );
     }
 
     /// Frame `k` of a camera sliding sideways one pixel a frame over a
