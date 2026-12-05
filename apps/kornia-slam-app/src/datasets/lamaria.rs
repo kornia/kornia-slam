@@ -55,6 +55,11 @@ pub struct LamariaCalibration {
 pub struct SensorRectification {
     pub rectification_inv: Mat3F64,
     pub bias: Vec3F64,
+    /// The factory clock offset: device time = sample time − `time_offset_sec`.
+    // Sign as projectaria_tools applies its `TimeOffsetSec_Device_*` family:
+    // core/mps/MpsDataProvider.cpp (6a7bc62) corrects a capture stamp to
+    // `captureTimestampNs - 1e9 * getTimeOffsetSecDeviceCamera()`.
+    pub time_offset_sec: f64,
 }
 
 impl SensorRectification {
@@ -72,11 +77,37 @@ pub struct ImuRectification {
 }
 
 impl ImuRectification {
-    pub fn apply(&self, sample: &ImuSample) -> ImuSample {
-        ImuSample {
-            timestamp_sec: sample.timestamp_sec,
-            gyro: self.gyro.apply(sample.gyro),
-            accel: self.accel.apply(sample.accel),
+    /// Rectifies every sample and moves it to device time: the stamp shifts by
+    /// the gyro's factory clock offset, and the accelerometer, whose offset
+    /// differs, is linearly resampled at the shifted stamps. Past either end
+    /// of the record the accelerometer holds the boundary sample.
+    pub fn apply_all(&self, samples: &mut [ImuSample]) {
+        // The accel value at device time t was sampled at raw time t + a_off.
+        let lead = self.accel.time_offset_sec - self.gyro.time_offset_sec;
+        let mut j = 0;
+        let resampled: Vec<[f64; 3]> = samples
+            .iter()
+            .map(|sample| {
+                let want = sample.timestamp_sec + lead;
+                while j + 1 < samples.len() && samples[j + 1].timestamp_sec < want {
+                    j += 1;
+                }
+                let (t0, a0) = (samples[j].timestamp_sec, samples[j].accel);
+                match samples.get(j + 1) {
+                    // After the loop t0 <= want <= t1, so the weight is in [0, 1].
+                    Some(next) if t0 <= want && next.timestamp_sec > t0 => {
+                        let w = (want - t0) / (next.timestamp_sec - t0);
+                        [0, 1, 2].map(|k| a0[k] + w * (next.accel[k] - a0[k]))
+                    }
+                    // Before the first sample, past the last, or on a repeated stamp.
+                    _ => a0,
+                }
+            })
+            .collect();
+        for (sample, accel) in samples.iter_mut().zip(resampled) {
+            sample.timestamp_sec -= self.gyro.time_offset_sec;
+            sample.gyro = self.gyro.apply(sample.gyro);
+            sample.accel = self.accel.apply(accel);
         }
     }
 }
@@ -128,10 +159,7 @@ impl LamariaDataset {
         }
         let imu_rectified = match factory_calibration {
             Some(path) => {
-                let rectification = read_factory_rectification(path)?;
-                for sample in &mut imu_samples {
-                    *sample = rectification.apply(sample);
-                }
+                read_factory_rectification(path)?.apply_all(&mut imu_samples);
                 true
             }
             None => false,
@@ -336,6 +364,12 @@ struct FactoryImuJson {
 struct FactorySensorJson {
     bias: FactoryBiasJson,
     model: FactoryModelJson,
+    /// The sensor's clock leads device time by this much (s). Each sensor
+    /// reads only its own key: the gyro block's accel key is ignored.
+    #[serde(rename = "TimeOffsetSec_Device_Gyro")]
+    gyro_time_offset_sec: Option<f64>,
+    #[serde(rename = "TimeOffsetSec_Device_Accel")]
+    accel_time_offset_sec: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -363,16 +397,27 @@ pub fn read_factory_rectification(path: &Path) -> Result<ImuRectification, Datas
                 path.display()
             ))
         })?;
+    let accel = &imu.accelerometer;
+    let gyro = &imu.gyroscope;
     Ok(ImuRectification {
-        accel: sensor_rectification(&imu.accelerometer, path)?,
-        gyro: sensor_rectification(&imu.gyroscope, path)?,
+        accel: sensor_rectification(accel, accel.accel_time_offset_sec, "Accel", path)?,
+        gyro: sensor_rectification(gyro, gyro.gyro_time_offset_sec, "Gyro", path)?,
     })
 }
 
 fn sensor_rectification(
     json: &FactorySensorJson,
+    time_offset_sec: Option<f64>,
+    sensor: &str,
     path: &Path,
 ) -> Result<SensorRectification, DatasetError> {
+    let time_offset_sec = time_offset_sec.unwrap_or_else(|| {
+        eprintln!(
+            "[lamaria] no TimeOffsetSec_Device_{sensor} in {}: the {sensor} stamps stay unshifted",
+            path.display()
+        );
+        0.0
+    });
     let rows = json.model.rectification_matrix;
     let matrix = Mat3F64::from_cols(
         Vec3F64::new(rows[0][0], rows[1][0], rows[2][0]),
@@ -388,6 +433,7 @@ fn sensor_rectification(
     Ok(SensorRectification {
         rectification_inv: matrix.inverse(),
         bias: Vec3F64::from_array(json.bias.offset),
+        time_offset_sec,
     })
 }
 
@@ -536,6 +582,78 @@ mod tests {
     }
 
     #[test]
+    fn factory_clock_offsets_move_samples_to_device_time() {
+        // gyro leads by 4 ms, accel by 2 ms.
+        let rect = shift_only(0.004, 0.002);
+        let mut samples = ramp();
+        rect.apply_all(&mut samples);
+        let s = &samples[5];
+        assert!((s.timestamp_sec - 0.001).abs() < 1e-12);
+        assert_eq!(s.gyro[0], 5.0);
+        // device time 1 ms is accel raw time 3 ms.
+        assert!((s.accel[0] - 3.0).abs() < 1e-9, "{}", s.accel[0]);
+    }
+
+    /// Ten samples 1 ms apart whose accel ramps 1 per ms.
+    fn ramp() -> Vec<ImuSample> {
+        (0..10)
+            .map(|i| ImuSample {
+                timestamp_sec: i as f64 * 1e-3,
+                gyro: [i as f64, 0.0, 0.0],
+                accel: [i as f64, 0.0, 0.0],
+            })
+            .collect()
+    }
+
+    fn shift_only(gyro: f64, accel: f64) -> ImuRectification {
+        let identity = |offset| SensorRectification {
+            rectification_inv: Mat3F64::IDENTITY,
+            bias: Vec3F64::ZERO,
+            time_offset_sec: offset,
+        };
+        ImuRectification {
+            gyro: identity(gyro),
+            accel: identity(accel),
+        }
+    }
+
+    #[test]
+    fn accel_resample_holds_the_boundary_samples() {
+        // Accel 2 ms behind the gyro: samples 0 and 1 want raw 0-ms stamps
+        // before the record, so both hold the first sample.
+        let mut samples = ramp();
+        shift_only(0.004, 0.002).apply_all(&mut samples);
+        assert_eq!(samples[1].accel[0], 0.0);
+        // Accel 2 ms ahead: the last two want stamps past the record and hold
+        // the last sample, not their own unshifted value.
+        let mut samples = ramp();
+        shift_only(0.002, 0.004).apply_all(&mut samples);
+        assert_eq!(samples[8].accel[0], 9.0);
+        assert_eq!(samples[9].accel[0], 9.0);
+    }
+
+    #[test]
+    fn each_sensor_reads_only_its_own_clock_offset() {
+        let block = |key: &str| {
+            let json = format!(
+                r#"{{"Bias": {{"Offset": [0, 0, 0]}},
+                    "Model": {{"RectificationMatrix": [[1, 0, 0], [0, 1, 0], [0, 0, 1]]}},
+                    "{key}": 0.004}}"#
+            );
+            serde_json::from_str::<FactorySensorJson>(&json).unwrap()
+        };
+        let path = Path::new("factory.json");
+        // The other sensor's key is not read, so the offset defaults to 0.
+        let gyro = block("TimeOffsetSec_Device_Accel");
+        let rect = sensor_rectification(&gyro, gyro.gyro_time_offset_sec, "Gyro", path).unwrap();
+        assert_eq!(rect.time_offset_sec, 0.0);
+        let accel = block("TimeOffsetSec_Device_Accel");
+        let rect =
+            sensor_rectification(&accel, accel.accel_time_offset_sec, "Accel", path).unwrap();
+        assert_eq!(rect.time_offset_sec, 0.004);
+    }
+
+    #[test]
     fn rectification_inverts_the_factory_model() {
         // raw = R * real + b, so R⁻¹ (raw − b) recovers real.
         let r = Mat3F64::from_cols(
@@ -549,6 +667,7 @@ mod tests {
         let rect = SensorRectification {
             rectification_inv: r.inverse(),
             bias: b,
+            time_offset_sec: 0.0,
         };
         let got = Vec3F64::from_array(rect.apply([raw.x, raw.y, raw.z]));
         assert!((got - real).length() < 1e-12);
