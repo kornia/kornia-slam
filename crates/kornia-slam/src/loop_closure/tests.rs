@@ -707,6 +707,39 @@ fn loop_closer_applies_map_correction_and_returns_tracking_correction() {
 }
 
 #[test]
+fn loop_counters_tally_an_applied_closure() {
+    let mut config = closing_config();
+    config.optimizer.loop_edge_weight = 100.0;
+    let (mut closer, mut map) = closing_fixture(config, false);
+    let context = closing_context(&map);
+    closer.on_keyframe(&mut map, &camera(), 10, context);
+    assert_eq!(
+        closer.counters(),
+        LoopCounters {
+            loop_candidate_keyframes: 1,
+            loop_episodes_ready: 1,
+            loop_events_applied: 1,
+            ..Default::default()
+        }
+    );
+}
+
+#[test]
+fn loop_counters_count_a_keyframe_held_for_the_imu() {
+    let (mut closer, mut map) = closing_fixture(closing_config(), true);
+    let context = closing_context(&map);
+    closer.on_keyframe(&mut map, &camera(), 10, context);
+    assert_eq!(
+        closer.counters(),
+        LoopCounters {
+            loop_candidate_keyframes: 1,
+            loop_awaiting_imu: 1,
+            ..Default::default()
+        }
+    );
+}
+
+#[test]
 fn loop_closer_skips_an_already_verified_pair() {
     let (mut closer, mut map) = closing_fixture(closing_config(), false);
     closer.mark_verified_for_test(0, 10);
@@ -1090,6 +1123,25 @@ fn loop_closer_gate_rejects_correction_beyond_odometry_drift() {
     );
 }
 
+#[test]
+fn loop_counters_count_an_odometry_reject() {
+    let config = LoopClosingConfig {
+        odometry_gate: LoopOdometryGate::sim_fitted(),
+        ..closing_config()
+    };
+    let (mut closer, mut map) = closing_fixture(config, false);
+    let context = closing_context(&map);
+    closer.on_keyframe(&mut map, &camera(), 10, context);
+    assert_eq!(
+        closer.counters(),
+        LoopCounters {
+            loop_candidate_keyframes: 1,
+            loop_odometry_rejects: 1,
+            ..Default::default()
+        }
+    );
+}
+
 /// Out 12 m along x and 6 m back: the last keyframe sits 6 m from the first.
 fn out_and_back_map() -> Map {
     let mut map = Map::new();
@@ -1359,6 +1411,31 @@ fn a_world_change_during_the_solve_discards_and_retries() {
             .on_frame(&mut map, &camera(), context)
             .events
             .is_empty()
+    );
+}
+
+/// Three solves submitted and discarded, then the loop reported failed and unapplied.
+#[test]
+fn loop_counters_count_discarded_background_solves() {
+    let (closer, mut map) = closing_fixture(background_config(), false);
+    let mut closer = closer.with_solver(LoopSolver::replay(1));
+    let context = closing_context(&map);
+    closer.on_keyframe(&mut map, &camera(), 10, context);
+    for _ in 0..3 {
+        map.advance_world_epoch_for_test();
+        closer.on_frame(&mut map, &camera(), context);
+    }
+    assert_eq!(
+        closer.counters(),
+        LoopCounters {
+            loop_candidate_keyframes: 1,
+            loop_episodes_ready: 1,
+            loop_solves_submitted: 3,
+            loop_solves_discarded: 3,
+            loop_events_unapplied: 1,
+            loop_pgo_failures: 1,
+            ..Default::default()
+        }
     );
 }
 

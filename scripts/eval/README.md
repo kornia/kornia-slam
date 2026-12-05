@@ -47,7 +47,7 @@ before it, at the pace `PACE` selects (`app`: the app's own pacing, the default)
 
 `score.py` writes `status`, `rc`, `wall`, `meta`, `s` (counters from `err.log`: the per-frame time
 sum, accepted and applied loop closures, failed pose-graph solves, and the fields of any
-`[summary]` line, which the app on main does not print), and one object per scored file. The
+`[summary]` line the app prints), and one object per scored file. The
 status is `ok`, `failed` (`rc` is not 0: a timeout or crash; its partial trajectory is scored but
 kept out of tables), `invalid`, `not done`, or `error` (the run directory could not be read; the
 reason is in `error`, and `score.py` exits 1 after scoring the rest). A file that cannot be scored

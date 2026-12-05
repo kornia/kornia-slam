@@ -250,6 +250,8 @@ pub fn refuse_pipeline_flags(args: &Args, pipeline: &PipelineDefinition) -> Resu
             args.trajectory_exclude_coasted,
         ),
         ("--session-out", args.session_out.is_some()),
+        ("--trace-out", args.trace_out.is_some()),
+        ("--trace-frames", args.trace_frames.is_some()),
         ("--rerun-stream", rerun),
         ("--debug", args.debug),
     ];

@@ -10,6 +10,17 @@ written for users of the `kornia-slam` and `kornia-sensors` crates and the
 
 ## [Unreleased]
 
+**Run counters in `[summary]`, and a per-frame trace.** Six counter groups now print one `[summary]` line
+each, only when the run file turns their stage on: `coast` (any non-default `tracking_loss` field), `reseed`
+(`tracking_loss.reseed.keep_inertial`), `relocalization` (non-default `tracking_loss.relocalization` or
+`reseed.relocalize_when_lost`), `loop` (loop closing enabled, so the shipped `*-loop.ron` presets gain this
+line), `ba_writeback` (non-default `mapping.local_ba` or `tracking.snapback_fix`) and `growth_queue`
+(`mapping.keyframe_growth: Mapping`). A default run's stderr is unchanged. The library reads them all through
+`SlamSystem::stage_counters()`; a local-BA merge refused for a stale world frame, dropped silently before, is
+now counted. CLI: `--trace-out FILE` writes one `key=value` line per processed frame (status, skip reason,
+keyframe, map points, times, position and the cumulative counter fields), and `--trace-frames FROM..TO` limits
+it to a source frame range (`TO` excluded; `FROM..`, `..TO` and `N` also work).
+
 **Renamed: `kornia_sensors::imu::ImuCalib` is now `ImuNoise`.** It holds only the noise densities, and the old
 name read like `ImuCalibration` (noise plus `T_BC`). Fields and serialized form are unchanged; rename the type
 in your code.

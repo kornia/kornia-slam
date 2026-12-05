@@ -10,6 +10,7 @@ use kornia_slam::{LoopClosureEvent, ProcessError, SlamSystem, TrackingResult, Tr
 
 use crate::pace::TimestampPacer;
 use crate::source::{FrameItem, FrameSource};
+use crate::trace::{TraceFrame, TraceWriter};
 use crate::trajectory::{TrajectoryWriter, is_finite_pose};
 use crate::utils::trajectory_point_from_pose;
 use crate::{session, summary, tui};
@@ -32,6 +33,8 @@ pub struct RunOutputs {
     n_frames_hint: Option<usize>,
     trajectory: Vec<[f32; 3]>,
     scored: ScoredOutputs,
+    /// `--trace-out`.
+    pub trace: Option<TraceWriter>,
 }
 
 /// Where the scored frames go: `--trajectory-out` and `--trajectory-smoothed`
@@ -118,6 +121,7 @@ impl RunOutputs {
             n_frames_hint,
             trajectory: Vec::new(),
             scored,
+            trace: None,
         }
     }
 }
@@ -294,6 +298,33 @@ fn step(
         eprintln!("{status_line}");
     }
 
+    if let Some(trace) = outputs.trace.as_mut()
+        && trace.wants(idx)
+    {
+        let lines = summary::counter_lines(
+            &system.run_counters(),
+            &system.flow_counters(),
+            &system.stage_counters(),
+            trace.groups(),
+        );
+        let frame = TraceFrame {
+            idx,
+            timestamp_ns: timestamp_ns.unwrap_or_else(|| (timestamp_sec * 1e9).round() as i64),
+            status: result.status,
+            skip: result.skip,
+            keyframe_idx,
+            map_points: map_point_count,
+            frame_ms,
+            frontend_ms,
+            pose_world_to_cam: &result.pose_world_to_cam,
+        };
+        // Ends the loop as a scored-frame write error does.
+        if let Err(error) = trace.write(&frame, &lines) {
+            report.error = Some(error.into());
+            return Ok(Next::Stop);
+        }
+    }
+
     let traj_pt = trajectory_point_from_pose(&result.pose_world_to_cam);
     outputs.trajectory.push(traj_pt);
 
@@ -409,7 +440,7 @@ pub fn finish(
     report: RunReport,
     system: &mut SlamSystem,
     mut outputs: RunOutputs,
-    klt_first: bool,
+    groups: summary::SummaryGroups,
 ) -> Result<(), Error> {
     let session_path = outputs.session_path.as_str();
     if let Some(error) = report.error {
@@ -442,9 +473,13 @@ pub fn finish(
             report.repeated_stamps
         );
     }
-    summary::print_counters(system, klt_first);
+    summary::print_counters(system, groups);
     if let Some(pacing) = &report.pacing {
         eprintln!("{}", summary::pacing(pacing));
+    }
+    if let Some(trace) = outputs.trace.take() {
+        let rows = trace.finish()?;
+        eprintln!("[summary] trace rows_written={rows}");
     }
     finish_trajectories(outputs.scored, system)?;
     if let Some(error) = session_failed {
@@ -758,7 +793,12 @@ mod tests {
         };
         let outputs = RunOutputs::new(None, None, String::new(), None, scored);
 
-        let result = finish(RunReport::default(), &mut system, outputs, false);
+        let result = finish(
+            RunReport::default(),
+            &mut system,
+            outputs,
+            summary::SummaryGroups::default(),
+        );
 
         assert!(result.is_err());
     }
