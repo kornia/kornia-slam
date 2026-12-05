@@ -1021,6 +1021,13 @@ impl OfflineBaConfig {
                 check(format!("offline_ba.imu_noise.{field}"), value, POSITIVE)?;
             }
         }
+        check(at("threads"), self.threads as f64, SOLVE_THREADS)?;
+        check(at("min_parallax_deg"), self.min_parallax_deg, NON_NEGATIVE)?;
+        check(
+            at("min_landmark_depth_m"),
+            self.min_landmark_depth_m,
+            NON_NEGATIVE,
+        )?;
         if let Some(scale_px) = self.reprojection_cauchy_px {
             check(at("reprojection_cauchy_px"), scale_px, POSITIVE)?;
         }
@@ -1119,6 +1126,9 @@ const SOLVER_POSITIVE: Requirement = Requirement(
 );
 const NON_NEGATIVE: Requirement = Requirement("finite and >= 0", |v| v >= 0.0);
 const AT_LEAST_ONE: Requirement = Requirement("finite and >= 1", |v| v >= 1.0);
+// One chunk of landmarks per thread; more than a machine's cores only adds
+// partial systems to sum.
+const SOLVE_THREADS: Requirement = Requirement("in [1, 64]", |v| (1.0..=64.0).contains(&v));
 const ACTIVE_KEYFRAMES: Requirement = Requirement("in [1, 100]", |v| {
     (1.0..=MAX_ACTIVE_KEYFRAMES as f64).contains(&v)
 });

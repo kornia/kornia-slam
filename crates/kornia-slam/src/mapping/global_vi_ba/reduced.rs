@@ -10,6 +10,7 @@
 #![allow(clippy::needless_range_loop)]
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use faer::dyn_stack::{MemBuffer, MemStack, StackReq};
 use faer::linalg::matmul::matmul;
@@ -369,11 +370,112 @@ fn block_rows(block: &OffBlock, lc: usize) -> usize {
 /// Everything one landmark contributes, eliminated: its damped `C⁻¹`, its
 /// gradient part `b_l = -J_lᵀ r`, and its couplings `W = Jᵀ J_l` to the
 /// observing keyframes' poses and to calibration columns.
-struct LandmarkBlock {
+struct LandmarkBlock<'l> {
     c_inv: SMatF64<3, 3>,
+    rhs: SVecF64<3>,
+    /// The diagonal `λ` scales: `max(C_dd, floor)`.
+    damping: [f64; 3],
+    keyframes: &'l [(usize, SMatF64<6, 3>)],
+    calibration: &'l [(usize, SVecF64<3>)],
+}
+
+/// One landmark linearized at an iteration's state, before damping: its
+/// active observations' rows, in order, and the undamped `C`, `b_l` and
+/// `W` they sum to. Every damping trial of the iteration reuses it.
+pub(super) struct LinearizedLandmark {
+    rows: Vec<(usize, ObservationRows)>,
+    c: SMatF64<3, 3>,
     rhs: SVecF64<3>,
     keyframes: Vec<(usize, SMatF64<6, 3>)>,
     calibration: Vec<(usize, SVecF64<3>)>,
+}
+
+/// Every landmark of `problem` linearized at `state`; `None` for one
+/// without an active observation.
+pub(super) fn linearize_landmarks(
+    problem: &Problem,
+    state: &State,
+    layout: &Layout,
+    threads: usize,
+) -> Vec<Option<LinearizedLandmark>> {
+    let range = |landmarks: Range<usize>| -> Vec<Option<LinearizedLandmark>> {
+        problem.by_landmark[landmarks]
+            .iter()
+            .map(|list| linearize_landmark(problem, state, layout, list))
+            .collect()
+    };
+    in_chunks(problem.by_landmark.len(), threads, range)
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+/// `f` over `len` items cut into `threads` contiguous ranges, one scoped
+/// thread each, results in range order; on the calling thread when
+/// `threads <= 1`. A panic in a thread is re-raised here.
+fn in_chunks<T: Send>(len: usize, threads: usize, f: impl Fn(Range<usize>) -> T + Sync) -> Vec<T> {
+    if threads <= 1 {
+        return vec![f(0..len)];
+    }
+    let per = len.div_ceil(threads);
+    let f = &f;
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..threads)
+            .map(|t| {
+                let range = (t * per).min(len)..((t + 1) * per).min(len);
+                scope.spawn(move || f(range))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect()
+    })
+}
+
+fn linearize_landmark(
+    problem: &Problem,
+    state: &State,
+    layout: &Layout,
+    list: &[usize],
+) -> Option<LinearizedLandmark> {
+    let mut c = SMatF64::<3, 3>::zeros();
+    let mut rhs = SVecF64::<3>::zeros();
+    let mut keyframes: Vec<(usize, SMatF64<6, 3>)> = Vec::new();
+    let mut calibration: Vec<(usize, SVecF64<3>)> = Vec::new();
+    let mut all_rows = Vec::new();
+    for &o in list {
+        if !problem.is_active(o) {
+            continue;
+        }
+        let keyframe = problem.observations[o].keyframe;
+        let rows = problem.linearize_observation(o, state, layout);
+        let w = rows.j_pose.transpose() * rows.j_point;
+        match keyframes.iter_mut().find(|(k, _)| *k == keyframe) {
+            Some((_, acc)) => *acc += w,
+            None => keyframes.push((keyframe, w)),
+        }
+        c += rows.j_point.transpose() * rows.j_point;
+        rhs -= rows.j_point.transpose() * rows.residual;
+        for (column, jc) in rows.calibration() {
+            let wc = rows.j_point.transpose() * jc;
+            match calibration.iter_mut().find(|(at, _)| *at == column) {
+                Some((_, acc)) => *acc += wc,
+                None => calibration.push((column, wc)),
+            }
+        }
+        all_rows.push((keyframe, rows));
+    }
+    if keyframes.is_empty() {
+        return None;
+    }
+    Some(LinearizedLandmark {
+        rows: all_rows,
+        c,
+        rhs,
+        keyframes,
+        calibration,
+    })
 }
 
 /// Inputs of one assembly that stay fixed over an iteration's damping trials.
@@ -385,8 +487,11 @@ pub(super) struct Linearization<'s> {
     pub(super) imu: &'s [ImuLinearization],
     pub(super) gauge: &'s [GaugeAnchor],
     pub(super) priors: &'s [PriorRow],
+    pub(super) landmarks: &'s [Option<LinearizedLandmark>],
     pub(super) landmark_damping_floor: f64,
     pub(super) fix_poses: bool,
+    /// Threads for the landmark elimination and back-substitution.
+    pub(super) threads: usize,
 }
 
 impl Linearization<'_> {
@@ -398,52 +503,28 @@ impl Linearization<'_> {
         landmark: usize,
         lambda: f64,
         mut on_rows: impl FnMut(usize, &ObservationRows),
-    ) -> Option<LandmarkBlock> {
-        let mut c = SMatF64::<3, 3>::zeros();
-        let mut rhs = SVecF64::<3>::zeros();
-        let mut keyframes: Vec<(usize, SMatF64<6, 3>)> = Vec::new();
-        let mut calibration: Vec<(usize, SVecF64<3>)> = Vec::new();
-        for &o in self.problem.by_landmark.get(landmark)? {
-            if !self.problem.is_active(o) {
-                continue;
-            }
-            let keyframe = self.problem.observations[o].keyframe;
-            let rows = self
-                .problem
-                .linearize_observation(o, self.state, self.layout);
-            let w = rows.j_pose.transpose() * rows.j_point;
-            match keyframes.iter_mut().find(|(k, _)| *k == keyframe) {
-                Some((_, acc)) => *acc += w,
-                None => keyframes.push((keyframe, w)),
-            }
-            c += rows.j_point.transpose() * rows.j_point;
-            rhs -= rows.j_point.transpose() * rows.residual;
-            for (column, jc) in rows.calibration() {
-                let wc = rows.j_point.transpose() * jc;
-                match calibration.iter_mut().find(|(at, _)| *at == column) {
-                    Some((_, acc)) => *acc += wc,
-                    None => calibration.push((column, wc)),
-                }
-            }
-            on_rows(keyframe, &rows);
+    ) -> Option<LandmarkBlock<'_>> {
+        let linearized = self.landmarks.get(landmark)?.as_ref()?;
+        for (keyframe, rows) in &linearized.rows {
+            on_rows(*keyframe, rows);
         }
-        if keyframes.is_empty() {
-            return None;
-        }
+        let mut c = linearized.c;
         // visloc's landmark damping floor: a fraction of the largest diagonal entry.
         let largest = (0..3).map(|d| c[(d, d)]).fold(0.0, f64::max);
         let floor = (self.landmark_damping_floor * largest).max(MIN_DAMPING_FLOOR);
-        for d in 0..3 {
-            c[(d, d)] += lambda * c[(d, d)].max(floor);
+        let damping = [0, 1, 2].map(|d| c[(d, d)].max(floor));
+        for (d, scale) in damping.iter().enumerate() {
+            c[(d, d)] += lambda * scale;
         }
         let c_inv = c
             .try_inverse()
             .filter(|m| m.iter().all(|v| v.is_finite()))?;
         Some(LandmarkBlock {
             c_inv,
-            rhs,
-            keyframes,
-            calibration,
+            rhs: linearized.rhs,
+            damping,
+            keyframes: &linearized.keyframes,
+            calibration: &linearized.calibration,
         })
     }
 
@@ -451,13 +532,7 @@ impl Linearization<'_> {
     pub(super) fn assemble(&self, pattern: &Pattern, lambda: f64) -> System {
         let n = self.state.keyframes.len() * STATE_DOF;
         let nc = self.layout.len;
-        let mut sys = System {
-            values: vec![0.0; pattern.nnz()],
-            rhs: vec![0.0; n],
-            border: Mat::zeros(n, nc),
-            border_diag: Mat::zeros(nc, nc),
-            border_rhs: vec![0.0; nc],
-        };
+        let mut sys = System::zeros(pattern.nnz(), n, nc);
         // Diagonal of the Hessian before elimination: the damping scale.
         let mut direct = vec![0.0; n];
         let mut direct_border = vec![0.0; nc];
@@ -473,20 +548,47 @@ impl Linearization<'_> {
         for row in self.priors {
             sys.add_prior(row, &mut direct_border);
         }
-        for landmark in 0..self.problem.by_landmark.len() {
-            let block = self.landmark(landmark, lambda, |k, rows| {
-                sys.add_observation(pattern, k, rows, &mut direct, &mut direct_border);
+        let landmarks = self.problem.by_landmark.len();
+        if self.threads <= 1 {
+            self.add_landmarks(
+                pattern,
+                lambda,
+                0..landmarks,
+                &mut sys,
+                &mut direct,
+                &mut direct_border,
+            );
+        } else {
+            // Each thread eliminates its chunk into its own system; adding
+            // them in chunk order keeps the result independent of timing.
+            let partials = in_chunks(landmarks, self.threads, |range| {
+                let mut part = System::zeros(pattern.nnz(), n, nc);
+                let mut part_direct = vec![0.0; n];
+                let mut part_border = vec![0.0; nc];
+                self.add_landmarks(
+                    pattern,
+                    lambda,
+                    range,
+                    &mut part,
+                    &mut part_direct,
+                    &mut part_border,
+                );
+                (part, part_direct, part_border)
             });
-            if let Some(block) = block {
-                sys.eliminate(pattern, &block);
+            for (part, part_direct, part_border) in partials {
+                sys.add(&part);
+                add_into(&mut direct, &part_direct);
+                add_into(&mut direct_border, &part_border);
             }
         }
 
         for (col, d) in direct.iter().enumerate() {
-            sys.values[pattern.col_ptr[col]] += lambda * d.max(MIN_DAMPING_FLOOR);
+            sys.damping[col] = d.max(MIN_DAMPING_FLOOR);
+            sys.values[pattern.col_ptr[col]] += lambda * sys.damping[col];
         }
         for (col, d) in direct_border.iter().enumerate() {
-            sys.border_diag[(col, col)] += lambda * d.max(MIN_DAMPING_FLOOR);
+            sys.border_damping[col] = d.max(MIN_DAMPING_FLOOR);
+            sys.border_diag[(col, col)] += lambda * sys.border_damping[col];
         }
         if self.fix_poses {
             sys.hold_poses(pattern);
@@ -494,27 +596,77 @@ impl Linearization<'_> {
         sys
     }
 
+    /// The direct terms and the elimination of `landmarks` into `sys`.
+    fn add_landmarks(
+        &self,
+        pattern: &Pattern,
+        lambda: f64,
+        landmarks: Range<usize>,
+        sys: &mut System,
+        direct: &mut [f64],
+        direct_border: &mut [f64],
+    ) {
+        for landmark in landmarks {
+            let block = self.landmark(landmark, lambda, |k, rows| {
+                sys.add_observation(pattern, k, rows, direct, direct_border);
+            });
+            if let Some(block) = block {
+                sys.eliminate(pattern, &block);
+            }
+        }
+    }
+
     /// Landmark steps from the keyframe and calibration steps, at the
-    /// damping the system was assembled with.
-    pub(super) fn landmark_steps(&self, lambda: f64, dx: &[f64], dc: &[f64]) -> Vec<Vec3F64> {
-        (0..self.problem.by_landmark.len())
+    /// damping the system was assembled with, and the landmarks' part of
+    /// [`System::model_decrease`]: `Σ δlᵀ (b_l + λ D_l δl)`.
+    pub(super) fn landmark_steps(
+        &self,
+        lambda: f64,
+        dx: &[f64],
+        dc: &[f64],
+    ) -> (Vec<Vec3F64>, f64) {
+        let chunks = in_chunks(self.problem.by_landmark.len(), self.threads, |range| {
+            self.landmark_steps_in(range, lambda, dx, dc)
+        });
+        let mut steps = Vec::with_capacity(self.problem.by_landmark.len());
+        let mut model = 0.0;
+        for (part, part_model) in chunks {
+            steps.extend(part);
+            model += part_model;
+        }
+        (steps, model)
+    }
+
+    fn landmark_steps_in(
+        &self,
+        landmarks: Range<usize>,
+        lambda: f64,
+        dx: &[f64],
+        dc: &[f64],
+    ) -> (Vec<Vec3F64>, f64) {
+        let mut model = 0.0;
+        let steps = landmarks
             .map(|landmark| {
                 let Some(block) = self.landmark(landmark, lambda, |_, _| {}) else {
                     return Vec3F64::ZERO;
                 };
                 let mut rhs = block.rhs;
-                for (k, w) in &block.keyframes {
+                for (k, w) in block.keyframes {
                     let start = k * STATE_DOF;
                     let d_pose = SVecF64::<6>::from_column_slice(&dx[start..start + POSE_DOF]);
                     rhs -= w.transpose() * d_pose;
                 }
-                for (column, wc) in &block.calibration {
+                for (column, wc) in block.calibration {
                     rhs -= wc * dc[*column];
                 }
                 let step = block.c_inv * rhs;
+                for d in 0..3 {
+                    model += step[d] * (block.rhs[d] + lambda * block.damping[d] * step[d]);
+                }
                 Vec3F64::new(step[0], step[1], step[2])
             })
-            .collect()
+            .collect();
+        (steps, model)
     }
 }
 
@@ -525,9 +677,45 @@ pub(super) struct System {
     border: Mat<f64>,
     border_diag: Mat<f64>,
     border_rhs: Vec<f64>,
+    /// `b` and the `λ` scales before elimination, for the model decrease.
+    gradient: Vec<f64>,
+    damping: Vec<f64>,
+    border_gradient: Vec<f64>,
+    border_damping: Vec<f64>,
+}
+
+fn add_into(acc: &mut [f64], part: &[f64]) {
+    for (a, p) in acc.iter_mut().zip(part) {
+        *a += p;
+    }
 }
 
 impl System {
+    fn zeros(nnz: usize, n: usize, nc: usize) -> Self {
+        Self {
+            values: vec![0.0; nnz],
+            rhs: vec![0.0; n],
+            gradient: vec![0.0; n],
+            damping: vec![0.0; n],
+            border: Mat::zeros(n, nc),
+            border_diag: Mat::zeros(nc, nc),
+            border_rhs: vec![0.0; nc],
+            border_gradient: vec![0.0; nc],
+            border_damping: vec![0.0; nc],
+        }
+    }
+
+    /// Adds a partial system's sums (not its damping, set after).
+    fn add(&mut self, part: &System) {
+        add_into(&mut self.values, &part.values);
+        add_into(&mut self.rhs, &part.rhs);
+        add_into(&mut self.gradient, &part.gradient);
+        add_into(&mut self.border_rhs, &part.border_rhs);
+        add_into(&mut self.border_gradient, &part.border_gradient);
+        self.border += &part.border;
+        self.border_diag += &part.border_diag;
+    }
+
     fn add_imu_edge(
         &mut self,
         pattern: &Pattern,
@@ -551,8 +739,8 @@ impl System {
         let g_from = jt_o_from * lin.residual;
         let g_to = jt_o_to * lin.residual;
         for d in 0..STATE_DOF {
-            self.rhs[edge.from * STATE_DOF + d] -= g_from[d];
-            self.rhs[edge.to * STATE_DOF + d] -= g_to[d];
+            self.add_gradient(edge.from * STATE_DOF + d, g_from[d]);
+            self.add_gradient(edge.to * STATE_DOF + d, g_to[d]);
             direct[edge.from * STATE_DOF + d] += h_from[(d, d)];
             direct[edge.to * STATE_DOF + d] += h_to[(d, d)];
         }
@@ -564,12 +752,25 @@ impl System {
                 self.border[(edge.from * STATE_DOF + d, *a)] += e_from[d];
                 self.border[(edge.to * STATE_DOF + d, *a)] += e_to[d];
             }
-            self.border_rhs[*a] -= o_ja.dot(&lin.residual);
+            self.add_border_gradient(*a, o_ja.dot(&lin.residual));
             for (b, jb) in &lin.j_calibration {
                 self.border_diag[(*a, *b)] += o_ja.dot(jb);
             }
             direct_border[*a] += o_ja.dot(ja);
         }
+    }
+
+    /// Adds `g` to the gradient at `index`: `rhs` and `gradient` hold its
+    /// negative.
+    fn add_gradient(&mut self, index: usize, g: f64) {
+        self.rhs[index] -= g;
+        self.gradient[index] -= g;
+    }
+
+    /// [`Self::add_gradient`] for calibration column `column`.
+    fn add_border_gradient(&mut self, column: usize, g: f64) {
+        self.border_rhs[column] -= g;
+        self.border_gradient[column] -= g;
     }
 
     /// The gauge prior `rows` on keyframe `k`'s pose.
@@ -579,7 +780,7 @@ impl System {
             let j = SVecF64::<6>::from_column_slice(&j);
             h += j * j.transpose();
             for d in 0..POSE_DOF {
-                self.rhs[k * STATE_DOF + d] -= j[d] * r;
+                self.add_gradient(k * STATE_DOF + d, j[d] * r);
                 direct[k * STATE_DOF + d] += j[d] * j[d];
             }
         }
@@ -588,7 +789,7 @@ impl System {
 
     fn add_prior(&mut self, row: &PriorRow, direct_border: &mut [f64]) {
         for &(a, wa) in &row.terms {
-            self.border_rhs[a] -= wa * row.residual;
+            self.add_border_gradient(a, wa * row.residual);
             for &(b, wb) in &row.terms {
                 self.border_diag[(a, b)] += wa * wb;
             }
@@ -609,7 +810,7 @@ impl System {
         pattern.add_diagonal(&mut self.values, k, &h);
         let g = rows.j_pose.transpose() * rows.residual;
         for d in 0..POSE_DOF {
-            self.rhs[k * STATE_DOF + d] -= g[d];
+            self.add_gradient(k * STATE_DOF + d, g[d]);
             direct[k * STATE_DOF + d] += h[(d, d)];
         }
         for (a, ja) in rows.calibration() {
@@ -617,7 +818,7 @@ impl System {
             for d in 0..POSE_DOF {
                 self.border[(k * STATE_DOF + d, a)] += e[d];
             }
-            self.border_rhs[a] -= ja.dot(&rows.residual);
+            self.add_border_gradient(a, ja.dot(&rows.residual));
             for (b, jb) in rows.calibration() {
                 self.border_diag[(a, b)] += ja.dot(jb);
             }
@@ -636,17 +837,17 @@ impl System {
             for (kb, wb) in &block.keyframes[..=a] {
                 pattern.add_block(&mut self.values, *ka, *kb, &(-(wa_c * wb.transpose())));
             }
-            for (column, wc) in &block.calibration {
+            for (column, wc) in block.calibration {
                 let e = wa_c * wc;
                 for d in 0..POSE_DOF {
                     self.border[(ka * STATE_DOF + d, *column)] -= e[d];
                 }
             }
         }
-        for (a, wa) in &block.calibration {
+        for (a, wa) in block.calibration {
             let v = block.c_inv * wa;
             self.border_rhs[*a] -= v.dot(&block.rhs);
-            for (b, wb) in &block.calibration {
+            for (b, wb) in block.calibration {
                 self.border_diag[(*a, *b)] -= v.dot(wb);
             }
         }
@@ -668,11 +869,26 @@ impl System {
             }
             if held(col) {
                 self.rhs[col] = 0.0;
+                self.gradient[col] = 0.0;
                 for c in 0..self.border.ncols() {
                     self.border[(col, c)] = 0.0;
                 }
             }
         }
+    }
+
+    /// The keyframe and calibration part of the Gauss-Newton model's
+    /// decrease `½ hᵀ(b + λ D h)` for the step `h` solved at `lambda`
+    /// (Madsen, Nielsen and Tingleff, *Methods for Non-Linear Least
+    /// Squares Problems*, eq. 3.14); the landmarks add theirs, then halve.
+    pub(super) fn model_decrease(&self, lambda: f64, dx: &[f64], dc: &[f64]) -> f64 {
+        let part = |h: &[f64], b: &[f64], d: &[f64]| -> f64 {
+            (h.iter().zip(b).zip(d))
+                .map(|((h, b), d)| h * (b + lambda * d * h))
+                .sum()
+        };
+        part(dx, &self.gradient, &self.damping)
+            + part(dc, &self.border_gradient, &self.border_damping)
     }
 
     /// The keyframe and calibration steps.
@@ -763,5 +979,17 @@ fn finite(dx: Vec<f64>, dc: Vec<f64>) -> Result<(Vec<f64>, Vec<f64>), OfflineBaE
         Ok((dx, dc))
     } else {
         Err(failed("non-finite step"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::in_chunks;
+
+    #[test]
+    fn chunks_cover_the_range_in_order() {
+        assert_eq!(in_chunks(5, 3, |r| r), vec![0..2, 2..4, 4..5]);
+        assert_eq!(in_chunks(1, 3, |r| r.len()), vec![1, 0, 0]);
+        assert_eq!(in_chunks(4, 1, |r| r), vec![0..4]);
     }
 }

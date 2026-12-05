@@ -8,8 +8,8 @@
 //! same right perturbation of every camera's `T_cw`, so each camera's
 //! Jacobian reads the body state directly.
 
-use std::cell::Cell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use kornia_3d::pose::Pose3d;
 use kornia_3d::ransac::{CauchyKernel, RobustKernel};
@@ -267,7 +267,26 @@ pub(super) struct Observation {
     /// Primary-camera stereo depth (m) and its `1 / σ`.
     pub(super) depth: Option<(f64, f64)>,
     /// Cleared once an outlier stage drops it; it never comes back.
-    pub(super) active: Cell<bool>,
+    pub(super) active: Active,
+}
+
+/// An observation's active flag. Atomic so threads can read a shared
+/// [`Problem`]; only the single-threaded outlier stages write it.
+#[derive(Debug)]
+pub(super) struct Active(AtomicBool);
+
+impl Active {
+    fn new(active: bool) -> Self {
+        Self(AtomicBool::new(active))
+    }
+
+    pub(super) fn get(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn set(&self, active: bool) {
+        self.0.store(active, Ordering::Relaxed);
+    }
 }
 
 /// Whitened, kernel-weighted rows of one observation: `u`, `v` and, with a
@@ -463,6 +482,19 @@ impl<'a> Problem<'a> {
             focal_scale,
             pixel,
         }
+    }
+
+    /// Optical centre (m, world) of the camera that made `obs`.
+    pub(super) fn camera_centre_world(&self, obs: &Observation, state: &State) -> Vec3F64 {
+        self.cameras[obs.camera]
+            .camera_from_body
+            .compose(&state.keyframes[obs.keyframe].pose_bw)
+            .camera_centre()
+    }
+
+    /// Unclamped depth (m) of `obs`'s landmark along its camera's axis.
+    pub(super) fn depth_in_view(&self, obs: &Observation, state: &State, layout: &Layout) -> f64 {
+        self.project(obs, state, layout).turned.z
     }
 
     /// Pixel residual (px) and depth residual (m) of an observation.
@@ -800,7 +832,7 @@ fn observations(
                 pixel: [f64::from(obs.u), f64::from(obs.v)],
                 inv_sigma: 1.0 / pixel_sigma,
                 depth,
-                active: Cell::new(true),
+                active: Active::new(true),
             });
         }
     }

@@ -110,10 +110,23 @@ impl fmt::Display for OfflineBaReport {
             "[offline_ba] components={} covis_median={} nnz_m={} nnz_l={}",
             self.components, self.covisible_median, self.nnz_reduced, self.nnz_factor
         )?;
+        if self.dropped_ill_conditioned > 0 {
+            writeln!(
+                f,
+                "[offline_ba] dropped_ill_conditioned={}",
+                self.dropped_ill_conditioned
+            )?;
+        }
         writeln!(
             f,
             "[offline_ba] iter_ms={}",
             joined(&self.iteration_ms, fixed4)
+        )?;
+        let p = &self.phase_ms;
+        writeln!(
+            f,
+            "[offline_ba] phase_ms assemble={:.0} factor={:.0} back_substitution={:.0} integrate={:.0} cost={:.0}",
+            p.assemble, p.factor, p.back_substitution, p.integrate, p.cost
         )?;
         writeln!(f, "[offline_ba] terms0 {}", self.initial_terms)?;
         writeln!(f, "[offline_ba] terms {}", self.final_terms)?;
