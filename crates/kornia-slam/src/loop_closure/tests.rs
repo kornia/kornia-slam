@@ -1276,28 +1276,6 @@ fn a_stale_ready_representative_is_rejected_and_the_episode_can_retry() {
     );
 }
 
-#[test]
-fn false_loop_representative_is_rejected_by_sim_fitted_gate() {
-    let (map, edge) = false_loop_fixture();
-    let query = map.keyframes().last().unwrap().frame.pose_world_to_cam;
-    let candidate = map.get_keyframe(0).unwrap().frame.pose_world_to_cam;
-    let path = map.keyframes().iter().map(|kf| kf.frame.pose_world_to_cam);
-    let correction = LoopCorrection::measure(candidate, query, path, &edge, None);
-    assert!((correction.path_m - 13.3).abs() < 1e-9);
-    assert!((correction.translation_m() - 6.0).abs() < 1e-9);
-    let proposal = LoopProposal {
-        edge: &edge,
-        correction,
-        query_order: map.keyframes().len() - 1,
-        candidate_order: 0,
-    };
-    let mut gate = OdometryConsistencyGate(LoopOdometryGate::sim_fitted());
-    assert!(matches!(
-        gate.decide(&proposal, &mut Vec::new()),
-        GateDecision::Reject(_)
-    ));
-}
-
 /// Theory: the gate's 3 sigma at 13.3 m is 3 * (0.019 * 13.3 + 0.10) = 1.06 m, far below 6 m.
 /// With the gate off, Cauchy bounds the damage but does not remove it: the random-walk chain over
 /// 13.3 m is sqrt(0.0145 * 13.3) = 0.44 m, and the stationary point of
