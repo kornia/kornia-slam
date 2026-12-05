@@ -1,0 +1,179 @@
+name: Issue assignment gate
+
+# AI_POLICY.md section 6: a pull request stays open only when it links an issue
+# and every linked issue is assigned to its author. This runs with a write token
+# on pull_request_target, so it has no checkout and never runs pull request
+# code; it reads the API only. Keep this file identical in kornia-rs and kornia-slam.
+on:
+  pull_request_target:
+    types: [opened, reopened, edited]
+  issues:
+    types: [assigned]
+  # One-time sweep of the open pull requests; the dry run only logs what it would close.
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Only log what would be closed
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  # Several people assigned at once send one event each; keying by assignee keeps
+  # GitHub from cancelling all but the last pending run.
+  group: assignment-gate-${{ github.event.pull_request.number || (github.event.issue && format('{0}-{1}', github.event.issue.number, github.event.assignee.login)) || 'sweep' }}
+
+jobs:
+  gate:
+    name: Linked issue assigned to author
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pull-requests: write
+      issues: write
+    steps:
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            // The core maintainers (catch-all code owners) are exempt, their own pull requests
+            // assign them unassigned linked issues, and only they switch the gate off by
+            // reopening by hand. Kept in sync with CODEOWNERS by hand.
+            const CORE = ['edgarriba', 'ducha-aiki', 'cjpurackal'];
+            const MARK = '<!-- assignment-gate -->';
+            const BOT = 'github-actions[bot]';
+            const POLICY = 'https://github.com/kornia/.github/blob/main/AI_POLICY.md#6-ask-to-be-assigned-before-you-work';
+            const { owner, repo } = context.repo;
+            const same = (a, b) => a.toLowerCase() === b.toLowerCase();
+            const isCore = (login) => CORE.some(c => same(c, login));
+            const DRY = context.eventName === 'workflow_dispatch' && String(context.payload.inputs?.dry_run) !== 'false';
+            const LINK = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|part\s+of):?\s+\[?(?:(?:https:\/\/github\.com\/)?([\w.-]+)\/([\w.-]+)(?:#|\/issues\/)|#)(\d+)/gi;
+
+            // Every write goes through here so the dry run writes nothing.
+            const write = async (what, fn) => {
+              if (DRY) core.notice(`dry run: would ${what}`);
+              else return fn();
+            };
+
+            // Issues the description links, within the kornia org.
+            const links = (pr) => {
+              const body = (pr.body || '').replace(/<!--[\s\S]*?-->/g, '');
+              const refs = new Map();
+              for (const m of body.matchAll(LINK)) {
+                const o = m[1] || owner, r = m[2] || repo, n = Number(m[3]);
+                if (same(o, owner)) refs.set(`${o}/${r}#${n}`.toLowerCase(), { o, r, n });
+              }
+              return refs;
+            };
+
+            // A core maintainer's own pull request assigns them its unassigned same-repo issues.
+            const assignCore = async (pr) => {
+              const refs = [...links(pr).values()].filter(x => same(x.r, repo)).slice(0, 5);
+              for (const { n } of refs) {
+                const { data: issue } = await github.rest.issues.get({ owner, repo, issue_number: n });
+                if (issue.pull_request) continue;
+                if (issue.assignees.length === 0) {
+                  await write(`assign #${n} to @${pr.user.login}`, () => github.rest.issues.addAssignees({ owner, repo, issue_number: n, assignees: [pr.user.login] }));
+                } else if (!issue.assignees.some(a => a.login === pr.user.login)) {
+                  core.notice(`#${pr.number} links #${n}, which is assigned to ${issue.assignees.map(a => '@' + a.login).join(', ')}; left as is`);
+                }
+              }
+            };
+
+            // Reasons the pull request breaks the rule; empty when it passes.
+            const problems = async (pr) => {
+              const refs = links(pr);
+              if (refs.size === 0) return ['it links no issue'];
+              if (refs.size > 5) return ['it links more than 5 issues'];
+              const out = [];
+              for (const { o, r, n } of refs.values()) {
+                const ref = same(r, repo) ? `#${n}` : `${o}/${r}#${n}`;
+                try {
+                  const { data: issue } = await github.rest.issues.get({ owner: o, repo: r, issue_number: n });
+                  if (issue.pull_request) out.push(`${ref} is a pull request, not an issue`);
+                  else if (!issue.assignees.some(a => a.login === pr.user.login)) out.push(`${ref} is not assigned to @${pr.user.login}`);
+                } catch (e) {
+                  if (e.status !== 404 && e.status !== 410) throw e; // API trouble: fail the job, close nothing
+                  out.push(`${ref} does not exist`);
+                }
+              }
+              return out;
+            };
+
+            const closedText = (bad) => [
+              `Closed automatically: ${bad.join('; ')}.`,
+              '',
+              `Kornia accepts a pull request only when a maintainer has assigned its issue to the author ([AI_POLICY.md, section 6](${POLICY})). Your branch and commits are untouched. To continue:`,
+              '',
+              '1. Ask on the issue to be assigned, with a one-line plan, and wait until a maintainer assigns it to you.',
+              '2. Make sure this description links that issue with `Closes #N`, `Fixes #N`, `Resolves #N` or `Part of #N` (`Refs` and `See` do not count).',
+              '',
+              'This pull request reopens by itself when the issue is assigned to you. If it stays closed, edit the description to run the check again.',
+            ].join('\n');
+
+            const evaluate = async (number) => {
+              const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: number });
+              if (pr.merged) return;
+              if (pr.user.type === 'Bot') return;
+              if (isCore(pr.user.login)) {
+                if (pr.state === 'open') await assignCore(pr);
+                return;
+              }
+              const events = await github.paginate(github.rest.issues.listEvents, { owner, repo, issue_number: number, per_page: 100 });
+              const last = (name) => events.filter(e => e.event === name && e.actor).pop();
+              const closed = last('closed'), reopened = last('reopened');
+              // A core maintainer who reopens a pull request by hand switches the gate off for it.
+              if (context.payload.action === 'reopened' && isCore(context.payload.sender.login)) return;
+              if (reopened && isCore(reopened.actor.login)) return;
+              const closedByGate = pr.state === 'closed' && closed && closed.actor.login === BOT;
+              if (pr.state === 'closed' && !closedByGate) return; // closed by a person: not ours
+
+              const bad = await problems(pr);
+              const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: number, per_page: 100 });
+              let mine = comments.find(c => c.user && c.user.login === BOT && (c.body || '').includes(MARK));
+              const say = async (text) => { // one comment per pull request, edited in place
+                const body = `${MARK}\n${text}`;
+                if (mine && mine.body === body) return;
+                if (mine) await write(`edit the comment on #${number}`, () => github.rest.issues.updateComment({ owner, repo, comment_id: mine.id, body }));
+                else mine = (await write(`comment on #${number}`, () => github.rest.issues.createComment({ owner, repo, issue_number: number, body })))?.data;
+              };
+              if (bad.length > 0) {
+                await say(closedText(bad));
+                if (pr.state === 'open') {
+                  await write(`close #${number}`, () => github.rest.pulls.update({ owner, repo, pull_number: number, state: 'closed' }));
+                  core.notice(`#${number} ${DRY ? 'would close' : 'closed'}: ${bad.join('; ')}`);
+                  // An assignment run that read the pull request before this close saw nothing
+                  // to reopen; check again so it cannot stay closed with its issue assigned.
+                  if (!DRY && (await problems(pr)).length === 0) {
+                    await github.rest.pulls.update({ owner, repo, pull_number: number, state: 'open' });
+                    await say(`Reopened: the linked issue is assigned to @${pr.user.login}.`);
+                  }
+                }
+              } else if (closedByGate && mine) {
+                try {
+                  await write(`reopen #${number}`, () => github.rest.pulls.update({ owner, repo, pull_number: number, state: 'open' }));
+                  await say(`Reopened: the linked issue is assigned to @${pr.user.login}.`);
+                } catch (e) {
+                  if (e.status !== 422) throw e;
+                  await say(`The linked issue is now assigned to @${pr.user.login}, but GitHub could not reopen this pull request (its branch was deleted or force-pushed). Open a new pull request from your branch.`);
+                }
+              }
+            };
+
+            if (context.eventName === 'workflow_dispatch') {
+              const open = await github.paginate(github.rest.pulls.list, { owner, repo, state: 'open', per_page: 100 });
+              core.notice(`${DRY ? 'Dry run' : 'Sweep'} over ${open.length} open pull requests`);
+              for (const pr of open) await evaluate(pr.number);
+            } else if (context.eventName === 'issues') {
+              // An issue was assigned: re-check that person's pull requests that mention it.
+              const who = context.payload.assignee.login;
+              const prefix = `https://github.com/${owner}/${repo}/pull/`;
+              const timeline = await github.paginate(github.rest.issues.listEventsForTimeline, { owner, repo, issue_number: context.payload.issue.number, per_page: 100 });
+              const numbers = new Set(timeline
+                .filter(e => e.event === 'cross-referenced' && e.source && e.source.issue
+                  && (e.source.issue.html_url || '').startsWith(prefix) && e.source.issue.user.login === who)
+                .map(e => e.source.issue.number));
+              for (const n of numbers) await evaluate(n);
+            } else {
+              await evaluate(context.payload.pull_request.number);
+            }

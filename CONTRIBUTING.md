@@ -9,7 +9,7 @@ Agents and people follow the same rules, and [AI_POLICY.md](AI_POLICY.md) (the o
 AI policy) applies to both. Agents work for a named human submitter, who verifies, explains and
 answers for what they produce; agent workflow is in [AGENTS.md](AGENTS.md). GitHub issues, their
 labels and their native "blocked by" dependencies are the single source of truth for what is
-open, claimed or blocked.
+open, assigned or blocked.
 
 ### Find work
 
@@ -21,8 +21,9 @@ gh issue list --repo kornia/kornia-slam --search 'label:lane:accuracy label:stat
 gh issue list --repo kornia/kornia-slam --search 'is:blocked'
 ```
 
-- `agent-ready`: fully specified; an agent may implement it without asking. A human submitter
-  verifies, explains and answers for the result. Never on the same issue as `good first issue`.
+- `agent-ready`: fully specified; an agent may implement it without asking about the spec (its
+  submitter still asks to be assigned). A human submitter verifies, explains and answers for the
+  result. Never on the same issue as `good first issue`.
 - `good first issue`: for people learning the codebase; do not solve it with AI tools.
 - `status:ready`: nothing blocks it. `status:blocked`: wait for the issues it is blocked by.
 - Dependencies are native GitHub "blocked by" relationships (issue sidebar, Relationships);
@@ -32,13 +33,17 @@ gh issue list --repo kornia/kornia-slam --search 'is:blocked'
 
 New roadmap work uses the **Roadmap item** issue form.
 
-### Claim
+### Ask to be assigned
 
-1. Check assignees, comments and linked PRs. Do not take an assigned or claimed issue.
-2. Assign yourself and comment "taking this" with a one-line plan.
-3. Open a draft PR that links the issue (`Closes #N`) within 7 days, or the claim lapses and
-   others may take the issue after saying so. Unassign yourself and comment what you learned.
-4. One claim per person at a time per issue. Your agents count as you; one agent per issue.
+1. Check assignees, comments and linked PRs. Do not ask for an issue that is already assigned.
+2. Ask on the issue to be assigned, with a one-line plan. Wait until a maintainer assigns it
+   to you; only human maintainers assign. A core maintainer's own PR assigns its unassigned
+   linked issues to them automatically.
+3. Open a draft PR that links the issue (`Closes #N`) within 7 days of the assignment, or it
+   lapses and a maintainer may assign someone else. A PR that links no issue, or an issue not
+   assigned to its author, is closed automatically and reopens when a maintainer assigns the
+   issue ([AI_POLICY.md](AI_POLICY.md) section 6).
+4. One assignment per issue. Your agents count as you; one agent per issue.
 
 ### Branches, commits, PRs
 
@@ -90,6 +95,8 @@ A core maintainer's agent goes over open PRs regularly ([AI_POLICY.md](AI_POLICY
 section 3). Its posts end in `Posted on behalf of @<maintainer> by <Agent> (<model>).` It
 reads the diff and never builds or runs your code: CI at your PR's head is the test signal.
 
+- **Assignment gate.** If your PR was closed with a "Closed automatically" comment, ask on
+  the issue to be assigned; the PR reopens when a maintainer assigns the issue to you.
 - **Whose turn.** Every PR carries one of `waiting:author` (a change request, failing
   check, conflict or unresolved thread is yours to fix), `waiting:maintainer` (we owe you
   an answer) or `status:in-progress` (draft; drafts are not reviewed).
