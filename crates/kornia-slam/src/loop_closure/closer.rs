@@ -553,7 +553,6 @@ impl<D: Descriptor> LoopAcceptance<D> {
                         &edge,
                         gravity,
                         kf_idx,
-                        candidate.kf_idx,
                         &mut outcome.gate_messages,
                     ) {
                         Some(representative)
@@ -583,7 +582,6 @@ impl<D: Descriptor> LoopAcceptance<D> {
         current: &VerifiedLoopEdge,
         gravity: Option<Vec3F64>,
         kf_idx: usize,
-        candidate_kf_idx: usize,
         log: &mut Vec<String>,
     ) -> bool {
         // A later edge can reuse the same keyframe pair with a different relative pose
@@ -604,7 +602,8 @@ impl<D: Descriptor> LoopAcceptance<D> {
             });
         let Some((query_order, candidate_order, correction)) = measured else {
             log.push(format!(
-                "[loop-reject] kf={kf_idx} candidate={candidate_kf_idx} stage=odometry_gate representative outside map"
+                "[loop-reject] kf={kf_idx} candidate={} stage=odometry_gate representative outside map",
+                current.candidate_kf_idx
             ));
             self.episode_tracker.clear_ready();
             return false;
@@ -617,7 +616,8 @@ impl<D: Descriptor> LoopAcceptance<D> {
         };
         if let GateDecision::Reject(reason) = self.odometry_gate.decide(&proposal, log) {
             log.push(format!(
-                "[loop-reject] kf={kf_idx} candidate={candidate_kf_idx} stage=odometry_gate representative: {reason}"
+                "[loop-reject] kf={kf_idx} candidate={} stage=odometry_gate representative: {reason}",
+                current.candidate_kf_idx
             ));
             self.episode_tracker.clear_ready();
             return false;
