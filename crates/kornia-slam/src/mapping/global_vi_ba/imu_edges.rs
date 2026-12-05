@@ -84,22 +84,24 @@ pub(super) struct ImuModel<'p, 'a> {
 }
 
 impl<'p, 'a> ImuModel<'p, 'a> {
+    /// `reintegrate`: each state gets its own integrations
+    /// ([`Self::reintegrates`]).
     pub(super) fn new(
         problem: &'p Problem<'a>,
-        layout: &Layout,
+        reintegrate: bool,
         edge_model: Option<ImuEdgeModel>,
     ) -> Self {
         Self {
             problem,
-            reintegrate: layout.reintegrates(),
+            reintegrate,
             edge_model,
         }
     }
 
-    /// Whether each state gets its own integrations, or the start's are kept
-    /// and corrected to first order in the bias (`FullInertialBA` after
-    /// `SetNewBias`, `Optimizer.cc:491`). With any calibration state on they
-    /// are re-integrated (ORB-SLAM3 `Preintegrated::Reintegrate`).
+    /// Whether each state gets its own integrations (ORB-SLAM3
+    /// `Preintegrated::Reintegrate`), or the start's are kept and corrected
+    /// to first order in the bias (`FullInertialBA` after `SetNewBias`,
+    /// `Optimizer.cc:491`): the `reintegrate` flag given to [`Self::new`].
     pub(super) fn reintegrates(&self) -> bool {
         self.reintegrate
     }
@@ -145,8 +147,8 @@ impl<'p, 'a> ImuModel<'p, 'a> {
 
     /// `pims` with every edge whose from-keyframe bias at `state` left the
     /// first-order range of its integration bias re-integrated, and how many;
-    /// `None` when none did. Only without a calibration state: the gyro
-    /// correction is then the identity.
+    /// `None` when none did. Only when the `reintegrate` flag is off, which
+    /// needs every gyro state off: the gyro correction is then the identity.
     pub(super) fn refreshed(
         &self,
         edges: &[ImuEdge],

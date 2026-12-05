@@ -7,6 +7,7 @@
 //! explicitly, so the result depends on the dump alone and faer's global
 //! parallelism is never touched.
 
+mod conditioning;
 mod gauge;
 mod imu_edges;
 mod problem;
@@ -17,7 +18,7 @@ mod synthetic_walk;
 #[cfg(test)]
 mod tests;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::time::Instant;
 
 use kornia_3d::pose::Pose3d;
@@ -32,7 +33,7 @@ use gauge::GaugeAnchor;
 pub(crate) use imu_edges::CHUNK_TIE;
 use imu_edges::{ImuEdge, ImuModel, build_edges};
 use problem::{Problem, State, check_dimensions, check_session};
-use reduced::{Linearization, Pattern};
+use reduced::{Linearization, Pattern, linearize_landmarks};
 
 /// Levenberg-Marquardt damping: start, bounds and factor.
 const LAMBDA_START: f64 = 1e-3;
@@ -84,6 +85,37 @@ pub struct OfflineBaConfig {
     /// IMU edge model in place of the preintegrated information and the
     /// session's gravity; `None` keeps them.
     pub imu_edge: Option<ImuEdgeModel>,
+    /// Landmarks whose active rays span less than this angle (°) lose every
+    /// observation, at the start and with each outlier stage; 0 is off.
+    pub min_parallax_deg: f64,
+    /// Landmarks nearer than this (m) along the axis of any active view lose
+    /// every observation, as for `min_parallax_deg`; 0 is off.
+    pub min_landmark_depth_m: f64,
+    /// How the LM damping moves between trials.
+    pub lambda_update: LambdaUpdate,
+    /// Re-integrate every IMU edge at every trial when only camera states
+    /// are on; `false` re-integrates only for gyro states, which enter the
+    /// preintegration, and keeps the first-order bias correction otherwise.
+    pub reintegrate_for_camera_states: bool,
+    /// Threads for the landmark linearization, elimination and
+    /// back-substitution; above 1 the result is deterministic but not
+    /// bit-identical to one thread (the sums are regrouped by chunk).
+    pub threads: usize,
+}
+
+/// The LM damping schedule.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum LambdaUpdate {
+    /// `λ / 10` after an accepted step, `λ · 10` after a refused one.
+    #[default]
+    Decade,
+    /// Nielsen's gain-ratio rule (Madsen, Nielsen and Tingleff eq. 3.14,
+    /// Ceres' `LevenbergMarquardtStrategy`): `λ · max(1/3, 1 − (2ρ − 1)³)`
+    /// after an accepted step with gain ratio `ρ`, `λ · ν, ν ← 2ν` after a
+    /// refused one. A step that the model predicts well lowers λ only by
+    /// as much as it earned, so the next trial is rarely refused.
+    GainRatio,
 }
 
 /// An IMU edge model as a pyceres-style VI-BA states it, part by part (each
@@ -158,6 +190,11 @@ impl Default for OfflineBaConfig {
             imu_noise: None,
             reprojection_cauchy_px: None,
             imu_edge: None,
+            min_parallax_deg: 0.0,
+            min_landmark_depth_m: 0.0,
+            lambda_update: LambdaUpdate::Decade,
+            reintegrate_for_camera_states: true,
+            threads: 1,
         }
     }
 }
@@ -207,6 +244,9 @@ pub struct OfflineBaReport {
     /// Observations dropped at `outlier_px`, and at `tight_outlier_px`.
     pub dropped_outlier: usize,
     pub dropped_tight_outlier: usize,
+    /// Landmarks the conditioning gate dropped (`min_parallax_deg`,
+    /// `min_landmark_depth_m`).
+    pub dropped_ill_conditioned: usize,
     /// Connected components: keyframes joined by an IMU edge or a landmark.
     pub components: usize,
     pub covisible_median: usize,
@@ -229,12 +269,18 @@ pub struct OfflineBaReport {
     pub accepted_costs: Vec<f64>,
     /// The damping each step was accepted at, one per accepted step.
     pub accepted_lambdas: Vec<f64>,
-    /// Observations the tight stage dropped in each LM iteration: a fall of
-    /// `accepted_costs` there mixes descent with removed terms.
+    /// Each accepted step's gain ratio: cost decrease over the decrease the
+    /// Gauss-Newton model predicted.
+    pub accepted_gains: Vec<f64>,
+    /// Observations the tight outlier stage and the conditioning gate
+    /// dropped in each LM iteration: a fall of `accepted_costs` there mixes
+    /// descent with removed terms.
     pub dropped_per_iteration: Vec<usize>,
     /// Damped solves (assemble, factorise, cost) of each LM iteration: a
     /// rejected trial costs as much as the accepted one.
     pub trials_per_iteration: Vec<usize>,
+    /// Wall time of the solve by phase, every trial summed.
+    pub phase_ms: PhaseMs,
     /// The cost by term at the start and at the end.
     pub initial_terms: CostTerms,
     pub final_terms: CostTerms,
@@ -244,6 +290,23 @@ pub struct OfflineBaReport {
     pub gyro_scale_pct: Option<[f64; 3]>,
     /// Shear xy, xz, yz (mrad).
     pub gyro_shear_mrad: Option<[f64; 3]>,
+}
+
+/// Wall time (ms) of the LM phases over one solve.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct PhaseMs {
+    /// IMU and prior linearization, landmark linearization and Schur
+    /// elimination into the reduced system.
+    pub assemble: f64,
+    /// Sparse Cholesky of the reduced system and the pose/calibration solve.
+    pub factor: f64,
+    /// Landmark steps from the pose and calibration steps.
+    pub back_substitution: f64,
+    /// IMU re-integration of a trial state.
+    pub integrate: f64,
+    /// Cost of a trial state.
+    pub cost: f64,
 }
 
 /// An offline cost split by term; the terms sum to the cost up to rounding.
@@ -344,7 +407,12 @@ pub fn offline_visual_inertial_ba(
         problem.gravity = problem.gravity * (magnitude / problem.gravity.length());
     }
     let edges = build_edges(&problem);
-    let imu = ImuModel::new(&problem, &layout, config.imu_edge);
+    let reintegrate = if config.reintegrate_for_camera_states {
+        layout.reintegrates()
+    } else {
+        layout.imu_reintegrates()
+    };
+    let imu = ImuModel::new(&problem, reintegrate, config.imu_edge);
     let mut report = OfflineBaReport {
         keyframes: start.keyframes.len(),
         observations: problem.observations.len(),
@@ -353,6 +421,9 @@ pub fn offline_visual_inertial_ba(
     let solves = config.max_iterations > 0 && !start.keyframes.is_empty();
     if solves {
         report.dropped_outlier = problem.drop_outliers(&start, &layout, config.outlier_px);
+        report.dropped_ill_conditioned = config
+            .drop_ill_conditioned(&problem, &start, &layout)
+            .landmarks;
     }
     let imu_pairs: Vec<(usize, usize)> = edges.iter().map(|e| (e.from, e.to)).collect();
     let observers = problem.observers();
@@ -367,6 +438,7 @@ pub fn offline_visual_inertial_ba(
         imu_pairs: &imu_pairs,
         gauge: RefCell::new(gauge),
         config,
+        phases: Cell::new(PhaseMs::default()),
     };
     let pims = imu.integrate_all(&edges, &start, &layout);
     report.imu_rot_whitened0 = imu.mean_rotation_whitened(&edges, &pims, &start);
@@ -378,7 +450,9 @@ pub fn offline_visual_inertial_ba(
         report.nnz_reduced = pattern.nnz();
         report.nnz_factor = pattern.nnz_factor();
         report.covisible_median = pattern.covisible_median();
-        solve.run(&pattern, start, pims, &mut report)?
+        let solved = solve.run(&pattern, start, pims, &mut report)?;
+        report.phase_ms = solve.phases.get();
+        solved
     } else {
         (start, pims)
     };
@@ -398,6 +472,22 @@ pub fn offline_visual_inertial_ba(
     })
 }
 
+impl OfflineBaConfig {
+    fn drop_ill_conditioned(
+        &self,
+        problem: &Problem,
+        state: &State,
+        layout: &Layout,
+    ) -> conditioning::Dropped {
+        problem.drop_ill_conditioned(
+            state,
+            layout,
+            self.min_parallax_deg,
+            self.min_landmark_depth_m,
+        )
+    }
+}
+
 /// What one solve reads; only the gauge changes, when an outlier stage
 /// splits a component.
 struct Solve<'s, 'a> {
@@ -408,15 +498,84 @@ struct Solve<'s, 'a> {
     imu_pairs: &'s [(usize, usize)],
     gauge: RefCell<Vec<GaugeAnchor>>,
     config: &'s OfflineBaConfig,
+    phases: Cell<PhaseMs>,
 }
 
 /// An accepted step: the new state, its integrations when they changed
-/// (every state's own with a calibration state, else the edges whose bias
-/// left the first-order range, re-integrated), its cost, how many edges
-/// were re-integrated for the bias, and the damping it was accepted at.
-type Accepted = (State, Option<Vec<PreintegratedImu>>, f64, usize, f64);
+/// (every edge re-integrated at the state when the IMU model's
+/// `reintegrate` flag is set, else the edges whose bias left the
+/// first-order range), its cost, how many edges
+/// were re-integrated for the bias, the damping it was accepted at and its
+/// gain ratio.
+type Accepted = (State, Option<Vec<PreintegratedImu>>, f64, usize, f64, f64);
+
+/// The LM damping `λ` and, for [`LambdaUpdate::GainRatio`], its refusal
+/// factor `ν`.
+struct Damping {
+    lambda: f64,
+    nu: f64,
+    rule: LambdaUpdate,
+}
+
+impl Damping {
+    fn start(rule: LambdaUpdate) -> Self {
+        Self {
+            lambda: LAMBDA_START,
+            nu: 2.0,
+            rule,
+        }
+    }
+
+    /// After a step accepted with gain ratio `gain` (actual over model
+    /// decrease, [`gain_ratio`]). A NaN or negative gain counts as 0; `+∞`
+    /// takes the largest decrease, 1/3.
+    fn accept(&mut self, gain: f64) {
+        self.lambda = match self.rule {
+            LambdaUpdate::Decade => self.lambda / LAMBDA_FACTOR,
+            LambdaUpdate::GainRatio => {
+                self.nu = 2.0;
+                let gain = if gain.is_nan() { 0.0 } else { gain.max(0.0) };
+                self.lambda * (1.0 / 3.0_f64).max(1.0 - (2.0 * gain - 1.0).powi(3))
+            }
+        }
+        .clamp(LAMBDA_MIN, LAMBDA_MAX);
+    }
+
+    fn refuse(&mut self) {
+        match self.rule {
+            LambdaUpdate::Decade => self.lambda *= LAMBDA_FACTOR,
+            LambdaUpdate::GainRatio => {
+                self.lambda *= self.nu;
+                self.nu *= 2.0;
+            }
+        }
+    }
+}
+
+/// The cost decrease `actual` over the model's `model`, for an accepted
+/// step (`actual > 0`): `+∞` when the model predicted none, 0 when it
+/// predicted a rise or is NaN.
+fn gain_ratio(actual: f64, model: f64) -> f64 {
+    if model > 0.0 {
+        actual / model
+    } else if model == 0.0 && actual > 0.0 {
+        f64::INFINITY
+    } else {
+        0.0
+    }
+}
 
 impl Solve<'_, '_> {
+    /// Runs `f`, adding its wall time to the phase `at` picks.
+    fn timed<T>(&self, at: fn(&mut PhaseMs) -> &mut f64, f: impl FnOnce() -> T) -> T {
+        let started = Instant::now();
+        let out = f();
+        let mut phases = self.phases.get();
+        *at(&mut phases) += started.elapsed().as_secs_f64() * 1e3;
+        self.phases.set(phases);
+        out
+    }
+
     fn priors(&self, state: &State) -> Vec<PriorRow> {
         offline_prior_rows(self.layout, &self.config.calibration, &state.calibration)
     }
@@ -472,11 +631,16 @@ impl Solve<'_, '_> {
         cost: &mut f64,
         report: &mut OfflineBaReport,
     ) -> usize {
-        let dropped = self
+        let tight = self
             .problem
             .drop_outliers(state, self.layout, self.config.tight_outlier_px);
+        report.dropped_tight_outlier += tight;
+        let gated = self
+            .config
+            .drop_ill_conditioned(self.problem, state, self.layout);
+        report.dropped_ill_conditioned += gated.landmarks;
+        let dropped = tight + gated.observations;
         if dropped > 0 {
-            report.dropped_tight_outlier += dropped;
             let observers = self.problem.observers();
             let gauge = self
                 .problem
@@ -502,7 +666,7 @@ impl Solve<'_, '_> {
     ) -> Result<(State, Vec<PreintegratedImu>), OfflineBaError> {
         let config = self.config;
         let mut cost = report.initial_cost;
-        let mut lambda = LAMBDA_START;
+        let mut damping = Damping::start(config.lambda_update);
         let mut tightened = false;
         let mut stop = OfflineStop::IterationCap;
         for iteration in 1..=config.max_iterations {
@@ -516,13 +680,20 @@ impl Solve<'_, '_> {
             };
             report.dropped_per_iteration.push(dropped);
             let mut trials = 0;
-            let step = self.iterate(pattern, &state, &pims, cost, &mut lambda, &mut trials);
+            let step = self.iterate(pattern, &state, &pims, cost, &mut damping, &mut trials);
             report.trials_per_iteration.push(trials);
             report
                 .iteration_ms
                 .push(started.elapsed().as_secs_f64() * 1e3);
             let (converged, reason) = match step {
-                Ok(Some((candidate, candidate_pims, candidate_cost, refreshed, damping))) => {
+                Ok(Some((
+                    candidate,
+                    candidate_pims,
+                    candidate_cost,
+                    refreshed,
+                    accepted_at,
+                    gain,
+                ))) => {
                     report.iterations = iteration;
                     report.accepted_steps += 1;
                     let decrease = (cost - candidate_cost) / cost.max(f64::MIN_POSITIVE);
@@ -533,7 +704,8 @@ impl Solve<'_, '_> {
                         pims = candidate_pims;
                     }
                     report.accepted_costs.push(cost);
-                    report.accepted_lambdas.push(damping);
+                    report.accepted_lambdas.push(accepted_at);
+                    report.accepted_gains.push(gain);
                     (
                         decrease < config.relative_cost_tolerance,
                         OfflineStop::Converged,
@@ -556,7 +728,7 @@ impl Solve<'_, '_> {
                     *last += early;
                 }
                 tightened = true;
-                lambda = LAMBDA_START;
+                damping = Damping::start(config.lambda_update);
             }
         }
         report.final_cost = cost;
@@ -571,16 +743,21 @@ impl Solve<'_, '_> {
         state: &State,
         pims: &[PreintegratedImu],
         cost: f64,
-        lambda: &mut f64,
+        damping: &mut Damping,
         trials: &mut usize,
     ) -> Result<Option<Accepted>, OfflineBaError> {
-        let imu: Vec<_> = self
-            .edges
-            .iter()
-            .zip(pims)
-            .map(|(edge, pim)| self.imu.linearize(edge, pim, state, self.layout))
-            .collect();
-        let priors = self.priors(state);
+        // Linearized once here; each damping trial only damps and eliminates.
+        let (imu, priors, landmarks) = self.timed(
+            |p| &mut p.assemble,
+            || {
+                let imu: Vec<_> = (self.edges.iter().zip(pims))
+                    .map(|(edge, pim)| self.imu.linearize(edge, pim, state, self.layout))
+                    .collect();
+                let landmarks =
+                    linearize_landmarks(self.problem, state, self.layout, self.config.threads);
+                (imu, self.priors(state), landmarks)
+            },
+        );
         let gauge = self.gauge.borrow();
         let linearization = Linearization {
             problem: self.problem,
@@ -590,10 +767,12 @@ impl Solve<'_, '_> {
             imu: &imu,
             gauge: &gauge,
             priors: &priors,
+            landmarks: &landmarks,
             landmark_damping_floor: self.config.landmark_damping_floor,
             fix_poses: self.config.fix_poses,
+            threads: self.config.threads,
         };
-        self.damped_step(&linearization, pattern, pims, cost, lambda, trials)
+        self.damped_step(&linearization, pattern, pims, cost, damping, trials)
     }
 
     /// Raises the damping until a step lowers the cost; `Ok(None)` when none
@@ -604,51 +783,70 @@ impl Solve<'_, '_> {
         pattern: &Pattern,
         pims: &[PreintegratedImu],
         cost: f64,
-        lambda: &mut f64,
+        damping: &mut Damping,
         trials: &mut usize,
     ) -> Result<Option<Accepted>, OfflineBaError> {
         let mut factorised = false;
         let mut last_error = None;
-        while *lambda <= LAMBDA_MAX {
+        while damping.lambda <= LAMBDA_MAX {
             *trials += 1;
-            match linearization.assemble(pattern, *lambda).solve(pattern) {
+            let lambda = damping.lambda;
+            let system = self.timed(
+                |p| &mut p.assemble,
+                || linearization.assemble(pattern, lambda),
+            );
+            match self.timed(|p| &mut p.factor, || system.solve(pattern)) {
                 Ok((dx, dc)) => {
                     factorised = true;
-                    let dl = linearization.landmark_steps(*lambda, &dx, &dc);
+                    let (dl, landmark_model) = self.timed(
+                        |p| &mut p.back_substitution,
+                        || linearization.landmark_steps(lambda, &dx, &dc),
+                    );
                     let candidate = linearization.state.retracted(&dx, &dl, &dc);
                     // A mirrored focal (`1 + s <= 0`) can still lower the cost.
                     if !candidate.calibration.is_admissible(self.layout) {
-                        *lambda *= LAMBDA_FACTOR;
+                        damping.refuse();
                         continue;
                     }
                     // The trial is judged on the edges it would be accepted
                     // with, so the descent test and `decrease` read one objective.
-                    let (candidate_pims, refreshed) = if self.imu.reintegrates() {
-                        let all = self.imu.integrate_all(self.edges, &candidate, self.layout);
-                        (Some(all), 0)
-                    } else {
-                        self.imu
-                            .refreshed(self.edges, pims, &candidate)
-                            .map_or((None, 0), |(pims, n)| (Some(pims), n))
-                    };
-                    let candidate_cost =
-                        self.cost(&candidate, candidate_pims.as_deref().unwrap_or(pims));
+                    let (candidate_pims, refreshed) = self.timed(
+                        |p| &mut p.integrate,
+                        || {
+                            if self.imu.reintegrates() {
+                                let all =
+                                    self.imu.integrate_all(self.edges, &candidate, self.layout);
+                                (Some(all), 0)
+                            } else {
+                                self.imu
+                                    .refreshed(self.edges, pims, &candidate)
+                                    .map_or((None, 0), |(pims, n)| (Some(pims), n))
+                            }
+                        },
+                    );
+                    let candidate_cost = self.timed(
+                        |p| &mut p.cost,
+                        || self.cost(&candidate, candidate_pims.as_deref().unwrap_or(pims)),
+                    );
                     // A NaN cost is refused too.
                     if candidate_cost < cost {
-                        let accepted_at = *lambda;
-                        *lambda = (*lambda / LAMBDA_FACTOR).max(LAMBDA_MIN);
+                        let model =
+                            0.5 * (system.model_decrease(lambda, &dx, &dc) + landmark_model);
+                        let gain = gain_ratio(cost - candidate_cost, model);
+                        damping.accept(gain);
                         return Ok(Some((
                             candidate,
                             candidate_pims,
                             candidate_cost,
                             refreshed,
-                            accepted_at,
+                            lambda,
+                            gain,
                         )));
                     }
                 }
                 Err(error) => last_error = Some(error),
             }
-            *lambda *= LAMBDA_FACTOR;
+            damping.refuse();
         }
         match (factorised, last_error) {
             (false, Some(error)) => Err(error),

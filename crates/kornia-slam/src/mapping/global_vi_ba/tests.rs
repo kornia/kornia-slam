@@ -621,6 +621,20 @@ fn offline_settings_are_checked_by_field() {
     );
     refused(
         OfflineBaConfig {
+            threads: 0,
+            ..OfflineBaConfig::default()
+        },
+        "offline_ba.threads",
+    );
+    refused(
+        OfflineBaConfig {
+            min_parallax_deg: -1.0,
+            ..OfflineBaConfig::default()
+        },
+        "offline_ba.min_parallax_deg",
+    );
+    refused(
+        OfflineBaConfig {
             reprojection_cauchy_px: Some(0.0),
             ..OfflineBaConfig::default()
         },
@@ -816,7 +830,7 @@ fn bias_chunks_and_whitening_set_the_edge_information() {
         }),
         ..ImuEdgeModel::default()
     };
-    let imu = ImuModel::new(&problem, &layout, Some(model));
+    let imu = ImuModel::new(&problem, layout.reintegrates(), Some(model));
     let pims = imu.integrate_all(&edges, &start, &layout);
     let (gyro_walk, accel_walk) = (
         problem.noise.gyro_bias_noise,
@@ -1742,5 +1756,252 @@ fn the_border_solve_is_faers_llt_bit_for_bit() {
     let got = super::reduced::dense_solve(s, rhs).unwrap();
     for (i, v) in got.iter().enumerate() {
         assert_eq!(v.to_bits(), expected[(i, 0)].to_bits(), "entry {i}");
+    }
+}
+
+/// Adds a landmark at `x` (world) seen by `keyframes` at their dumped poses.
+fn add_landmark(session: &mut SessionDump, x: Vec3F64, keyframes: std::ops::Range<usize>) {
+    let idx = session.landmarks.len() as u32;
+    session.landmarks.push(SessionLandmark {
+        idx,
+        position_world: x.to_array(),
+    });
+    for kf in &mut session.keyframes[keyframes] {
+        let mut seen = observations(&[x], &kf.pose_cw.to_pose());
+        seen[0].landmark = idx;
+        kf.observations.extend(seen);
+    }
+}
+
+/// The conditioning gate drops a landmark 500 m out (0.3° of parallax over
+/// the walk) and one 5 cm in front of the first camera, every observation
+/// of each, and keeps the wall.
+#[test]
+fn the_conditioning_gate_drops_a_far_and_a_near_landmark() {
+    use super::conditioning::Dropped;
+    let mut session = synthetic_session(0.0);
+    let wall_observations: usize = session.keyframes.iter().map(|k| k.observations.len()).sum();
+    add_landmark(&mut session, Vec3F64::new(0.0, 0.0, 500.0), 0..9);
+    add_landmark(&mut session, Vec3F64::new(0.0, 0.0, 0.05), 0..2);
+    let layout = Layout::offline(&OfflineCalibrationConfig::default(), 1);
+    let (problem, start) = Problem::new(&session, VisualInformation::Unit, &layout).unwrap();
+    let far = problem.drop_ill_conditioned(&start, &layout, 1.0, 0.0);
+    assert_eq!(
+        far,
+        Dropped {
+            landmarks: 1,
+            observations: 9
+        }
+    );
+    let near = problem.drop_ill_conditioned(&start, &layout, 1.0, 0.1);
+    assert_eq!(
+        near,
+        Dropped {
+            landmarks: 1,
+            observations: 2
+        }
+    );
+    let active = (0..problem.observations.len())
+        .filter(|&o| problem.is_active(o))
+        .count();
+    assert_eq!(active, wall_observations);
+}
+
+/// A landmark with a stereo depth observation is fixed along its rays, so
+/// the parallax test keeps it however narrow they are.
+#[test]
+fn a_landmark_with_depth_is_not_dropped_for_parallax() {
+    let mut session = synthetic_session(0.0);
+    add_landmark(&mut session, Vec3F64::new(0.0, 0.0, 500.0), 0..9);
+    let first = &mut session.keyframes[0];
+    first.observations.last_mut().unwrap().depth = Some(500.0);
+    let layout = Layout::offline(&OfflineCalibrationConfig::default(), 1);
+    let (problem, start) = Problem::new(&session, VisualInformation::Unit, &layout).unwrap();
+    let dropped = problem.drop_ill_conditioned(&start, &layout, 1.0, 0.0);
+    assert_eq!(dropped, super::conditioning::Dropped::default());
+}
+
+/// Off by default; on, the solve reports the gated landmark and still
+/// returns to the truth.
+#[test]
+fn a_gated_solve_reports_its_drops_and_converges() {
+    let mut session = synthetic_session(0.03);
+    add_landmark(&mut session, Vec3F64::new(0.0, 0.0, 500.0), 0..9);
+    assert_eq!(
+        solve(&session, &uncapped()).report.dropped_ill_conditioned,
+        0
+    );
+    let gated = solve(
+        &session,
+        &OfflineBaConfig {
+            min_parallax_deg: 1.0,
+            min_landmark_depth_m: 0.1,
+            ..uncapped()
+        },
+    );
+    assert_eq!(gated.report.dropped_ill_conditioned, 1);
+    for (pose, kf) in gated.body_poses.iter().zip(&session.keyframes) {
+        let error = (pose.translation + body_position(kf.timestamp_sec)).length();
+        assert!(
+            error < 1e-4,
+            "keyframe at {} s off by {error} m",
+            kf.timestamp_sec
+        );
+    }
+}
+
+/// The phase times are filled and fit inside the iterations' wall time.
+#[test]
+fn the_report_times_each_phase() {
+    let report = solve(&synthetic_session(0.03), &uncapped()).report;
+    let p = report.phase_ms;
+    for (name, ms) in [
+        ("assemble", p.assemble),
+        ("factor", p.factor),
+        ("back_substitution", p.back_substitution),
+        ("cost", p.cost),
+    ] {
+        assert!(ms > 0.0, "{name} {ms}");
+    }
+    let phases = p.assemble + p.factor + p.back_substitution + p.integrate + p.cost;
+    let total: f64 = report.iteration_ms.iter().sum();
+    assert!(phases <= total, "{phases} > {total}");
+}
+
+/// The decade rule moves λ by 10 both ways; the gain-ratio rule lowers it
+/// by at most 3 on a step the model predicted, keeps it on a step that
+/// earned half the prediction, and doubles its factor on each refusal.
+#[test]
+fn the_damping_rules_move_lambda_as_documented() {
+    let mut decade = Damping::start(LambdaUpdate::Decade);
+    decade.accept(1.0);
+    assert_eq!(decade.lambda, LAMBDA_START / 10.0);
+    decade.refuse();
+    assert_eq!(decade.lambda, LAMBDA_START / 10.0 * 10.0);
+    let mut gain = Damping::start(LambdaUpdate::GainRatio);
+    gain.accept(1.0);
+    assert_eq!(gain.lambda, LAMBDA_START / 3.0);
+    gain.accept(0.5);
+    assert_eq!(gain.lambda, LAMBDA_START / 3.0);
+    gain.refuse();
+    gain.refuse();
+    assert_eq!(gain.lambda, LAMBDA_START / 3.0 * 2.0 * 4.0);
+    gain.accept(f64::NAN);
+    assert_eq!(gain.nu, 2.0);
+}
+
+/// The gain ratio's edge cases: a step the model saw no decrease for but
+/// that lowered the cost is the best case (λ / 3); a model rise or a NaN
+/// is the worst accepted case (λ · 2); λ stays in its bounds.
+#[test]
+fn the_gain_ratio_edge_cases_keep_lambda_bounded() {
+    assert_eq!(gain_ratio(1.0, 0.0), f64::INFINITY);
+    assert_eq!(gain_ratio(1.0, -1.0), 0.0);
+    assert_eq!(gain_ratio(1.0, f64::NAN), 0.0);
+    assert_eq!(gain_ratio(1.0, 2.0), 0.5);
+    let accepted = |gain| {
+        let mut damping = Damping::start(LambdaUpdate::GainRatio);
+        damping.accept(gain);
+        damping.lambda
+    };
+    assert_eq!(accepted(f64::INFINITY), LAMBDA_START / 3.0);
+    assert_eq!(accepted(f64::NAN), LAMBDA_START * 2.0);
+    assert_eq!(accepted(-1.0), LAMBDA_START * 2.0);
+    let mut damping = Damping::start(LambdaUpdate::GainRatio);
+    damping.lambda = LAMBDA_MAX;
+    damping.accept(0.0);
+    assert_eq!(damping.lambda, LAMBDA_MAX);
+    damping.lambda = LAMBDA_MIN;
+    damping.accept(1.0);
+    assert_eq!(damping.lambda, LAMBDA_MIN);
+}
+
+/// Near the truth the problem is almost quadratic: the first step's gain
+/// ratio is near 1, so the model decrease is the one the cost sees; the
+/// gain-ratio solve also returns to the truth.
+#[test]
+fn the_gain_ratio_reads_the_model_decrease() {
+    let session = synthetic_session(0.001);
+    let decade = solve(&session, &uncapped());
+    let first = decade.report.accepted_gains[0];
+    assert!((first - 1.0).abs() < 0.05, "gain {first}");
+    let config = OfflineBaConfig {
+        lambda_update: LambdaUpdate::GainRatio,
+        ..uncapped()
+    };
+    let result = solve(&synthetic_session(0.03), &config);
+    for (pose, kf) in result.body_poses.iter().zip(&session.keyframes) {
+        let error = (pose.translation + body_position(kf.timestamp_sec)).length();
+        assert!(
+            error < 1e-4,
+            "keyframe at {} s off by {error} m",
+            kf.timestamp_sec
+        );
+    }
+}
+
+/// With camera states only, `reintegrate_for_camera_states: false` keeps
+/// the first-order bias correction; a gyro state still re-integrates.
+#[test]
+fn camera_states_alone_can_keep_the_first_order_integrations() {
+    let session = synthetic_session(0.03);
+    let camera_only = OfflineBaConfig {
+        calibration: rotation_and_focal(2),
+        reintegrate_for_camera_states: false,
+        ..uncapped()
+    };
+    let layout = Layout::offline(&camera_only.calibration, 1);
+    assert!(layout.reintegrates() && !layout.imu_reintegrates());
+    let result = solve(&session, &camera_only);
+    let reintegrated = solve(
+        &session,
+        &OfflineBaConfig {
+            reintegrate_for_camera_states: true,
+            ..camera_only
+        },
+    );
+    assert_ne!(
+        result.report.final_cost.to_bits(),
+        reintegrated.report.final_cost.to_bits()
+    );
+    for (pose, kf) in result.body_poses.iter().zip(&session.keyframes) {
+        let error = (pose.translation + body_position(kf.timestamp_sec)).length();
+        assert!(
+            error < 1e-3,
+            "keyframe at {} s off by {error} m",
+            kf.timestamp_sec
+        );
+    }
+    let gyro = OfflineCalibrationConfig {
+        gyro_intrinsics: Some(GyroIntrinsicsPrior { sigma: 1e-3 }),
+        ..OfflineCalibrationConfig::default()
+    };
+    assert!(Layout::offline(&gyro, 1).imu_reintegrates());
+}
+
+/// Two threads solve to the truth, and two 2-thread solves agree bit for
+/// bit: the chunk sums are added in a fixed order.
+#[test]
+fn a_two_thread_solve_is_deterministic_and_converges() {
+    let session = synthetic_session(0.03);
+    let config = OfflineBaConfig {
+        threads: 2,
+        ..uncapped()
+    };
+    let (a, b) = (solve(&session, &config), solve(&session, &config));
+    assert_eq!(a.report.final_cost.to_bits(), b.report.final_cost.to_bits());
+    for ((pa, pb), kf) in a
+        .body_poses
+        .iter()
+        .zip(&b.body_poses)
+        .zip(&session.keyframes)
+    {
+        assert_eq!(pa.translation, pb.translation);
+        let error = (pa.translation + body_position(kf.timestamp_sec)).length();
+        assert!(
+            error < 1e-4,
+            "keyframe at {} s off by {error} m",
+            kf.timestamp_sec
+        );
     }
 }
