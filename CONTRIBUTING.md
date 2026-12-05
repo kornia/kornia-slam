@@ -25,7 +25,13 @@ gh issue list --repo kornia/kornia-slam --search 'is:blocked'
   submitter still asks to be assigned). A human submitter verifies, explains and answers for the
   result. Never on the same issue as `good first issue`.
 - `good first issue`: for people learning the codebase; do not solve it with AI tools.
-- `status:ready`: nothing blocks it. `status:blocked`: wait for the issues it is blocked by.
+- `status:ready`: sorted and unblocked; ask on the issue to be assigned. `status:blocked`: wait
+  for the issues it is blocked by.
+- `status:in-progress`: on an issue, assigned; on a PR, a draft. On issues the assignment
+  workflow keeps it: assigning replaces `triage`, `assignment:requested` and every other
+  `status:*` label with it, and removing the last assignee turns it into `status:ready`.
+- `assignment:requested`: someone asked to be assigned; a core maintainer decides. No answer
+  after 14 days means not now.
 - Dependencies are native GitHub "blocked by" relationships (issue sidebar, Relationships);
   they work across repositories, e.g. on a kornia-rs issue. `is:blocked` lists blocked issues.
 - `status:needs-data`: the decision needs dataset runs; a maintainer runs or schedules them.
@@ -36,14 +42,21 @@ New roadmap work uses the **Roadmap item** issue form.
 ### Ask to be assigned
 
 1. Check assignees, comments and linked PRs. Do not ask for an issue that is already assigned.
-2. Ask on the issue to be assigned, with a one-line plan. Wait until a maintainer assigns it
-   to you; only human maintainers assign. A core maintainer's own PR assigns its unassigned
+2. Ask on the issue to be assigned, with a one-line plan. Wait until a core maintainer assigns
+   it to you; only human core maintainers assign. Asking gives no right to the issue; no answer
+   after 14 days means not now. A maintainer's agent may mark your request with
+   `assignment:requested`. It does not mark a request from someone who already holds 2 open
+   assignments, or a `good first issue` request from someone with a merged PR. A core maintainer's own PR assigns its unassigned
    linked issues to them automatically.
-3. Open a draft PR that links the issue (`Closes #N`) within 7 days of the assignment, or it
-   lapses and a maintainer may assign someone else. A PR that links no issue, or an issue not
-   assigned to its author, is closed automatically and reopens when a maintainer assigns the
-   issue ([AI_POLICY.md](AI_POLICY.md) section 6).
-4. One assignment per issue. Your agents count as you; one agent per issue.
+3. An issue assigned only to core maintainers is reserved: its description starts with
+   `**Reserved for maintainer**`, and it is not open for requests or outside PRs.
+4. Open a draft PR that links the issue (`Closes #N`) within 7 days of the assignment, or it
+   lapses and a core maintainer may assign someone else. A PR that links no issue, or an issue
+   a core maintainer did not assign to its author, is closed automatically. It reopens when a
+   core maintainer assigns the issue, or on an edit of the description after that
+   ([AI_POLICY.md](AI_POLICY.md) section 6). Do not open a second PR instead. `Part of #N` counts only when the PR closes nothing. The core maintainers
+   and the bot accounts listed in `.github/workflows/issue-assignment.yml` are exempt.
+5. One assignment per issue. Your agents count as you; one agent per issue.
 
 ### Branches, commits, PRs
 
@@ -96,7 +109,8 @@ section 3). Its posts end in `Posted on behalf of @<maintainer> by <Agent> (<mod
 reads the diff and never builds or runs your code: CI at your PR's head is the test signal.
 
 - **Assignment gate.** If your PR was closed with a "Closed automatically" comment, ask on
-  the issue to be assigned; the PR reopens when a maintainer assigns the issue to you.
+  the issue to be assigned; the PR reopens when a core maintainer assigns the issue to you,
+  or when you edit the description after that. Do not open a second PR instead.
 - **Whose turn.** Every PR carries one of `waiting:author` (a change request, failing
   check, conflict or unresolved thread is yours to fix), `waiting:maintainer` (we owe you
   an answer) or `status:in-progress` (draft; drafts are not reviewed).
