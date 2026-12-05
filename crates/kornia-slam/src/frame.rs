@@ -65,14 +65,8 @@ pub struct RigFeatures {
 }
 
 impl<D> Frame<D> {
-    /// Builds a frame from the fields a downstream caller could set before
-    /// the cached raw fisheye keypoints were added. The cache starts empty,
-    /// so flow keypoints come from `features.keypoints_xy`.
-    ///
-    /// `Frame` used to be constructible with a struct literal outside this
-    /// crate. The new `keypoints_raw` field is crate private, so those callers
-    /// should call this constructor and then assign the other public fields
-    /// instead of naming the cache.
+    /// Builds a frame from the core observation fields, with every cache
+    /// empty and flow keypoints coming from `features.keypoints_xy`.
     pub fn new(
         idx: usize,
         features: Features<D>,
