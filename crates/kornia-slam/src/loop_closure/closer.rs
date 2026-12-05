@@ -547,56 +547,19 @@ impl<D: Descriptor> LoopAcceptance<D> {
                 .observe(query_order, candidate_order, edge.clone());
             return match decision {
                 LoopEpisodeDecision::Ready { representative, .. } => {
-                    if self.odometry_gate.is_enabled() {
-                        let order_of = |kf_idx: usize| {
-                            map.keyframes()
-                                .iter()
-                                .position(|keyframe| keyframe.frame.idx == kf_idx)
-                        };
-                        let (Some(rep_query_order), Some(rep_candidate_order)) = (
-                            order_of(representative.query_kf_idx),
-                            order_of(representative.candidate_kf_idx),
-                        ) else {
-                            outcome.gate_messages.push(format!(
-                                "[loop-reject] kf={kf_idx} candidate={} stage=odometry_gate representative outside map",
-                                candidate.kf_idx
-                            ));
-                            self.episode_tracker.clear_ready();
-                            return None;
-                        };
-                        let Some(correction) = loop_correction(
-                            map,
-                            rep_query_order,
-                            rep_candidate_order,
-                            &representative,
-                            gravity,
-                        ) else {
-                            outcome.gate_messages.push(format!(
-                                "[loop-reject] kf={kf_idx} candidate={} stage=odometry_gate representative outside map",
-                                candidate.kf_idx
-                            ));
-                            self.episode_tracker.clear_ready();
-                            return None;
-                        };
-                        let proposal = LoopProposal {
-                            edge: &representative,
-                            correction,
-                            query_order: rep_query_order,
-                            candidate_order: rep_candidate_order,
-                        };
-                        if let GateDecision::Reject(reason) = self
-                            .odometry_gate
-                            .decide(&proposal, &mut outcome.gate_messages)
-                        {
-                            outcome.gate_messages.push(format!(
-                                "[loop-reject] kf={kf_idx} candidate={} stage=odometry_gate representative: {reason}",
-                                candidate.kf_idx
-                            ));
-                            self.episode_tracker.clear_ready();
-                            return None;
-                        }
+                    if self.recheck_ready_representative(
+                        map,
+                        &representative,
+                        &edge,
+                        gravity,
+                        kf_idx,
+                        candidate.kf_idx,
+                        &mut outcome.gate_messages,
+                    ) {
+                        Some(representative)
+                    } else {
+                        None
                     }
-                    Some(representative)
                 }
                 held => {
                     outcome.gate_messages.push(format!(
@@ -608,6 +571,58 @@ impl<D: Descriptor> LoopAcceptance<D> {
             };
         }
         None
+    }
+
+    /// Rechecks a ready representative against the current map. A stored edge can be stale
+    /// when the map moved after it was measured; clearing the ready episode lets a later
+    /// in-budget detection close the loop.
+    fn recheck_ready_representative(
+        &mut self,
+        map: &Map<D>,
+        representative: &VerifiedLoopEdge,
+        current: &VerifiedLoopEdge,
+        gravity: Option<Vec3F64>,
+        kf_idx: usize,
+        candidate_kf_idx: usize,
+        log: &mut Vec<String>,
+    ) -> bool {
+        // A later edge can reuse the same keyframe pair with a different relative pose
+        // after the map moved, so compare the whole edge rather than the pair.
+        if !self.odometry_gate.is_enabled() || representative == current {
+            return true;
+        }
+        let order_of = |kf_idx: usize| {
+            map.keyframes()
+                .iter()
+                .position(|keyframe| keyframe.frame.idx == kf_idx)
+        };
+        let measured = order_of(representative.query_kf_idx)
+            .zip(order_of(representative.candidate_kf_idx))
+            .and_then(|(query_order, candidate_order)| {
+                loop_correction(map, query_order, candidate_order, representative, gravity)
+                    .map(|correction| (query_order, candidate_order, correction))
+            });
+        let Some((query_order, candidate_order, correction)) = measured else {
+            log.push(format!(
+                "[loop-reject] kf={kf_idx} candidate={candidate_kf_idx} stage=odometry_gate representative outside map"
+            ));
+            self.episode_tracker.clear_ready();
+            return false;
+        };
+        let proposal = LoopProposal {
+            edge: representative,
+            correction,
+            query_order,
+            candidate_order,
+        };
+        if let GateDecision::Reject(reason) = self.odometry_gate.decide(&proposal, log) {
+            log.push(format!(
+                "[loop-reject] kf={kf_idx} candidate={candidate_kf_idx} stage=odometry_gate representative: {reason}"
+            ));
+            self.episode_tracker.clear_ready();
+            return false;
+        }
+        true
     }
 
     /// Drops the loops whose keyframes left the map, as a reset or a keyframe removal leaves
