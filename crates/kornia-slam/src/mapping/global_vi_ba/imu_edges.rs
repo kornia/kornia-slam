@@ -14,6 +14,7 @@ use kornia_factors::inertial::preintegration::{
 use kornia_sensors::imu::{ImuBias, ImuMeasurement, PreintegratedImu};
 
 use super::problem::{Problem, State};
+use super::{ChunkWalk, ImuEdgeModel};
 use crate::mapping::ba::REPROPAGATE_BIAS_THRESHOLD;
 use crate::mapping::ba::calibration_states::{
     GYRO_STEP, GyroIntrinsics, Layout, corrected_samples,
@@ -71,17 +72,27 @@ pub(super) struct ImuLinearization {
     pub(super) j_calibration: Vec<(usize, Vec15F64)>,
 }
 
-/// How the edges are integrated.
+/// Inside a bias chunk the biases are tied at this fraction of the chunk
+/// walk: the per-keyframe biases stand in for one shared chunk bias.
+pub(crate) const CHUNK_TIE: f64 = 0.01;
+
+/// How the edges are integrated and weighted.
 pub(super) struct ImuModel<'p, 'a> {
     problem: &'p Problem<'a>,
     reintegrate: bool,
+    edge_model: Option<ImuEdgeModel>,
 }
 
 impl<'p, 'a> ImuModel<'p, 'a> {
-    pub(super) fn new(problem: &'p Problem<'a>, layout: &Layout) -> Self {
+    pub(super) fn new(
+        problem: &'p Problem<'a>,
+        layout: &Layout,
+        edge_model: Option<ImuEdgeModel>,
+    ) -> Self {
         Self {
             problem,
             reintegrate: layout.reintegrates(),
+            edge_model,
         }
     }
 
@@ -197,7 +208,49 @@ impl<'p, 'a> ImuModel<'p, 'a> {
     pub(super) fn cost(&self, edge: &ImuEdge, pim: &PreintegratedImu, state: &State) -> f64 {
         let (residual, _, _) = self.residual(edge, pim, state);
         // A zero threshold is no kernel.
-        weight_and_cost(&residual, &information(pim, 1.0).omega, 0.0).1
+        weight_and_cost(&residual, &self.information(edge, pim), 0.0).1
+    }
+
+    /// The edge's information: the preintegrated one, with the edge model's
+    /// whitening and bias chunk ties in place of its blocks.
+    pub(super) fn information(&self, edge: &ImuEdge, pim: &PreintegratedImu) -> Mat15F64 {
+        let mut omega = information(pim, 1.0).omega;
+        let Some(model) = self.edge_model else {
+            return omega;
+        };
+        let dt = edge.t1 - edge.t0;
+        if let Some(w) = model.whitening {
+            let sigmas = [
+                w.rotation.0 * dt.sqrt() + w.rotation.1,
+                w.velocity.0 * dt.sqrt() + w.velocity.1,
+                w.position.0 * dt.powf(1.5) + w.position.1,
+            ];
+            omega.fixed_view_mut::<9, 9>(0, 0).fill(0.0);
+            for (block, sigma) in sigmas.iter().enumerate() {
+                for i in 0..3 {
+                    omega[(3 * block + i, 3 * block + i)] = sigma.powi(-2);
+                }
+            }
+        }
+        if let Some(chunk) = model.bias_chunk_sec {
+            let noise = &self.problem.noise;
+            let ChunkWalk { gyro, accel } = model.chunk_walk.unwrap_or(ChunkWalk {
+                gyro: noise.gyro_bias_noise * chunk.sqrt(),
+                accel: noise.accel_bias_noise * chunk.sqrt(),
+            });
+            let first = self.problem.timestamps.first().copied().unwrap_or(edge.t0);
+            let index = |t: f64| ((t - first) / chunk).floor();
+            let tie = if index(edge.t0) == index(edge.t1) {
+                CHUNK_TIE
+            } else {
+                1.0
+            };
+            for i in 0..3 {
+                omega[(9 + i, 9 + i)] = (tie * gyro).powi(-2);
+                omega[(12 + i, 12 + i)] = (tie * accel).powi(-2);
+            }
+        }
+        omega
     }
 
     pub(super) fn linearize(
@@ -212,7 +265,7 @@ impl<'p, 'a> ImuModel<'p, 'a> {
             residual,
             j_from,
             j_to,
-            omega: information(pim, 1.0).omega,
+            omega: self.information(edge, pim),
             j_calibration: self.calibration_jacobian(edge, state, layout),
         }
     }
@@ -243,8 +296,9 @@ impl<'p, 'a> ImuModel<'p, 'a> {
             .collect()
     }
 
-    /// Mean whitened rotation residual `√(r_Rᵀ Σ_RR⁻¹ r_R)` over the edges;
-    /// NaN without one.
+    /// Mean whitened rotation residual `√(r_Rᵀ Ω_RR r_R)` over the edges,
+    /// `Ω_RR` the rotation block of the edge's [`Self::information`]; NaN
+    /// without one.
     pub(super) fn mean_rotation_whitened(
         &self,
         edges: &[ImuEdge],
@@ -254,15 +308,11 @@ impl<'p, 'a> ImuModel<'p, 'a> {
         let values: Vec<f64> = edges
             .iter()
             .zip(pims)
-            .filter_map(|(edge, pim)| {
+            .map(|(edge, pim)| {
                 let residual = self.residual(edge, pim, state).0;
                 let r = residual.fixed_rows::<3>(0).into_owned();
-                let rotation_information = pim
-                    .covariance
-                    .fixed_view::<3, 3>(0, 0)
-                    .into_owned()
-                    .try_inverse()?;
-                Some(r.dot(&(rotation_information * r)).max(0.0).sqrt())
+                let omega = self.information(edge, pim);
+                r.dot(&(omega.fixed_view::<3, 3>(0, 0) * r)).max(0.0).sqrt()
             })
             .collect();
         if values.is_empty() {

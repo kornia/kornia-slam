@@ -186,6 +186,32 @@ fn a_perturbed_start_converges_to_the_truth() {
     }
 }
 
+/// `fix_poses` returns every keyframe at its (perturbed) start while the
+/// landmarks still move: the cost falls without a pose step.
+#[test]
+fn fixed_poses_stay_at_the_start_while_the_cost_falls() {
+    let session = synthetic_session(0.03);
+    let config = OfflineBaConfig {
+        fix_poses: true,
+        ..uncapped()
+    };
+    let result = solve(&session, &config);
+    let report = &result.report;
+    assert!(report.accepted_steps > 0);
+    assert!(
+        report.final_cost < 0.5 * report.initial_cost,
+        "cost {} -> {}",
+        report.initial_cost,
+        report.final_cost
+    );
+    for (pose, kf) in result.body_poses.iter().zip(&session.keyframes) {
+        let start = kf.pose_cw.to_pose();
+        let rotation = (pose.rotation - start.rotation).to_cols_array();
+        assert!((pose.translation - start.translation).length() < 1e-12);
+        assert!(rotation.iter().all(|v| v.abs() < 1e-12), "{rotation:?}");
+    }
+}
+
 /// A gyro-intrinsics and a focal state on exact data stay near zero and the
 /// solve still converges: the border Schur complement and the numeric columns.
 #[test]
@@ -408,6 +434,45 @@ fn the_tight_stage_runs_even_after_an_early_convergence() {
     assert_eq!(report.dropped_tight_outlier, 1);
 }
 
+/// The report's cost terms sum to the cost, a 20 px mismatch sits past the
+/// Huber knee, and the per-iteration drops add up to the tight stage's.
+#[test]
+fn the_report_splits_the_cost_and_logs_drops_per_iteration() {
+    let mut session = synthetic_session(0.03);
+    session.keyframes[4].observations[7].u += 20.0;
+    let config = OfflineBaConfig {
+        outlier_px: 1e6,
+        tighten_from_iteration: 3,
+        ..OfflineBaConfig::default()
+    };
+    let report = solve(&session, &config).report;
+    for (terms, cost) in [
+        (report.initial_terms, report.initial_cost),
+        (report.final_terms, report.final_cost),
+    ] {
+        let sum = terms.visual_inlier
+            + terms.visual_outlier
+            + terms.inertial
+            + terms.priors
+            + terms.gauge;
+        assert!((sum - cost).abs() <= 1e-9 * cost, "{sum} against {cost}");
+    }
+    assert!(report.initial_terms.visual_outlier > 0.0);
+    assert_eq!(report.final_terms.visual_outlier, 0.0);
+    assert_eq!(
+        report.dropped_per_iteration.len(),
+        report.iteration_ms.len()
+    );
+    assert_eq!(report.dropped_per_iteration[2], 1);
+    assert_eq!(
+        report.dropped_per_iteration.iter().sum::<usize>(),
+        report.dropped_tight_outlier
+    );
+    assert_eq!(report.accepted_lambdas.len(), report.accepted_steps);
+    assert_eq!(report.trials_per_iteration.len(), report.iteration_ms.len());
+    assert!(report.trials_per_iteration.iter().all(|&t| t >= 1));
+}
+
 /// The solve observes gravity: told the wrong sign, it cannot reach the cost
 /// of the truth on a rotating walk.
 #[test]
@@ -553,6 +618,231 @@ fn offline_settings_are_checked_by_field() {
             ..OfflineBaConfig::default()
         },
         "offline_ba.calibration.gyro_intrinsics.sigma",
+    );
+    refused(
+        OfflineBaConfig {
+            reprojection_cauchy_px: Some(0.0),
+            ..OfflineBaConfig::default()
+        },
+        "offline_ba.reprojection_cauchy_px",
+    );
+}
+
+/// A Cauchy reprojection loss bounds a 20 px mismatch's cost by `c² ln`
+/// instead of the Huber's linear tail, the terms still sum to the cost, and
+/// the per-landmark costs sum to the visual terms.
+#[test]
+fn a_cauchy_loss_caps_a_mismatch_and_landmark_costs_sum_to_the_visual_cost() {
+    let mut session = synthetic_session(0.03);
+    session.keyframes[4].observations[7].u += 20.0;
+    let off = OfflineBaConfig {
+        outlier_px: 1e6,
+        tight_outlier_px: 1e6,
+        ..OfflineBaConfig::default()
+    };
+    let huber = solve(&session, &off);
+    let cauchy = solve(
+        &session,
+        &OfflineBaConfig {
+            reprojection_cauchy_px: Some(1.0),
+            ..off
+        },
+    );
+    for result in [&huber, &cauchy] {
+        let terms = result.report.final_terms;
+        let visual = terms.visual_inlier + terms.visual_outlier;
+        let sum = visual + terms.inertial + terms.priors + terms.gauge;
+        let cost = result.report.final_cost;
+        assert!((sum - cost).abs() <= 1e-9 * cost, "{sum} against {cost}");
+        let by_landmark: f64 = result.landmark_costs.iter().map(|(c, _)| c).sum();
+        assert!((by_landmark - visual).abs() <= 1e-9 * visual.max(1e-12));
+        assert_eq!(result.landmark_costs.len(), session.landmarks.len());
+    }
+    let mismatch = |r: &OfflineBaResult| r.landmark_costs[7].0;
+    assert!(
+        mismatch(&cauchy) < mismatch(&huber),
+        "{} {}",
+        mismatch(&cauchy),
+        mismatch(&huber)
+    );
+    assert!(cauchy.report.final_terms.visual_outlier > 0.0);
+}
+
+/// `imu_noise` replaces the session's: the session's own values give the
+/// bits of `None`, and a much tighter accel walk keeps the biases closer
+/// together on a stream whose accel bias steps half way.
+#[test]
+fn an_imu_noise_override_replaces_the_sessions() {
+    let mut session = synthetic_session(0.03);
+    for sample in &mut session.imu {
+        if sample.t > 1.0 {
+            sample.accel[0] += 0.05;
+        }
+    }
+    let [gyro_noise, accel_noise, gyro_bias_noise, accel_bias_noise] = session.rig.imu_noise;
+    let own = ImuNoise {
+        gyro_noise,
+        accel_noise,
+        gyro_bias_noise,
+        accel_bias_noise,
+    };
+    let with = |imu_noise| {
+        solve(
+            &session,
+            &OfflineBaConfig {
+                imu_noise,
+                ..uncapped()
+            },
+        )
+    };
+    let (loose, same) = (with(None), with(Some(own)));
+    assert_eq!(
+        loose.report.final_cost.to_bits(),
+        same.report.final_cost.to_bits()
+    );
+    for (pa, pb) in loose.body_poses.iter().zip(&same.body_poses) {
+        assert_eq!(pa.translation, pb.translation);
+    }
+    let tight = with(Some(ImuNoise {
+        accel_bias_noise: 1e-3 * accel_bias_noise,
+        ..own
+    }));
+    let (loose, tight) = (&loose.report, &tight.report);
+    assert!(
+        tight.accel_bias_span < 0.2 * loose.accel_bias_span,
+        "accel bias span {} -> {}",
+        loose.accel_bias_span,
+        tight.accel_bias_span
+    );
+    assert!(loose.to_string().contains("accel_bias_span="), "{loose}");
+
+    let refused = OfflineBaConfig {
+        imu_noise: Some(ImuNoise {
+            gyro_bias_noise: 0.0,
+            ..own
+        }),
+        ..OfflineBaConfig::default()
+    };
+    let error = refused.validate().unwrap_err().to_string();
+    assert!(
+        error.contains("offline_ba.imu_noise.gyro_bias_noise"),
+        "{error}"
+    );
+}
+
+/// An edge model with every part off, or the session's own gravity
+/// magnitude, gives the bits of `None`; a chunk walk without a chunk length
+/// is refused.
+#[test]
+fn an_empty_imu_edge_model_keeps_the_bits() {
+    let session = synthetic_session(0.03);
+    let with = |imu_edge| {
+        solve(
+            &session,
+            &OfflineBaConfig {
+                imu_edge,
+                ..uncapped()
+            },
+        )
+    };
+    let none = with(None);
+    for model in [
+        ImuEdgeModel::default(),
+        ImuEdgeModel {
+            gravity_magnitude: Some(Vec3F64::from_array(GRAVITY).length()),
+            ..ImuEdgeModel::default()
+        },
+    ] {
+        let same = with(Some(model));
+        assert_eq!(
+            none.report.final_cost.to_bits(),
+            same.report.final_cost.to_bits()
+        );
+        for (pa, pb) in none.body_poses.iter().zip(&same.body_poses) {
+            assert_eq!(pa.translation, pb.translation);
+        }
+    }
+    let refused = OfflineBaConfig {
+        imu_edge: Some(ImuEdgeModel {
+            chunk_walk: Some(ChunkWalk {
+                gyro: 2e-5,
+                accel: 5e-3,
+            }),
+            ..ImuEdgeModel::default()
+        }),
+        ..OfflineBaConfig::default()
+    };
+    let error = refused.validate().unwrap_err().to_string();
+    assert!(error.contains("offline_ba.imu_edge.chunk_walk"), "{error}");
+    // The default walk, bias noise over one chunk, is a tie too: one small
+    // enough that its in-chunk information overflows is refused.
+    let tiny = ImuNoise {
+        gyro_noise: 1e-3,
+        accel_noise: 1e-2,
+        gyro_bias_noise: 1e-160,
+        accel_bias_noise: 1e-3,
+    };
+    let refused = OfflineBaConfig {
+        imu_noise: Some(tiny),
+        imu_edge: Some(ImuEdgeModel {
+            bias_chunk_sec: Some(1.0),
+            ..ImuEdgeModel::default()
+        }),
+        ..OfflineBaConfig::default()
+    };
+    let error = refused.validate().unwrap_err().to_string();
+    assert!(
+        error.contains("offline_ba.imu_edge.bias_chunk_sec"),
+        "{error}"
+    );
+}
+
+/// Bias chunks of 1 s on keyframes 0.25 s apart: an edge inside a chunk ties
+/// the biases at a hundredth of the session's walk over one chunk, an edge
+/// across a boundary at that walk; the whitening replaces the navigation
+/// block by its diagonal sigmas.
+#[test]
+fn bias_chunks_and_whitening_set_the_edge_information() {
+    let session = synthetic_session(0.0);
+    let layout = Layout::offline(&OfflineCalibrationConfig::default(), 1);
+    let (problem, start) = Problem::new(&session, VisualInformation::Unit, &layout).unwrap();
+    let edges = build_edges(&problem);
+    let model = ImuEdgeModel {
+        bias_chunk_sec: Some(1.0),
+        whitening: Some(EdgeWhitening {
+            rotation: (5e-4, 1e-4),
+            velocity: (3e-3, 0.0),
+            position: (1.5e-3, 1e-3),
+        }),
+        ..ImuEdgeModel::default()
+    };
+    let imu = ImuModel::new(&problem, &layout, Some(model));
+    let pims = imu.integrate_all(&edges, &start, &layout);
+    let (gyro_walk, accel_walk) = (
+        problem.noise.gyro_bias_noise,
+        problem.noise.accel_bias_noise,
+    );
+    let mut boundaries = 0;
+    for (edge, pim) in edges.iter().zip(&pims) {
+        let omega = imu.information(edge, pim);
+        let crosses = (edge.t0 / 1.0).floor() != (edge.t1 / 1.0).floor();
+        boundaries += usize::from(crosses);
+        let tie = if crosses { 1.0 } else { 0.01 };
+        let close = |a: f64, b: f64| (a - b).abs() <= 1e-9 * b;
+        assert!(close(omega[(9, 9)], (tie * gyro_walk).powi(-2)));
+        assert!(close(omega[(14, 14)], (tie * accel_walk).powi(-2)));
+        let dt: f64 = edge.t1 - edge.t0;
+        assert!(close(omega[(0, 0)], (5e-4 * dt.sqrt() + 1e-4).powi(-2)));
+        assert!(close(omega[(4, 4)], (3e-3 * dt.sqrt()).powi(-2)));
+        assert!(close(
+            omega[(8, 8)],
+            (1.5e-3 * dt.powf(1.5) + 1e-3).powi(-2)
+        ));
+        assert_eq!(omega[(0, 3)], 0.0);
+    }
+    assert_eq!(
+        boundaries, 2,
+        "keyframes span 0-2 s: boundaries at 1 s and 2 s"
     );
 }
 
@@ -1069,6 +1359,72 @@ fn a_known_rotation_offset_and_focal_are_recovered() {
     );
     assert!((rotation - 0.5).abs() < 0.02, "rotation offset {rotation}°");
     assert!((focal - 1.0).abs() < 0.05, "focal {focal} %");
+}
+
+/// With a 0.5° camera rotation offset and a camera mounted off the body
+/// (rotated and translated), the `FactoryRig` export gives body poses whose
+/// factory extrinsic yields the camera's true pose,
+/// `T_cw = R(θ) · T_cb · T_bw`; the solved body poses miss it by the offset.
+#[test]
+fn the_factory_rig_export_carries_the_rotation_offset() {
+    use kornia_algebra::SO3F64;
+    let theta = Vec3F64::new(1.0, 1.0, 0.0) * (0.5f64.to_radians() / 2f64.sqrt());
+    let camera_from_body = Pose3d::new(
+        SO3F64::exp(Vec3F64::new(0.05, -0.08, 0.1)).matrix(),
+        Vec3F64::new(0.05, -0.02, 0.01),
+    );
+    let r_off = Pose3d::new(SO3F64::exp(theta).matrix(), Vec3F64::ZERO);
+    let body_bw = |t: f64| {
+        let r_bw = body_rotation(t, Sampling::Rotating).transpose();
+        Pose3d::new(r_bw, r_bw * -body_position(t))
+    };
+    let truth_cw = |t: f64| r_off.compose(&camera_from_body).compose(&body_bw(t));
+    let mut session = sampled_session(0.0, Sampling::Rotating);
+    session.rig.camera_to_body = Some(SessionPose::from_pose(&camera_from_body.inverse()));
+    let landmarks = wall();
+    for kf in &mut session.keyframes {
+        let t = kf.timestamp_sec;
+        kf.pose_cw = SessionPose::from_pose(&camera_from_body.compose(&body_bw(t)));
+        kf.observations = observations(&landmarks, &truth_cw(t));
+    }
+    let config = |export| OfflineBaConfig {
+        export,
+        calibration: OfflineCalibrationConfig {
+            camera_rotation: Some(RotationSlicePrior {
+                step_sigma_deg: 90.0,
+                value_sigma_deg: 90.0,
+            }),
+            ..rotation_and_focal(1)
+        },
+        ..uncapped()
+    };
+    // Worst camera rotation (°) and position (m) error under the factory rig.
+    let worst = |export| {
+        let poses = solve(&session, &config(export)).body_poses;
+        session
+            .keyframes
+            .iter()
+            .zip(&poses)
+            .fold((0.0f64, 0.0f64), |(rot, pos), (kf, pose)| {
+                let truth = truth_cw(kf.timestamp_sec);
+                let camera = camera_from_body.compose(pose);
+                let d = camera.rotation * truth.rotation.transpose();
+                let trace = d.col(0).x + d.col(1).y + d.col(2).z;
+                let angle = ((trace - 1.0) / 2.0).clamp(-1.0, 1.0).acos().to_degrees();
+                let centre = |p: &Pose3d| p.rotation.transpose() * -p.translation;
+                let gap = (centre(&camera) - centre(&truth)).length();
+                (rot.max(angle), pos.max(gap))
+            })
+    };
+    let factory = worst(OfflineExport::FactoryRig);
+    let solved = worst(OfflineExport::Solved);
+    assert!(factory.0 < 0.05, "factory-rig export off by {}°", factory.0);
+    assert!(
+        factory.1 < 1e-3,
+        "factory-rig camera off by {} m",
+        factory.1
+    );
+    assert!(solved.0 > 0.4, "solved export off by only {}°", solved.0);
 }
 
 /// Gyro readings 2 % short on x, under a prior loose enough that the data

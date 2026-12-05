@@ -21,7 +21,7 @@ use std::cell::RefCell;
 use std::time::Instant;
 
 use kornia_3d::pose::Pose3d;
-use kornia_sensors::imu::PreintegratedImu;
+use kornia_sensors::imu::{ImuNoise, PreintegratedImu};
 
 use super::ba::calibration_states::{Layout, PriorRow, offline_prior_rows};
 use super::ba::online_calibration::{FocalSlicePrior, GyroIntrinsicsPrior, RotationSlicePrior};
@@ -29,6 +29,7 @@ use super::ba::visual_information::VisualInformation;
 use super::session::SessionDump;
 use crate::system::ConfigError;
 use gauge::GaugeAnchor;
+pub(crate) use imu_edges::CHUNK_TIE;
 use imu_edges::{ImuEdge, ImuModel, build_edges};
 use problem::{Problem, State, check_dimensions, check_session};
 use reduced::{Linearization, Pattern};
@@ -66,7 +67,80 @@ pub struct OfflineBaConfig {
     pub tighten_from_iteration: usize,
     /// Landmark damping floor, a fraction of its largest Hessian diagonal entry.
     pub landmark_damping_floor: f64,
+    /// Hold every keyframe pose at its start: only landmarks, velocities,
+    /// biases and calibration states move (a solve seeded at reference poses).
+    pub fix_poses: bool,
+    /// Which body poses the solve returns.
+    pub export: OfflineExport,
     pub calibration: OfflineCalibrationConfig,
+    /// IMU noise of the solve in place of the session's; `None` keeps the
+    /// session's. A loose bias walk absorbs a slow scale error, so a
+    /// recording-level solve may want tighter walks than the datasheet's.
+    pub imu_noise: Option<ImuNoise>,
+    /// Cauchy scale (px at octave 0) on the reprojection term in place of the
+    /// online Huber; `None` keeps the Huber. A Cauchy loss, as in COLMAP-style
+    /// bundle adjusters, bounds the pull of a mismatch where the Huber does not.
+    pub reprojection_cauchy_px: Option<f64>,
+    /// IMU edge model in place of the preintegrated information and the
+    /// session's gravity; `None` keeps them.
+    pub imu_edge: Option<ImuEdgeModel>,
+}
+
+/// An IMU edge model as a pyceres-style VI-BA states it, part by part (each
+/// part is off when `None`): bias chunks, a diagonal whitening and the
+/// gravity magnitude.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
+pub struct ImuEdgeModel {
+    /// Bias chunk length (s), cut from the first keyframe: edges inside a
+    /// chunk tie the biases at a hundredth of the chunk walk, edges across a
+    /// boundary at the chunk walk. `None` keeps the per-edge random walk.
+    pub bias_chunk_sec: Option<f64>,
+    /// Bias change across one chunk boundary. `None` is the session's walk
+    /// density over one chunk.
+    pub chunk_walk: Option<ChunkWalk>,
+    /// Per-axis navigation sigmas in place of the preintegrated covariance.
+    pub whitening: Option<EdgeWhitening>,
+    /// Gravity magnitude (m/s²) along the session's gravity direction.
+    pub gravity_magnitude: Option<f64>,
+}
+
+/// Bias change across one bias-chunk boundary.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+pub struct ChunkWalk {
+    /// Gyro bias change (rad/s).
+    pub gyro: f64,
+    /// Accel bias change (m/s²).
+    pub accel: f64,
+}
+
+/// Navigation sigmas of an edge spanning `Δt` s, each `(a, b)`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+pub struct EdgeWhitening {
+    /// Rotation sigma `a √Δt + b` (rad).
+    pub rotation: (f64, f64),
+    /// Velocity sigma `a √Δt + b` (m/s).
+    pub velocity: (f64, f64),
+    /// Position sigma `a Δt^1.5 + b` (m).
+    pub position: (f64, f64),
+}
+
+/// Body poses an offline solve returns.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum OfflineExport {
+    /// The solved body poses.
+    #[default]
+    Solved,
+    /// Body poses that give the primary camera's solved pose under the
+    /// factory extrinsic, its rotation offset included, for an evaluator that
+    /// composes body poses with the factory rig.
+    FactoryRig,
 }
 
 impl Default for OfflineBaConfig {
@@ -78,7 +152,12 @@ impl Default for OfflineBaConfig {
             tight_outlier_px: 3.0,
             tighten_from_iteration: 8,
             landmark_damping_floor: 0.01,
+            fix_poses: false,
+            export: OfflineExport::Solved,
             calibration: OfflineCalibrationConfig::default(),
+            imu_noise: None,
+            reprojection_cauchy_px: None,
+            imu_edge: None,
         }
     }
 }
@@ -141,14 +220,43 @@ pub struct OfflineBaReport {
     /// IMU edges re-integrated after an accepted step moved their bias past
     /// the first-order range.
     pub imu_reintegrated: usize,
+    /// Largest per-axis range (max - min) of the solved accel biases over
+    /// the keyframes (m/s²): how much drift the walks let the biases take.
+    pub accel_bias_span: f64,
+    /// The same for the gyro biases (rad/s).
+    pub gyro_bias_span: f64,
     /// The cost after each accepted step.
     pub accepted_costs: Vec<f64>,
+    /// The damping each step was accepted at, one per accepted step.
+    pub accepted_lambdas: Vec<f64>,
+    /// Observations the tight stage dropped in each LM iteration: a fall of
+    /// `accepted_costs` there mixes descent with removed terms.
+    pub dropped_per_iteration: Vec<usize>,
+    /// Damped solves (assemble, factorise, cost) of each LM iteration: a
+    /// rejected trial costs as much as the accepted one.
+    pub trials_per_iteration: Vec<usize>,
+    /// The cost by term at the start and at the end.
+    pub initial_terms: CostTerms,
+    pub final_terms: CostTerms,
     /// Per camera, per slice: rotation offset (°) and focal scale (%).
     pub camera_rotation_deg: Vec<Vec<f64>>,
     pub camera_focal_pct: Vec<Vec<f64>>,
     pub gyro_scale_pct: Option<[f64; 3]>,
     /// Shear xy, xz, yz (mrad).
     pub gyro_shear_mrad: Option<[f64; 3]>,
+}
+
+/// An offline cost split by term; the terms sum to the cost up to rounding.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct CostTerms {
+    /// Active observations whose reprojection term is inside the kernel's
+    /// knee, and past it (mostly mismatches); each with its depth cost.
+    pub visual_inlier: f64,
+    pub visual_outlier: f64,
+    pub inertial: f64,
+    pub priors: f64,
+    pub gauge: f64,
 }
 
 /// Why the offline LM loop ended.
@@ -177,6 +285,9 @@ pub struct OfflineBaResult {
     /// or the dumped start for a keyframe left out of the solve.
     pub body_poses: Vec<Pose3d>,
     pub report: OfflineBaReport,
+    /// Per session landmark: visual cost of its active observations at the
+    /// solution, and how many are active.
+    pub landmark_costs: Vec<(f64, usize)>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -222,9 +333,18 @@ pub fn offline_visual_inertial_ba(
     check_session(session)?;
     let layout = Layout::offline(&config.calibration, session.rig.cameras.len());
     check_dimensions(session.keyframes.len(), &layout)?;
-    let (problem, start) = Problem::new(session, visual, &layout)?;
+    let (mut problem, start) = Problem::new(session, visual, &layout)?;
+    if let Some(noise) = config.imu_noise {
+        problem.noise = noise;
+    }
+    if let Some(scale_px) = config.reprojection_cauchy_px {
+        problem.use_reprojection_cauchy(scale_px);
+    }
+    if let Some(magnitude) = config.imu_edge.and_then(|m| m.gravity_magnitude) {
+        problem.gravity = problem.gravity * (magnitude / problem.gravity.length());
+    }
     let edges = build_edges(&problem);
-    let imu = ImuModel::new(&problem, &layout);
+    let imu = ImuModel::new(&problem, &layout, config.imu_edge);
     let mut report = OfflineBaReport {
         keyframes: start.keyframes.len(),
         observations: problem.observations.len(),
@@ -252,6 +372,7 @@ pub fn offline_visual_inertial_ba(
     report.imu_rot_whitened0 = imu.mean_rotation_whitened(&edges, &pims, &start);
     report.initial_cost = solve.cost(&start, &pims);
     report.final_cost = report.initial_cost;
+    report.initial_terms = solve.terms(&start, &pims);
     let (state, pims) = if solves {
         let pattern = Pattern::new(start.keyframes.len(), &imu_pairs, &observers)?;
         report.nnz_reduced = pattern.nnz();
@@ -261,11 +382,19 @@ pub fn offline_visual_inertial_ba(
     } else {
         (start, pims)
     };
+    report.final_terms = solve.terms(&state, &pims);
     report.imu_rot_whitened = imu.mean_rotation_whitened(&edges, &pims, &state);
+    report.record_bias_spans(&state);
     report.record_calibration(&layout, &state.calibration);
+    let body_poses = match config.export {
+        OfflineExport::Solved => problem.dump_body_poses(session, &state),
+        OfflineExport::FactoryRig => problem.factory_rig_body_poses(session, &state, &layout),
+    };
+    let landmark_costs = problem.landmark_costs(&state, &layout);
     Ok(OfflineBaResult {
-        body_poses: problem.dump_body_poses(session, &state),
+        body_poses,
         report,
+        landmark_costs,
     })
 }
 
@@ -283,9 +412,9 @@ struct Solve<'s, 'a> {
 
 /// An accepted step: the new state, its integrations when they changed
 /// (every state's own with a calibration state, else the edges whose bias
-/// left the first-order range, re-integrated), its cost, and how many edges
-/// were re-integrated for the bias.
-type Accepted = (State, Option<Vec<PreintegratedImu>>, f64, usize);
+/// left the first-order range, re-integrated), its cost, how many edges
+/// were re-integrated for the bias, and the damping it was accepted at.
+type Accepted = (State, Option<Vec<PreintegratedImu>>, f64, usize, f64);
 
 impl Solve<'_, '_> {
     fn priors(&self, state: &State) -> Vec<PriorRow> {
@@ -311,6 +440,28 @@ impl Solve<'_, '_> {
         visual + inertial + priors + self.problem.gauge_cost(&self.gauge.borrow(), state)
     }
 
+    /// [`Self::cost`] by term, for the report only: `cost` keeps its own sum
+    /// order so the solve stays bit-identical.
+    fn terms(&self, state: &State, pims: &[PreintegratedImu]) -> CostTerms {
+        let mut terms = CostTerms::default();
+        for o in (0..self.problem.observations.len()).filter(|&o| self.problem.is_active(o)) {
+            let (cost, past_knee) = self.problem.observation_cost_split(o, state, self.layout);
+            *if past_knee {
+                &mut terms.visual_outlier
+            } else {
+                &mut terms.visual_inlier
+            } += cost;
+        }
+        terms.inertial = (self.edges.iter().zip(pims))
+            .map(|(edge, pim)| self.imu.cost(edge, pim, state))
+            .sum();
+        terms.priors = (self.priors(state).iter())
+            .map(|row| 0.5 * row.residual * row.residual)
+            .sum();
+        terms.gauge = self.problem.gauge_cost(&self.gauge.borrow(), state);
+        terms
+    }
+
     /// Drops the observations past `tight_outlier_px` at `state`; when any
     /// went, rebuilds the gauge (a dropped link can split a component, which
     /// would then have no anchor) and recomputes `cost`.
@@ -320,7 +471,7 @@ impl Solve<'_, '_> {
         pims: &[PreintegratedImu],
         cost: &mut f64,
         report: &mut OfflineBaReport,
-    ) {
+    ) -> usize {
         let dropped = self
             .problem
             .drop_outliers(state, self.layout, self.config.tight_outlier_px);
@@ -334,6 +485,7 @@ impl Solve<'_, '_> {
             *self.gauge.borrow_mut() = gauge;
             *cost = self.cost(state, pims);
         }
+        dropped
     }
 
     /// Levenberg-Marquardt from `state`: observations past `outlier_px` were
@@ -356,16 +508,21 @@ impl Solve<'_, '_> {
         for iteration in 1..=config.max_iterations {
             let started = Instant::now();
             // The last iteration at the latest, so every budget has a tight solve.
-            if iteration >= config.tighten_from_iteration.min(config.max_iterations) {
-                self.tighten(&state, &pims, &mut cost, report);
+            let dropped = if iteration >= config.tighten_from_iteration.min(config.max_iterations) {
                 tightened = true;
-            }
-            let step = self.iterate(pattern, &state, &pims, cost, &mut lambda);
+                self.tighten(&state, &pims, &mut cost, report)
+            } else {
+                0
+            };
+            report.dropped_per_iteration.push(dropped);
+            let mut trials = 0;
+            let step = self.iterate(pattern, &state, &pims, cost, &mut lambda, &mut trials);
+            report.trials_per_iteration.push(trials);
             report
                 .iteration_ms
                 .push(started.elapsed().as_secs_f64() * 1e3);
             let (converged, reason) = match step {
-                Ok(Some((candidate, candidate_pims, candidate_cost, refreshed))) => {
+                Ok(Some((candidate, candidate_pims, candidate_cost, refreshed, damping))) => {
                     report.iterations = iteration;
                     report.accepted_steps += 1;
                     let decrease = (cost - candidate_cost) / cost.max(f64::MIN_POSITIVE);
@@ -376,6 +533,7 @@ impl Solve<'_, '_> {
                         pims = candidate_pims;
                     }
                     report.accepted_costs.push(cost);
+                    report.accepted_lambdas.push(damping);
                     (
                         decrease < config.relative_cost_tolerance,
                         OfflineStop::Converged,
@@ -393,7 +551,10 @@ impl Solve<'_, '_> {
                     stop = reason;
                     break;
                 }
-                self.tighten(&state, &pims, &mut cost, report);
+                let early = self.tighten(&state, &pims, &mut cost, report);
+                if let Some(last) = report.dropped_per_iteration.last_mut() {
+                    *last += early;
+                }
                 tightened = true;
                 lambda = LAMBDA_START;
             }
@@ -411,6 +572,7 @@ impl Solve<'_, '_> {
         pims: &[PreintegratedImu],
         cost: f64,
         lambda: &mut f64,
+        trials: &mut usize,
     ) -> Result<Option<Accepted>, OfflineBaError> {
         let imu: Vec<_> = self
             .edges
@@ -429,8 +591,9 @@ impl Solve<'_, '_> {
             gauge: &gauge,
             priors: &priors,
             landmark_damping_floor: self.config.landmark_damping_floor,
+            fix_poses: self.config.fix_poses,
         };
-        self.damped_step(&linearization, pattern, pims, cost, lambda)
+        self.damped_step(&linearization, pattern, pims, cost, lambda, trials)
     }
 
     /// Raises the damping until a step lowers the cost; `Ok(None)` when none
@@ -442,10 +605,12 @@ impl Solve<'_, '_> {
         pims: &[PreintegratedImu],
         cost: f64,
         lambda: &mut f64,
+        trials: &mut usize,
     ) -> Result<Option<Accepted>, OfflineBaError> {
         let mut factorised = false;
         let mut last_error = None;
         while *lambda <= LAMBDA_MAX {
+            *trials += 1;
             match linearization.assemble(pattern, *lambda).solve(pattern) {
                 Ok((dx, dc)) => {
                     factorised = true;
@@ -470,8 +635,15 @@ impl Solve<'_, '_> {
                         self.cost(&candidate, candidate_pims.as_deref().unwrap_or(pims));
                     // A NaN cost is refused too.
                     if candidate_cost < cost {
+                        let accepted_at = *lambda;
                         *lambda = (*lambda / LAMBDA_FACTOR).max(LAMBDA_MIN);
-                        return Ok(Some((candidate, candidate_pims, candidate_cost, refreshed)));
+                        return Ok(Some((
+                            candidate,
+                            candidate_pims,
+                            candidate_cost,
+                            refreshed,
+                            accepted_at,
+                        )));
                     }
                 }
                 Err(error) => last_error = Some(error),

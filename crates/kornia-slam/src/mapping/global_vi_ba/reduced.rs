@@ -386,6 +386,7 @@ pub(super) struct Linearization<'s> {
     pub(super) gauge: &'s [GaugeAnchor],
     pub(super) priors: &'s [PriorRow],
     pub(super) landmark_damping_floor: f64,
+    pub(super) fix_poses: bool,
 }
 
 impl Linearization<'_> {
@@ -486,6 +487,9 @@ impl Linearization<'_> {
         }
         for (col, d) in direct_border.iter().enumerate() {
             sys.border_diag[(col, col)] += lambda * d.max(MIN_DAMPING_FLOOR);
+        }
+        if self.fix_poses {
+            sys.hold_poses(pattern);
         }
         sys
     }
@@ -644,6 +648,29 @@ impl System {
             self.border_rhs[*a] -= v.dot(&block.rhs);
             for (b, wb) in &block.calibration {
                 self.border_diag[(*a, *b)] -= v.dot(wb);
+            }
+        }
+    }
+
+    /// Every keyframe's `[ρ ω]` becomes an identity row and column of `M`,
+    /// with no border coupling and a zero right-hand side: its step is
+    /// exactly zero, and the landmark back-substitution then reads a zero
+    /// pose step, which is the structure-only solve.
+    fn hold_poses(&mut self, pattern: &Pattern) {
+        let held = |index: usize| index % STATE_DOF < POSE_DOF;
+        let rows = pattern.symbolic.row_idx();
+        for col in 0..self.rhs.len() {
+            for slot in pattern.col_ptr[col]..pattern.col_ptr[col + 1] {
+                let row = rows[slot];
+                if held(row) || held(col) {
+                    self.values[slot] = if row == col { 1.0 } else { 0.0 };
+                }
+            }
+            if held(col) {
+                self.rhs[col] = 0.0;
+                for c in 0..self.border.ncols() {
+                    self.border[(col, c)] = 0.0;
+                }
             }
         }
     }
