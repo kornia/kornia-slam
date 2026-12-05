@@ -1204,6 +1204,31 @@ fn false_loop_fixture() -> (Map, VerifiedLoopEdge) {
 }
 
 #[test]
+fn a_current_ready_representative_is_gated_once() {
+    let mut config = closing_config();
+    config.odometry_gate = LoopOdometryGate::sim_fitted();
+    let (mut closer, mut map) = closing_fixture(config, false);
+    let mut query = map.get_keyframe(10).unwrap().frame.pose_world_to_cam;
+    query.translation.x -= 0.5;
+    map.set_keyframe_pose_for_test(10, query);
+
+    let context = closing_context(&map);
+    let outcome = closer.on_keyframe(&mut map, &camera(), 10, context);
+
+    assert!(!outcome.events.is_empty());
+    let gate_lines: Vec<_> = outcome
+        .gate_messages
+        .iter()
+        .filter(|line| line.starts_with("[loop-gate]"))
+        .collect();
+    assert_eq!(
+        gate_lines.len(),
+        1,
+        "the same current edge must be gated once, got {gate_lines:?}"
+    );
+}
+
+#[test]
 fn a_stale_ready_representative_is_rejected_and_the_episode_can_retry() {
     let mut config = closing_config();
     config.odometry_gate = LoopOdometryGate::sim_fitted();
