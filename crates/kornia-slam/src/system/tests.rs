@@ -1280,15 +1280,18 @@ mod windowed_flow {
         );
     }
 
-    /// Frame `k` of a camera sliding sideways one pixel a frame over a
-    /// textured plane 8 px of disparity away.
     /// A landmark carried from an older keyframe starts in raw fisheye pixels,
-    /// not at the virtual-pinhole projection of the same world point.
+    /// not at the virtual-pinhole projection of the same world point. The point
+    /// sits 50 degrees off axis, where the two projections are far apart.
     #[test]
     fn carried_landmarks_start_at_raw_fisheye_pixels() {
+        let size = ImageSize {
+            width: 640,
+            height: 480,
+        };
         let rig = SensorRig::from_cameras(vec![kornia_sensors::RigCamera::primary(
             crate::rig::tests::aria_lens(),
-            IMAGE_SIZE,
+            size,
         )])
         .unwrap();
         let system = SlamSystem::build(
@@ -1296,7 +1299,11 @@ mod windowed_flow {
             rig,
         )
         .unwrap();
-        let point = Vec3F64::new(-0.6, -0.3, 5.0);
+        let point = Vec3F64::new(
+            5.0 * 50f64.to_radians().sin(),
+            0.0,
+            5.0 * 50f64.to_radians().cos(),
+        );
         let raw = system.rig.primary().model.project(&point).unwrap();
         let pinhole = system.camera.project_to_pixel(&point, 1e-6).unwrap();
         let start = system.landmark_start_pixel(
@@ -1306,6 +1313,15 @@ mod windowed_flow {
             [pinhole.x as f32, pinhole.y as f32],
         );
 
+        let separation = ((raw.x - pinhole.x).powi(2) + (raw.y - pinhole.y).powi(2)).sqrt();
+        assert!(
+            separation > 10.0,
+            "raw ({:.1}, {:.1}) and pinhole ({:.1}, {:.1}) projections must be far apart",
+            raw.x,
+            raw.y,
+            pinhole.x,
+            pinhole.y
+        );
         let error = ((start[0] - raw.x as f32).powi(2) + (start[1] - raw.y as f32).powi(2)).sqrt();
         assert!(
             error < 0.01,
@@ -1317,6 +1333,8 @@ mod windowed_flow {
         );
     }
 
+    /// Frame `k` of a camera sliding sideways one pixel a frame over a
+    /// textured plane 8 px of disparity away.
     fn sliding_pair(k: usize) -> (Image<u8, 1>, Image<u8, 1>) {
         (textured(k), textured(k + 8))
     }
