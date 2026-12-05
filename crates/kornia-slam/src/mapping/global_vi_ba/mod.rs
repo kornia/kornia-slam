@@ -36,7 +36,7 @@ use problem::{Problem, State, check_dimensions, check_session};
 use reduced::{Linearization, Pattern, linearize_landmarks};
 
 /// Levenberg-Marquardt damping: start, bounds and factor.
-const LAMBDA_START: f64 = 1e-3;
+pub(crate) const LAMBDA_START: f64 = 1e-3;
 const LAMBDA_MIN: f64 = 1e-9;
 const LAMBDA_MAX: f64 = 1e10;
 const LAMBDA_FACTOR: f64 = 10.0;
@@ -93,6 +93,12 @@ pub struct OfflineBaConfig {
     pub min_landmark_depth_m: f64,
     /// How the LM damping moves between trials.
     pub lambda_update: LambdaUpdate,
+    /// Smallest LM damping. A floor that binds while the gain ratio is near
+    /// 1 holds the step along a low-curvature mode to a fixed fraction of
+    /// its length; Ceres' trust region bounds the damping at
+    /// `1 / max_trust_region_radius` = 1e-16. Must be in (0, 1e-3], the
+    /// starting damping.
+    pub lambda_min: f64,
     /// Re-integrate every IMU edge at every trial when only camera states
     /// are on; `false` re-integrates only for gyro states, which enter the
     /// preintegration, and keeps the first-order bias correction otherwise.
@@ -193,6 +199,7 @@ impl Default for OfflineBaConfig {
             min_parallax_deg: 0.0,
             min_landmark_depth_m: 0.0,
             lambda_update: LambdaUpdate::Decade,
+            lambda_min: LAMBDA_MIN,
             reintegrate_for_camera_states: true,
             threads: 1,
         }
@@ -515,14 +522,16 @@ struct Damping {
     lambda: f64,
     nu: f64,
     rule: LambdaUpdate,
+    min: f64,
 }
 
 impl Damping {
-    fn start(rule: LambdaUpdate) -> Self {
+    fn start(rule: LambdaUpdate, min: f64) -> Self {
         Self {
             lambda: LAMBDA_START,
             nu: 2.0,
             rule,
+            min,
         }
     }
 
@@ -538,7 +547,7 @@ impl Damping {
                 self.lambda * (1.0 / 3.0_f64).max(1.0 - (2.0 * gain - 1.0).powi(3))
             }
         }
-        .clamp(LAMBDA_MIN, LAMBDA_MAX);
+        .clamp(self.min, LAMBDA_MAX);
     }
 
     fn refuse(&mut self) {
@@ -666,7 +675,7 @@ impl Solve<'_, '_> {
     ) -> Result<(State, Vec<PreintegratedImu>), OfflineBaError> {
         let config = self.config;
         let mut cost = report.initial_cost;
-        let mut damping = Damping::start(config.lambda_update);
+        let mut damping = Damping::start(config.lambda_update, config.lambda_min);
         let mut tightened = false;
         let mut stop = OfflineStop::IterationCap;
         for iteration in 1..=config.max_iterations {
@@ -728,7 +737,7 @@ impl Solve<'_, '_> {
                     *last += early;
                 }
                 tightened = true;
-                damping = Damping::start(config.lambda_update);
+                damping = Damping::start(config.lambda_update, config.lambda_min);
             }
         }
         report.final_cost = cost;

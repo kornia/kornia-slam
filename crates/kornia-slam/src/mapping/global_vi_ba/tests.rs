@@ -1873,12 +1873,12 @@ fn the_report_times_each_phase() {
 /// earned half the prediction, and doubles its factor on each refusal.
 #[test]
 fn the_damping_rules_move_lambda_as_documented() {
-    let mut decade = Damping::start(LambdaUpdate::Decade);
+    let mut decade = Damping::start(LambdaUpdate::Decade, LAMBDA_MIN);
     decade.accept(1.0);
     assert_eq!(decade.lambda, LAMBDA_START / 10.0);
     decade.refuse();
     assert_eq!(decade.lambda, LAMBDA_START / 10.0 * 10.0);
-    let mut gain = Damping::start(LambdaUpdate::GainRatio);
+    let mut gain = Damping::start(LambdaUpdate::GainRatio, LAMBDA_MIN);
     gain.accept(1.0);
     assert_eq!(gain.lambda, LAMBDA_START / 3.0);
     gain.accept(0.5);
@@ -1900,20 +1900,48 @@ fn the_gain_ratio_edge_cases_keep_lambda_bounded() {
     assert_eq!(gain_ratio(1.0, f64::NAN), 0.0);
     assert_eq!(gain_ratio(1.0, 2.0), 0.5);
     let accepted = |gain| {
-        let mut damping = Damping::start(LambdaUpdate::GainRatio);
+        let mut damping = Damping::start(LambdaUpdate::GainRatio, LAMBDA_MIN);
         damping.accept(gain);
         damping.lambda
     };
     assert_eq!(accepted(f64::INFINITY), LAMBDA_START / 3.0);
     assert_eq!(accepted(f64::NAN), LAMBDA_START * 2.0);
     assert_eq!(accepted(-1.0), LAMBDA_START * 2.0);
-    let mut damping = Damping::start(LambdaUpdate::GainRatio);
+    let mut damping = Damping::start(LambdaUpdate::GainRatio, LAMBDA_MIN);
     damping.lambda = LAMBDA_MAX;
     damping.accept(0.0);
     assert_eq!(damping.lambda, LAMBDA_MAX);
     damping.lambda = LAMBDA_MIN;
     damping.accept(1.0);
     assert_eq!(damping.lambda, LAMBDA_MIN);
+    // A lower floor lets the same accepted step keep lowering λ.
+    let mut lower = Damping::start(LambdaUpdate::GainRatio, 1e-16);
+    lower.lambda = LAMBDA_MIN;
+    lower.accept(1.0);
+    assert_eq!(lower.lambda, LAMBDA_MIN * (1.0 / 3.0));
+    lower.lambda = 1e-16;
+    lower.accept(1.0);
+    assert_eq!(lower.lambda, 1e-16);
+}
+
+/// The floor is checked: finite, positive, at most the starting damping.
+#[test]
+fn lambda_min_is_validated() {
+    for bad in [0.0, -1e-9, f64::NAN, 1.0] {
+        let config = OfflineBaConfig {
+            lambda_min: bad,
+            ..OfflineBaConfig::default()
+        };
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("offline_ba.lambda_min"), "{error}");
+    }
+    for good in [1e-16, LAMBDA_START] {
+        let config = OfflineBaConfig {
+            lambda_min: good,
+            ..OfflineBaConfig::default()
+        };
+        assert!(config.validate().is_ok(), "{good}");
+    }
 }
 
 /// Near the truth the problem is almost quadratic: the first step's gain
