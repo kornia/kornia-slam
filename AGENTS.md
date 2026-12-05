@@ -11,11 +11,14 @@ they win.
 
 - You work for a named human submitter. They verify, explain and answer for what you produce.
   Do not open pull requests, issues or comments that they did not ask for.
-- Take work from issues labelled `agent-ready` and `status:ready` that nothing blocks (`-is:blocked`).
+- Find work in issues labelled `agent-ready` and `status:ready` that nothing blocks (`-is:blocked`).
+  Work on one only once your submitter is assigned (it then carries `status:in-progress`).
   Never take an issue labelled `good first issue`.
-- Check assignees, comments and linked pull requests. If someone has claimed the issue, stop.
-- Claim: comment "taking this" with a one-line plan, then open a draft pull request with
-  `Closes #N` within 7 days. One agent per issue.
+- Check assignees, comments and linked pull requests. If the issue is assigned to someone else, stop.
+- Your submitter asks on the issue to be assigned, with a one-line plan, and a core maintainer
+  assigns it to them. Never assign an issue yourself. Then open a draft pull request with `Closes #N`
+  within 7 days. A pull request opened before the assignment is closed automatically. One agent
+  per issue.
 
 ## While you work
 
