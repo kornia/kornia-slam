@@ -1,0 +1,13 @@
+# LAMARIA_PY: the official evaluator (check.sh), sd_ref/pgo.py, sd_ref/ba.py and their tests.
+# Exact versions of the Python 3.12.16 environment that ran the sd_ref batch.
+# The evaluator and ba.py also need a cvg/lamaria checkout (LAMARIA_EVAL / LAMARIA_REPO) at
+# 238b6cad307a10183277388c9c0a8406cde48197; it is used from its path, not installed.
+# pycolmap 3.13.0.dev0 is the wheel that cvg/lamaria's requirements.txt pins (COLMAP PR 2625).
+--find-links https://cvg-data.inf.ethz.ch/lamaria/packages/pycolmap/
+numpy==2.5.4
+scipy==1.18.1
+pycolmap==3.13.0.dev0
+pyceres==2.6
+projectaria-tools==2.3.0
+omegaconf==2.4.0
+evo==1.31.1

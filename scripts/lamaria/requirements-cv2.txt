@@ -1,0 +1,6 @@
+# CV2_PY: sd_ref/frontend.py, sd_ref/revisit.py and sd_ref/test_sd_ref.py.
+# Exact versions of the Python 3.14.4 environment that ran the sd_ref batch. It is a separate
+# environment from requirements.txt's (different Python and numpy).
+numpy==2.5.5
+scipy==1.18.1
+opencv-python-headless==5.1.0.95
