@@ -12,6 +12,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 
 use kornia_3d::pose::Pose3d;
+use kornia_3d::ransac::{CauchyKernel, RobustKernel};
 use kornia_algebra::{Mat3F64, SE3F64, SMatF64, SO3F64, SVecF64, Vec3F64};
 use kornia_sensors::imu::{ImuBias, ImuNoise};
 
@@ -340,6 +341,8 @@ pub(super) struct Problem<'a> {
     pub(super) by_landmark: Vec<Vec<usize>>,
     huber_reproj: f64,
     huber_depth: f64,
+    /// `c²` of a Cauchy reprojection kernel that replaces the Huber.
+    cauchy_reproj: Option<f64>,
 }
 
 impl<'a> Problem<'a> {
@@ -406,8 +409,13 @@ impl<'a> Problem<'a> {
             by_landmark,
             huber_reproj: online.huber_reproj_px_sq,
             huber_depth: online.huber_depth_sigma_sq,
+            cauchy_reproj: None,
         };
         Ok((problem, state))
+    }
+
+    pub(super) fn use_reprojection_cauchy(&mut self, scale_px: f64) {
+        self.cauchy_reproj = Some(scale_px * scale_px);
     }
 
     /// The problem with plain least squares, so a row is the exact derivative
@@ -472,7 +480,13 @@ impl<'a> Problem<'a> {
     /// reprojection then depth.
     fn kernel(&self, obs: &Observation, pixel: [f64; 2], depth: Option<f64>) -> (f64, f64, f64) {
         let chi2 = (pixel[0] * pixel[0] + pixel[1] * pixel[1]) * obs.inv_sigma * obs.inv_sigma;
-        let (w, mut cost) = visual_huber(chi2, self.huber_reproj);
+        let (w, mut cost) = match self.cauchy_reproj {
+            Some(c_sq) => (
+                CauchyKernel.weight(chi2, c_sq),
+                0.5 * CauchyKernel.rho(chi2, c_sq),
+            ),
+            None => visual_huber(chi2, self.huber_reproj),
+        };
         let mut w_depth = 0.0;
         if let (Some(r), Some((_, inv_sigma))) = (depth, obs.depth) {
             let (w, c) = visual_huber(r * r * inv_sigma * inv_sigma, self.huber_depth);
@@ -515,6 +529,40 @@ impl<'a> Problem<'a> {
         poses
     }
 
+    /// Like [`Self::dump_body_poses`], but each solved pose re-expressed so
+    /// that the factory extrinsic of the primary camera (camera 0) gives that
+    /// camera's solved pose, its slice's rotation offset included:
+    /// `T_bw' = T_cb⁻¹ · R(θ) · T_cb · T_bw`. An evaluator that composes body
+    /// poses with the factory rig then sees the refined camera.
+    pub(super) fn factory_rig_body_poses(
+        &self,
+        session: &SessionDump,
+        state: &State,
+        layout: &Layout,
+    ) -> Vec<Pose3d> {
+        let mut poses = self.dump_body_poses(session, state);
+        let Some(primary) = self.cameras.first() else {
+            return poses;
+        };
+        let body_from_camera = primary.camera_from_body.inverse();
+        for (k, (&slot, kf)) in self.dump_index.iter().zip(&state.keyframes).enumerate() {
+            let Some(column) = layout.rotation_at(0, self.slices[k]) else {
+                continue;
+            };
+            let r_off = Pose3d::new(
+                SO3F64::exp(state.calibration.vec3(column)).matrix(),
+                Vec3F64::ZERO,
+            );
+            if let Some(pose) = poses.get_mut(slot) {
+                *pose = body_from_camera
+                    .compose(&r_off)
+                    .compose(&primary.camera_from_body)
+                    .compose(&kf.pose_bw);
+            }
+        }
+        poses
+    }
+
     /// Reprojection error (px) at `state`; infinite behind the camera.
     fn pixel_error(&self, o: usize, state: &State, layout: &Layout) -> f64 {
         let obs = &self.observations[o];
@@ -527,10 +575,42 @@ impl<'a> Problem<'a> {
     }
 
     pub(super) fn observation_cost(&self, o: usize, state: &State, layout: &Layout) -> f64 {
+        self.observation_cost_split(o, state, layout).0
+    }
+
+    /// Per landmark: summed cost of its active observations, and their count.
+    pub(super) fn landmark_costs(&self, state: &State, layout: &Layout) -> Vec<(f64, usize)> {
+        let mut out = vec![(0.0, 0); state.landmarks.len()];
+        for (o, obs) in self.observations.iter().enumerate() {
+            if obs.active.get() {
+                let entry = &mut out[obs.landmark];
+                entry.0 += self.observation_cost(o, state, layout);
+                entry.1 += 1;
+            }
+        }
+        out
+    }
+
+    /// [`Self::observation_cost`], and whether its reprojection term is past
+    /// the kernel's knee: `chi2` above the Huber threshold or the Cauchy
+    /// scale squared.
+    pub(super) fn observation_cost_split(
+        &self,
+        o: usize,
+        state: &State,
+        layout: &Layout,
+    ) -> (f64, bool) {
         let obs = &self.observations[o];
         let projection = self.project(obs, state, layout);
         let (pixel, depth) = Self::residuals(obs, &projection);
-        self.kernel(obs, pixel, depth).0
+        let cost = self.kernel(obs, pixel, depth).0;
+        let chi2 = (pixel[0] * pixel[0] + pixel[1] * pixel[1]) * obs.inv_sigma * obs.inv_sigma;
+        let past_knee = match self.cauchy_reproj {
+            Some(c_sq) => chi2 > c_sq,
+            // A zero threshold is no kernel, so no knee.
+            None => self.huber_reproj > 0.0 && chi2 > self.huber_reproj,
+        };
+        (cost, past_knee)
     }
 
     /// The observation's rows at `state` (ORB-SLAM3 `EdgeMono`/`EdgeStereo`

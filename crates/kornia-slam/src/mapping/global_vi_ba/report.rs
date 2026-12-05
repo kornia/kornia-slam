@@ -2,7 +2,10 @@
 
 use std::fmt;
 
-use super::{OfflineBaReport, OfflineStop};
+use kornia_sensors::imu::ImuBias;
+
+use super::problem::State;
+use super::{CostTerms, OfflineBaReport, OfflineStop};
 use crate::mapping::ba::calibration_states::{Calibration, Layout};
 
 impl OfflineStop {
@@ -19,6 +22,26 @@ impl OfflineStop {
 }
 
 impl OfflineBaReport {
+    /// The accel and gyro bias spans of the solved keyframes; 0 without any.
+    pub(super) fn record_bias_spans(&mut self, state: &State) {
+        let span = |of: fn(&ImuBias) -> [f64; 3]| {
+            let mut lo = [f64::INFINITY; 3];
+            let mut hi = [f64::NEG_INFINITY; 3];
+            for kf in &state.keyframes {
+                for (k, v) in of(&kf.bias).into_iter().enumerate() {
+                    lo[k] = lo[k].min(v);
+                    hi[k] = hi[k].max(v);
+                }
+            }
+            (0..3)
+                .map(|k| hi[k] - lo[k])
+                .filter(|d| d.is_finite())
+                .fold(0.0, f64::max)
+        };
+        self.accel_bias_span = span(|b| b.accel.to_array());
+        self.gyro_bias_span = span(|b| b.gyro.to_array());
+    }
+
     /// The solved calibration states in the report's units; empty for a
     /// state that was off.
     pub(super) fn record_calibration(&mut self, layout: &Layout, calibration: &Calibration) {
@@ -48,12 +71,23 @@ impl OfflineBaReport {
     }
 }
 
-fn joined(values: &[f64]) -> String {
-    values
-        .iter()
-        .map(|v| format!("{v:.4}"))
-        .collect::<Vec<_>>()
-        .join(",")
+/// `values` formatted by `format`, comma-separated.
+fn joined<T>(values: &[T], format: impl Fn(&T) -> String) -> String {
+    values.iter().map(format).collect::<Vec<_>>().join(",")
+}
+
+fn fixed4(v: &f64) -> String {
+    format!("{v:.4}")
+}
+
+impl fmt::Display for CostTerms {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "visual_inlier={:.6e} visual_outlier={:.6e} inertial={:.6e} priors={:.6e} gauge={:.6e}",
+            self.visual_inlier, self.visual_outlier, self.inertial, self.priors, self.gauge
+        )
+    }
 }
 
 impl fmt::Display for OfflineBaReport {
@@ -76,11 +110,29 @@ impl fmt::Display for OfflineBaReport {
             "[offline_ba] components={} covis_median={} nnz_m={} nnz_l={}",
             self.components, self.covisible_median, self.nnz_reduced, self.nnz_factor
         )?;
-        writeln!(f, "[offline_ba] iter_ms={}", joined(&self.iteration_ms))?;
+        writeln!(
+            f,
+            "[offline_ba] iter_ms={}",
+            joined(&self.iteration_ms, fixed4)
+        )?;
+        writeln!(f, "[offline_ba] terms0 {}", self.initial_terms)?;
+        writeln!(f, "[offline_ba] terms {}", self.final_terms)?;
+        writeln!(
+            f,
+            "[offline_ba] dropped_per_it={} accepted_lambda={} trials_per_it={}",
+            joined(&self.dropped_per_iteration, usize::to_string),
+            joined(&self.accepted_lambdas, |l| format!("{l:.0e}")),
+            joined(&self.trials_per_iteration, usize::to_string)
+        )?;
         writeln!(
             f,
             "[offline_ba] imu_rot_whitened0={:.4} imu_rot_whitened={:.4} imu_reintegrated={}",
             self.imu_rot_whitened0, self.imu_rot_whitened, self.imu_reintegrated
+        )?;
+        writeln!(
+            f,
+            "[offline_ba] accel_bias_span={:.4e} gyro_bias_span={:.4e}",
+            self.accel_bias_span, self.gyro_bias_span
         )?;
         for (camera, slices) in self.camera_rotation_deg.iter().enumerate() {
             for (slice, deg) in slices.iter().enumerate() {
@@ -99,8 +151,8 @@ impl fmt::Display for OfflineBaReport {
             writeln!(
                 f,
                 "[offline_ba] gyro_scale_pct={} gyro_shear_mrad={}",
-                joined(&scale),
-                joined(&shear)
+                joined(&scale, fixed4),
+                joined(&shear, fixed4)
             )?;
         }
         Ok(())

@@ -1,5 +1,6 @@
 use kornia_imgproc::features::OrbMatchConfig;
 use kornia_sensors::SensorRig;
+use kornia_sensors::imu::ImuNoise;
 
 use super::config::{
     CameraSelection, FlowCameras, FlowConfig, FlowKernel, FlowPose, ForwardBackward, FrameVelocity,
@@ -20,7 +21,9 @@ use crate::mapping::ba::LargeWindow;
 use crate::mapping::ba::marginalization::BoundaryPrior;
 use crate::mapping::ba::online_calibration::OnlineCalibrationConfig;
 use crate::mapping::ba::outlier_erase::OutlierErase;
-use crate::mapping::global_vi_ba::{OfflineBaConfig, OfflineCalibrationConfig};
+use crate::mapping::global_vi_ba::{
+    CHUNK_TIE, ImuEdgeModel, OfflineBaConfig, OfflineCalibrationConfig,
+};
 use crate::mapping::map::LocalBaMerge;
 use crate::mapping::{GrowthNeighbours, KeyframeGrowth};
 use crate::odometry::{OdometryImuNoise, VioPipeline};
@@ -1008,8 +1011,69 @@ impl OfflineBaConfig {
             self.landmark_damping_floor,
             OPEN_UNIT_UPPER,
         )?;
+        if let Some(noise) = self.imu_noise {
+            for (field, value) in [
+                ("gyro_noise", noise.gyro_noise),
+                ("accel_noise", noise.accel_noise),
+                ("gyro_bias_noise", noise.gyro_bias_noise),
+                ("accel_bias_noise", noise.accel_bias_noise),
+            ] {
+                check(format!("offline_ba.imu_noise.{field}"), value, POSITIVE)?;
+            }
+        }
+        if let Some(scale_px) = self.reprojection_cauchy_px {
+            check(at("reprojection_cauchy_px"), scale_px, POSITIVE)?;
+        }
+        if let Some(model) = &self.imu_edge {
+            validate_imu_edge(model, self.imu_noise.as_ref())?;
+        }
         validate_offline_calibration(&self.calibration)
     }
+}
+
+/// Chunk length, walks and gravity finite and positive, each walk's
+/// information at the in-chunk tie finite (with `noise`, the default walk's
+/// too); each whitening `(a, b)` non-negative with `a + b > 0`. A chunk walk
+/// needs a chunk length.
+fn validate_imu_edge(model: &ImuEdgeModel, noise: Option<&ImuNoise>) -> Result<(), ConfigError> {
+    let at = |field: &str| format!("offline_ba.imu_edge.{field}");
+    let tie = |field: &str, walk: f64| {
+        check(at(field), walk, POSITIVE)?;
+        check(at(field), (CHUNK_TIE * walk).powi(-2), POSITIVE)
+    };
+    if let Some(chunk) = model.bias_chunk_sec {
+        check(at("bias_chunk_sec"), chunk, POSITIVE)?;
+        if let (None, Some(noise)) = (model.chunk_walk, noise) {
+            tie("bias_chunk_sec", noise.gyro_bias_noise * chunk.sqrt())?;
+            tie("bias_chunk_sec", noise.accel_bias_noise * chunk.sqrt())?;
+        }
+    }
+    if let Some(walk) = model.chunk_walk {
+        if model.bias_chunk_sec.is_none() {
+            return Err(ConfigError::InvalidSetting {
+                setting: at("chunk_walk"),
+                value: walk.gyro,
+                requirement: "set with offline_ba.imu_edge.bias_chunk_sec",
+            });
+        }
+        tie("chunk_walk.gyro", walk.gyro)?;
+        tie("chunk_walk.accel", walk.accel)?;
+    }
+    if let Some(w) = model.whitening {
+        for (field, (a, b)) in [
+            ("whitening.rotation", w.rotation),
+            ("whitening.velocity", w.velocity),
+            ("whitening.position", w.position),
+        ] {
+            check(at(field), a, NON_NEGATIVE)?;
+            check(at(field), b, NON_NEGATIVE)?;
+            check(at(field), a + b, POSITIVE)?;
+        }
+    }
+    if let Some(magnitude) = model.gravity_magnitude {
+        check(at("gravity_magnitude"), magnitude, POSITIVE)?;
+    }
+    Ok(())
 }
 
 /// As the online sigmas: each sigma and its information `sigma^-2`
