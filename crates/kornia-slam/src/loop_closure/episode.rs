@@ -61,6 +61,12 @@ impl LoopEpisodeTracker {
         }
     }
 
+    pub(crate) fn clear_ready(&mut self) {
+        if self.current.as_ref().is_some_and(|episode| episode.ready) {
+            self.current = None;
+        }
+    }
+
     pub fn observe(
         &mut self,
         query_order: usize,

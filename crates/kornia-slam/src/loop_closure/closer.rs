@@ -546,7 +546,58 @@ impl<D: Descriptor> LoopAcceptance<D> {
                 .episode_tracker
                 .observe(query_order, candidate_order, edge.clone());
             return match decision {
-                LoopEpisodeDecision::Ready { representative, .. } => Some(representative),
+                LoopEpisodeDecision::Ready { representative, .. } => {
+                    if self.odometry_gate.is_enabled() {
+                        let order_of = |kf_idx: usize| {
+                            map.keyframes()
+                                .iter()
+                                .position(|keyframe| keyframe.frame.idx == kf_idx)
+                        };
+                        let (Some(rep_query_order), Some(rep_candidate_order)) = (
+                            order_of(representative.query_kf_idx),
+                            order_of(representative.candidate_kf_idx),
+                        ) else {
+                            outcome.gate_messages.push(format!(
+                                "[loop-reject] kf={kf_idx} candidate={} stage=odometry_gate representative outside map",
+                                candidate.kf_idx
+                            ));
+                            self.episode_tracker.clear_ready();
+                            return None;
+                        };
+                        let Some(correction) = loop_correction(
+                            map,
+                            rep_query_order,
+                            rep_candidate_order,
+                            &representative,
+                            gravity,
+                        ) else {
+                            outcome.gate_messages.push(format!(
+                                "[loop-reject] kf={kf_idx} candidate={} stage=odometry_gate representative outside map",
+                                candidate.kf_idx
+                            ));
+                            self.episode_tracker.clear_ready();
+                            return None;
+                        };
+                        let proposal = LoopProposal {
+                            edge: &representative,
+                            correction,
+                            query_order: rep_query_order,
+                            candidate_order: rep_candidate_order,
+                        };
+                        if let GateDecision::Reject(reason) = self
+                            .odometry_gate
+                            .decide(&proposal, &mut outcome.gate_messages)
+                        {
+                            outcome.gate_messages.push(format!(
+                                "[loop-reject] kf={kf_idx} candidate={} stage=odometry_gate representative: {reason}",
+                                candidate.kf_idx
+                            ));
+                            self.episode_tracker.clear_ready();
+                            return None;
+                        }
+                    }
+                    Some(representative)
+                }
                 held => {
                     outcome.gate_messages.push(format!(
                         "[loop-reject] kf={kf_idx} candidate={} stage=episode {held:?}",
