@@ -1306,12 +1306,14 @@ mod windowed_flow {
         );
         let raw = system.rig.primary().model.project(&point).unwrap();
         let pinhole = system.camera.project_to_pixel(&point, 1e-6).unwrap();
-        let start = system.landmark_start_pixel(
-            0,
-            &Pose3d::IDENTITY,
-            &point,
-            [pinhole.x as f32, pinhole.y as f32],
-        );
+        let start = system
+            .landmark_start_pixel(
+                0,
+                &Pose3d::IDENTITY,
+                &point,
+                [pinhole.x as f32, pinhole.y as f32],
+            )
+            .expect("the primary camera has a start pixel");
 
         let separation = ((raw.x - pinhole.x).powi(2) + (raw.y - pinhole.y).powi(2)).sqrt();
         assert!(
@@ -1404,6 +1406,57 @@ mod windowed_flow {
             error < 0.5,
             "carried track {:?} must land at the raw pixel {raw_pixel:?} (error {error})",
             tracks[0].pixel()
+        );
+    }
+
+    /// A carried landmark of a secondary camera with no rig view has no
+    /// start pixel to project to, so nothing is adopted from it.
+    #[test]
+    fn carried_landmark_without_rig_view_adopts_nothing() {
+        use crate::tracking::flow_config::{ForwardBackward, GyroGuess, KltRetry, TrackRefill};
+
+        let mut system =
+            SlamSystem::build(windowed_with(CameraSelection::Mono, adopting()), mono_rig())
+                .unwrap();
+        let settings = RigFlowSettings {
+            threads: 1,
+            window: 11,
+            predicted: (0, 8),
+            unpredicted: (0, 8),
+            epsilon: 0.01,
+            retry: KltRetry::Off,
+            forward_backward: ForwardBackward::Off,
+            refill: TrackRefill::Enabled {
+                per_camera: 48,
+                min_spacing_px: 23.0,
+                refill_below: 0.8,
+                border_px: 9,
+            },
+            gyro_guess: GyroGuess::Off,
+            refill_cameras: RefillCameras::RoundRobin,
+        };
+        let camera = RigFlowCamera {
+            camera: camera(),
+            camera_from_primary: None,
+        };
+        let mut flow = RigFlow::new(settings, vec![camera.clone(), camera]).unwrap();
+        let image = textured(0);
+        let mut timings = crate::tracking::timings::TrackingTimings::default();
+        flow.prepare(&[&image, &image], 0, &mut timings).unwrap();
+        flow.keep_keyframe().unwrap();
+        flow.prepare(&[&image, &image], 1, &mut timings).unwrap();
+        system.rig_flow = Some(flow);
+
+        let carried = system.carry_landmark(
+            0,
+            1,
+            [100.0, 100.0],
+            &Pose3d::IDENTITY,
+            &Vec3F64::new(0.0, 0.0, 5.0),
+        );
+        assert_eq!(
+            carried, None,
+            "without a rig view for camera 1 no start pixel exists"
         );
     }
 
