@@ -1353,6 +1353,80 @@ mod windowed_flow {
         );
     }
 
+    /// A landmark of an older kept keyframe is adopted through the carried
+    /// branch, not at its own keyframe's frame, and lands at the raw pixel.
+    /// The point sits 50 degrees off axis, where the raw and virtual-pinhole
+    /// projections are far apart, so tracking from the pinhole pixel cannot
+    /// land on the raw template.
+    #[test]
+    fn carried_adoption_from_an_older_keyframe_tracks_the_raw_pixel() {
+        use crate::mapping::map::{Keyframe, LandmarkSeed, Map, ObservationKey};
+
+        let size = ImageSize {
+            width: 640,
+            height: 480,
+        };
+        let rig = SensorRig::from_cameras(vec![kornia_sensors::RigCamera::primary(
+            crate::rig::tests::aria_lens(),
+            size,
+        )])
+        .unwrap();
+        let mut system =
+            SlamSystem::build(windowed_with(CameraSelection::Mono, adopting()), rig).unwrap();
+        let point = Vec3F64::new(
+            5.0 * 50f64.to_radians().sin(),
+            0.0,
+            5.0 * 50f64.to_radians().cos(),
+        );
+        let raw = system.rig.primary().model.project(&point).unwrap();
+        let pinhole = system.camera.project_to_pixel(&point, 1e-6).unwrap();
+        let separation = ((raw.x - pinhole.x).powi(2) + (raw.y - pinhole.y).powi(2)).sqrt();
+        assert!(
+            separation > 10.0,
+            "raw ({:.1}, {:.1}) and pinhole ({:.1}, {:.1}) projections must be far apart",
+            raw.x,
+            raw.y,
+            pinhole.x,
+            pinhole.y
+        );
+        let raw_pixel = [raw.x as f32, raw.y as f32];
+        let mut keyframe = frame_seeing_points(0, Pose3d::IDENTITY, &[point]);
+        keyframe.keypoints_raw = vec![raw_pixel];
+        let mut map = Map::new();
+        map.insert_keyframe(Keyframe::from_frame(keyframe)).unwrap();
+        map.insert_landmark(LandmarkSeed {
+            position: point,
+            color: [0; 3],
+            reference: ObservationKey {
+                keyframe_idx: 0,
+                feature_idx: 0,
+            },
+        })
+        .unwrap();
+        *system.map.lock().unwrap() = map;
+        system.state.last_keyframe_idx = Some(0);
+        system.state.pose_world_to_cam = Pose3d::IDENTITY;
+        system.next_frame_idx = 3;
+
+        let image = synthetic_pair(640, 480, 0).1;
+        system.prepare_flow(&[&image], 0);
+        system.rig_flow.as_mut().unwrap().keep_keyframe().unwrap();
+        system.prepare_flow(&[&image], 1);
+        system.prepare_flow(&[&image], 2);
+        system.adopt_landmarks();
+
+        let tracks = system.tracker.tracks();
+        assert_eq!(tracks.len(), 1, "the older keyframe landmark is adopted");
+        let error = ((tracks[0].pixel()[0] - raw_pixel[0]).powi(2)
+            + (tracks[0].pixel()[1] - raw_pixel[1]).powi(2))
+        .sqrt();
+        assert!(
+            error < 0.5,
+            "carried track {:?} must land at the raw pixel {raw_pixel:?} (error {error})",
+            tracks[0].pixel()
+        );
+    }
+
     /// Frame `k` of a camera sliding sideways one pixel a frame over a
     /// textured plane 8 px of disparity away.
     fn sliding_pair(k: usize) -> (Image<u8, 1>, Image<u8, 1>) {
