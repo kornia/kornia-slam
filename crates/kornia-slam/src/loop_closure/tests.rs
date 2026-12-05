@@ -226,6 +226,30 @@ fn loop_episode_suppresses_redundant_edges_after_ready() {
 }
 
 #[test]
+fn loop_episode_can_retry_after_a_rejected_ready_representative() {
+    let mut tracker = LoopEpisodeTracker::new(LoopEpisodeConfig {
+        min_consistent_edges: 2,
+        ..LoopEpisodeConfig::default()
+    });
+    tracker.observe(20, 5, verified_edge(100, 20, 35, 0.8, 1.2, 8));
+    assert!(matches!(
+        tracker.observe(21, 6, verified_edge(108, 24, 32, 0.8, 1.3, 7)),
+        LoopEpisodeDecision::Ready { .. }
+    ));
+
+    tracker.clear_ready();
+
+    assert!(matches!(
+        tracker.observe(21, 6, verified_edge(108, 24, 32, 0.8, 1.3, 7)),
+        LoopEpisodeDecision::Pending { .. }
+    ));
+    assert!(matches!(
+        tracker.observe(22, 7, verified_edge(112, 26, 34, 0.8, 1.3, 7)),
+        LoopEpisodeDecision::Ready { .. }
+    ));
+}
+
+#[test]
 fn loop_episode_resets_after_query_gap_or_candidate_jump() {
     let config = LoopEpisodeConfig {
         min_consistent_edges: 3,
@@ -1177,6 +1201,28 @@ fn false_loop_fixture() -> (Map, VerifiedLoopEdge) {
     let query_kf_idx = map.keyframes().last().unwrap().frame.idx;
     let edge = edge_placing_query_at(&map, query_kf_idx, Vec3F64::ZERO);
     (map, edge)
+}
+
+#[test]
+fn false_loop_representative_is_rejected_by_sim_fitted_gate() {
+    let (map, edge) = false_loop_fixture();
+    let query = map.keyframes().last().unwrap().frame.pose_world_to_cam;
+    let candidate = map.get_keyframe(0).unwrap().frame.pose_world_to_cam;
+    let path = map.keyframes().iter().map(|kf| kf.frame.pose_world_to_cam);
+    let correction = LoopCorrection::measure(candidate, query, path, &edge, None);
+    assert!((correction.path_m - 13.3).abs() < 1e-9);
+    assert!((correction.translation_m() - 6.0).abs() < 1e-9);
+    let proposal = LoopProposal {
+        edge: &edge,
+        correction,
+        query_order: map.keyframes().len() - 1,
+        candidate_order: 0,
+    };
+    let mut gate = OdometryConsistencyGate(LoopOdometryGate::sim_fitted());
+    assert!(matches!(
+        gate.decide(&proposal, &mut Vec::new()),
+        GateDecision::Reject(_)
+    ));
 }
 
 /// Theory: the gate's 3 sigma at 13.3 m is 3 * (0.019 * 13.3 + 0.10) = 1.06 m, far below 6 m.
