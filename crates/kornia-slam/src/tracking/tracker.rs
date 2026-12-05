@@ -1042,6 +1042,26 @@ mod tests {
     use kornia_3d::camera::{CameraModel, FisheyeCamera};
     use kornia_imgproc::features::OrbDetector;
 
+    fn fisheye() -> FisheyeCamera {
+        FisheyeCamera {
+            fx: 461.64,
+            fy: 459.72,
+            cx: 732.95,
+            cy: 720.54,
+            k1: 0.0344,
+            k2: -0.0216,
+            k3: 0.0031,
+            k4: -0.0005,
+        }
+    }
+
+    fn nearest_raw(raw_keypoints: &[[f32; 2]], pixel: [f32; 2]) -> f32 {
+        raw_keypoints
+            .iter()
+            .map(|raw| ((pixel[0] - raw[0]).powi(2) + (pixel[1] - raw[1]).powi(2)).sqrt())
+            .fold(f32::INFINITY, f32::min)
+    }
+
     /// A tracker whose tracks follow `n` map points, plus one track without
     /// a map point.
     fn tracked_map(n: usize) -> (Tracker, Map) {
@@ -1338,33 +1358,18 @@ mod tests {
     #[test]
     fn fisheye_tracks_seed_from_raw_pixels_not_virtual_pixels() {
         let (image, _) = synthetic_pair(1472, 1440, 0);
-        let fisheye = FisheyeCamera {
-            fx: 461.64,
-            fy: 459.72,
-            cx: 732.95,
-            cy: 720.54,
-            k1: 0.0344,
-            k2: -0.0216,
-            k3: 0.0031,
-            k4: -0.0005,
-        };
+        let fisheye = fisheye();
         let rig = kornia_sensors::SensorRig::mono(fisheye, image.size());
         let mut frontend = OrbFrontend::new(OrbDetector::default(), &rig, None, false);
         let frame = frontend.prepare_image(0, &image).unwrap();
         let raw_keypoints = frontend.observation().keypoints_xy.clone();
 
-        let nearest_raw = |pixel: [f32; 2]| {
-            raw_keypoints
-                .iter()
-                .map(|raw| ((pixel[0] - raw[0]).powi(2) + (pixel[1] - raw[1]).powi(2)).sqrt())
-                .fold(f32::INFINITY, f32::min)
-        };
         let (index, virtual_pixel) = frame
             .features
             .keypoints_xy
             .iter()
             .enumerate()
-            .find(|(_, pixel)| nearest_raw(**pixel) > 10.0)
+            .find(|(_, pixel)| nearest_raw(&raw_keypoints, **pixel) > 10.0)
             .map(|(index, &pixel)| (index, pixel))
             .expect("a fisheye keypoint far from the raw pixels");
 
@@ -1372,7 +1377,7 @@ mod tests {
         reconcile(&mut tracker.track_set, false, &[(0, index)], &frame);
         let seeded = tracker.tracks()[0].pixel();
         assert!(
-            nearest_raw(seeded) < 0.5,
+            nearest_raw(&raw_keypoints, seeded) < 0.5,
             "track seeded at {seeded:?} must be a raw image pixel, not the virtual-pinhole pixel {virtual_pixel:?}"
         );
     }
@@ -1380,16 +1385,7 @@ mod tests {
     #[test]
     fn fisheye_survivors_snap_to_the_raw_aligned_keypoint() {
         let (image, _) = synthetic_pair(1472, 1440, 0);
-        let fisheye = FisheyeCamera {
-            fx: 461.64,
-            fy: 459.72,
-            cx: 732.95,
-            cy: 720.54,
-            k1: 0.0344,
-            k2: -0.0216,
-            k3: 0.0031,
-            k4: -0.0005,
-        };
+        let fisheye = fisheye();
         let model: kornia_3d::camera::Camera = fisheye.clone().into();
         let (fx, fy, cx, cy) = (fisheye.fx, fisheye.fy, fisheye.cx, fisheye.cy);
         let rig = kornia_sensors::SensorRig::mono(fisheye, image.size());
@@ -1397,18 +1393,12 @@ mod tests {
         let frame = frontend.prepare_image(0, &image).unwrap();
         let raw_keypoints = frontend.observation().keypoints_xy.clone();
 
-        let nearest_raw = |pixel: [f32; 2]| {
-            raw_keypoints
-                .iter()
-                .map(|raw| ((pixel[0] - raw[0]).powi(2) + (pixel[1] - raw[1]).powi(2)).sqrt())
-                .fold(f32::INFINITY, f32::min)
-        };
         let (index, virtual_pixel) = frame
             .features
             .keypoints_xy
             .iter()
             .enumerate()
-            .find(|(_, pixel)| nearest_raw(**pixel) > 10.0)
+            .find(|(_, pixel)| nearest_raw(&raw_keypoints, **pixel) > 10.0)
             .map(|(index, &pixel)| (index, pixel))
             .expect("a fisheye keypoint far from the raw pixels");
         let raw_pixel = raw_keypoints
@@ -1447,16 +1437,7 @@ mod tests {
     fn fisheye_flow_survivors_follow_a_known_raw_image_shift() {
         const SHIFT_PX: f32 = 8.0;
         let (previous_image, current_image) = synthetic_pair(1472, 1440, SHIFT_PX as usize);
-        let fisheye = FisheyeCamera {
-            fx: 461.64,
-            fy: 459.72,
-            cx: 732.95,
-            cy: 720.54,
-            k1: 0.0344,
-            k2: -0.0216,
-            k3: 0.0031,
-            k4: -0.0005,
-        };
+        let fisheye = fisheye();
         let rig = kornia_sensors::SensorRig::mono(fisheye, previous_image.size());
         let mut frontend = OrbFrontend::new(OrbDetector::default(), &rig, None, false);
         let previous_frame = frontend.prepare_image(0, &previous_image).unwrap();
