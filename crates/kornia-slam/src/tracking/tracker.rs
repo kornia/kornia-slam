@@ -1443,7 +1443,7 @@ mod tests {
     fn fisheye_flow_survivors_follow_a_known_raw_image_shift() {
         const SHIFT_PX: f32 = 8.0;
         let (previous_image, current_image) = synthetic_pair(1472, 1440, SHIFT_PX as usize);
-        let (previous_frame, _raw_keypoints) = fisheye_frame(&previous_image);
+        let (previous_frame, _) = fisheye_frame(&previous_image);
         let (index, virtual_pixel) = previous_frame
             .features
             .keypoints_xy
