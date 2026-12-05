@@ -1058,9 +1058,9 @@ impl SlamSystem {
 
     /// Spawns tracks on the landmarks the latest keyframe created, on the
     /// frame after its insertion (`adopt_landmarks`). Tracks refer to the
-    /// previous frame here: a landmark of that very frame starts at its
+    /// previous frame here: a landmark of that very frame starts at its flow
     /// keypoint; an older keyframe's is tracked into it from the kept
-    /// keyframe frames, starting at its projection.
+    /// keyframe frames, starting at its projection in the same pixel space.
     fn adopt_landmarks(&mut self) {
         let (true, Some(kf_idx)) = (self.flow.adopt_landmarks, self.state.last_keyframe_idx) else {
             return;
@@ -1096,7 +1096,7 @@ impl SlamSystem {
                         .get(mp_idx)
                         .filter(|mp| !mp.culled && mp.keyframe_idx == kf_idx)?;
                     let camera = kf.frame.camera_of(desc_idx);
-                    let pixel = *kf.frame.features.keypoints_xy.get(desc_idx)?;
+                    let pixel = *kf.frame.flow_keypoints().get(desc_idx)?;
                     (camera < cameras).then_some((pixel, camera, mp_idx, mp.position))
                 })
                 .collect()
