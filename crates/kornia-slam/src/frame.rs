@@ -40,6 +40,9 @@ pub struct Frame<D = RBrief> {
     /// stage that consumes keypoints (tracking, BA gathering, fuse), so it
     /// must not be recomputed per consumer.
     pub keypoints_undist: Vec<[f32; 2]>,
+    /// Raw input-image pixels of a fisheye primary's features, parallel to
+    /// `features.keypoints_xy`; empty when no mapping was applied.
+    pub(crate) keypoints_raw: Vec<[f32; 2]>,
     /// Per-camera layout of a multi-camera rig frame; empty otherwise.
     pub rig: RigFeatures,
 }
@@ -62,6 +65,28 @@ pub struct RigFeatures {
 }
 
 impl<D> Frame<D> {
+    /// Builds a frame from the core observation fields, with every cache
+    /// empty and flow keypoints coming from `features.keypoints_xy`.
+    pub fn new(
+        idx: usize,
+        features: Features<D>,
+        pose_world_to_cam: Pose3d,
+        image_size: ImageSize,
+    ) -> Self {
+        Self {
+            idx,
+            features,
+            pose_world_to_cam,
+            image_size,
+            keypoint_colors: Vec::new(),
+            u_right: Vec::new(),
+            depth: Vec::new(),
+            keypoints_undist: Vec::new(),
+            keypoints_raw: Vec::new(),
+            rig: RigFeatures::default(),
+        }
+    }
+
     /// Whether the frame comes from a capture that can supply metric depth:
     /// rectified stereo or a multi-camera rig. A rig frame may still hold no
     /// overlap points; callers needing depth count them.
@@ -122,6 +147,16 @@ impl<D> Frame<D> {
             Some(range) => range.clone(),
             None if camera == 0 && !self.is_rig() => 0..self.features.keypoints_xy.len(),
             None => 0..0,
+        }
+    }
+
+    /// Pixels optical flow runs on: raw for a mapped fisheye frame, otherwise
+    /// the frame's keypoints. Parallel to `features.keypoints_xy`.
+    pub(crate) fn flow_keypoints(&self) -> &[[f32; 2]] {
+        if self.keypoints_raw.is_empty() {
+            &self.features.keypoints_xy
+        } else {
+            &self.keypoints_raw
         }
     }
 
@@ -255,6 +290,7 @@ mod tests {
             u_right,
             depth,
             keypoints_undist: Vec::new(),
+            keypoints_raw: Vec::new(),
             rig: RigFeatures::default(),
         }
     }

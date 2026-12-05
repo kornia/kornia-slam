@@ -10,6 +10,8 @@ written for users of the `kornia-slam` and `kornia-sensors` crates and the
 
 ## [Unreleased]
 
+**Changed: `kornia_slam::Frame` now caches raw fisheye keypoints for optical flow.** The new `keypoints_raw` field is crate private, so downstream code that built a `Frame` with a struct literal should switch to `Frame::new(idx, features, pose_world_to_cam, image_size)` and then assign the remaining public fields.
+
 **Renamed: `kornia_sensors::imu::ImuCalib` is now `ImuNoise`.** It holds only the noise densities, and the old
 name read like `ImuCalibration` (noise plus `T_BC`). Fields and serialized form are unchanged; rename the type
 in your code.

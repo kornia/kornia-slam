@@ -48,6 +48,7 @@ fn frame(idx: usize, pose: Pose3d, points: &[[f32; 2]], descriptors: Vec<[u8; 32
         u_right: Vec::new(),
         depth: Vec::new(),
         keypoints_undist: points.to_vec(),
+        keypoints_raw: Vec::new(),
         rig: Default::default(),
     }
 }
@@ -1664,6 +1665,7 @@ fn fusion_plan_runs_on_a_scalar_descriptor_map() {
             u_right: Vec::new(),
             depth: Vec::new(),
             keypoints_undist: Vec::new(),
+            keypoints_raw: Vec::new(),
             rig: Default::default(),
         }
     };
