@@ -137,19 +137,7 @@ jobs:
                 if (mine) await write(`edit the comment on #${number}`, () => github.rest.issues.updateComment({ owner, repo, comment_id: mine.id, body }));
                 else mine = (await write(`comment on #${number}`, () => github.rest.issues.createComment({ owner, repo, issue_number: number, body })))?.data;
               };
-              if (bad.length > 0) {
-                await say(closedText(bad));
-                if (pr.state === 'open') {
-                  await write(`close #${number}`, () => github.rest.pulls.update({ owner, repo, pull_number: number, state: 'closed' }));
-                  core.notice(`#${number} ${DRY ? 'would close' : 'closed'}: ${bad.join('; ')}`);
-                  // An assignment run that read the pull request before this close saw nothing
-                  // to reopen; check again so it cannot stay closed with its issue assigned.
-                  if (!DRY && (await problems(pr)).length === 0) {
-                    await github.rest.pulls.update({ owner, repo, pull_number: number, state: 'open' });
-                    await say(`Reopened: the linked issue is assigned to @${pr.user.login}.`);
-                  }
-                }
-              } else if (closedByGate && mine) {
+              const reopen = async () => {
                 try {
                   await write(`reopen #${number}`, () => github.rest.pulls.update({ owner, repo, pull_number: number, state: 'open' }));
                   await say(`Reopened: the linked issue is assigned to @${pr.user.login}.`);
@@ -157,6 +145,18 @@ jobs:
                   if (e.status !== 422) throw e;
                   await say(`The linked issue is now assigned to @${pr.user.login}, but GitHub could not reopen this pull request (its branch was deleted or force-pushed). Open a new pull request from your branch.`);
                 }
+              };
+              if (bad.length > 0) {
+                await say(closedText(bad));
+                if (pr.state === 'open') {
+                  await write(`close #${number}`, () => github.rest.pulls.update({ owner, repo, pull_number: number, state: 'closed' }));
+                  core.notice(`#${number} ${DRY ? 'would close' : 'closed'}: ${bad.join('; ')}`);
+                  // An assignment run that read the pull request before this close saw nothing
+                  // to reopen; check again so it cannot stay closed with its issue assigned.
+                  if (!DRY && (await problems(pr)).length === 0) await reopen();
+                }
+              } else if (closedByGate && mine) {
+                await reopen();
               }
             };
 
