@@ -47,7 +47,7 @@ line; results land in [RESULTS.md](RESULTS.md).
 
 **EuRoC** (VIO task: causal, 2 cores)
 
-1. Score `pipeline: Vio` on the 11 sequences, to pick the pipeline that carries the goal ([#284](https://github.com/kornia/kornia-slam/issues/284)).
+1. Done: `pipeline: Vio` carries the goal ([#284](https://github.com/kornia/kornia-slam/issues/284)); its gaps to Basalt come next.
 2. Real time without losing V1_03: the async keyframe-pose defect ([#259](https://github.com/kornia/kornia-slam/issues/259)), analytic PnP refine ([#257](https://github.com/kornia/kornia-slam/issues/257)).
 3. Diagnose MH_04 and V2_03, the two sequences at 2.5x Basalt ([#285](https://github.com/kornia/kornia-slam/issues/285)).
 4. Match search that widens after a frame gap ([#251](https://github.com/kornia/kornia-slam/issues/251)).

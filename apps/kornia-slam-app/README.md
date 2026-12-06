@@ -30,6 +30,7 @@ cargo run --release -p kornia-slam-app -- --config run.ron
 | --- | --- |
 | `euroc.ron` | EuRoC, monocular; lists every system setting with its default |
 | `euroc-stereo-imu-loop.ron` | EuRoC, stereo + IMU with loop closing |
+| `euroc-stereo-imu-vio.ron` | EuRoC, stereo + IMU sliding-window odometry (`pipeline: Vio`) |
 | `euroc-rig-imu-loop.ron` | EuRoC raw cam0 + cam1 as a two-camera rig, IMU, loop closing |
 | `lamaria-mono-imu.ron` | LaMAria pinhole export, left SLAM camera + IMU |
 | `lamaria-rig-imu.ron` | LaMAria pinhole export, both SLAM cameras as a rig + IMU |

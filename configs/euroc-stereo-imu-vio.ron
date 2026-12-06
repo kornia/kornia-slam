@@ -1,0 +1,11 @@
+// EuRoC stereo visual-inertial odometry: the sliding-window pipeline, no loop
+// closing and no vocabulary.
+(
+    source: Euroc(( data: "../data/euroc/MH_01_easy" )),
+    system: (
+        version: 1,
+        sensors: ( cameras: Stereo, imu: true ),
+        pipeline: Vio(()),
+    ),
+    rectification: FixedPoint,
+)
