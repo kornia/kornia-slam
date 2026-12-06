@@ -13,6 +13,7 @@ mod imu_edges;
 mod problem;
 mod reduced;
 mod report;
+mod revisit;
 #[cfg(test)]
 mod synthetic_walk;
 #[cfg(test)]
@@ -35,6 +36,7 @@ pub(crate) use imu_edges::CHUNK_TIE;
 use imu_edges::{ImuEdge, ImuModel, build_edges};
 use problem::{Problem, State, check_dimensions, check_session};
 use reduced::{Linearization, Pattern, linearize_landmarks};
+use revisit::{RevisitEdge, RevisitModel, revisit_edges};
 pub use trace::{IterationTrace, StepProbe, StepSize};
 
 /// Levenberg-Marquardt damping: start, bounds and factor.
@@ -113,6 +115,22 @@ pub struct OfflineBaConfig {
     /// dampings every few iterations (extra solves, not applied): slower,
     /// same result.
     pub trace: bool,
+    /// Weights of the session's revisit edges; `None` leaves them out.
+    pub revisit_edges: Option<RevisitEdgeConfig>,
+}
+
+/// A revisit edge's weights: a diagonal covariance on `[rotation;
+/// translation]` and a Cauchy loss on the whitened residual.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+pub struct RevisitEdgeConfig {
+    /// Rotation sigma per axis (°).
+    pub sigma_rot_deg: f64,
+    /// Translation sigma per axis (m).
+    pub sigma_trans_m: f64,
+    /// Cauchy scale on the whitened residual norm.
+    pub cauchy_scale: f64,
 }
 
 /// The LM damping schedule.
@@ -209,6 +227,7 @@ impl Default for OfflineBaConfig {
             reintegrate_for_camera_states: true,
             threads: 1,
             trace: false,
+            revisit_edges: None,
         }
     }
 }
@@ -301,12 +320,29 @@ pub struct OfflineBaReport {
     /// With `trace`: each accepted step, and the damping probes.
     pub trace: Vec<IterationTrace>,
     pub probes: Vec<StepProbe>,
+    /// Revisit edges in the solve, and their residuals at the start and
+    /// the end.
+    pub revisit_edges: usize,
+    pub revisit0: RevisitStats,
+    pub revisit: RevisitStats,
     /// Per camera, per slice: rotation offset (°) and focal scale (%).
     pub camera_rotation_deg: Vec<Vec<f64>>,
     pub camera_focal_pct: Vec<Vec<f64>>,
     pub gyro_scale_pct: Option<[f64; 3]>,
     /// Shear xy, xz, yz (mrad).
     pub gyro_shear_mrad: Option<[f64; 3]>,
+}
+
+/// Unwhitened revisit-edge residuals: rotation (°) and translation (m)
+/// median and p90, and the edges the Cauchy weights below 1/2.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct RevisitStats {
+    pub rot_deg_median: f64,
+    pub rot_deg_p90: f64,
+    pub trans_m_median: f64,
+    pub trans_m_p90: f64,
+    pub downweighted: usize,
 }
 
 /// Wall time (ms) of the LM phases over one solve.
@@ -337,6 +373,7 @@ pub struct CostTerms {
     pub inertial: f64,
     pub priors: f64,
     pub gauge: f64,
+    pub revisit: f64,
 }
 
 /// Why the offline LM loop ended.
@@ -430,9 +467,17 @@ pub fn offline_visual_inertial_ba(
         layout.imu_reintegrates()
     };
     let imu = ImuModel::new(&problem, reintegrate, config.imu_edge);
+    let revisit = match &config.revisit_edges {
+        Some(weights) => Some(Revisit {
+            model: RevisitModel::new(weights),
+            edges: revisit_edges(&problem, session)?,
+        }),
+        None => None,
+    };
     let mut report = OfflineBaReport {
         keyframes: start.keyframes.len(),
         observations: problem.observations.len(),
+        revisit_edges: revisit.as_ref().map_or(0, |r| r.edges.len()),
         ..OfflineBaReport::default()
     };
     let solves = config.max_iterations > 0 && !start.keyframes.is_empty();
@@ -455,6 +500,7 @@ pub fn offline_visual_inertial_ba(
         imu_pairs: &imu_pairs,
         gauge: RefCell::new(gauge),
         config,
+        revisit: revisit.as_ref(),
         phases: Cell::new(PhaseMs::default()),
         probe_at: Cell::new(None),
         probes: RefCell::new(Vec::new()),
@@ -464,8 +510,18 @@ pub fn offline_visual_inertial_ba(
     report.initial_cost = solve.cost(&start, &pims);
     report.final_cost = report.initial_cost;
     report.initial_terms = solve.terms(&start, &pims);
+    report.revisit0 = solve.revisit_stats(&start);
     let (state, pims) = if solves {
-        let pattern = Pattern::new(start.keyframes.len(), &imu_pairs, &observers)?;
+        let revisit_pairs: Vec<(usize, usize)> = revisit
+            .iter()
+            .flat_map(|r| r.edges.iter().map(|e| (e.i, e.j)))
+            .collect();
+        let pattern = Pattern::new(
+            start.keyframes.len(),
+            &imu_pairs,
+            &revisit_pairs,
+            &observers,
+        )?;
         report.nnz_reduced = pattern.nnz();
         report.nnz_factor = pattern.nnz_factor();
         report.covisible_median = pattern.covisible_median();
@@ -477,6 +533,7 @@ pub fn offline_visual_inertial_ba(
         (start, pims)
     };
     report.final_terms = solve.terms(&state, &pims);
+    report.revisit = solve.revisit_stats(&state);
     report.imu_rot_whitened = imu.mean_rotation_whitened(&edges, &pims, &state);
     report.record_bias_spans(&state);
     report.record_calibration(&layout, &state.calibration);
@@ -508,6 +565,12 @@ impl OfflineBaConfig {
     }
 }
 
+/// The session's revisit edges and their weights.
+struct Revisit {
+    model: RevisitModel,
+    edges: Vec<RevisitEdge>,
+}
+
 /// What one solve reads; only the gauge changes, when an outlier stage
 /// splits a component.
 struct Solve<'s, 'a> {
@@ -518,6 +581,7 @@ struct Solve<'s, 'a> {
     imu_pairs: &'s [(usize, usize)],
     gauge: RefCell<Vec<GaugeAnchor>>,
     config: &'s OfflineBaConfig,
+    revisit: Option<&'s Revisit>,
     phases: Cell<PhaseMs>,
     /// With `trace`, the iteration whose linearization is probed.
     probe_at: Cell<Option<usize>>,
@@ -630,7 +694,19 @@ impl Solve<'_, '_> {
             .iter()
             .map(|row| 0.5 * row.residual * row.residual)
             .sum();
-        visual + inertial + priors + self.problem.gauge_cost(&self.gauge.borrow(), state)
+        let cost =
+            visual + inertial + priors + self.problem.gauge_cost(&self.gauge.borrow(), state);
+        // Added only with edges, so a solve without them keeps its bits.
+        match self.revisit {
+            Some(revisit) => cost + revisit.model.cost(&revisit.edges, state),
+            None => cost,
+        }
+    }
+
+    fn revisit_stats(&self, state: &State) -> RevisitStats {
+        self.revisit
+            .map(|r| r.model.stats(&r.edges, state))
+            .unwrap_or_default()
     }
 
     /// [`Self::cost`] by term, for the report only: `cost` keeps its own sum
@@ -652,6 +728,7 @@ impl Solve<'_, '_> {
             .map(|row| 0.5 * row.residual * row.residual)
             .sum();
         terms.gauge = self.problem.gauge_cost(&self.gauge.borrow(), state);
+        terms.revisit = self.revisit.map_or(0.0, |r| r.model.cost(&r.edges, state));
         terms
     }
 
@@ -802,7 +879,7 @@ impl Solve<'_, '_> {
         trials: &mut usize,
     ) -> Result<Option<Accepted>, OfflineBaError> {
         // Linearized once here; each damping trial only damps and eliminates.
-        let (imu, priors, landmarks) = self.timed(
+        let (imu, priors, landmarks, revisit) = self.timed(
             |p| &mut p.assemble,
             || {
                 let imu: Vec<_> = (self.edges.iter().zip(pims))
@@ -810,7 +887,12 @@ impl Solve<'_, '_> {
                     .collect();
                 let landmarks =
                     linearize_landmarks(self.problem, state, self.layout, self.config.threads);
-                (imu, self.priors(state), landmarks)
+                let revisit: Vec<_> = self
+                    .revisit
+                    .iter()
+                    .flat_map(|r| r.edges.iter().map(|e| r.model.rows(e, state)))
+                    .collect();
+                (imu, self.priors(state), landmarks, revisit)
             },
         );
         let gauge = self.gauge.borrow();
@@ -822,6 +904,7 @@ impl Solve<'_, '_> {
             imu: &imu,
             gauge: &gauge,
             priors: &priors,
+            revisit: &revisit,
             landmarks: &landmarks,
             landmark_damping_floor: self.config.landmark_damping_floor,
             fix_poses: self.config.fix_poses,

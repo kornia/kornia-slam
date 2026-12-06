@@ -57,7 +57,11 @@ pub(super) fn check_session(session: &SessionDump) -> Result<(), OfflineBaError>
     too_large("keyframes", session.keyframes.len(), MAX_KEYFRAMES)?;
     check_rig(session)?;
     check_imu(&session.imu)?;
-    check_states(session)
+    check_states(session)?;
+    for edge in &session.revisit_edges {
+        check_pose(&edge.i_from_j, "revisit edge i_from_j")?;
+    }
+    Ok(())
 }
 
 fn finite(values: &[f64]) -> bool {

@@ -683,6 +683,7 @@ fn session(
             .collect::<Result<_, std::num::TryFromIntError>>()?,
         imu,
         gravity_world: [0.0, 0.0, -GRAVITY_MAGNITUDE],
+        revisit_edges: Vec::new(),
     })
 }
 

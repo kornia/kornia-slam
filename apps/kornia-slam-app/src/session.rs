@@ -139,8 +139,9 @@ pub fn write_landmark_costs(path: &Path, costs: &[(f64, usize)]) -> Result<(), E
 
 /// The keyframes of `dump` stamped in `from_sec..=to_sec`, the landmarks
 /// they observe, and the IMU samples from the stamp of the keyframe before
-/// the span (dropped from the slice) to its end. The first kept keyframe
-/// has no IMU edge to an earlier one.
+/// the span (dropped from the slice) to its end, and the revisit edges
+/// between kept keyframes. The first kept keyframe has no IMU edge to an
+/// earlier one.
 pub fn slice(dump: &SessionDump, from_sec: f64, to_sec: f64) -> SessionDump {
     let in_span = |t: f64| t >= from_sec && t <= to_sec;
     let keyframes: Vec<_> = dump
@@ -149,6 +150,7 @@ pub fn slice(dump: &SessionDump, from_sec: f64, to_sec: f64) -> SessionDump {
         .filter(|kf| in_span(kf.timestamp_sec))
         .cloned()
         .collect();
+    let kept: std::collections::BTreeSet<u64> = keyframes.iter().map(|kf| kf.kf_idx).collect();
     let observed: std::collections::BTreeSet<u32> = keyframes
         .iter()
         .flat_map(|kf| kf.observations.iter().map(|obs| obs.landmark))
@@ -178,6 +180,12 @@ pub fn slice(dump: &SessionDump, from_sec: f64, to_sec: f64) -> SessionDump {
             .copied()
             .collect(),
         gravity_world: dump.gravity_world,
+        revisit_edges: dump
+            .revisit_edges
+            .iter()
+            .filter(|e| kept.contains(&e.kf_i) && kept.contains(&e.kf_j))
+            .copied()
+            .collect(),
     }
 }
 
@@ -238,7 +246,7 @@ mod tests {
     use super::*;
     use kornia_slam::mapping::session::{
         SessionCamera, SessionKeyframe, SessionLandmark, SessionObservation, SessionPose,
-        SessionRig,
+        SessionRelativePose, SessionRig,
     };
 
     /// Keyframe `k` at `k` s observes landmarks `k` and `k + 1`.
@@ -300,6 +308,7 @@ mod tests {
                 })
                 .collect(),
             gravity_world: [0.0, 9.81, 0.0],
+            revisit_edges: Vec::new(),
         }
     }
 
@@ -333,6 +342,28 @@ mod tests {
         let back = read(&path);
         std::fs::remove_file(&path).unwrap();
         assert_eq!(back.unwrap(), dump);
+    }
+
+    /// A dump without revisit edges is written as before the field existed,
+    /// so older dumps read as having none; edges round-trip, and a slice
+    /// keeps those between its keyframes.
+    #[test]
+    fn revisit_edges_are_optional_round_trip_and_slice() {
+        let plain = encoded(&dump());
+        assert!(!plain.windows(13).any(|w| w == b"revisit_edges"));
+        assert!(parse(&plain).unwrap().revisit_edges.is_empty());
+        let edge = |kf_i, kf_j| SessionRelativePose {
+            kf_i,
+            kf_j,
+            i_from_j: SessionPose {
+                rotation_xyzw: [0.0, 0.0, 0.0, 1.0],
+                translation: [1.0, 2.0, 3.0],
+            },
+        };
+        let mut edged = dump();
+        edged.revisit_edges = vec![edge(30, 20), edge(40, 0)];
+        assert_eq!(parse(&encoded(&edged)).unwrap(), edged);
+        assert_eq!(slice(&edged, 1.5, 3.0).revisit_edges, vec![edge(30, 20)]);
     }
 
     /// The file is created when recording starts; a full disk at shutdown
