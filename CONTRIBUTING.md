@@ -129,6 +129,10 @@ reads the diff and never builds or runs your code: CI at your PR's head is the t
   without a new commit gets at most one answer a day, only to a question, and bot comments
   get none. Your agent, if you use one, fixes or explains each finding once and does not
   reopen one a maintainer resolved.
+- **Response time.** A question on an issue or PR, and a request to be assigned, get a
+  maintainer's answer within 2 working days.
+- **Numbers.** A PR that changes accuracy or speed reports the [RESULTS.md](RESULTS.md) rows
+  it moves, base against branch, with the commands used.
 - **Disagree?** Reply on the thread. A maintainer decides.
 
 ### Stop and ask
