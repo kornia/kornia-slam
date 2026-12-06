@@ -17,6 +17,7 @@ mod report;
 mod synthetic_walk;
 #[cfg(test)]
 mod tests;
+mod trace;
 
 use std::cell::{Cell, RefCell};
 use std::time::Instant;
@@ -34,6 +35,7 @@ pub(crate) use imu_edges::CHUNK_TIE;
 use imu_edges::{ImuEdge, ImuModel, build_edges};
 use problem::{Problem, State, check_dimensions, check_session};
 use reduced::{Linearization, Pattern, linearize_landmarks};
+pub use trace::{IterationTrace, StepProbe, StepSize};
 
 /// Levenberg-Marquardt damping: start, bounds and factor.
 pub(crate) const LAMBDA_START: f64 = 1e-3;
@@ -107,6 +109,10 @@ pub struct OfflineBaConfig {
     /// back-substitution; above 1 the result is deterministic but not
     /// bit-identical to one thread (the sums are regrouped by chunk).
     pub threads: usize,
+    /// Report each accepted step's size and kernel share, and probe lower
+    /// dampings every few iterations (extra solves, not applied): slower,
+    /// same result.
+    pub trace: bool,
 }
 
 /// The LM damping schedule.
@@ -202,6 +208,7 @@ impl Default for OfflineBaConfig {
             lambda_min: LAMBDA_MIN,
             reintegrate_for_camera_states: true,
             threads: 1,
+            trace: false,
         }
     }
 }
@@ -291,6 +298,9 @@ pub struct OfflineBaReport {
     /// The cost by term at the start and at the end.
     pub initial_terms: CostTerms,
     pub final_terms: CostTerms,
+    /// With `trace`: each accepted step, and the damping probes.
+    pub trace: Vec<IterationTrace>,
+    pub probes: Vec<StepProbe>,
     /// Per camera, per slice: rotation offset (°) and focal scale (%).
     pub camera_rotation_deg: Vec<Vec<f64>>,
     pub camera_focal_pct: Vec<Vec<f64>>,
@@ -446,6 +456,8 @@ pub fn offline_visual_inertial_ba(
         gauge: RefCell::new(gauge),
         config,
         phases: Cell::new(PhaseMs::default()),
+        probe_at: Cell::new(None),
+        probes: RefCell::new(Vec::new()),
     };
     let pims = imu.integrate_all(&edges, &start, &layout);
     report.imu_rot_whitened0 = imu.mean_rotation_whitened(&edges, &pims, &start);
@@ -459,6 +471,7 @@ pub fn offline_visual_inertial_ba(
         report.covisible_median = pattern.covisible_median();
         let solved = solve.run(&pattern, start, pims, &mut report)?;
         report.phase_ms = solve.phases.get();
+        report.probes = solve.probes.take();
         solved
     } else {
         (start, pims)
@@ -506,15 +519,27 @@ struct Solve<'s, 'a> {
     gauge: RefCell<Vec<GaugeAnchor>>,
     config: &'s OfflineBaConfig,
     phases: Cell<PhaseMs>,
+    /// With `trace`, the iteration whose linearization is probed.
+    probe_at: Cell<Option<usize>>,
+    probes: RefCell<Vec<StepProbe>>,
 }
 
 /// An accepted step: the new state, its integrations when they changed
 /// (every edge re-integrated at the state when the IMU model's
 /// `reintegrate` flag is set, else the edges whose bias left the
 /// first-order range), its cost, how many edges
-/// were re-integrated for the bias, the damping it was accepted at and its
-/// gain ratio.
-type Accepted = (State, Option<Vec<PreintegratedImu>>, f64, usize, f64, f64);
+/// were re-integrated for the bias, the damping it was accepted at, its
+/// gain ratio and the model's predicted decrease (logged as is: the gain
+/// ratio folds a negative model to 0, so it cannot be recovered from it).
+type Accepted = (
+    State,
+    Option<Vec<PreintegratedImu>>,
+    f64,
+    usize,
+    f64,
+    f64,
+    f64,
+);
 
 /// The LM damping `λ` and, for [`LambdaUpdate::GainRatio`], its refusal
 /// factor `ν`.
@@ -678,6 +703,7 @@ impl Solve<'_, '_> {
         let mut damping = Damping::start(config.lambda_update, config.lambda_min);
         let mut tightened = false;
         let mut stop = OfflineStop::IterationCap;
+        let mut previous_moves = Vec::new();
         for iteration in 1..=config.max_iterations {
             let started = Instant::now();
             // The last iteration at the latest, so every budget has a tight solve.
@@ -689,6 +715,8 @@ impl Solve<'_, '_> {
             };
             report.dropped_per_iteration.push(dropped);
             let mut trials = 0;
+            let probe = config.trace && iteration % trace::PROBE_EVERY == 0;
+            self.probe_at.set(probe.then_some(iteration));
             let step = self.iterate(pattern, &state, &pims, cost, &mut damping, &mut trials);
             report.trials_per_iteration.push(trials);
             report
@@ -702,10 +730,28 @@ impl Solve<'_, '_> {
                     refreshed,
                     accepted_at,
                     gain,
+                    model,
                 ))) => {
                     report.iterations = iteration;
                     report.accepted_steps += 1;
                     let decrease = (cost - candidate_cost) / cost.max(f64::MIN_POSITIVE);
+                    if config.trace {
+                        let (step, moves) = trace::step_size(&state, &candidate);
+                        let (active, past, share) = self.knee_share(&candidate);
+                        report.trace.push(IterationTrace {
+                            iteration,
+                            lambda: accepted_at,
+                            gain,
+                            actual_decrease: cost - candidate_cost,
+                            model_decrease: model,
+                            step,
+                            position_cos_previous: trace::cosine(&moves, &previous_moves),
+                            active_observations: active,
+                            past_knee_observations: past,
+                            past_knee_cost_share: share,
+                        });
+                        previous_moves = moves;
+                    }
                     state = candidate;
                     cost = candidate_cost;
                     report.imu_reintegrated += refreshed;
@@ -781,6 +827,16 @@ impl Solve<'_, '_> {
             fix_poses: self.config.fix_poses,
             threads: self.config.threads,
         };
+        if let Some(iteration) = self.probe_at.get() {
+            self.probe(
+                &linearization,
+                pattern,
+                pims,
+                cost,
+                damping.lambda,
+                iteration,
+            );
+        }
         self.damped_step(&linearization, pattern, pims, cost, damping, trials)
     }
 
@@ -850,6 +906,7 @@ impl Solve<'_, '_> {
                             refreshed,
                             lambda,
                             gain,
+                            model,
                         )));
                     }
                 }

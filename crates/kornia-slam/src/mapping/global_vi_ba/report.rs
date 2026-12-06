@@ -147,6 +147,20 @@ impl fmt::Display for OfflineBaReport {
             "[offline_ba] accel_bias_span={:.4e} gyro_bias_span={:.4e}",
             self.accel_bias_span, self.gyro_bias_span
         )?;
+        for p in &self.probes {
+            writeln!(
+                f,
+                "[offline_ba] probe it={} lambda={:.0e} factorised={} model={:.4e} actual={:.4e} pos_rms_m={:.4e} pos_max_m={:.4e} rot_rms_deg={:.4e}",
+                p.iteration,
+                p.lambda,
+                p.factorised,
+                p.model_decrease,
+                p.actual_decrease,
+                p.step.position_rms_m,
+                p.step.position_max_m,
+                p.step.rotation_rms_deg
+            )?;
+        }
         for (camera, slices) in self.camera_rotation_deg.iter().enumerate() {
             for (slice, deg) in slices.iter().enumerate() {
                 writeln!(f, "[offline_ba] cam{camera} slice{slice} rot_deg={deg:.4}")?;

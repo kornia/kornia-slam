@@ -68,6 +68,8 @@ kornia-slam --config configs/euroc-stereo-imu-loop.ron --session-out run.cbor
 kornia-slam --config configs/euroc-stereo-imu-loop.ron offline-ba --session run.cbor --trajectory-out offline.txt
 ```
 
+`offline_ba: (trace: true)` (off by default) adds a per-step `trace` and, every 25 iterations, damping `probes` to the `--report` file; the solve is slower and its trajectory is unchanged.
+
 ## EuRoC dataset
 
 Download the EuRoC MAV dataset from the OpenVINS dataset guide:
