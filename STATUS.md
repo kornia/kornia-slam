@@ -177,7 +177,7 @@ Three mechanisms serve both goals, so they come first:
 
 **EuRoC**
 
-1. Port Basalt's frontend mechanisms into our tracker, one opt-in knob each ([#NEW-port];
+1. Port Basalt's frontend mechanisms into our tracker, one opt-in knob each ([#299](https://github.com/kornia/kornia-slam/issues/299);
    evidence in [#285](https://github.com/kornia/kornia-slam/issues/285)). In order of measured
    share:
    1. patch kernel: mean-normalised pattern with an SE2 warp, stereo link first. Basalt's tracks
@@ -192,7 +192,7 @@ Three mechanisms serve both goals, so they come first:
 
    Exit: the stacked knobs score ≤ 0.80 on the 10-sequence sum (today 0.977, ceiling 0.714),
    with the frontend mean ≤ 20 ms on one core, 0 resets and bit-identical defaults.
-2. Rest-aware start: zero velocity while IMU and images agree the rig is still ([#NEW-rest]).
+2. Rest-aware start: zero velocity while IMU and images agree the rig is still ([#300](https://github.com/kornia/kornia-slam/issues/300)).
    Fix the detector first: vote against the previous frame, and pin a state only after its IMU
    chunk is judged still.
 
@@ -223,7 +223,7 @@ Three mechanisms serve both goals, so they come first:
      ([#290](https://github.com/kornia/kornia-slam/issues/290), first PR).
 
    Exit: 11 of 11 at or under fair Basalt, in run and twin.
-6. M3 gate: the floor of our window on noise-free tracks ([#NEW-floor]), measurement only.
+6. M3 gate: the floor of our window on noise-free tracks ([#304](https://github.com/kornia/kornia-slam/issues/304)), measurement only.
 
    Exit: one number per sequence against its target. At or under target: track precision is the
    path, so the frontend work continues. Over target: the frontend cannot reach M3 alone, and
@@ -261,7 +261,7 @@ The board ranks by the mean of five challenge means. Our local sequences by chal
 
    Exit: one part gives 3_18 ≥ 69 and 4_11 ≥ 52 with both controls within 2 (L1). If no single
    part does, a rotation-first start is next, with the same exit.
-2. Score by board challenge ([#NEW-cat]): add 2_11, 2_12 and 5_12 to the local set.
+2. Score by board challenge ([#305](https://github.com/kornia/kornia-slam/issues/305)): add 2_11, 2_12 and 5_12 to the local set.
 
    Exit: two local sequences per challenge, and the challenge means in the table.
 3. One-command reproduction, stage 1
@@ -283,8 +283,8 @@ The board ranks by the mean of five challenge means. Our local sequences by chal
    1. worker and schedule on replayed keyframe packets. This part is not blocked. Exit: refined
       CP within 2 of the offline solve on R_11_5cp and sequence_1_19, and the tracker's p95
       moves ≤ 2 ms.
-   2. its inputs in Rust: keyframe tracks ([#NEW-tracks]), then revisit search and the
-      pose-graph seed ([#NEW-graph]). Exit: each within 2 CP of its Python part on the same
+   2. its inputs in Rust: keyframe tracks ([#306](https://github.com/kornia/kornia-slam/issues/306)), then revisit search and the
+      pose-graph seed ([#307](https://github.com/kornia/kornia-slam/issues/307)). Exit: each within 2 CP of its Python part on the same
       seed.
 6. L2 gate: the whole local set from one process, with no Python and no seed file.
 
@@ -312,10 +312,10 @@ The board ranks by the mean of five challenge means. Our local sequences by chal
 - Agent-ready now, with a pass line on the issue:
   [#248](https://github.com/kornia/kornia-slam/issues/248) midpoint IMU;
   [#292](https://github.com/kornia/kornia-slam/issues/292) eval tooling, noise-floor compare
-  first; [#NEW-twin] a 4-sequence screen with a twin arm; [#NEW-bench] a criterion bench for the
+  first; [#301](https://github.com/kornia/kornia-slam/issues/301) a 4-sequence screen with a twin arm; [#303](https://github.com/kornia/kornia-slam/issues/303) a criterion bench for the
   VIO window and flow step;
   [#285](https://github.com/kornia/kornia-slam/issues/285) error bins on the VIO preset.
-- Agent-ready once we attach the files: [#NEW-basalt] a fair-Basalt runner, so the goal's
+- Agent-ready once we attach the files: [#302](https://github.com/kornia/kornia-slam/issues/302) a fair-Basalt runner, so the goal's
   reference can be reproduced.
 - After EuRoC step 4: a SIMD pass of the patch kernel, and the kernel upstream in kornia-rs.
 - Maintainers: the frontend port, the rest start, the tracker (#290), the refiner (#291), and
