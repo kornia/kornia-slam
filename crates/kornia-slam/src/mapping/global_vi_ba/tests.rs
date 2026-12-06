@@ -2033,3 +2033,31 @@ fn a_two_thread_solve_is_deterministic_and_converges() {
         );
     }
 }
+
+/// The trace and its damping probes read the solve and never change it.
+#[test]
+fn tracing_keeps_the_bits() {
+    let session = synthetic_session(0.03);
+    let plain = solve(&session, &uncapped());
+    let traced = solve(
+        &session,
+        &OfflineBaConfig {
+            trace: true,
+            ..uncapped()
+        },
+    );
+    assert_eq!(
+        plain.report.final_cost.to_bits(),
+        traced.report.final_cost.to_bits()
+    );
+    for (pa, pb) in plain.body_poses.iter().zip(&traced.body_poses) {
+        assert_eq!(pa.translation, pb.translation);
+    }
+    let report = &traced.report;
+    assert_eq!(report.trace.len(), report.accepted_steps);
+    assert!(plain.report.trace.is_empty() && plain.report.probes.is_empty());
+    let first = &report.trace[0];
+    assert!(first.step.position_rms_m > 0.0 && first.model_decrease > 0.0);
+    assert_eq!(report.probes.len() % 4, 0);
+    assert!(report.probes.iter().all(|p| p.iteration % 25 == 0));
+}
