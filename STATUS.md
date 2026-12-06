@@ -16,7 +16,7 @@ Snapshot: 2026-12-06, main at `0d6183f`.
 
 | benchmark | goal | today | gap |
 |---|---|---|---|
-| EuRoC, VIO task | causal ATE at half of Basalt's on all 11 sequences, and faster than Basalt | sum 1.355 m; 1 of 11 under stock Basalt; 0.89x real time | target 0.447 (stock Basalt) or 0.599 (fair Basalt, open decision 1) |
+| EuRoC, VIO task | causal ATE at half of fair Basalt's on all 11 sequences, and faster than Basalt | sum 1.355 m; 2 of 11 under fair Basalt, 0 at target; 0.89x real time | target sum 0.599 (half of fair Basalt's 1.198) |
 | LaMAria | top 3 with the refined on-device trajectory ([#78](https://github.com/kornia/kornia-slam/issues/78), [#253](https://github.com/kornia/kornia-slam/issues/253)) | mean CP 65.23 on 10 local sequences, not yet on-device | board top 81.1 (test set; not directly comparable) |
 
 Causal means paced replay. Frames are fed at sensor rate on 2 cores, and each pose is written
@@ -31,24 +31,26 @@ SE(3) ATE RMSE in metres, median of 3 paced runs on 2 cores, scored with `script
 
 - VIO is `configs/euroc-stereo-imu-vio.ron` (`pipeline: Vio`, no loop closing).
 - SLAM is `configs/euroc-stereo-imu-loop.ron` (`pipeline: OrbSlam` with loop closing).
-- Basalt is its stock EuRoC configuration.
+- Stock Basalt is its EuRoC configuration (IMU noise tuned to EuRoC), listed for reference.
 - Fair Basalt is Basalt with the datasheet IMU noise we use, zero start biases and paced replay
-  (median of 3).
+  (median of 3). It is the goal's reference (maintainer decision, 2026-12-06): both systems get the
+  same sensor model, so the comparison measures the estimator, not noise values tuned to EuRoC.
+- Target is half of fair Basalt, per sequence.
 
-| sequence | Basalt | fair Basalt | VIO | VIO / fair Basalt | SLAM |
-|---|---:|---:|---:|---:|---:|
-| MH_01_easy | 0.067 | 0.071 | 0.061 | 0.86 | 0.054 |
-| MH_02_easy | 0.048 | 0.067 | 0.077 | 1.14 | 0.035 |
-| MH_03_medium | 0.062 | 0.052 | 0.113 | 2.16 | 0.037 |
-| MH_04_difficult | 0.114 | 0.073 | 0.128 | 1.75 | 0.281 |
-| MH_05_difficult | 0.144 | 0.170 | 0.222 | 1.30 | 0.076 |
-| V1_01_easy | 0.043 | 0.045 | 0.060 | 1.35 | 0.052 |
-| V1_02_medium | 0.045 | 0.072 | 0.084 | 1.17 | 0.043 |
-| V1_03_difficult | 0.053 | 0.089 | 0.101 | 1.13 | 0.132 |
-| V2_01_easy | 0.039 | 0.044 | 0.051 | 1.15 | 0.045 |
-| V2_02_medium | 0.049 | 0.072 | 0.081 | 1.13 | 0.087 |
-| V2_03_difficult | 0.230 | 0.442 | 0.378 | 0.86 | 0.563 |
-| **sum** | **0.894** | **1.198** | **1.355** | **1.13** | **1.404** |
+| sequence | stock Basalt | fair Basalt | target | VIO | VIO / fair Basalt | SLAM |
+|---|---:|---:|---:|---:|---:|---:|
+| MH_01_easy | 0.067 | 0.071 | 0.035 | 0.061 | 0.86 | 0.054 |
+| MH_02_easy | 0.048 | 0.067 | 0.034 | 0.077 | 1.14 | 0.035 |
+| MH_03_medium | 0.062 | 0.052 | 0.026 | 0.113 | 2.16 | 0.037 |
+| MH_04_difficult | 0.114 | 0.073 | 0.036 | 0.128 | 1.75 | 0.281 |
+| MH_05_difficult | 0.144 | 0.170 | 0.085 | 0.222 | 1.30 | 0.076 |
+| V1_01_easy | 0.043 | 0.045 | 0.022 | 0.060 | 1.35 | 0.052 |
+| V1_02_medium | 0.045 | 0.072 | 0.036 | 0.084 | 1.17 | 0.043 |
+| V1_03_difficult | 0.053 | 0.089 | 0.045 | 0.101 | 1.13 | 0.132 |
+| V2_01_easy | 0.039 | 0.044 | 0.022 | 0.051 | 1.15 | 0.045 |
+| V2_02_medium | 0.049 | 0.072 | 0.036 | 0.081 | 1.13 | 0.087 |
+| V2_03_difficult | 0.230 | 0.442 | 0.221 | 0.378 | 0.86 | 0.563 |
+| **sum** | **0.894** | **1.198** | **0.599** | **1.355** | **1.13** | **1.404** |
 
 - VIO carries the goal (rule fixed in [#284](https://github.com/kornia/kornia-slam/issues/284)):
   - lower sum than SLAM;
@@ -187,11 +189,9 @@ line. Comment on the issue before you start, so work does not overlap.
 
 ## Open decisions (maintainers)
 
-1. **EuRoC target.** Stock Basalt (0.447) or fair Basalt with the same IMU noise and pacing
-   (0.599)?
-2. **IMU noise per platform.** Calibrate noise values once per platform, or keep datasheet
+1. **IMU noise per platform.** Calibrate noise values once per platform, or keep datasheet
    values only?
-3. **CI.** Allow `pull_request_target` in Actions settings, so the issue-assignment gate can
+2. **CI.** Allow `pull_request_target` in Actions settings, so the issue-assignment gate can
    run.
 
 ## Measuring a change
