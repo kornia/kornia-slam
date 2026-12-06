@@ -80,11 +80,7 @@ fn npy(data: &[u8]) -> Result<NpyArray, Error> {
         .try_fold(8usize, |n, &d| n.checked_mul(d))
         .ok_or("an .npy shape too large")?;
     let body = slice(data, offset + header_len, bytes)?;
-    let words = body.chunks_exact(8).map(|w| {
-        let mut b = [0u8; 8];
-        b.copy_from_slice(w);
-        b
-    });
+    let words = body.as_chunks::<8>().0.iter().copied();
     if header.contains("'descr': '<i8'") {
         let values = words.map(i64::from_le_bytes).collect();
         Ok(NpyArray::I64 { shape, values })

@@ -298,7 +298,7 @@ fn revisit_edges(
     };
     a_ns.iter()
         .zip(b_ns)
-        .zip(values.chunks_exact(16))
+        .zip(values.as_chunks::<16>().0)
         .map(|((&a, &b), m)| {
             let rotation = Mat3F64::from_cols(
                 Vec3F64::new(m[0], m[4], m[8]),
