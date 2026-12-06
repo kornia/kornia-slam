@@ -66,7 +66,8 @@ pub struct RigFeatures {
 
 impl<D> Frame<D> {
     /// Builds a frame from the core observation fields, with every cache
-    /// empty and flow keypoints coming from `features.keypoints_xy`.
+    /// empty. A frame built this way flows on `features.keypoints_xy`; only
+    /// the frontend fills the raw cache.
     pub fn new(
         idx: usize,
         features: Features<D>,
