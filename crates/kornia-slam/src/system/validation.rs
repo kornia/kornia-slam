@@ -22,7 +22,7 @@ use crate::mapping::ba::marginalization::BoundaryPrior;
 use crate::mapping::ba::online_calibration::OnlineCalibrationConfig;
 use crate::mapping::ba::outlier_erase::OutlierErase;
 use crate::mapping::global_vi_ba::{
-    CHUNK_TIE, ImuEdgeModel, OfflineBaConfig, OfflineCalibrationConfig,
+    CHUNK_TIE, ImuEdgeModel, LAMBDA_START, OfflineBaConfig, OfflineCalibrationConfig,
 };
 use crate::mapping::map::LocalBaMerge;
 use crate::mapping::{GrowthNeighbours, KeyframeGrowth};
@@ -1020,6 +1020,14 @@ impl OfflineBaConfig {
             ] {
                 check(format!("offline_ba.imu_noise.{field}"), value, POSITIVE)?;
             }
+        }
+        check(at("lambda_min"), self.lambda_min, POSITIVE)?;
+        if self.lambda_min > LAMBDA_START {
+            return Err(ConfigError::InvalidSetting {
+                setting: at("lambda_min"),
+                value: self.lambda_min,
+                requirement: "<= the starting LM damping",
+            });
         }
         check(at("threads"), self.threads as f64, SOLVE_THREADS)?;
         check(at("min_parallax_deg"), self.min_parallax_deg, NON_NEGATIVE)?;
