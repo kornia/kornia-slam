@@ -27,6 +27,7 @@ use kornia_algebra::{Mat15F64, SMatF64, SVecF64, Vec3F64};
 use super::gauge::{GaugeAnchor, GaugeRow};
 use super::imu_edges::{ImuEdge, ImuLinearization};
 use super::problem::{ObservationRows, Problem, State, too_large};
+use super::revisit::RevisitRows;
 use super::{MAX_SYSTEM_ENTRIES, OfflineBaError};
 use crate::mapping::ba::calibration_states::{Layout, PriorRow};
 
@@ -108,11 +109,13 @@ impl Blocks {
 }
 
 impl Pattern {
-    /// The pattern of `keyframes` states joined by `imu_pairs` and by the
-    /// landmarks that `observers` lists (each one's keyframes, ascending).
+    /// The pattern of `keyframes` states joined by `imu_pairs`, by the
+    /// pose-only factors of `pose_pairs` and by the landmarks that
+    /// `observers` lists (each one's keyframes, ascending).
     pub(super) fn new(
         keyframes: usize,
         imu_pairs: &[(usize, usize)],
+        pose_pairs: &[(usize, usize)],
         observers: &[Vec<usize>],
     ) -> Result<Self, OfflineBaError> {
         // Every pair of a landmark's observers is visited below, even when its
@@ -126,6 +129,11 @@ impl Pattern {
         for &(a, b) in imu_pairs {
             if a != b {
                 blocks.insert(a.min(b), a.max(b), true)?;
+            }
+        }
+        for &(a, b) in pose_pairs {
+            if a != b {
+                blocks.insert(a.min(b), a.max(b), false)?;
             }
         }
         for kfs in observers {
@@ -487,6 +495,7 @@ pub(super) struct Linearization<'s> {
     pub(super) imu: &'s [ImuLinearization],
     pub(super) gauge: &'s [GaugeAnchor],
     pub(super) priors: &'s [PriorRow],
+    pub(super) revisit: &'s [RevisitRows],
     pub(super) landmarks: &'s [Option<LinearizedLandmark>],
     pub(super) landmark_damping_floor: f64,
     pub(super) fix_poses: bool,
@@ -547,6 +556,9 @@ impl Linearization<'_> {
         }
         for row in self.priors {
             sys.add_prior(row, &mut direct_border);
+        }
+        for rows in self.revisit {
+            sys.add_relative_pose(pattern, rows, &mut direct);
         }
         let landmarks = self.problem.by_landmark.len();
         if self.threads <= 1 {
@@ -785,6 +797,28 @@ impl System {
             }
         }
         pattern.add_diagonal(&mut self.values, k, &h);
+    }
+
+    /// A pose-only factor between keyframes `rows.i` and `rows.j`.
+    fn add_relative_pose(&mut self, pattern: &Pattern, rows: &RevisitRows, direct: &mut [f64]) {
+        let h_ii = rows.j_i.transpose() * rows.j_i;
+        let h_jj = rows.j_j.transpose() * rows.j_j;
+        pattern.add_diagonal(&mut self.values, rows.i, &h_ii);
+        pattern.add_diagonal(&mut self.values, rows.j, &h_jj);
+        pattern.add_block(
+            &mut self.values,
+            rows.i,
+            rows.j,
+            &(rows.j_i.transpose() * rows.j_j),
+        );
+        let g_i = rows.j_i.transpose() * rows.residual;
+        let g_j = rows.j_j.transpose() * rows.residual;
+        for d in 0..POSE_DOF {
+            self.add_gradient(rows.i * STATE_DOF + d, g_i[d]);
+            self.add_gradient(rows.j * STATE_DOF + d, g_j[d]);
+            direct[rows.i * STATE_DOF + d] += h_ii[(d, d)];
+            direct[rows.j * STATE_DOF + d] += h_jj[(d, d)];
+        }
     }
 
     fn add_prior(&mut self, row: &PriorRow, direct_border: &mut [f64]) {

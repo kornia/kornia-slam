@@ -23,6 +23,7 @@ use crate::mapping::ba::online_calibration::OnlineCalibrationConfig;
 use crate::mapping::ba::outlier_erase::OutlierErase;
 use crate::mapping::global_vi_ba::{
     CHUNK_TIE, ImuEdgeModel, LAMBDA_START, OfflineBaConfig, OfflineCalibrationConfig,
+    RevisitEdgeConfig,
 };
 use crate::mapping::map::LocalBaMerge;
 use crate::mapping::{GrowthNeighbours, KeyframeGrowth};
@@ -1042,8 +1043,39 @@ impl OfflineBaConfig {
         if let Some(model) = &self.imu_edge {
             validate_imu_edge(model, self.imu_noise.as_ref())?;
         }
+        if let Some(weights) = &self.revisit_edges {
+            validate_revisit_edges(weights)?;
+        }
         validate_offline_calibration(&self.calibration)
     }
+}
+
+/// Sigmas and the Cauchy scale finite and positive, each sigma's
+/// information `1 / σ²` finite.
+fn validate_revisit_edges(weights: &RevisitEdgeConfig) -> Result<(), ConfigError> {
+    let at = |field| format!("offline_ba.revisit_edges.{field}");
+    for (field, value, information) in [
+        (
+            "sigma_rot_deg",
+            weights.sigma_rot_deg,
+            weights.sigma_rot_deg.to_radians().powi(-2),
+        ),
+        (
+            "sigma_trans_m",
+            weights.sigma_trans_m,
+            weights.sigma_trans_m.powi(-2),
+        ),
+    ] {
+        check(at(field), value, POSITIVE)?;
+        if !information.is_finite() {
+            return Err(ConfigError::InvalidSetting {
+                setting: at(field),
+                value,
+                requirement: "large enough that 1 / sigma^2 is finite",
+            });
+        }
+    }
+    check(at("cauchy_scale"), weights.cauchy_scale, POSITIVE)
 }
 
 /// Chunk length, walks and gravity finite and positive, each walk's

@@ -1007,6 +1007,7 @@ impl SlamSystem {
             landmarks,
             imu,
             gravity_world: self.inertial.gravity_world.to_array(),
+            revisit_edges: Vec::new(),
         })
     }
 

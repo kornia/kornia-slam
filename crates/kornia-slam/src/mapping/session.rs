@@ -140,6 +140,16 @@ pub struct ImuSample {
     pub accel: [f64; 3],
 }
 
+/// A measured relative pose between two keyframes (a revisit edge): body
+/// `T_ij = T_bw,i · T_bw,j⁻¹`, keyframes named by `kf_idx`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SessionRelativePose {
+    pub kf_i: u64,
+    pub kf_j: u64,
+    pub i_from_j: SessionPose,
+}
+
 /// A recorded session: what an offline global VI-BA needs of an online run.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -155,6 +165,12 @@ pub struct SessionDump {
     pub imu: Vec<ImuSample>,
     /// The online world's gravity at the dump (m/s²); the IMU edges hold it fixed.
     pub gravity_world: [f64; 3],
+    /// Revisit edges; a dump without any is written as before this field.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub revisit_edges: Vec<SessionRelativePose>,
 }
 
 /// The rig of `rig` as a dump records it: each camera's measurement pinhole.

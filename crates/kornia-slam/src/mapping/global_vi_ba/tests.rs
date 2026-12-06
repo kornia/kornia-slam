@@ -5,7 +5,7 @@ use super::synthetic_walk::{Sampling, body_position, body_rotation, body_velocit
 use super::*;
 use crate::mapping::session::{
     ImuSample, SESSION_DUMP_VERSION, SessionCamera, SessionDump, SessionKeyframe, SessionLandmark,
-    SessionObservation, SessionPose, SessionRig,
+    SessionObservation, SessionPose, SessionRelativePose, SessionRig,
 };
 
 const FX: f64 = 400.0;
@@ -121,6 +121,7 @@ fn sampled_session(offset: f64, sampling: Sampling) -> SessionDump {
             .collect(),
         imu,
         gravity_world: GRAVITY,
+        revisit_edges: Vec::new(),
     }
 }
 
@@ -1585,7 +1586,8 @@ fn the_factor_nonzeros_are_counted_before_the_symbolic_factorization() {
             .iter()
             .map(|e| (e.from, e.to))
             .collect();
-        let pattern = Pattern::new(session.keyframes.len(), &pairs, &problem.observers()).unwrap();
+        let pattern =
+            Pattern::new(session.keyframes.len(), &pairs, &[], &problem.observers()).unwrap();
         let counted = pattern.counted_factor_nonzeros();
         assert!(counted > 0);
         assert!(
@@ -2075,4 +2077,139 @@ fn tracing_keeps_the_bits() {
     );
     assert_eq!(report.probes.len() % 4, 0);
     assert!(report.probes.iter().all(|p| p.iteration % 25 == 0));
+}
+
+/// `session` with one revisit edge from keyframe `j` to `i` at its dumped
+/// start poses.
+fn with_revisit_edge(mut session: SessionDump, i: usize, j: usize) -> SessionDump {
+    let body = |k: usize| {
+        session
+            .rig
+            .camera_to_body
+            .unwrap()
+            .to_pose()
+            .compose(&session.keyframes[k].pose_cw.to_pose())
+    };
+    let i_from_j = body(i).compose(&body(j).inverse());
+    session.revisit_edges.push(SessionRelativePose {
+        kf_i: session.keyframes[i].kf_idx,
+        kf_j: session.keyframes[j].kf_idx,
+        i_from_j: SessionPose::from_pose(&i_from_j),
+    });
+    session
+}
+
+fn revisit_weights() -> RevisitEdgeConfig {
+    RevisitEdgeConfig {
+        sigma_rot_deg: 0.005_f64.to_degrees(),
+        sigma_trans_m: 0.15,
+        cauchy_scale: 1.0,
+    }
+}
+
+/// Edges in the session with the knob off, or the knob on without edges,
+/// leave the solve bit-identical.
+#[test]
+fn revisit_edges_off_keep_the_bits() {
+    let plain = synthetic_session(0.03);
+    let edged = with_revisit_edge(plain.clone(), 1, 7);
+    let none = solve(&plain, &uncapped());
+    let on = OfflineBaConfig {
+        revisit_edges: Some(revisit_weights()),
+        ..uncapped()
+    };
+    for same in [solve(&edged, &uncapped()), solve(&plain, &on)] {
+        assert_eq!(
+            none.report.final_cost.to_bits(),
+            same.report.final_cost.to_bits()
+        );
+        for (pa, pb) in none.body_poses.iter().zip(&same.body_poses) {
+            assert_eq!(pa.translation, pb.translation);
+            assert_eq!(pa.rotation, pb.rotation);
+        }
+    }
+    assert_eq!(solve(&plain, &on).report.revisit_edges, 0);
+}
+
+/// An edge that the start poses already satisfy (the start offset is one
+/// world shift) stays satisfied while the solve pulls the poses to the
+/// truth, and enters the cost and the report.
+#[test]
+fn a_consistent_revisit_edge_stays_satisfied() {
+    let session = with_revisit_edge(synthetic_session(0.03), 1, 7);
+    let config = OfflineBaConfig {
+        revisit_edges: Some(revisit_weights()),
+        ..uncapped()
+    };
+    let result = solve(&session, &config);
+    let report = &result.report;
+    assert_eq!(report.revisit_edges, 1);
+    assert!(report.revisit0.trans_m_median < 1e-9);
+    // Within the solve's convergence, far inside the edge's sigmas.
+    assert!(report.revisit.trans_m_median < 1e-4, "{:?}", report.revisit);
+    assert!(report.revisit.rot_deg_median < 1e-3, "{:?}", report.revisit);
+    assert_eq!(report.revisit.downweighted, 0);
+    assert!(report.final_terms.revisit < 1e-6);
+}
+
+/// An edge 5 cm off the truth pulls the two keyframes apart against the
+/// exact pixels and IMU: the solved relative pose sits between the edge and
+/// the truth.
+#[test]
+fn an_offset_revisit_edge_pulls_the_relative_pose() {
+    let mut session = with_revisit_edge(synthetic_session(0.0), 0, 8);
+    let edge = &mut session.revisit_edges[0];
+    edge.i_from_j.translation[0] += 0.05;
+    let truth_x = session.revisit_edges[0].i_from_j.translation[0] - 0.05;
+    let config = OfflineBaConfig {
+        // Quadratic at 5 σ, so the edge pulls rather than being discounted.
+        revisit_edges: Some(RevisitEdgeConfig {
+            sigma_trans_m: 0.01,
+            cauchy_scale: 1e3,
+            ..revisit_weights()
+        }),
+        ..uncapped()
+    };
+    let solved = solve(&session, &config).body_poses;
+    let x = solved[0].compose(&solved[8].inverse()).translation.x;
+    assert!(x > truth_x + 1e-4 && x < truth_x + 0.05, "{x} vs {truth_x}");
+}
+
+#[test]
+fn revisit_edges_on_unknown_keyframes_or_bad_weights_are_refused() {
+    let mut session = with_revisit_edge(synthetic_session(0.0), 0, 8);
+    session.revisit_edges[0].kf_j = 12_345;
+    let config = OfflineBaConfig {
+        revisit_edges: Some(revisit_weights()),
+        ..uncapped()
+    };
+    assert!(matches!(
+        try_solve(&session, &config),
+        Err(OfflineBaError::IndexOutOfRange { .. })
+    ));
+    for weights in [
+        RevisitEdgeConfig {
+            sigma_rot_deg: 0.0,
+            ..revisit_weights()
+        },
+        RevisitEdgeConfig {
+            sigma_trans_m: f64::NAN,
+            ..revisit_weights()
+        },
+        RevisitEdgeConfig {
+            sigma_trans_m: 1e-200,
+            ..revisit_weights()
+        },
+        RevisitEdgeConfig {
+            cauchy_scale: -1.0,
+            ..revisit_weights()
+        },
+    ] {
+        let config = OfflineBaConfig {
+            revisit_edges: Some(weights),
+            ..uncapped()
+        };
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("offline_ba.revisit_edges."), "{error}");
+    }
 }

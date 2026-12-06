@@ -86,7 +86,11 @@ impl fmt::Display for CostTerms {
             f,
             "visual_inlier={:.6e} visual_outlier={:.6e} inertial={:.6e} priors={:.6e} gauge={:.6e}",
             self.visual_inlier, self.visual_outlier, self.inertial, self.priors, self.gauge
-        )
+        )?;
+        if self.revisit != 0.0 {
+            write!(f, " revisit={:.6e}", self.revisit)?;
+        }
+        Ok(())
     }
 }
 
@@ -130,6 +134,20 @@ impl fmt::Display for OfflineBaReport {
         )?;
         writeln!(f, "[offline_ba] terms0 {}", self.initial_terms)?;
         writeln!(f, "[offline_ba] terms {}", self.final_terms)?;
+        if self.revisit_edges > 0 {
+            for (at, stats) in [("revisit0", &self.revisit0), ("revisit", &self.revisit)] {
+                writeln!(
+                    f,
+                    "[offline_ba] {at} edges={} rot_deg_med={:.4} rot_deg_p90={:.4} trans_m_med={:.4} trans_m_p90={:.4} downweighted={}",
+                    self.revisit_edges,
+                    stats.rot_deg_median,
+                    stats.rot_deg_p90,
+                    stats.trans_m_median,
+                    stats.trans_m_p90,
+                    stats.downweighted
+                )?;
+            }
+        }
         writeln!(
             f,
             "[offline_ba] dropped_per_it={} accepted_lambda={} trials_per_it={}",
