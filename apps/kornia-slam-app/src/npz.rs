@@ -75,8 +75,11 @@ fn npy(data: &[u8]) -> Result<NpyArray, Error> {
         return Err("a Fortran-order .npy array".into());
     }
     let shape = shape(header)?;
-    let count: usize = shape.iter().product();
-    let body = slice(data, offset + header_len, 8 * count)?;
+    let bytes = shape
+        .iter()
+        .try_fold(8usize, |n, &d| n.checked_mul(d))
+        .ok_or("an .npy shape too large")?;
+    let body = slice(data, offset + header_len, bytes)?;
     let words = body.chunks_exact(8).map(|w| {
         let mut b = [0u8; 8];
         b.copy_from_slice(w);
@@ -193,6 +196,15 @@ mod tests {
         assert!(entries(&zip).is_err());
         let mut zip = entry("x.npy", &npy_bytes("<i8", "(2,)", &[0; 16]));
         zip.truncate(zip.len() - 1);
+        assert!(entries(&zip).is_err());
+    }
+
+    #[test]
+    fn an_overflowing_shape_is_refused() {
+        let zip = entry(
+            "x.npy",
+            &npy_bytes("<i8", "(4611686018427387904, 4)", &[0; 16]),
+        );
         assert!(entries(&zip).is_err());
     }
 }
