@@ -477,12 +477,19 @@ pub fn finish(
     if let Some(pacing) = &report.pacing {
         eprintln!("{}", summary::pacing(pacing));
     }
-    if let Some(trace) = outputs.trace.take() {
-        let rows = trace.finish()?;
-        eprintln!("[summary] trace rows_written={rows}");
-    }
+    let trace_failed = match outputs.trace.take().map(|trace| trace.finish()) {
+        Some(Ok(rows)) => {
+            eprintln!("[summary] trace rows_written={rows}");
+            None
+        }
+        Some(Err(error)) => Some(error),
+        None => None,
+    };
     finish_trajectories(outputs.scored, system)?;
     if let Some(error) = session_failed {
+        return Err(error.into());
+    }
+    if let Some(error) = trace_failed {
         return Err(error.into());
     }
     Ok(())
