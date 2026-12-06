@@ -26,6 +26,9 @@ they win.
   a default or shipped config, break a public API, add a dependency, or promote or delete an
   opt-in knob. Open a new issue for anything else you find.
 - Reuse kornia-rs and this workspace before writing new code (CLAUDE.md, Core Principles).
+- Keep code comments, doc comments and log strings generic: no sequence names, scores from our
+  runs, PR or issue history, or experiment labels. Evidence goes in PR descriptions and
+  experiment logs; test fixtures describe their values generically.
 
 ## Before you ask for review
 
