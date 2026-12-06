@@ -1,7 +1,9 @@
 //! PnP pose estimation: solve 3D-2D correspondences with LM refinement.
 
 use kornia_3d::camera::PinholeCamera;
-use kornia_3d::pnp::{LMRefineParams, refine_pose_lm};
+use kornia_3d::pnp::{
+    LMRefineParams, refine_pose_lm, refine_pose_lm_analytic, refine_pose_lm_analytic_supports,
+};
 use kornia_3d::pose::Pose3d;
 use kornia_3d::ransac::RobustKernelKind;
 use kornia_algebra::{Mat3AF32, Vec2F32, Vec3AF32, Vec3F64};
@@ -162,6 +164,18 @@ pub fn solve_pnp_with_diagnostics(
     let rounds = config.outlier_rounds.max(1);
     let mut active: Vec<usize> = (0..world_inliers.len()).collect();
     let mut last_lm = None;
+    let params = LMRefineParams {
+        robust: config.robust,
+        robust_scale_sq: config.robust_scale_sq,
+        // At least one: zero iterations returns the PRIOR pose unrefined, and
+        // `solve_pnp` would report that as a successful solve with a full inlier
+        // count — tracking that never actually estimates anything, silently.
+        max_iterations: config.lm_max_iterations.max(1),
+        ..LMRefineParams::default()
+    };
+    // Huber and L2 take the closed-form f64 solver: the generic central-difference
+    // one cost ~80 ms per call here on MH_01 (kornia-slam #257). Other kernels keep it.
+    let analytic = refine_pose_lm_analytic_supports(&params);
     for round in 0..rounds {
         if active.len() < config.min_correspondences {
             return (None, diagnostics);
@@ -170,23 +184,28 @@ pub fn solve_pnp_with_diagnostics(
 
         let active_world: Vec<Vec3AF32> = active.iter().map(|&i| world_inliers[i]).collect();
         let active_image: Vec<Vec2F32> = active.iter().map(|&i| image_inliers[i]).collect();
-        let Ok(lm) = refine_pose_lm(
-            &active_world,
-            &active_image,
-            &k,
-            &r_init_f32,
-            &t_init_f32,
-            None,
-            &LMRefineParams {
-                robust: config.robust,
-                robust_scale_sq: config.robust_scale_sq,
-                // At least one: zero iterations returns the PRIOR pose unrefined, and
-                // `solve_pnp` would report that as a successful solve with a full inlier
-                // count — tracking that never actually estimates anything, silently.
-                max_iterations: config.lm_max_iterations.max(1),
-                ..LMRefineParams::default()
-            },
-        ) else {
+        let refined = if analytic {
+            refine_pose_lm_analytic(
+                &active_world,
+                &active_image,
+                &k,
+                &r_init_f32,
+                &t_init_f32,
+                &params,
+                false,
+            )
+        } else {
+            refine_pose_lm(
+                &active_world,
+                &active_image,
+                &k,
+                &r_init_f32,
+                &t_init_f32,
+                None,
+                &params,
+            )
+        };
+        let Ok(lm) = refined else {
             return (None, diagnostics);
         };
 
@@ -250,7 +269,7 @@ pub fn count_reprojection_inliers(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kornia_algebra::Mat3F64;
+    use kornia_algebra::{Mat3F64, SO3F64};
 
     fn test_camera() -> PinholeCamera {
         PinholeCamera {
@@ -306,15 +325,19 @@ mod tests {
     /// Deleting `max_iterations: config.lm_max_iterations` left the entire suite green — the
     /// plumbing had no test at all, so the knob could silently do nothing. A budget of 1 on a
     /// prior far from truth cannot converge; the default can. That difference is the wiring.
+    /// The truth carries a 3 degree yaw: the analytic solver removes a pure translation
+    /// offset in one step, so without rotation both budgets would land on the truth.
     #[test]
     fn the_configured_lm_budget_reaches_the_solver() {
         let camera = test_camera();
-        let truth = Pose3d::from_rt(Mat3F64::IDENTITY, Vec3F64::new(0.12, -0.08, 0.0));
+        let yaw = SO3F64::exp(Vec3F64::new(0.0, 3f64.to_radians(), 0.0)).matrix();
+        let truth = Pose3d::from_rt(yaw, Vec3F64::new(0.12, -0.08, 0.0));
         let (points_world, points_image) = synthetic_correspondences(&camera, &truth, 60);
         let err_with = |iters: usize| {
             let cfg = PnpConfig {
                 lm_max_iterations: iters,
                 outlier_rounds: 1,
+                prior_reproj_threshold_px: 100.0,
                 ..PnpConfig::default()
             };
             solve_pnp(
@@ -432,6 +455,70 @@ mod tests {
 
         assert_eq!(inliers, points_world.len());
         assert!((pose.translation - expected_pose.translation).length() < 1e-3);
+    }
+
+    /// The analytic refine (Huber) must land where the generic one does.
+    ///
+    /// Cauchy is not supported by the analytic solver, so it takes `refine_pose_lm`. On
+    /// noise-free inliers both kernels share the true pose as minimum, so any gap is the
+    /// solver, not the loss. Outliers exercise the exclusion rounds on both paths.
+    #[test]
+    fn analytic_refine_matches_the_generic_path() {
+        let camera = test_camera();
+        let truth = Pose3d::new(Mat3F64::IDENTITY, Vec3F64::new(0.1, -0.05, 0.15));
+        let (points_world, mut points_image) = synthetic_correspondences(&camera, &truth, 30);
+        for point in points_image.iter_mut().step_by(6) {
+            point.x += 30.0;
+            point.y -= 20.0;
+        }
+        let analytic_config = PnpConfig {
+            prior_reproj_threshold_px: 100.0,
+            final_reproj_threshold_px: 2.0,
+            ..PnpConfig::default()
+        };
+        let generic_config = PnpConfig {
+            robust: RobustKernelKind::Cauchy,
+            ..analytic_config.clone()
+        };
+        let params_of = |config: &PnpConfig| LMRefineParams {
+            robust: config.robust,
+            robust_scale_sq: config.robust_scale_sq,
+            ..LMRefineParams::default()
+        };
+        assert!(refine_pose_lm_analytic_supports(&params_of(
+            &analytic_config
+        )));
+        assert!(!refine_pose_lm_analytic_supports(&params_of(
+            &generic_config
+        )));
+
+        let solve = |config: &PnpConfig| {
+            solve_pnp(
+                &points_world,
+                &points_image,
+                &camera,
+                &Pose3d::IDENTITY,
+                config,
+            )
+            .expect("30 points with 5 outliers must solve")
+        };
+        let (analytic_pose, analytic_inliers) = solve(&analytic_config);
+        let (generic_pose, generic_inliers) = solve(&generic_config);
+
+        assert_eq!(analytic_inliers, generic_inliers);
+        let translation_gap = (analytic_pose.translation - generic_pose.translation).length();
+        assert!(
+            translation_gap < 1e-3,
+            "translation gap {translation_gap:.6}"
+        );
+        for axis in [
+            Vec3F64::new(1.0, 0.0, 0.0),
+            Vec3F64::new(0.0, 1.0, 0.0),
+            Vec3F64::new(0.0, 0.0, 1.0),
+        ] {
+            let gap = (analytic_pose.rotation * axis - generic_pose.rotation * axis).length();
+            assert!(gap < 1e-3, "rotation gap {gap:.6} on {axis:?}");
+        }
     }
 
     #[test]
