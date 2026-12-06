@@ -32,7 +32,7 @@ keypoints, and a follow view.</sub>
 - Sources: EuRoC, Hilti, MCAP, OAK-D, UVC webcams
 - Terminal UI, Rerun streaming, TUM trajectory output scored by `scripts/eval/evaluate.py`
 
-See [ROADMAP.md](ROADMAP.md) for what's next.
+Where we stand, what we learned and what comes next: [STATUS.md](STATUS.md). Direction: [ROADMAP.md](ROADMAP.md).
 
 ## Install
 
