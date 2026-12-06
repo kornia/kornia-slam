@@ -3,32 +3,34 @@
 Where kornia-slam stands on its two benchmarks. A PR that changes accuracy or speed compares
 against these rows and, once merged, updates them. Direction and goals: [ROADMAP.md](ROADMAP.md).
 
-Last update: 2026-12-06, main at `e91848f`.
+Last update: 2026-12-06, main at `62989ed`.
 
 ## EuRoC (goal: causal ATE at half of Basalt's on all 11 sequences, faster than Basalt)
 
-SE(3) ATE RMSE in metres, median of 3 paced runs on 2 cores, `configs/euroc-stereo-imu-loop.ron`,
-scored with `scripts/eval/score.py`. Wall / data is the median wall time over the sequence length.
+SE(3) ATE RMSE in metres, median of 3 paced runs on 2 cores, scored with `scripts/eval/score.py`.
+VIO is `configs/euroc-stereo-imu-vio.ron` (`pipeline: Vio`, no loop closing), compared with Basalt's
+VIO. SLAM is `configs/euroc-stereo-imu-loop.ron` (`pipeline: OrbSlam` with loop closing).
 
-| sequence | Basalt | target | main | main / Basalt |
-|---|---:|---:|---:|---:|
-| MH_01_easy | 0.067 | 0.034 | 0.054 | 0.81 |
-| MH_02_easy | 0.048 | 0.024 | 0.035 | 0.74 |
-| MH_03_medium | 0.062 | 0.031 | 0.037 | 0.59 |
-| MH_04_difficult | 0.114 | 0.057 | 0.281 | 2.47 |
-| MH_05_difficult | 0.144 | 0.072 | 0.076 | 0.53 |
-| V1_01_easy | 0.043 | 0.022 | 0.052 | 1.22 |
-| V1_02_medium | 0.045 | 0.023 | 0.043 | 0.94 |
-| V1_03_difficult | 0.053 | 0.027 | 0.132 | 2.48 |
-| V2_01_easy | 0.039 | 0.020 | 0.045 | 1.15 |
-| V2_02_medium | 0.049 | 0.025 | 0.087 | 1.78 |
-| V2_03_difficult | 0.230 | 0.115 | 0.563 | 2.45 |
-| **sum** | **0.894** | **0.447** | **1.404** | |
+| sequence | Basalt | target | VIO | VIO / Basalt | SLAM |
+|---|---:|---:|---:|---:|---:|
+| MH_01_easy | 0.067 | 0.034 | 0.061 | 0.91 | 0.054 |
+| MH_02_easy | 0.048 | 0.024 | 0.077 | 1.59 | 0.035 |
+| MH_03_medium | 0.062 | 0.031 | 0.113 | 1.82 | 0.037 |
+| MH_04_difficult | 0.114 | 0.057 | 0.128 | 1.12 | 0.281 |
+| MH_05_difficult | 0.144 | 0.072 | 0.222 | 1.54 | 0.076 |
+| V1_01_easy | 0.043 | 0.022 | 0.060 | 1.40 | 0.052 |
+| V1_02_medium | 0.045 | 0.023 | 0.084 | 1.86 | 0.043 |
+| V1_03_difficult | 0.053 | 0.027 | 0.101 | 1.91 | 0.132 |
+| V2_01_easy | 0.039 | 0.020 | 0.051 | 1.31 | 0.045 |
+| V2_02_medium | 0.049 | 0.025 | 0.081 | 1.65 | 0.087 |
+| V2_03_difficult | 0.230 | 0.115 | 0.378 | 1.65 | 0.563 |
+| **sum** | **0.894** | **0.447** | **1.355** | | **1.404** |
 
-- Sequences at the target: 0 of 11. Under Basalt: 5 of 11.
-- Speed: 2.35x real time (wall / data), so not yet causal at sensor rate on 2 cores.
-- The largest gaps are MH_04, V1_03 and V2_03. Open issues for them: #251 (match search after a
-  frame gap), #250 (velocity written back by local BA), #259 (async keyframe pose); diagnosis in #285.
+- VIO carries the goal (rule fixed in #284): lower sum, 0 resets in 33 runs, 0.89x real time
+  (wall over data), identical results across runs. SLAM runs at 2.35x real time.
+- Sequences at the target: 0 of 11. VIO under Basalt: 1 of 11 (MH_01).
+- Largest VIO gaps to Basalt: V2_03, MH_05, MH_03, V1_03. SLAM is better on MH_02, MH_03, MH_05
+  and V1_02, where loop closing helps; VIO is better on MH_04, V1_03 and V2_03.
 
 Reproduce: `scripts/eval/README.md` with `PACE=app RUNS=3 CPUS=0,1`.
 
