@@ -31,6 +31,10 @@ like, with the commands that reproduce them.
 The goals, the scoreboard, what we have learned and the ordered next steps live on one page:
 [STATUS.md](STATUS.md). This file keeps the direction, the lanes and how we work.
 
+Both goals are reached by milestones, each with a measurable exit line (STATUS.md, "Next
+steps"). Mechanisms that serve both goals come first: the patch tracker, the rest-aware start
+and lens-model window cameras.
+
 ## Lanes
 
 Each lane links its open issues. Status, owner and dependencies are on the issues. Dependencies
@@ -40,15 +44,18 @@ are native GitHub "blocked by" relationships, which also link issues in other re
   Code that people and agents can review and change safely: small modules, clear state
   ownership, tests for every review follow-up. Why: every other lane lands faster on it.
 - **Accuracy** ([open](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Alane%3Aaccuracy)).
-  Lower causal error on EuRoC: preintegration, tracking safety, sensor-model noise,
-  thresholds from the sensor model. Why: the goal is half of Basalt's error.
+  Lower causal error on EuRoC in the VIO task: frontend tracks first, then the start at
+  rest, preintegration, and thresholds from the sensor model. Why: the goal is half of fair
+  Basalt's error on every sequence, reached by the milestones in [STATUS.md](STATUS.md).
 - **Real time** ([open](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Alane%3Arealtime)).
-  Hold the frame budget on 2 cores: workers off the tracking thread, no hot-path
-  allocations, a fair speed protocol. Why: an accurate result that misses the frame rate
-  is not causal.
+  Hold the frame budget on 2 cores: frontend hot path within 20 ms on one core, workers off
+  the tracking thread, no hot-path allocations, and one speed protocol for us and for the
+  reference system. Why: an accurate result that misses the frame rate is not causal, and
+  the goal is to be faster than Basalt.
 - **LaMAria** ([open](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Alane%3Alamaria)).
-  Raw fisheye rigs, calibration over time, and a global stage that joins segments.
-  Why: egocentric data breaks assumptions that EuRoC does not test.
+  The refined on-device trajectory: a tracker that never resets on raw fisheye rigs, and a
+  background global VI-BA with calibration per recording, in one process, with a pose for
+  every image. Why: egocentric data breaks assumptions that EuRoC does not test.
 - **Upstream** ([kornia-slam](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Alane%3Aupstream),
   [kornia-rs](https://github.com/kornia/kornia-rs/issues?q=is%3Aopen+label%3Alane%3Aupstream)).
   General kernels (solvers, camera models, image ops) move to
@@ -67,6 +74,12 @@ are native GitHub "blocked by" relationships, which also link issues in other re
   rows it moves, base against branch, with the commands used. A merged change updates them.
 - **General purpose.** A new rig or dataset needs only its sensor model (calibration, IMU
   noise, frame rate). Thresholds come from the sensor model, not from per-dataset tuning.
+- **Like for like.** VIO is compared with VIO, and SLAM with SLAM. A reference system gets the
+  same sensor model, cores and pacing as ours.
+- **Noise floor first.** A comparison states its run-to-run spread. A deterministic pipeline is
+  run with a slightly perturbed twin. A gain inside the spread is not evidence.
+- **Reference before the next lever.** When a lever fails, compare with a known-good external
+  system (swap tracks or seeds) before trying another lever.
 
 ## Longer term
 
@@ -110,5 +123,13 @@ The offline refiner for LaMAria landed in
 VI-BA convergence and speed (gain-ratio damping, conditioning gate, `fix_poses`, landmark work
 on N threads, `lambda_min`), `session-build` and `densify` subcommands, and the LaMAria
 window check script.
+
+Since then: the `pipeline: Vio` EuRoC preset and its score
+([#284](https://github.com/kornia/kornia-slam/issues/284),
+[#295](https://github.com/kornia/kornia-slam/pull/295)), revisit edges as relative-pose factors
+([#294](https://github.com/kornia/kornia-slam/pull/294)), the LM step trace
+([#296](https://github.com/kornia/kornia-slam/pull/296)), and the status page
+([#297](https://github.com/kornia/kornia-slam/pull/297),
+[#298](https://github.com/kornia/kornia-slam/pull/298)).
 
 See the closing comment on [#180](https://github.com/kornia/kornia-slam/pull/180) for details.
