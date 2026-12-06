@@ -11,6 +11,7 @@
 mod config;
 mod datasets;
 mod densify;
+mod npz;
 mod pace;
 mod run;
 mod session;

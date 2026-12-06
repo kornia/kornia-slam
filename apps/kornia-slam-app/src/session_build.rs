@@ -4,6 +4,7 @@
 //! between the cameras and across keyframe lags are gated by the epipolar
 //! geometry of the poses, chained into tracks and triangulated at the poses.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::Instant;
 
@@ -16,12 +17,13 @@ use kornia_sensors::imu::GRAVITY_MAGNITUDE;
 use kornia_slam::features::{Descriptor, Features, RBrief};
 use kornia_slam::mapping::session::{
     ImuSample, SESSION_DUMP_VERSION, SessionDump, SessionKeyframe, SessionLandmark,
-    SessionObservation, SessionPose, session_rig,
+    SessionObservation, SessionPose, SessionRelativePose, session_rig,
 };
 use kornia_slam::system::FrontendConfig;
 
 use crate::config::RunConfig;
 use crate::datasets::lamaria::LamariaDataset;
+use crate::npz::{self, NpyArray};
 use crate::source::SourceConfig;
 use crate::source::lamaria::{LamariaImages, read_gray};
 
@@ -47,6 +49,11 @@ pub struct SessionBuildArgs {
     /// skip the ORB matching, so only `--extra-tracks` become landmarks
     #[argh(switch)]
     no_orb: bool,
+
+    /// revisit edges, an `.npz` of `a_ns`, `b_ns` and `b_from_a` (body
+    /// `T_b⁻¹ T_a`); each stamp must name a keyframe of `--poses`
+    #[argh(option)]
+    revisit: Option<String>,
 
     /// write the session here (CBOR)
     #[argh(option)]
@@ -134,12 +141,12 @@ pub fn run(run: &RunConfig, args: &SessionBuildArgs) -> Result<(), Error> {
     let sizes: Vec<usize> = views.iter().map(|v| v.pixels.len()).collect();
     let (mut tracks, conflicted) = chain_tracks(&sizes, &matches);
     timer.lap("chain");
+    let keyframe_stamps: Vec<i64> = keyframes
+        .iter()
+        .map(|&(f, _)| dataset.cameras[0][f].timestamp_ns as i64)
+        .collect();
     if let Some(path) = &args.extra_tracks {
-        let stamps: Vec<i64> = keyframes
-            .iter()
-            .map(|&(f, _)| dataset.cameras[0][f].timestamp_ns as i64)
-            .collect();
-        tracks.extend(extra_tracks(&stamps, &mut views, Path::new(path))?);
+        tracks.extend(extra_tracks(&keyframe_stamps, &mut views, Path::new(path))?);
         timer.lap("extra");
     }
     let landmarks: Vec<(Vec<Node>, Vec3F64)> = tracks
@@ -147,7 +154,13 @@ pub fn run(run: &RunConfig, args: &SessionBuildArgs) -> Result<(), Error> {
         .filter_map(|track| triangulate(&views, &track).map(|x| (track, x)))
         .collect();
     timer.lap("triangulate");
-    let dump = session(&dataset, &rig, &detector, &keyframes, &views, &landmarks)?;
+    let mut dump = session(&dataset, &rig, &detector, &keyframes, &views, &landmarks)?;
+    if let Some(path) = &args.revisit {
+        let frames: Vec<u64> = keyframes.iter().map(|&(f, _)| f as u64).collect();
+        dump.revisit_edges = revisit_edges(&keyframe_stamps, &frames, &npz::read(Path::new(path))?)
+            .map_err(|e| format!("{path}: {e}"))?;
+        eprintln!("[session_build] revisit_edges={}", dump.revisit_edges.len());
+    }
     crate::session::write_dump(Path::new(&args.out), &dump)?;
     timer.lap("write");
     let built = Built {
@@ -257,6 +270,49 @@ fn nearest_within(stamps: &[i64], ns: i64, tolerance: i64) -> Option<usize> {
         .flatten()
         .filter(|&i| stamps.get(i).is_some_and(|s| (s - ns).abs() <= tolerance))
         .min_by_key(|&i| (stamps[i] - ns).abs())
+}
+
+/// Revisit edges from `a_ns`, `b_ns` and `b_from_a`: edge `T_ij = T_b⁻¹ T_a` with `i`
+/// the keyframe at `b_ns` and `j` the one at `a_ns` (stamps of `stamps`
+/// within [`STAMP_TOLERANCE_NS`]), named by `frames`' `kf_idx`.
+fn revisit_edges(
+    stamps: &[i64],
+    frames: &[u64],
+    arrays: &HashMap<String, NpyArray>,
+) -> Result<Vec<SessionRelativePose>, Error> {
+    let stamps_of = |name: &str| match arrays.get(name) {
+        Some(NpyArray::I64 { shape, values }) if shape.len() == 1 => Ok(values),
+        _ => Err(format!("no 1-D int64 array {name}")),
+    };
+    let (a_ns, b_ns) = (stamps_of("a_ns")?, stamps_of("b_ns")?);
+    let Some(NpyArray::F64 { shape, values }) = arrays.get("b_from_a") else {
+        return Err("no float64 array b_from_a".into());
+    };
+    if a_ns.len() != b_ns.len() || shape.as_slice() != [a_ns.len(), 4, 4] {
+        return Err("a_ns, b_ns and b_from_a (n × 4 × 4) disagree in length".into());
+    }
+    let kf_idx = |ns: i64| {
+        nearest_within(stamps, ns, STAMP_TOLERANCE_NS)
+            .map(|k| frames[k])
+            .ok_or_else(|| format!("no keyframe at stamp {ns}"))
+    };
+    a_ns.iter()
+        .zip(b_ns)
+        .zip(values.chunks_exact(16))
+        .map(|((&a, &b), m)| {
+            let rotation = Mat3F64::from_cols(
+                Vec3F64::new(m[0], m[4], m[8]),
+                Vec3F64::new(m[1], m[5], m[9]),
+                Vec3F64::new(m[2], m[6], m[10]),
+            );
+            let i_from_j = Pose3d::new(rotation, Vec3F64::new(m[3], m[7], m[11]));
+            Ok(SessionRelativePose {
+                kf_i: kf_idx(b)?,
+                kf_j: kf_idx(a)?,
+                i_from_j: SessionPose::from_pose(&i_from_j),
+            })
+        })
+        .collect()
 }
 
 /// The tracks of `path`, `track timestamp_ns camera u v octave` per line,
@@ -832,5 +888,61 @@ mod tests {
         );
         assert!(frames(&[100_000_000, 100_400_000]).is_err());
         assert!(frames(&[200_000_000, 100_000_000]).is_err());
+    }
+
+    /// Each edge's `b_ns` names `i`, its `a_ns` names `j` (within 1 ms), the
+    /// row-major `b_from_a` is the edge's pose; a stamp naming no keyframe
+    /// is refused.
+    #[test]
+    fn revisit_edges_map_stamps_to_keyframes() {
+        let stamps = [0, 100_000_000, 200_000_000];
+        let frames = [3, 7, 11];
+        let b_from_a = Pose3d::new(
+            SO3F64::exp(Vec3F64::new(0.1, -0.2, 0.3)).matrix(),
+            Vec3F64::new(1.0, -2.0, 0.5),
+        );
+        let row_major: Vec<f64> = (0..3)
+            .flat_map(|r| {
+                let row = b_from_a.rotation.row(r).to_array();
+                [row[0], row[1], row[2], b_from_a.translation.to_array()[r]]
+            })
+            .chain([0.0, 0.0, 0.0, 1.0])
+            .collect();
+        let arrays = |a: i64| {
+            HashMap::from([
+                (
+                    "a_ns".to_string(),
+                    NpyArray::I64 {
+                        shape: vec![1],
+                        values: vec![a],
+                    },
+                ),
+                (
+                    "b_ns".to_string(),
+                    NpyArray::I64 {
+                        shape: vec![1],
+                        values: vec![400_000],
+                    },
+                ),
+                (
+                    "b_from_a".to_string(),
+                    NpyArray::F64 {
+                        shape: vec![1, 4, 4],
+                        values: row_major.clone(),
+                    },
+                ),
+            ])
+        };
+        let edges = revisit_edges(&stamps, &frames, &arrays(200_000_900)).unwrap();
+        assert_eq!((edges[0].kf_i, edges[0].kf_j), (3, 11));
+        let pose = edges[0].i_from_j.to_pose();
+        assert!((pose.translation - b_from_a.translation).length() < 1e-12);
+        assert!(
+            (pose.rotation - b_from_a.rotation)
+                .to_cols_array()
+                .iter()
+                .all(|d| d.abs() < 1e-12)
+        );
+        assert!(revisit_edges(&stamps, &frames, &arrays(150_000_000)).is_err());
     }
 }
