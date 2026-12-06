@@ -15,6 +15,7 @@ use kornia_3d::pose::Pose3d;
 use kornia_algebra::Vec3F64;
 
 use crate::features::Descriptor;
+use crate::loop_closure::counters::LoopCounters;
 use crate::loop_closure::fusion_plan::{FusionOp, FusionSnapshot, apply_fusion};
 use crate::loop_closure::place_recognition::{BowEncoder, Candidate, KeyFrameDatabase};
 use crate::loop_closure::pose_graph::{max_gravity_alignment_error, unusable_reason};
@@ -274,6 +275,9 @@ impl<D: Descriptor> LoopCloser<D> {
             neighbors.iter().map(|&(nb_idx, _w)| nb_idx),
         );
         self.kf_database.add(kf_idx, bow);
+        if !candidates.is_empty() {
+            self.acceptance.counters.loop_candidate_keyframes += 1;
+        }
 
         let debug_message = candidates.first().map(|best| {
             format!(
@@ -286,6 +290,9 @@ impl<D: Descriptor> LoopCloser<D> {
         });
 
         if self.acceptance.awaits_imu(context) {
+            if !candidates.is_empty() {
+                self.acceptance.counters.loop_awaiting_imu += 1;
+            }
             return LoopClosingOutcome {
                 debug_message,
                 ..Default::default()
@@ -296,6 +303,7 @@ impl<D: Descriptor> LoopCloser<D> {
             .acceptance
             .close(map, camera, kf_idx, &candidates, context);
         outcome.timing.detect = detect;
+        self.acceptance.counters.record_outcome(&outcome);
         LoopClosingOutcome {
             debug_message,
             ..outcome
@@ -323,7 +331,9 @@ impl<D: Descriptor> LoopCloser<D> {
         camera: &PinholeCamera,
         context: LoopClosingContext,
     ) -> LoopClosingOutcome {
-        self.acceptance.finish(map, camera, context)
+        let outcome = self.acceptance.finish(map, camera, context);
+        self.acceptance.counters.record_outcome(&outcome);
+        outcome
     }
 
     /// Called at every frame boundary: writes back a finished background solve, then submits
@@ -334,7 +344,15 @@ impl<D: Descriptor> LoopCloser<D> {
         camera: &PinholeCamera,
         context: LoopClosingContext,
     ) -> LoopClosingOutcome {
-        self.acceptance.on_frame(map, camera, context)
+        let outcome = self.acceptance.on_frame(map, camera, context);
+        self.acceptance.counters.record_outcome(&outcome);
+        outcome
+    }
+
+    /// Tallies since the closer was built. A background solve still in flight is not counted
+    /// until it is written back.
+    pub(crate) fn counters(&self) -> LoopCounters {
+        self.acceptance.counters
     }
 }
 
@@ -416,6 +434,7 @@ struct LoopAcceptance<D: Descriptor> {
     discards: usize,
     /// The worker stopped: loops are still accepted, never corrected.
     stopped: bool,
+    counters: LoopCounters,
 }
 
 /// A background result is discarded while the map keeps changing world under it, and the loops
@@ -443,6 +462,7 @@ impl<D: Descriptor> LoopAcceptance<D> {
             submitted_at: None,
             discards: 0,
             stopped: false,
+            counters: LoopCounters::default(),
         }
     }
 
@@ -501,6 +521,7 @@ impl<D: Descriptor> LoopAcceptance<D> {
             ) {
                 Ok(edge) => edge,
                 Err(reject) => {
+                    self.counters.loop_verify_rejects += 1;
                     outcome.gate_messages.push(format!(
                         "[loop-reject] kf={kf_idx} candidate={} stage=verify {reject:?}",
                         candidate.kf_idx
@@ -533,12 +554,14 @@ impl<D: Descriptor> LoopAcceptance<D> {
                 };
                 let log = &mut outcome.gate_messages;
                 if let GateDecision::Reject(_) = self.odometry_gate.decide(&proposal, log) {
+                    self.counters.loop_odometry_rejects += 1;
                     continue;
                 }
                 if self.temporal_gate.is_enabled()
                     && !self.region_has_loop(map, candidate_order)
                     && self.temporal_gate.decide(&proposal, log) == GateDecision::Hold
                 {
+                    self.counters.loop_temporal_holds += 1;
                     break;
                 }
             }
@@ -546,8 +569,12 @@ impl<D: Descriptor> LoopAcceptance<D> {
                 .episode_tracker
                 .observe(query_order, candidate_order, edge.clone());
             return match decision {
-                LoopEpisodeDecision::Ready { representative, .. } => Some(representative),
+                LoopEpisodeDecision::Ready { representative, .. } => {
+                    self.counters.loop_episodes_ready += 1;
+                    Some(representative)
+                }
                 held => {
+                    self.counters.loop_episode_holds += 1;
                     outcome.gate_messages.push(format!(
                         "[loop-reject] kf={kf_idx} candidate={} stage=episode {held:?}",
                         candidate.kf_idx
@@ -819,6 +846,7 @@ impl<D: Descriptor> LoopAcceptance<D> {
         let job = self.solve_job(map, self.verified_loops.clone(), context, Some(fusion));
         self.in_flight = std::mem::take(&mut self.queued);
         self.submitted_at = Some(Instant::now());
+        self.counters.loop_solves_submitted += 1;
         if let Err(WorkerStopped) = self.solver.submit(job) {
             self.stop(outcome);
         }
@@ -962,6 +990,7 @@ impl<D: Descriptor> LoopAcceptance<D> {
         if reference_keyframe(map, context).is_none() {
             // Between keyframes nothing tells the camera which correction to take: the loops
             // wait for the next reference keyframe and a fresh solve.
+            self.counters.loop_solves_requeued += 1;
             self.queued.splice(0..0, report);
             return;
         }
@@ -971,6 +1000,7 @@ impl<D: Descriptor> LoopAcceptance<D> {
             reason,
         };
         if solved.world_epoch != map.world_epoch() {
+            self.counters.loop_solves_discarded += 1;
             self.discards += 1;
             if self.discards < MAX_DISCARDS {
                 self.queued.splice(0..0, report);

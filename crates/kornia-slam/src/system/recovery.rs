@@ -48,6 +48,46 @@ pub struct RecoveryConfig {
     pub bridge_bias: BridgeBias,
 }
 
+/// What the give-ups of `tracking_loss.reseed` did; zero without a give-up.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ReseedCounters {
+    /// Give-ups that kept the inertial state, and that started cold.
+    pub reseeds_kept: u64,
+    pub reseeds_cold: u64,
+    /// Give-ups that would have kept it but came before VIBA2.
+    pub reseeds_refused_before_viba2: u64,
+    /// Kept re-seeds held at the last tracked position: at the give-up, or
+    /// later for a runaway or starved coast.
+    pub reseeds_held: u64,
+    /// Kept seeds levelled to the measured gravity.
+    pub reseed_tilt_relevels: u64,
+    /// Kept seeds whose bias was zeroed for leaving the envelope.
+    pub reseeds_bias_reset: u64,
+    /// Frames of a re-seed skipped while its map waits for stereo points.
+    pub reseed_stall_frames: u64,
+    /// Re-seeded maps joined to the old one by an IMU bridge, and bridges refused.
+    pub reseed_bridges: u64,
+    pub reseed_bridges_rejected: u64,
+    /// Own windows opened by a re-seed, and closed full.
+    pub own_windows_opened: u64,
+    pub own_windows_filled: u64,
+}
+
+/// Relocalization tries and what came of them; zero without a vocabulary.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RelocalizationCounters {
+    /// Frames a relocalization was tried on.
+    pub relocalization_attempts: u64,
+    /// Place-recognition candidates those frames were solved against.
+    pub relocalization_candidates: u64,
+    /// Solved poses refused for jumping too far.
+    pub relocalization_refused_jump: u64,
+    /// Relocalized poses adopted.
+    pub relocalizations_adopted: u64,
+}
+
 /// A re-seeded segment's own window: its first keyframe and how many
 /// keyframes it holds, counted at insertion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

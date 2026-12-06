@@ -2,6 +2,7 @@
 //! fusion, and pose-graph optimization.
 
 mod closer;
+mod counters;
 mod episode;
 mod fusion;
 mod fusion_plan;
@@ -20,6 +21,7 @@ pub use closer::{
     LoopClosingConfig, LoopClosureEvent, LoopGraphInformation, LoopGraphSettings,
     OdometryRandomWalk,
 };
+pub use counters::LoopCounters;
 pub use episode::{LoopEpisodeConfig, LoopEpisodeDecision, LoopEpisodeTracker};
 pub use fusion::{LoopFusionConfig, LoopFusionStats, fuse_verified_loop};
 use graph::{

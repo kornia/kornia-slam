@@ -104,6 +104,69 @@ fn solve_snapshot(
     }
 }
 
+/// What became of the local-BA updates merged into the map since local mapping started.
+///
+/// An asynchronous solve still running when this is read is not counted yet, so two runs of the
+/// same input can differ by the last one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct BaWritebackCounters {
+    /// Updates merged into the map.
+    pub ba_merges: u64,
+    /// Updates refused, e.g. for a world frame that changed during the solve.
+    pub ba_merges_refused: u64,
+    /// Keyframe states written by merges, solved and carried to newer keyframes.
+    pub ba_keyframes_corrected: u64,
+    pub ba_keyframes_propagated: u64,
+    pub ba_map_points_updated: u64,
+    /// The outlier erase after each merge: links tested and unlinked, of the
+    /// newest keyframe too, landmarks retired and links already gone.
+    pub erase_tested: u64,
+    pub erase_unlinked: u64,
+    pub erase_tested_newest: u64,
+    pub erase_unlinked_newest: u64,
+    pub erase_landmarks_retired: u64,
+    pub erase_stale_links: u64,
+}
+
+impl BaWritebackCounters {
+    fn record(&mut self, merged: &Result<LocalBaMergeResult, BaUpdateError>) {
+        let Ok(merged) = merged else {
+            self.ba_merges_refused += 1;
+            return;
+        };
+        let count = |n: usize| n as u64;
+        let propagated = merged
+            .keyframe_corrections
+            .iter()
+            .filter(|correction| correction.propagated)
+            .count();
+        self.ba_merges += 1;
+        self.ba_keyframes_corrected += count(merged.keyframe_corrections.len() - propagated);
+        self.ba_keyframes_propagated += count(propagated);
+        self.ba_map_points_updated += count(merged.map_points_updated);
+        let erase = &merged.erase;
+        self.erase_tested += count(erase.tested);
+        self.erase_unlinked += count(erase.unlinked);
+        self.erase_tested_newest += count(erase.tested_newest);
+        self.erase_unlinked_newest += count(erase.unlinked_newest);
+        self.erase_landmarks_retired += count(erase.landmarks_retired);
+        self.erase_stale_links += count(erase.stale_links);
+    }
+}
+
+/// Locked only with no map guard held, so the worker and tracking never wait on each other
+/// through it.
+fn record_merge(
+    counters: &Mutex<BaWritebackCounters>,
+    merged: &Result<LocalBaMergeResult, BaUpdateError>,
+) {
+    counters
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .record(merged);
+}
+
 pub struct LocalMapping {
     backend: LocalMappingBackend,
 }
@@ -117,6 +180,7 @@ enum LocalMappingBackend {
         /// The online calibration the next solve starts from; boxed, as it
         /// dwarfs the asynchronous variant.
         calibration: Box<Mutex<CarriedCalibration>>,
+        ba_counters: Mutex<BaWritebackCounters>,
     },
     Asynchronous {
         handle: LocalMappingHandle,
@@ -197,6 +261,7 @@ impl LocalMapping {
                 results: Mutex::new(Vec::new()),
                 growth_results: Mutex::new(Vec::new()),
                 calibration: Box::default(),
+                ba_counters: Mutex::default(),
             },
             LocalMappingMode::Asynchronous => {
                 let publication_gate = Arc::new(Mutex::new(()));
@@ -226,6 +291,7 @@ impl LocalMapping {
                 camera,
                 results,
                 calibration,
+                ba_counters,
                 ..
             } => {
                 let snapshot = capture_local_window(
@@ -245,6 +311,7 @@ impl LocalMapping {
                     update,
                     &mut calibration.estimate,
                 );
+                record_merge(ba_counters, &merged);
                 if let Ok(result) = merged {
                     results
                         .lock()
@@ -273,7 +340,7 @@ impl LocalMapping {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .push(outcome);
-                GrowthSubmission::Accepted
+                GrowthSubmission::Accepted { queued: 0 }
             }
             LocalMappingBackend::Asynchronous { handle, .. } => handle.submit_growth(job),
         }
@@ -339,6 +406,17 @@ impl LocalMapping {
         }
     }
 
+    /// Tallies of the local-BA merges so far.
+    pub fn ba_writeback_counters(&self) -> BaWritebackCounters {
+        let counters = match &self.backend {
+            LocalMappingBackend::Synchronous { ba_counters, .. } => ba_counters,
+            LocalMappingBackend::Asynchronous { handle, .. } => &*handle.ba_counters,
+        };
+        *counters
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     pub fn drain_results(&self) -> Vec<LocalBaMergeResult> {
         match &self.backend {
             LocalMappingBackend::Synchronous { results, .. } => std::mem::take(
@@ -358,12 +436,44 @@ pub(crate) const MAX_QUEUED_GROWTH: usize = 4;
 
 /// What became of a submitted [`GrowthJob`].
 pub(crate) enum GrowthSubmission {
-    /// Grown inline (synchronous mapping) or queued to the worker.
-    Accepted,
+    /// Grown inline (synchronous mapping) or queued to the worker; `queued`
+    /// jobs wait in the queue with it, 0 when synchronous.
+    Accepted { queued: usize },
     /// The queue is full; the caller grows the job.
     Full(GrowthJob),
     /// The worker has stopped; the caller grows the job.
     Stopped(GrowthJob),
+}
+
+/// How the keyframe-growth queue of `keyframe_growth: Mapping` kept up.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct GrowthQueueCounters {
+    /// Growth jobs accepted by local mapping.
+    pub growth_queued: u64,
+    /// Jobs refused by a full queue and grown on the tracking thread.
+    pub growth_queue_full: u64,
+    /// Most jobs waiting in the queue at once.
+    pub growth_queue_max: u64,
+    /// Most frames between a keyframe and the frame its growth came back on.
+    pub growth_lag_frames_max: u64,
+}
+
+impl GrowthQueueCounters {
+    pub(crate) fn record(&mut self, submission: &GrowthSubmission) {
+        match submission {
+            GrowthSubmission::Accepted { queued } => {
+                self.growth_queued += 1;
+                self.growth_queue_max = self.growth_queue_max.max(*queued as u64);
+            }
+            GrowthSubmission::Full(_) => self.growth_queue_full += 1,
+            GrowthSubmission::Stopped(_) => {}
+        }
+    }
+
+    pub(crate) fn note_lag(&mut self, frames: usize) {
+        self.growth_lag_frames_max = self.growth_lag_frames_max.max(frames as u64);
+    }
 }
 
 /// One keyframe's growth and forward fusion, queued by
@@ -460,6 +570,7 @@ impl Drop for WorkerExit {
 
 struct LocalMappingHandle {
     pending: Arc<PendingJob>,
+    ba_counters: Arc<Mutex<BaWritebackCounters>>,
     results: mpsc::Receiver<LocalBaMergeResult>,
     growth_results: mpsc::Receiver<GrowthOutcome>,
     join_handle: Option<JoinHandle<()>>,
@@ -473,6 +584,8 @@ impl LocalMappingHandle {
     ) -> Self {
         let pending = Arc::new(PendingJob::default());
         let worker_pending = Arc::clone(&pending);
+        let ba_counters = Arc::new(Mutex::new(BaWritebackCounters::default()));
+        let worker_ba_counters = Arc::clone(&ba_counters);
         let (result_sender, results) = mpsc::channel();
         let (growth_sender, growth_results) = mpsc::channel();
 
@@ -580,6 +693,7 @@ impl LocalMappingHandle {
                             update,
                             &mut calibration.estimate,
                         );
+                        record_merge(&worker_ba_counters, &merged);
                         merged.is_ok_and(|result| result_sender.send(result).is_err())
                     };
                     if should_stop {
@@ -591,6 +705,7 @@ impl LocalMappingHandle {
 
         Self {
             pending,
+            ba_counters,
             results,
             growth_results,
             join_handle: Some(join_handle),
@@ -611,7 +726,9 @@ impl LocalMappingHandle {
         }
         state.growth.push_back(job);
         self.pending.ready.notify_one();
-        GrowthSubmission::Accepted
+        GrowthSubmission::Accepted {
+            queued: state.growth.len(),
+        }
     }
 
     fn wait_for_growth(&self) {
@@ -1023,6 +1140,71 @@ mod tests {
         let map = map.lock().unwrap();
         assert!(!map.map_points()[doomed].culled, "no cull after a refusal");
         assert_eq!(map.get_keyframe(0).unwrap().map_point(0), Some(doomed));
+    }
+
+    /// A refused merge, silent before, is counted; an accepted one adds its
+    /// erase report.
+    #[test]
+    fn ba_writeback_counters_tally_merges_refusals_and_erases() {
+        use super::BaWritebackCounters;
+        use crate::mapping::ba::outlier_erase::{ErasedTested, OutlierLink};
+        use crate::mapping::map::ObservationKey;
+
+        let (map, doomed) = map_with_a_cullable_landmark();
+        let mut update = map.lock().unwrap().full_ba_snapshot().into_update();
+        update.outlier_links = vec![OutlierLink {
+            key: ObservationKey {
+                keyframe_idx: 0,
+                feature_idx: 0,
+            },
+            landmark: doomed,
+            newest: true,
+        }];
+        update.erase_tested = ErasedTested {
+            tested: 3,
+            tested_newest: 1,
+        };
+        let mut counters = BaWritebackCounters::default();
+        let merged = super::merge_and_cull(&mut map.lock().unwrap(), update);
+        let corrected = merged.as_ref().unwrap().keyframe_corrections.len() as u64;
+        let points = merged.as_ref().unwrap().map_points_updated as u64;
+        counters.record(&merged);
+        counters.record(&Err(BaUpdateError::ObsoleteWorldFrame));
+
+        assert_eq!(
+            counters,
+            BaWritebackCounters {
+                ba_merges: 1,
+                ba_merges_refused: 1,
+                ba_keyframes_corrected: corrected,
+                ba_map_points_updated: points,
+                erase_tested: 3,
+                erase_unlinked: 1,
+                erase_tested_newest: 1,
+                erase_unlinked_newest: 1,
+                erase_landmarks_retired: 1,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn ba_writeback_counters_count_merges_in_both_modes() {
+        for mode in [
+            LocalMappingMode::Synchronous,
+            LocalMappingMode::Asynchronous,
+        ] {
+            let mapping = LocalMapping::new(mode, Arc::new(Mutex::new(Map::new())), test_camera());
+            assert!(mapping.submit(visual_job()));
+            if let LocalMappingBackend::Asynchronous { handle, .. } = &mapping.backend {
+                // Counted before the result is sent.
+                handle
+                    .results
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("local-mapping worker did not publish a result");
+            }
+            assert_eq!(mapping.ba_writeback_counters().ba_merges, 1, "{mode:?}");
+        }
     }
 
     /// The outliers a refused update found are not erased either.

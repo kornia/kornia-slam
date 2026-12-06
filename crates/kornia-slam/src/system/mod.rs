@@ -41,12 +41,14 @@ pub use config::{
     SYSTEM_CONFIG_VERSION, SensorSelection, SnapbackFix, StereoCloseDepth, SystemConfig,
     TrackRefill, TrackingConfig, TrackingLossConfig, WindowedFlow,
 };
-pub use counters::{RunCounters, SkipKind, StillnessCounters};
+pub use counters::{CoastCounters, RunCounters, SkipKind, StageCounters, StillnessCounters};
 #[cfg(feature = "serde")]
 pub use file::LoadError;
 pub use flow_counters::FlowCounters;
 pub use input::ProcessError;
-pub use recovery::{BridgeBias, RecoveryConfig, SeedPlacement};
+pub use recovery::{
+    BridgeBias, RecoveryConfig, RelocalizationCounters, ReseedCounters, SeedPlacement,
+};
 pub use state::{TrackingResult, TrackingStatus};
 pub use validation::ConfigError;
 
@@ -95,7 +97,7 @@ use crate::mapping::ba::LocalBaParams;
 use crate::mapping::keyframe_mapping::{
     self, KeyframeGrowthPlan, KeyframeGrowthResult, KeyframeInsertion, TrackedMatches,
 };
-use crate::mapping::local_mapping::{GrowthJob, GrowthSubmission};
+use crate::mapping::local_mapping::{GrowthJob, GrowthQueueCounters, GrowthSubmission};
 use crate::mapping::map::{
     InertialAlignmentError, Keyframe, LocalBaMergeResult, Map, MapInsertion, MapMutationError,
     MapPoint,
@@ -261,6 +263,7 @@ pub struct SlamSystem {
     growth_min_baseline_ratio: f64,
     // The newest keyframe whose queued growth has come back (`KeyframeGrowth::Mapping`).
     growth_done_through: Option<usize>,
+    growth_queue: GrowthQueueCounters,
     // Place recognition for every keyframe, and loop closing when configured.
     loop_closer: Option<LoopCloser>,
     loop_closure_events: Vec<LoopClosureEvent>,
@@ -277,6 +280,9 @@ pub struct SlamSystem {
     klt_min_tracks: Option<usize>,
     flow_counters: FlowCounters,
     counters: RunCounters,
+    coast_counters: CoastCounters,
+    reseed_counters: ReseedCounters,
+    relocalization_counters: RelocalizationCounters,
     /// The still run since the last keyframe (`keyframes.stillness`).
     stillness: stillness::StillnessState,
     /// `(max_level, max_iter)` of the optical-flow search from a trusted
@@ -406,6 +412,7 @@ impl SlamSystem {
             local_ba: settings.local_ba,
             state: SystemState::new(),
             inertial: InertialState::new(),
+            growth_queue: GrowthQueueCounters::default(),
             loop_closer,
             loop_closure_events: Vec::new(),
             frontend,
@@ -416,6 +423,9 @@ impl SlamSystem {
             klt_min_tracks: settings.klt_min_tracks,
             flow_counters: FlowCounters::default(),
             counters: RunCounters::default(),
+            coast_counters: CoastCounters::default(),
+            reseed_counters: ReseedCounters::default(),
+            relocalization_counters: RelocalizationCounters::default(),
             stillness: stillness::StillnessState::default(),
             klt_prediction: settings.klt_prediction,
             flow,
@@ -666,6 +676,7 @@ impl SlamSystem {
                     self.last_skip = None;
                 }
                 result.skip = self.last_skip;
+                self.coast_counters.record_skip(result.skip);
                 self.tracking_duration = tracking_start
                     .elapsed()
                     .saturating_sub(self.deferred_extraction);
@@ -740,6 +751,23 @@ impl SlamSystem {
         RunCounters {
             stillness: self.stillness.counters,
             ..self.counters
+        }
+    }
+
+    /// Tallies of the stages beside the per-frame estimators so far. An
+    /// asynchronous local BA or loop solve still in flight is not counted yet.
+    pub fn stage_counters(&self) -> StageCounters {
+        StageCounters {
+            loop_closure: self
+                .loop_closer
+                .as_ref()
+                .map(LoopCloser::counters)
+                .unwrap_or_default(),
+            reseed: self.reseed_counters,
+            relocalization: self.relocalization_counters,
+            coast: self.coast_counters,
+            ba_writeback: self.local_mapping.ba_writeback_counters(),
+            growth_queue: self.growth_queue,
         }
     }
 
@@ -1186,6 +1214,7 @@ impl SlamSystem {
             self.bootstrap_mono(curr_frame, timestamp_sec)
         };
         if result.status == TrackingStatus::Skipped {
+            self.reseed_counters.reseed_stall_frames += u64::from(self.state.reseeding());
             self.last_skip = Some(if carried {
                 SkipKind::Reseeding
             } else {
@@ -1199,9 +1228,11 @@ impl SlamSystem {
     /// coasted pose is not a runaway; the runaway check sees every frame.
     fn settle_coast_trust(&mut self, imu_confident: bool) {
         if let Some(SkipKind::Coasting { inertial, .. }) = self.last_skip {
+            let runaway = self.runaway.runaway();
+            self.coast_counters.coast_runaway_frames += u64::from(runaway);
             self.last_skip = Some(SkipKind::Coasting {
                 inertial,
-                trusted: imu_confident && !self.runaway.runaway(),
+                trusted: imu_confident && !runaway,
             });
         }
     }
@@ -1262,6 +1293,13 @@ impl SlamSystem {
         );
         let bridged =
             bridge_anchor.and_then(|anchor| self.publish_bridge(anchor, curr_idx, timestamp_sec));
+        if bridge_anchor.is_some() {
+            let counters = &mut self.reseed_counters;
+            match bridged {
+                Some(_) => counters.reseed_bridges += 1,
+                None => counters.reseed_bridges_rejected += 1,
+            }
+        }
         if self.state.reseeding() {
             let gap = bridged.unwrap_or_else(|| self.unbridged_reseed_gap(timestamp_sec));
             self.note_graph_gap(curr_idx, gap);
@@ -1483,6 +1521,7 @@ impl SlamSystem {
                 start_kf: first_kf_idx,
                 keyframes: 1,
             });
+        self.reseed_counters.own_windows_opened += u64::from(own_window.is_some());
         self.set_own_window(own_window);
         // A seed queues no growth: its landmarks exist once it is published.
         self.growth_done_through = self.growth_done_through.max(Some(kf_idx));
@@ -1521,6 +1560,7 @@ impl SlamSystem {
         };
         window.keyframes += 1;
         let open = window.keyframes < self.recovery.own_window_keyframes;
+        self.reseed_counters.own_windows_filled += u64::from(!open);
         self.set_own_window(open.then_some(window));
     }
 
@@ -2219,6 +2259,7 @@ impl SlamSystem {
         timestamp_sec: f64,
         relocalize: impl FnOnce(&mut Self, &Frame, f64) -> bool,
     ) -> Option<TrackingResult> {
+        self.coast_counters.lost_runs += u64::from(self.state.lost_since_sec.is_none());
         // With `while_lost` the gate judges the next frame against the
         // keyframe before the jump and can refuse it again: a relocalized frame
         // keeps the lost clock, which only a tracked frame ends, and a run past
@@ -2274,6 +2315,7 @@ impl SlamSystem {
                 map_established,
             );
             self.tracker.reset_tracks();
+            self.coast_counters.give_ups += 1;
             let kept = self.give_up(&frame, recently_lost_for);
             if kept {
                 // This frame's coast is already in the seed.
@@ -2291,6 +2333,7 @@ impl SlamSystem {
         let withheld = self.withhold_lost_keyframe(frame.idx, timestamp_sec, due);
         let due = due && !withheld;
         if due && self.recovery.keep_inertial && self.runaway.runaway() {
+            self.coast_counters.lost_keyframes_refused_runaway += 1;
             debug_line!(
                 self,
                 "[lost] frame={} runaway at {:.1} m/s: no keyframe at the coasted pose",
@@ -2301,6 +2344,7 @@ impl SlamSystem {
             match self.keyframes_while_lost {
                 KeyframesWhileLost::Enabled => {
                     if self.insert_keyframe(&frame, timestamp_sec, 0, &[]) {
+                        self.coast_counters.lost_keyframes += 1;
                         debug_line!(
                             self,
                             "[lost] frame={} keyframe inserted at the inertial prediction",
@@ -2310,6 +2354,7 @@ impl SlamSystem {
                 }
                 KeyframesWhileLost::Anchor => {
                     if self.insert_anchor(&frame, timestamp_sec) {
+                        self.coast_counters.lost_anchors += 1;
                         debug_line!(
                             self,
                             "[anchor] frame={} inserted at the inertial prediction",
@@ -2385,6 +2430,11 @@ impl SlamSystem {
         // Gravity is kept only once VIBA2 has refined it (ORB-SLAM3
         // `Tracking.cc:2149` resets before it): a kept seed spends VIBA2.
         let refused = keep && self.inertial.schedule.recently_initialized();
+        if refused {
+            self.reseed_counters.reseeds_refused_before_viba2 += 1;
+        } else if !keep {
+            self.reseed_counters.reseeds_cold += 1;
+        }
         if !keep || refused {
             self.runaway.clear();
             self.reset_tracking();
@@ -2454,6 +2504,11 @@ impl SlamSystem {
             anchor.map(|anchor| anchor.kf_idx),
             if relevel { " levelled" } else { "" },
         );
+        let counters = &mut self.reseed_counters;
+        counters.reseeds_kept += 1;
+        counters.reseeds_held += u64::from(!plausible);
+        counters.reseed_tilt_relevels += u64::from(relevel);
+        counters.reseeds_bias_reset += u64::from(!bias_reset.is_empty());
         self.reseed_held = !plausible;
         self.reseed_tracked_sec = give_up_sec - coast_sec;
         self.reseed_level_rad = if relevel { tilt.to_radians() } else { 0.0 };
@@ -2540,6 +2595,7 @@ impl SlamSystem {
             });
             self.runaway.clear();
             self.reseed_held = true;
+            self.reseed_counters.reseeds_held += 1;
             self.state.bridge_anchor = None;
         }
         self.state.velocity_world = Vec3F64::ZERO;
@@ -3229,6 +3285,7 @@ impl SlamSystem {
         let Some(loop_closer) = self.loop_closer.as_ref() else {
             return false;
         };
+        self.relocalization_counters.relocalization_attempts += 1;
         // A pose far from where the motion model put the camera belongs to a
         // part of the map that has drifted from here; adopting it would
         // teleport the trajectory.
@@ -3246,6 +3303,7 @@ impl SlamSystem {
                 &map,
                 MAX_CANDIDATES,
             );
+            self.relocalization_counters.relocalization_candidates += candidates.len() as u64;
             self.tracker
                 .relocalize(frame, &candidates, &map, &self.camera, |found| {
                     let jump = (found.estimate.pose.camera_centre() - predicted_position).length();
@@ -3262,6 +3320,7 @@ impl SlamSystem {
                     adopted
                 })
         };
+        self.relocalization_counters.relocalization_refused_jump += refused.len() as u64;
         for (keyframe_idx, jump) in refused {
             debug_line!(
                 self,
@@ -3295,6 +3354,7 @@ impl SlamSystem {
         timestamp_sec: f64,
         lost: bool,
     ) {
+        self.relocalization_counters.relocalizations_adopted += 1;
         // A relocalized segment tracks against the map it was found in.
         self.set_own_window(None);
         // While lost the inertial state is kept, so the camera keeps its
@@ -3625,8 +3685,10 @@ impl SlamSystem {
                 triangulation_config: self.two_view_init_config.triangulation_config.clone(),
                 min_baseline_ratio: self.growth_min_baseline_ratio,
             };
-            plan = match self.local_mapping.submit_growth(job) {
-                GrowthSubmission::Accepted => {
+            let submission = self.local_mapping.submit_growth(job);
+            self.growth_queue.record(&submission);
+            plan = match submission {
+                GrowthSubmission::Accepted { .. } => {
                     // Synchronous mapping has grown it already, in the inline order.
                     self.apply_growth_results();
                     return;
@@ -3671,6 +3733,8 @@ impl SlamSystem {
             return;
         }
         for outcome in self.local_mapping.drain_growth() {
+            self.growth_queue
+                .note_lag(self.next_frame_idx.saturating_sub(outcome.keyframe_idx + 1));
             self.growth_done_through = self.growth_done_through.max(Some(outcome.keyframe_idx));
             self.report_growth(outcome.keyframe_idx, &outcome.result);
         }
