@@ -195,3 +195,86 @@ impl Solve<'_, '_> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use kornia_3d::pose::Pose3d;
+    use kornia_algebra::{Mat3F64, SO3F64, Vec3F64};
+    use kornia_sensors::imu::ImuBias;
+
+    use super::super::problem::{KeyframeState, State};
+    use super::{cosine, step_size};
+    use crate::mapping::ba::calibration_states::{Calibration, Layout};
+    use crate::mapping::global_vi_ba::OfflineCalibrationConfig;
+
+    fn keyframe(pose_bw: Pose3d, velocity: Vec3F64) -> KeyframeState {
+        KeyframeState {
+            pose_bw,
+            velocity,
+            bias: ImuBias::default(),
+        }
+    }
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-12
+    }
+
+    /// Keyframe 0 moves 5 m and speeds up 1 m/s, keyframe 1 turns 0.1 rad
+    /// in place, landmark 1 moves 2 m: RMS over two of each, max the mover.
+    #[test]
+    fn step_size_reads_each_block() {
+        let layout = Layout::offline(&OfflineCalibrationConfig::default(), 1);
+        let still = || Pose3d::new(Mat3F64::IDENTITY, Vec3F64::ZERO);
+        let state = |keyframes, landmarks| State {
+            keyframes,
+            landmarks,
+            calibration: Calibration::zero(&layout),
+        };
+        let from = state(
+            vec![
+                keyframe(still(), Vec3F64::ZERO),
+                keyframe(still(), Vec3F64::ZERO),
+            ],
+            vec![Vec3F64::new(1.0, 2.0, 3.0), Vec3F64::new(-1.0, 0.0, 4.0)],
+        );
+        let turn = SO3F64::exp(Vec3F64::new(0.0, 0.0, 0.1)).matrix();
+        let to = state(
+            vec![
+                // World position (3, 4, 0): `p_w = -R_bwᵀ t_bw`.
+                keyframe(
+                    Pose3d::new(Mat3F64::IDENTITY, Vec3F64::new(-3.0, -4.0, 0.0)),
+                    Vec3F64::new(1.0, 0.0, 0.0),
+                ),
+                keyframe(Pose3d::new(turn, Vec3F64::ZERO), Vec3F64::ZERO),
+            ],
+            vec![Vec3F64::new(1.0, 2.0, 3.0), Vec3F64::new(-1.0, 0.0, 6.0)],
+        );
+        let (size, moves) = step_size(&from, &to);
+        assert_eq!(moves.len(), 2);
+        assert!((moves[0] - Vec3F64::new(3.0, 4.0, 0.0)).length() < 1e-12);
+        assert!(moves[1].length() < 1e-12);
+        assert!(close(size.position_rms_m, (25.0f64 / 2.0).sqrt()));
+        assert!(close(size.position_max_m, 5.0));
+        assert!(close(
+            size.rotation_rms_deg,
+            0.1f64.to_degrees() / 2.0f64.sqrt()
+        ));
+        assert!(close(size.rotation_max_deg, 0.1f64.to_degrees()));
+        assert!(close(size.velocity_rms, 0.5f64.sqrt()));
+        assert_eq!((size.bias_gyro_rms, size.bias_accel_rms), (0.0, 0.0));
+        assert!(close(size.landmark_rms_m, 2.0f64.sqrt()));
+        assert!(close(size.landmark_max_m, 2.0));
+    }
+
+    /// 1 for parallel steps, -1 for opposite ones, NaN with no or a zero step.
+    #[test]
+    fn cosine_of_parallel_opposite_and_empty_steps() {
+        let a = [Vec3F64::new(1.0, 0.0, 0.0), Vec3F64::new(0.0, 2.0, -1.0)];
+        let twice = a.map(|v| v * 2.0);
+        let opposite = a.map(|v| -v);
+        assert!(close(cosine(&a, &twice), 1.0));
+        assert!(close(cosine(&a, &opposite), -1.0));
+        assert!(cosine(&[], &[]).is_nan());
+        assert!(cosine(&a, &[Vec3F64::ZERO; 2]).is_nan());
+    }
+}

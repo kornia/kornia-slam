@@ -2035,15 +2035,24 @@ fn a_two_thread_solve_is_deterministic_and_converges() {
 }
 
 /// The trace and its damping probes read the solve and never change it.
+/// The damping held at its start (`lambda_min` 1e-3) and a vanishing cost
+/// tolerance keep the loop stepping past the first probe at iteration
+/// [`trace::PROBE_EVERY`]; at the default floor it converges in 14.
 #[test]
 fn tracing_keeps_the_bits() {
     let session = synthetic_session(0.03);
-    let plain = solve(&session, &uncapped());
+    let long = OfflineBaConfig {
+        relative_cost_tolerance: f64::MIN_POSITIVE,
+        lambda_min: 1e-3,
+        max_iterations: 2 * trace::PROBE_EVERY,
+        ..uncapped()
+    };
+    let plain = solve(&session, &long);
     let traced = solve(
         &session,
         &OfflineBaConfig {
             trace: true,
-            ..uncapped()
+            ..long
         },
     );
     assert_eq!(
@@ -2058,6 +2067,12 @@ fn tracing_keeps_the_bits() {
     assert!(plain.report.trace.is_empty() && plain.report.probes.is_empty());
     let first = &report.trace[0];
     assert!(first.step.position_rms_m > 0.0 && first.model_decrease > 0.0);
+    assert!(
+        !report.probes.is_empty(),
+        "no probe: the solve stopped after {} iterations ({:?})",
+        report.iterations,
+        report.stop
+    );
     assert_eq!(report.probes.len() % 4, 0);
     assert!(report.probes.iter().all(|p| p.iteration % 25 == 0));
 }

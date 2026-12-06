@@ -528,9 +528,18 @@ struct Solve<'s, 'a> {
 /// (every edge re-integrated at the state when the IMU model's
 /// `reintegrate` flag is set, else the edges whose bias left the
 /// first-order range), its cost, how many edges
-/// were re-integrated for the bias, the damping it was accepted at and its
-/// gain ratio.
-type Accepted = (State, Option<Vec<PreintegratedImu>>, f64, usize, f64, f64);
+/// were re-integrated for the bias, the damping it was accepted at, its
+/// gain ratio and the model's predicted decrease (logged as is: the gain
+/// ratio folds a negative model to 0, so it cannot be recovered from it).
+type Accepted = (
+    State,
+    Option<Vec<PreintegratedImu>>,
+    f64,
+    usize,
+    f64,
+    f64,
+    f64,
+);
 
 /// The LM damping `λ` and, for [`LambdaUpdate::GainRatio`], its refusal
 /// factor `ν`.
@@ -721,6 +730,7 @@ impl Solve<'_, '_> {
                     refreshed,
                     accepted_at,
                     gain,
+                    model,
                 ))) => {
                     report.iterations = iteration;
                     report.accepted_steps += 1;
@@ -733,7 +743,7 @@ impl Solve<'_, '_> {
                             lambda: accepted_at,
                             gain,
                             actual_decrease: cost - candidate_cost,
-                            model_decrease: (cost - candidate_cost) / gain,
+                            model_decrease: model,
                             step,
                             position_cos_previous: trace::cosine(&moves, &previous_moves),
                             active_observations: active,
@@ -896,6 +906,7 @@ impl Solve<'_, '_> {
                             refreshed,
                             lambda,
                             gain,
+                            model,
                         )));
                     }
                 }
