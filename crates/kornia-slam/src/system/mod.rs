@@ -108,7 +108,7 @@ use crate::mapping::session::{
 use crate::mapping::{GrowthNeighbours, KeyframeGrowth, KeyframeJob, LocalMapping};
 use crate::trajectory::KeyframePoses;
 use build::{FlowSettings, SystemSettings};
-use kornia_3d::camera::PinholeCamera;
+use kornia_3d::camera::{CameraModel, PinholeCamera};
 use kornia_3d::pose::Pose3d;
 use kornia_algebra::{Mat3F64, Mat9F64, SO3F64, Vec3F64};
 use kornia_image::Image;
@@ -1086,9 +1086,9 @@ impl SlamSystem {
 
     /// Spawns tracks on the landmarks the latest keyframe created, on the
     /// frame after its insertion (`adopt_landmarks`). Tracks refer to the
-    /// previous frame here: a landmark of that very frame starts at its
+    /// previous frame here: a landmark of that very frame starts at its flow
     /// keypoint; an older keyframe's is tracked into it from the kept
-    /// keyframe frames, starting at its projection.
+    /// keyframe frames, starting at its projection in the same pixel space.
     fn adopt_landmarks(&mut self) {
         let (true, Some(kf_idx)) = (self.flow.adopt_landmarks, self.state.last_keyframe_idx) else {
             return;
@@ -1124,7 +1124,7 @@ impl SlamSystem {
                         .get(mp_idx)
                         .filter(|mp| !mp.culled && mp.keyframe_idx == kf_idx)?;
                     let camera = kf.frame.camera_of(desc_idx);
-                    let pixel = *kf.frame.features.keypoints_xy.get(desc_idx)?;
+                    let pixel = *kf.frame.flow_keypoints().get(desc_idx)?;
                     (camera < cameras).then_some((pixel, camera, mp_idx, mp.position))
                 })
                 .collect()
@@ -1149,6 +1149,53 @@ impl SlamSystem {
         self.tracker.finish_adoption();
     }
 
+    /// Start pixel of a carried landmark in the previous frame. The raw
+    /// fisheye primary projects through its lens model; other cameras use
+    /// the virtual pinhole projection carried back into raw pixels. A
+    /// secondary camera without a rig view has no pixel to project to.
+    fn landmark_start_pixel(
+        &self,
+        camera: usize,
+        pose_world_to_primary: &Pose3d,
+        position: &Vec3F64,
+        pixel: [f32; 2],
+    ) -> Option<[f32; 2]> {
+        if camera == 0 {
+            let primary = self.rig.primary();
+            if primary.is_fisheye() {
+                let point = pose_world_to_primary.transform_point(position);
+                return Some(
+                    primary
+                        .model
+                        .project(&point)
+                        .filter(|raw| {
+                            point.z > 0.0
+                                && raw.x >= 0.0
+                                && raw.y >= 0.0
+                                && raw.x < primary.size.width as f64
+                                && raw.y < primary.size.height as f64
+                        })
+                        .map(|raw| [raw.x as f32, raw.y as f32])
+                        .unwrap_or(pixel),
+                );
+            }
+        }
+        let (model, pose) = match camera {
+            0 => (&self.camera, *pose_world_to_primary),
+            c => {
+                let view = self
+                    .frontend
+                    .rig_geometry()
+                    .and_then(|geometry| geometry.view(c))?;
+                (view.pinhole, view.pose(pose_world_to_primary))
+            }
+        };
+        Some(
+            crate::tracking::tracker::project_raw(model, &pose.transform_point(position), pixel)
+                .unwrap_or(pixel),
+        )
+    }
+
     /// A kept keyframe landmark's pixel in the previous frame (`WindowedU8`
     /// only), starting at its projection at that frame's pose.
     fn carry_landmark(
@@ -1159,16 +1206,7 @@ impl SlamSystem {
         pose_world_to_primary: &Pose3d,
         position: &Vec3F64,
     ) -> Option<[f32; 2]> {
-        let (model, pose) = match camera {
-            0 => (&self.camera, *pose_world_to_primary),
-            c => {
-                let view = self.frontend.rig_geometry()?.view(c)?;
-                (view.pinhole, view.pose(pose_world_to_primary))
-            }
-        };
-        let start =
-            crate::tracking::tracker::project_raw(model, &pose.transform_point(position), pixel)
-                .unwrap_or(pixel);
+        let start = self.landmark_start_pixel(camera, pose_world_to_primary, position, pixel)?;
         self.rig_flow
             .as_mut()?
             .adopt(kf_idx as u64, camera, pixel, start)
