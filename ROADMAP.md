@@ -44,14 +44,15 @@ are native GitHub "blocked by" relationships, which also link issues in other re
   Code that people and agents can review and change safely: small modules, clear state
   ownership, tests for every review follow-up. Why: every other lane lands faster on it.
 - **Accuracy** ([open](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Alane%3Aaccuracy)).
-  Lower causal error on EuRoC in the VIO task: frontend tracks first, then the start at
-  rest, preintegration, and thresholds from the sensor model. Why: the goal is half of fair
-  Basalt's error on every sequence, reached by the milestones in [STATUS.md](STATUS.md).
+  Lower causal error on EuRoC in the VIO task. The frontend port reached fair Basalt's sum on
+  a branch; next are the error that enters in early flight, track precision under fast
+  rotation, and thresholds from the sensor model. Why: the goal is half of fair Basalt's error
+  on every sequence, reached by the milestones in [STATUS.md](STATUS.md).
 - **Real time** ([open](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Alane%3Arealtime)).
-  Hold the frame budget on 2 cores: frontend hot path within 20 ms on one core, workers off
-  the tracking thread, no hot-path allocations, and one speed protocol for us and for the
-  reference system. Why: an accurate result that misses the frame rate is not causal, and
-  the goal is to be faster than Basalt.
+  Hold the frame period on 2 cores under timestamp pacing: flow and solve each use both
+  cores, no hot-path allocations, SIMD in the patch kernel, and one speed protocol for us and
+  for the reference system. Why: an accuracy result counts only when it is causal, and the
+  goal is to be faster than Basalt.
 - **LaMAria** ([open](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Alane%3Alamaria)).
   The refined on-device trajectory: a tracker that never resets on raw fisheye rigs, and a
   background global VI-BA with calibration per recording, in one process, with a pose for
