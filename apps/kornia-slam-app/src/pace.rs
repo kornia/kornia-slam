@@ -37,7 +37,7 @@ impl TimestampPacer {
 
     /// How far `now` lies behind the arrival time of the frame at
     /// `timestamp_sec`; zero before the first frame or when early.
-    fn lateness(&self, timestamp_sec: f64, now: Instant) -> Duration {
+    pub fn lateness(&self, timestamp_sec: f64, now: Instant) -> Duration {
         let Some((first_sec, first_wall)) = self.start else {
             return Duration::ZERO;
         };
