@@ -31,6 +31,12 @@ struct VioReport {
     errors: usize,
     repeated_stamps: usize,
     frames_dropped_late: usize,
+    /// Wall time of each pair handed to the system, ms: frame-time
+    /// percentiles need more than a mean.
+    frame_ms: Vec<f64>,
+    /// Under `--pace-timestamps`: how far each pair's output lies behind its
+    /// arrival time, ms (output instant minus scheduled arrival).
+    latency_ms: Vec<f64>,
     /// Segments with an estimate: one more than the last segment number.
     segments: u32,
     /// An error that ended the loop; returned after the summary and flush.
@@ -109,12 +115,46 @@ fn run_loop(
             }
             last_pair_walltime = Instant::now();
         }
-        if let Err(error) = step(item, system, outputs, &mut report) {
+        let timestamp_sec = item.timestamp_sec;
+        let begin = Instant::now();
+        let stepped = step(item, system, outputs, &mut report);
+        let end = Instant::now();
+        report.frame_ms.push(ms(end - begin));
+        if let Some(pacer) = pacer.as_ref() {
+            report
+                .latency_ms
+                .push(ms(pacer.lateness(timestamp_sec, end)));
+        }
+        if let Err(error) = stepped {
             report.error = Some(error);
             break;
         }
     }
     report
+}
+
+fn ms(d: Duration) -> f64 {
+    d.as_secs_f64() * 1000.0
+}
+
+/// `p50=.. p99=.. max=..` of `values` under `name` (nearest rank), with
+/// keys unique across the `[summary]` lines, which score.py merges.
+fn percentiles(name: &str, values: &[f64]) -> String {
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let rank = |q: f64| {
+        let n = sorted.len();
+        if n == 0 {
+            return 0.0;
+        }
+        sorted[((q * n as f64).ceil() as usize).clamp(1, n) - 1]
+    };
+    format!(
+        "{name}_p50={:.1} {name}_p99={:.1} {name}_max={:.1}",
+        rank(0.50),
+        rank(0.99),
+        rank(1.0)
+    )
 }
 
 /// One pair: estimate it, print its status line and write its rows. An
@@ -188,6 +228,17 @@ fn finish(system: &VioSystem, outputs: VioOutputs, report: &VioReport) -> Result
     if report.frames_dropped_late > 0 {
         eprintln!(
             "[summary] pacing frames_dropped_late={}",
+            report.frames_dropped_late
+        );
+    }
+    eprintln!(
+        "[summary] vio_frame {}",
+        percentiles("frame_ms", &report.frame_ms)
+    );
+    if !report.latency_ms.is_empty() {
+        eprintln!(
+            "[summary] pacing_latency {} late_frames={}",
+            percentiles("latency_ms", &report.latency_ms),
             report.frames_dropped_late
         );
     }
@@ -351,6 +402,17 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vio-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("t.tum")
+    }
+
+    /// Nearest rank: p50 of 1..=100 is 50, p99 is 99; empty prints zeros.
+    #[test]
+    fn percentiles_take_the_nearest_rank() {
+        let values: Vec<f64> = (1..=100).rev().map(f64::from).collect();
+        assert_eq!(
+            percentiles("x", &values),
+            "x_p50=50.0 x_p99=99.0 x_max=100.0"
+        );
+        assert_eq!(percentiles("x", &[]), "x_p50=0.0 x_p99=0.0 x_max=0.0");
     }
 
     /// The third pair has no IMU interval, so the window restarts and the
