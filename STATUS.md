@@ -69,9 +69,12 @@ Reproduce: `scripts/eval/README.md` with `PACE=app RUNS=3 CPUS=0,1`.
 Main's VIO preset against fair Basalt and two frontend branches, on MH_01, MH_03, V1_01 and
 V2_03. Median of 3 runs, `PACE=timestamps` on cores 0–1, with no other SLAM run on the machine.
 
-- Late frames: frames we drop because they arrive more than one frame period late. For Basalt,
-  camera images without an output state.
-- Latency: output time minus the frame's scheduled arrival.
+- Late frames: camera images without an output pose. For main these are the frames the pacer
+  drops because they arrive more than one frame period late: every admitted frame got a pose in
+  all 12 runs (0 errors). For Basalt, camera images without an output state.
+- Latency: output time minus the frame's scheduled arrival. This is the like-for-like column.
+- Frame time: wall time to process one frame. Main's p50 is 16–27 ms; Basalt's paced output has
+  no per-frame time, so frame time is not compared.
 - CPU: user plus system time over the camera images.
 - ATE: these timestamp-paced runs, so it can differ from the table above.
 
@@ -97,8 +100,8 @@ V2_03. Median of 3 runs, `PACE=timestamps` on cores 0–1, with no other SLAM ru
 
 Reproduce: `scripts/eval/README.md` with `PACE=timestamps RUNS=3 CPUS=0,1` and
 `configs/euroc-stereo-imu-vio.ron`, the binary under `/usr/bin/time` for CPU. Late frames are in
-the `[summary] pacing` line. The latency and frame-time percentiles come from a local timing
-patch that lands as its own PR.
+the `[summary] pacing` line; a run with no such line dropped none. The latency and frame-time
+percentiles come from a local timing patch that lands as its own PR.
 
 ### LaMAria
 
