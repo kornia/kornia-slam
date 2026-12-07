@@ -10,13 +10,13 @@ next, and the decisions that are open. Everything else links here.
 A PR that changes accuracy or speed compares against the scoreboard rows below. Once merged, it
 updates them.
 
-Snapshot: 2026-12-07, main at `68692f8` (code as of `bcfd686`); EuRoC speed measured on that code.
+Snapshot: 2026-12-07, main code as of `bcfd686` plus the timing summary ([#320](https://github.com/kornia/kornia-slam/pull/320)); EuRoC accuracy and speed measured timestamp-paced on that code.
 
 ## Goals
 
 | benchmark | goal | today | gap |
 |---|---|---|---|
-| EuRoC, VIO task | causal ATE at half of fair Basalt's on all 11 sequences, and faster than Basalt | sum 1.355 m; 2 of 11 under fair Basalt, 0 at target. Speed on 4 sequences, timestamp-paced on 2 cores: latency p50 16–28 ms against Basalt's 37–40, half its CPU, but more late frames on MH_01 (0.8 % against 0.4 %) ([#254](https://github.com/kornia/kornia-slam/issues/254)) | target sum 0.599 (half of fair Basalt's 1.198) |
+| EuRoC, VIO task | causal ATE at half of fair Basalt's on all 11 sequences, and faster than Basalt | sum 1.362 m timestamp-paced (1.355 with every frame fed); 2 of 11 under fair Basalt, 0 at target. Speed on 4 sequences, timestamp-paced on 2 cores: latency p50 16–28 ms against Basalt's 37–40, half its CPU, but more late frames on MH_01 (0.8 % against 0.4 %) ([#254](https://github.com/kornia/kornia-slam/issues/254)) | target sum 0.599 (half of fair Basalt's 1.198) |
 | LaMAria | top 3 with the refined on-device trajectory ([#78](https://github.com/kornia/kornia-slam/issues/78), [#253](https://github.com/kornia/kornia-slam/issues/253)) | mean CP 65.23 on 10 local sequences, not yet on-device | board top 81.1 (test set; not directly comparable) |
 
 Causal means paced replay. Frames are fed at sensor rate on 2 cores, and each pose is written
@@ -27,7 +27,9 @@ SLAM.
 
 ### EuRoC
 
-SE(3) ATE RMSE in metres, median of 3 paced runs on 2 cores, scored with `scripts/eval/score.py`.
+SE(3) ATE RMSE in metres, median of 3 runs on 2 cores, scored with `scripts/eval/score.py`.
+"VIO, paced" feeds frames at their timestamps (`PACE=timestamps`), so late frames are dropped.
+"VIO, every frame" and SLAM feed every frame (`PACE=app`).
 
 - VIO is `configs/euroc-stereo-imu-vio.ron` (`pipeline: Vio`, no loop closing).
 - SLAM is `configs/euroc-stereo-imu-loop.ron` (`pipeline: OrbSlam` with loop closing).
@@ -37,32 +39,36 @@ SE(3) ATE RMSE in metres, median of 3 paced runs on 2 cores, scored with `script
   same sensor model, so the comparison measures the estimator, not noise values tuned to EuRoC.
 - Target is half of fair Basalt, per sequence.
 
-| sequence | stock Basalt | fair Basalt | target | VIO | VIO / fair Basalt | SLAM |
-|---|---:|---:|---:|---:|---:|---:|
-| MH_01_easy | 0.067 | 0.071 | 0.035 | 0.061 | 0.86 | 0.054 |
-| MH_02_easy | 0.048 | 0.067 | 0.034 | 0.077 | 1.14 | 0.035 |
-| MH_03_medium | 0.062 | 0.052 | 0.026 | 0.113 | 2.16 | 0.037 |
-| MH_04_difficult | 0.114 | 0.073 | 0.036 | 0.128 | 1.75 | 0.281 |
-| MH_05_difficult | 0.144 | 0.170 | 0.085 | 0.222 | 1.30 | 0.076 |
-| V1_01_easy | 0.043 | 0.045 | 0.022 | 0.060 | 1.35 | 0.052 |
-| V1_02_medium | 0.045 | 0.072 | 0.036 | 0.084 | 1.17 | 0.043 |
-| V1_03_difficult | 0.053 | 0.089 | 0.045 | 0.101 | 1.13 | 0.132 |
-| V2_01_easy | 0.039 | 0.044 | 0.022 | 0.051 | 1.15 | 0.045 |
-| V2_02_medium | 0.049 | 0.072 | 0.036 | 0.081 | 1.13 | 0.087 |
-| V2_03_difficult | 0.230 | 0.442 | 0.221 | 0.378 | 0.86 | 0.563 |
-| **sum** | **0.894** | **1.198** | **0.599** | **1.355** | **1.13** | **1.404** |
+| sequence | stock Basalt | fair Basalt | target | VIO, paced | VIO, paced / fair Basalt | VIO, every frame | SLAM |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| MH_01_easy | 0.067 | 0.071 | 0.035 | 0.047 | 0.67 | 0.061 | 0.054 |
+| MH_02_easy | 0.048 | 0.067 | 0.034 | 0.095 | 1.41 | 0.077 | 0.035 |
+| MH_03_medium | 0.062 | 0.052 | 0.026 | 0.128 | 2.44 | 0.113 | 0.037 |
+| MH_04_difficult | 0.114 | 0.073 | 0.036 | 0.122 | 1.67 | 0.128 | 0.281 |
+| MH_05_difficult | 0.144 | 0.170 | 0.085 | 0.218 | 1.28 | 0.222 | 0.076 |
+| V1_01_easy | 0.043 | 0.045 | 0.022 | 0.059 | 1.33 | 0.060 | 0.052 |
+| V1_02_medium | 0.045 | 0.072 | 0.036 | 0.084 | 1.17 | 0.084 | 0.043 |
+| V1_03_difficult | 0.053 | 0.089 | 0.045 | 0.101 | 1.13 | 0.101 | 0.132 |
+| V2_01_easy | 0.039 | 0.044 | 0.022 | 0.049 | 1.11 | 0.051 | 0.045 |
+| V2_02_medium | 0.049 | 0.072 | 0.036 | 0.081 | 1.13 | 0.081 | 0.087 |
+| V2_03_difficult | 0.230 | 0.442 | 0.221 | 0.378 | 0.86 | 0.378 | 0.563 |
+| **sum** | **0.894** | **1.198** | **0.599** | **1.362** | **1.14** | **1.355** | **1.404** |
 
-![main VIO against fair Basalt on 11 sequences](docs/img/status/accuracy.png)
+![main VIO, timestamp-paced and with every frame, against fair Basalt on 11 sequences](docs/img/status/paced11.png)
+
+- Pacing drops 0.0–1.1 % of frames and moves the sum by 0.007 m. It moves single sequences
+  more: MH_02 0.077 to 0.095 (its 3 paced runs span 0.084–0.126), MH_03 0.113 to 0.128.
 
 - VIO carries the goal (rule fixed in [#284](https://github.com/kornia/kornia-slam/issues/284)):
   - lower sum than SLAM;
-  - 0 resets in 33 runs;
+  - 0 resets in 33 runs, with every frame and timestamp-paced;
   - faster than fair Basalt on 4 sequences, timestamp-paced on 2 cores: latency p50 16–28 ms
     against 37–40, CPU 24–34 ms per image against 53–67 (see Speed below);
-  - identical results across runs.
+  - identical results across runs with every frame fed.
 - SLAM runs at 2.35x real time.
 
-Reproduce: `scripts/eval/README.md` with `PACE=app RUNS=3 CPUS=0,1`.
+Reproduce: `scripts/eval/README.md` with `RUNS=3 CPUS=0,1` and `PACE=timestamps` (paced) or
+`PACE=app` (every frame).
 
 #### Speed (timestamp-paced, 2 cores)
 
@@ -100,8 +106,9 @@ V2_03. Median of 3 runs, `PACE=timestamps` on cores 0–1, with no other SLAM ru
 
 Reproduce: `scripts/eval/README.md` with `PACE=timestamps RUNS=3 CPUS=0,1` and
 `configs/euroc-stereo-imu-vio.ron`, the binary under `/usr/bin/time` for CPU. Late frames are in
-the `[summary] pacing` line; a run with no such line dropped none. The latency and frame-time
-percentiles come from a local timing patch that lands as its own PR.
+the `[summary] pacing_latency` line (`late_frames=N`), which every timestamp-paced run that
+completes prints. The latency and frame-time percentiles are the `[summary] vio_frame` and
+`pacing_latency` lines ([#320](https://github.com/kornia/kornia-slam/pull/320)).
 
 ### LaMAria
 
@@ -203,16 +210,17 @@ Two mechanisms serve both goals, so they come first:
 
 | milestone | exit line | main | best branch result |
 |---|---|---|---|
-| M1 | sum under fair Basalt's 1.198, timestamp-paced on 2 cores, no more late frames than Basalt, faster than Basalt | 1.355 | 0.826, not yet real time |
-| M2 | every sequence at or under fair Basalt | 2 of 11 | 9 of 11 |
+| M1 | sum under fair Basalt's 1.198, timestamp-paced on 2 cores, no more late frames than Basalt, faster than Basalt | 1.362; faster than Basalt | 0.866 paced; drops 4–35 % of frames |
+| M2 | every sequence at or under fair Basalt | 2 of 11 | 7 of 11 paced (9 with every frame) |
 | M3 | every sequence at target (sum 0.599) | 0 of 11 | 1 of 11 |
 
 - The frontend port reached M1's accuracy on a branch: the normalised pattern kernel with a seed
   in every empty cell scores 0.826 on the sum of 11 and 0.614 on the sum of 10 (fair Basalt 1.198
   and 0.755), in three samples.
-- It does not count yet. Those runs are not timestamp-paced, and at this track density flow plus
-  solve take 67 ms per frame on MH_03 (measured alone) against a 50 ms frame period.
-- M2 misses V1_01 (1.01x) and V2_02 (1.05x).
+- It does not count yet. Timestamp-paced on 2 cores, with the identical-output speed work so far
+  (seeding per cell row, a pose table, patch tracks on 2 threads), the branch keeps the accuracy
+  (sum 0.866, sum of 10 0.639) but drops 4–35 % of frames against Basalt's 0.1–0.4 %.
+- M2, paced, misses MH_04 (1.01x), V1_01 (1.01x), V1_03 (1.06x) and V2_02 (1.14x).
 - M3 has no measured path: ten sequences sit at 1.2x to 2.1x the target. Track density is
   flattening, so M3 needs another mechanism. Step 6 measures the floor first.
 
