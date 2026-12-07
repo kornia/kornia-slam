@@ -10,13 +10,13 @@ next, and the decisions that are open. Everything else links here.
 A PR that changes accuracy or speed compares against the scoreboard rows below. Once merged, it
 updates them.
 
-Snapshot: 2026-12-07, main at `bcfd686`.
+Snapshot: 2026-12-07, main at `68692f8` (code as of `bcfd686`); EuRoC speed measured on that code.
 
 ## Goals
 
 | benchmark | goal | today | gap |
 |---|---|---|---|
-| EuRoC, VIO task | causal ATE at half of fair Basalt's on all 11 sequences, and faster than Basalt | sum 1.355 m; 2 of 11 under fair Basalt, 0 at target; speed not yet measured like for like ([#254](https://github.com/kornia/kornia-slam/issues/254)) | target sum 0.599 (half of fair Basalt's 1.198) |
+| EuRoC, VIO task | causal ATE at half of fair Basalt's on all 11 sequences, and faster than Basalt | sum 1.355 m; 2 of 11 under fair Basalt, 0 at target. Speed on 4 sequences, timestamp-paced on 2 cores: latency p50 16–28 ms against Basalt's 37–40, half its CPU, but more late frames on MH_01 (0.8 % against 0.4 %) ([#254](https://github.com/kornia/kornia-slam/issues/254)) | target sum 0.599 (half of fair Basalt's 1.198) |
 | LaMAria | top 3 with the refined on-device trajectory ([#78](https://github.com/kornia/kornia-slam/issues/78), [#253](https://github.com/kornia/kornia-slam/issues/253)) | mean CP 65.23 on 10 local sequences, not yet on-device | board top 81.1 (test set; not directly comparable) |
 
 Causal means paced replay. Frames are fed at sensor rate on 2 cores, and each pose is written
@@ -52,14 +52,53 @@ SE(3) ATE RMSE in metres, median of 3 paced runs on 2 cores, scored with `script
 | V2_03_difficult | 0.230 | 0.442 | 0.221 | 0.378 | 0.86 | 0.563 |
 | **sum** | **0.894** | **1.198** | **0.599** | **1.355** | **1.13** | **1.404** |
 
+![main VIO against fair Basalt on 11 sequences](docs/img/status/accuracy.png)
+
 - VIO carries the goal (rule fixed in [#284](https://github.com/kornia/kornia-slam/issues/284)):
   - lower sum than SLAM;
   - 0 resets in 33 runs;
-  - 0.89x real time (wall over data, under the app's 30 fps cap; not a speed comparison with Basalt);
+  - faster than fair Basalt on 4 sequences, timestamp-paced on 2 cores: latency p50 16–28 ms
+    against 37–40, CPU 24–34 ms per image against 53–67 (see Speed below);
   - identical results across runs.
 - SLAM runs at 2.35x real time.
 
 Reproduce: `scripts/eval/README.md` with `PACE=app RUNS=3 CPUS=0,1`.
+
+#### Speed (timestamp-paced, 2 cores)
+
+Main's VIO preset against fair Basalt and two frontend branches, on MH_01, MH_03, V1_01 and
+V2_03. Median of 3 runs, `PACE=timestamps` on cores 0–1, with no other SLAM run on the machine.
+
+- Late frames: frames we drop because they arrive more than one frame period late. For Basalt,
+  camera images without an output state.
+- Latency: output time minus the frame's scheduled arrival.
+- CPU: user plus system time over the camera images.
+- ATE: these timestamp-paced runs, so it can differ from the table above.
+
+| sequence | late frames, main / Basalt | latency p50, main / Basalt (ms) | latency p99, main / Basalt (ms) | CPU per image, main / Basalt (ms) | ATE, main / Basalt (m) |
+|---|---:|---:|---:|---:|---:|
+| MH_01_easy | 0.8 % / 0.4 % | 27.7 / 38.5 | 81.5 / 132.5 | 33.7 / 65.7 | 0.047 / 0.074 |
+| MH_03_medium | 0.4 % / 0.4 % | 24.9 / 39.3 | 75.8 / 146.7 | 31.8 / 66.1 | 0.128 / 0.056 |
+| V1_01_easy | 0.2 % / 0.3 % | 21.2 / 39.7 | 61.6 / 343.8 | 29.2 / 67.4 | 0.059 / 0.043 |
+| V2_03_difficult | 0.0 % / 0.1 % | 16.0 / 37.0 | 39.4 / 78.2 | 23.7 / 53.4 | 0.378 / 0.444 |
+
+- Main is faster than fair Basalt on all four: lower latency and about half the CPU.
+- It drops more frames than Basalt on MH_01 (0.8 % against 0.4 %; the ranges of 3 runs overlap).
+  So main does not yet meet the proposed speed line (open decision 4) on that sequence.
+- Main has 0 resets in these 12 runs.
+- The dense frontend branch (H1) is more accurate on this set (ATE sum 0.405 m, against main
+  0.613 and Basalt 0.617). It drops 21–27 % of frames on MH_01, MH_03 and V1_01, at a
+  latency p50 of 70–82 ms.
+- The pattern-kernel branch (P2) runs within 3.3 ms of main's latency p50 and 2.1 ms of its CPU.
+
+![speed of main, H1, P2 and fair Basalt](docs/img/status/speed.png)
+
+![accuracy against speed on the 4 timed sequences](docs/img/status/tradeoff.png)
+
+Reproduce: `scripts/eval/README.md` with `PACE=timestamps RUNS=3 CPUS=0,1` and
+`configs/euroc-stereo-imu-vio.ron`, the binary under `/usr/bin/time` for CPU. Late frames are in
+the `[summary] pacing` line. The latency and frame-time percentiles come from a local timing
+patch that lands as its own PR.
 
 ### LaMAria
 
