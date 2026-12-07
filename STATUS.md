@@ -10,7 +10,7 @@ next, and the decisions that are open. Everything else links here.
 A PR that changes accuracy or speed compares against the scoreboard rows below. Once merged, it
 updates them.
 
-Snapshot: 2026-12-06, main at `2ad30e8`.
+Snapshot: 2026-12-07, main at `bcfd686`.
 
 ## Goals
 
@@ -152,67 +152,56 @@ disproved.
 Ordered by value per cost. Each step is an issue with a theory, a numeric prediction and a pass
 line. Comment on the issue before you start, so work does not overlap.
 
-Three mechanisms serve both goals, so they come first:
+Two mechanisms serve both goals, so they come first:
 
 - the patch tracker (EuRoC frontend; LaMAria raw fisheye and low light);
-- the rest-aware start (EuRoC V2_03; the LaMAria tracker that never restarts);
 - lens-model window cameras (LaMAria rigs; EuRoC tracks in the image border).
 
 **EuRoC milestones**
 
-| milestone | exit line | today |
-|---|---|---|
-| M1 | sum under fair Basalt's 1.198 | 1.355 |
-| M2 | every sequence at or under fair Basalt | 2 of 11 |
-| M3 | every sequence at target (sum 0.599) | 0 of 11 |
+| milestone | exit line | main | best branch result |
+|---|---|---|---|
+| M1 | sum under fair Basalt's 1.198, timestamp-paced on 2 cores, no more late frames than Basalt, faster than Basalt | 1.355 | 0.826, not yet real time |
+| M2 | every sequence at or under fair Basalt | 2 of 11 | 9 of 11 |
+| M3 | every sequence at target (sum 0.599) | 0 of 11 | 1 of 11 |
 
-- M1 and M2 have a measured path. On Basalt's tracks our backend scores 1.083 on the sum: 5 of
-  11 sequences under fair Basalt, and the other 6 within 7 %.
-- M3 has no measured path yet. The same run is 1.2x to 2.1x the target on every sequence.
-- Nothing we have run is at target on more than 1 of 11 sequences: not our SLAM preset with loop
-  closing, and not stock Basalt with its tuned noise.
-- So M3 needs a mechanism beyond a frontend equal to Basalt's. Step 6 measures the floor before
-  we commit to one.
-- Every milestone also needs 0 resets, 2 cores, and the speed line of step 3.
+- The frontend port reached M1's accuracy on a branch: the normalised pattern kernel with a seed
+  in every empty cell scores 0.826 on the sum of 11 and 0.614 on the sum of 10 (fair Basalt 1.198
+  and 0.755), in three samples.
+- It does not count yet. Those runs are not timestamp-paced, and at this track density flow plus
+  solve take 67 ms per frame on MH_03 (measured alone) against a 50 ms frame period.
+- M2 misses V1_01 (1.01x) and V2_02 (1.05x).
+- M3 has no measured path: ten sequences sit at 1.2x to 2.1x the target. Track density is
+  flattening, so M3 needs another mechanism. Step 6 measures the floor first.
 
 **EuRoC**
 
-1. Port Basalt's frontend mechanisms into our tracker, one opt-in knob each ([#299](https://github.com/kornia/kornia-slam/issues/299);
-   evidence in [#285](https://github.com/kornia/kornia-slam/issues/285)). In order of measured
-   share:
-   1. patch kernel: mean-normalised pattern with an SE2 warp, stereo link first. Basalt's tracks
-      thinned to our point count still hold 79 % of the gap on the 4-sequence screen.
-   2. seeding in every empty cell. Point count holds 21 %, and costs about 11 ms of solve per
-      frame.
-   3. forward-backward check from the forward result.
+1. Make the dense frontend real time ([#254](https://github.com/kornia/kornia-slam/issues/254),
+   [#303](https://github.com/kornia/kornia-slam/issues/303), [#308](https://github.com/kornia/kornia-slam/issues/308)).
+   Measure first: frame time p50 and p99, CPU ms per frame and late frames for both systems,
+   timestamp-paced on 2 cores, 4 sequences. Then, with identical output: seeding without the
+   thread pool ([#313](https://github.com/kornia/kornia-slam/issues/313)), patch tracks on two flow workers ([#311](https://github.com/kornia/kornia-slam/issues/311)), the window's landmark
+   blocks on two threads ([#312](https://github.com/kornia/kornia-slam/issues/312)), and a SIMD sample loop ([#308](https://github.com/kornia/kornia-slam/issues/308)).
 
-   Judge: `pipeline: Vio` runs are identical, so each arm also runs a twin with the
-   accelerometer noise scaled by 1.01. A knob wins when run and twin agree. The twin spread on
-   the screen is about 0.05 m; a smaller gain is not evidence.
+   Exit: trajectories identical to the unoptimised knobs when every frame is fed (`PACE=app`);
+   p50 frame time and CPU ms per frame under Basalt's on the 4 sequences, timestamp-paced.
+   If the identical-output work stays slower than Basalt: a seeding ceiling from the frame
+   budget ([#316](https://github.com/kornia/kornia-slam/issues/316)).
+2. M1 gate: all 11 sequences, timestamp-paced, median of 3.
 
-   Exit: the stacked knobs score ≤ 0.80 on the 10-sequence sum (today 0.977, ceiling 0.714),
-   with the frontend mean ≤ 20 ms on one core, 0 resets and bit-identical defaults.
-2. Rest-aware start: zero velocity while IMU and images agree the rig is still ([#300](https://github.com/kornia/kornia-slam/issues/300)).
-   Fix the detector first: vote against the previous frame, and pin a state only after its IMU
-   chunk is judged still.
+   Exit: sum under 1.198, sum of 10 under 0.755, no more late frames than Basalt, 0 resets.
+3. Land and promote ([#299](https://github.com/kornia/kornia-slam/issues/299),
+   [#226](https://github.com/kornia/kornia-slam/issues/226)): harness hooks, the kernel, the
+   seeding and the speed work as PRs, then the shipped VIO preset (maintainer decision).
 
-   Exit: V2_03 from 0.378 to 0.26–0.30 in run and twin. Rest ends at most 1.1 s before take-off
-   and never after it, on the 9 sequences that start at rest. The other 10 stay inside their
-   band. With step 1 this is M1.
-3. Fair speed against Basalt, measurement first
-   ([#254](https://github.com/kornia/kornia-slam/issues/254), part A). Today's 0.89x is wall
-   time under the app's 30 frames-per-second cap. It is not a speed comparison.
+   Exit: M1 on main, the table above updated.
+4. Where the early-flight error enters. On MH_01 and MH_02 the trajectory takes a 0.06 to 0.10 m
+   step 5 to 20 s after take-off. Measurement first ([#314](https://github.com/kornia/kornia-slam/issues/314)), then one fix card.
 
-   Exit: frame time p50 and p99 and CPU seconds per frame for both systems, with timestamp
-   pacing on 2 shielded cores, 4 sequences, 3 runs. The stack of steps 1 and 2 must be faster
-   than Basalt in this table. If it is not, thin the seeding before promotion.
-4. Land and promote. Harness hooks, the three knobs and the rest start land as PRs, with rows in
-   [#226](https://github.com/kornia/kornia-slam/issues/226). Then the shipped VIO preset changes
-   (maintainer decision). The patch kernel moves to kornia-rs on promotion.
-
-   Exit: M1 on main, median of 3 runs, the table above updated.
-5. M2: close the sequences still over fair Basalt. Expected at the ceiling: MH_03, MH_04, MH_05,
-   V1_03, V2_01 and V2_02, each within 7 %.
+   Exit: the step under 0.03 m on both, in three samples.
+5. M2: close the sequences still over fair Basalt. Still over fair Basalt: V1_01 (1.01x) and
+   V2_02 (1.05x).
+   - where the V1_01 error enters, at 60-70 s and 120-130 s ([#315](https://github.com/kornia/kornia-slam/issues/315)), measurement only;
    - where the error enters on MH_03, MH_04 and MH_05, drift or events
      ([#285](https://github.com/kornia/kornia-slam/issues/285), re-scoped to the VIO preset);
    - midpoint IMU interpolation
@@ -270,11 +259,15 @@ The board ranks by the mean of five challenge means. Our local sequences by chal
    Exit: R_11_5cp at 88.99 ± 0.5 on a second checkout. This opens the LaMAria items to
    contributors.
 4. A tracker that never resets on raw fisheye rigs
-   ([#290](https://github.com/kornia/kornia-slam/issues/290)). Its PRs follow EuRoC step 4,
+   ([#290](https://github.com/kornia/kornia-slam/issues/290)). Its PRs follow EuRoC step 3,
    because they change the same files:
    1. general-rig VIO with lens-model window cameras, bit-identical on `cameras: Stereo`;
-   2. never restart: IMU-only frames, plus the rest-aware start of EuRoC step 2;
-   3. raw fisheye with the patch kernel of EuRoC step 1, after a diagnosis of R_11 240–477 s.
+   2. never restart: IMU-only frames, plus the rest-aware start
+      ([#300](https://github.com/kornia/kornia-slam/issues/300)): zero velocity while IMU and
+      images agree the rig is still. Fix the detector first: vote against the previous frame,
+      and pin a state only after its IMU chunk is judged still. V2_03 no longer needs it (0.18
+      to 0.25 without it);
+   3. raw fisheye with the patch kernel of EuRoC step 3, after a diagnosis of R_11 240–477 s.
 
    Exit: one segment and a pose for every image on the 9 local sequences without a moving
    platform; seed CP on R_11 ≥ 61; frontend ≤ 20 ms on one core; EuRoC rows unchanged.
@@ -317,7 +310,7 @@ The board ranks by the mean of five challenge means. Our local sequences by chal
   [#285](https://github.com/kornia/kornia-slam/issues/285) error bins on the VIO preset.
 - Agent-ready once we attach the files: [#302](https://github.com/kornia/kornia-slam/issues/302) a fair-Basalt runner, so the goal's
   reference can be reproduced.
-- After EuRoC step 4: a SIMD pass of the patch kernel, and the kernel upstream in kornia-rs.
+- After EuRoC step 3: the patch kernel upstream in kornia-rs.
 - Maintainers: the frontend port, the rest start, the tracker (#290), the refiner (#291), and
   every item that needs the local LaMAria seeds until #286 lands.
 
@@ -329,8 +322,8 @@ The board ranks by the mean of five challenge means. Our local sequences by chal
    restate it?
 3. **VIO boundary.** Is re-observing old landmarks from a local map, with no loop detection and no
    pose graph, inside the VIO task?
-4. **Speed metric.** Is "faster than Basalt" frame time p50/p99, wall throughput, or CPU seconds
-   per frame?
+4. **Speed line.** Proposed: timestamp-paced on 2 cores, no more late frames than Basalt, and
+   both p50 frame time and CPU ms per frame under Basalt's; each stage may use both cores.
 5. **First LaMAria submission.** Short challenge only at L2, before the 10 % finalisation budget
    is met? Is an earlier format-check submission from the offline chain allowed?
 6. **Cores for LaMAria L2 and L3.** One core for the pose plus one for the refiner, as the goal
@@ -340,6 +333,10 @@ The board ranks by the mean of five challenge means. Our local sequences by chal
    milestone: wanted or not?
 9. **CI.** Allow `pull_request_target` in Actions settings, so the issue-assignment gate can
    run.
+10. **Dense seeding as the base.** It is worse than the sparse kernel on MH_02 and V1_01 and better
+    on 7 sequences; accept it as the base?
+11. **`wide` for the SIMD patch loop.** Already in the build through kornia-imgproc; proposed: put
+    the kernel in kornia-imgproc and reuse its lanes.
 
 ## Measuring a change
 
