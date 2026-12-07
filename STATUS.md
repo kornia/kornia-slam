@@ -152,10 +152,9 @@ disproved.
 Ordered by value per cost. Each step is an issue with a theory, a numeric prediction and a pass
 line. Comment on the issue before you start, so work does not overlap.
 
-Three mechanisms serve both goals, so they come first:
+Two mechanisms serve both goals, so they come first:
 
 - the patch tracker (EuRoC frontend; LaMAria raw fisheye and low light);
-- the rest-aware start (the LaMAria tracker that never restarts);
 - lens-model window cameras (LaMAria rigs; EuRoC tracks in the image border).
 
 **EuRoC milestones**
@@ -184,12 +183,13 @@ Three mechanisms serve both goals, so they come first:
    thread pool ([#313](https://github.com/kornia/kornia-slam/issues/313)), patch tracks on two flow workers ([#311](https://github.com/kornia/kornia-slam/issues/311)), the window's landmark
    blocks on two threads ([#312](https://github.com/kornia/kornia-slam/issues/312)), and a SIMD sample loop ([#308](https://github.com/kornia/kornia-slam/issues/308)).
 
-   Exit: trajectories identical to the unoptimised knobs; p50 frame time and CPU ms per frame
-   under Basalt's on the 4 sequences.
+   Exit: trajectories identical to the unoptimised knobs when every frame is fed (`PACE=app`);
+   p50 frame time and CPU ms per frame under Basalt's on the 4 sequences, timestamp-paced.
+   If the identical-output work stays slower than Basalt: a seeding ceiling from the frame
+   budget ([#316](https://github.com/kornia/kornia-slam/issues/316)).
 2. M1 gate: all 11 sequences, timestamp-paced, median of 3.
 
    Exit: sum under 1.198, sum of 10 under 0.755, no more late frames than Basalt, 0 resets.
-   If it fails on speed: a seeding ceiling from the frame budget ([#316](https://github.com/kornia/kornia-slam/issues/316)).
 3. Land and promote ([#299](https://github.com/kornia/kornia-slam/issues/299),
    [#226](https://github.com/kornia/kornia-slam/issues/226)): harness hooks, the kernel, the
    seeding and the speed work as PRs, then the shipped VIO preset (maintainer decision).
