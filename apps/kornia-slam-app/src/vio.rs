@@ -34,8 +34,9 @@ struct VioReport {
     /// Wall time of each pair handed to the system, ms: frame-time
     /// percentiles need more than a mean.
     frame_ms: Vec<f64>,
-    /// Under `--pace-timestamps`: how far each pair's output lies behind its
-    /// arrival time, ms (output instant minus scheduled arrival).
+    /// Under `--pace-timestamps`: how far each pose lies behind its pair's
+    /// arrival time, ms (output instant minus scheduled arrival). Pairs that
+    /// give no pose add no sample.
     latency_ms: Vec<f64>,
     /// Segments with an estimate: one more than the last segment number.
     segments: u32,
@@ -116,11 +117,13 @@ fn run_loop(
             last_pair_walltime = Instant::now();
         }
         let timestamp_sec = item.timestamp_sec;
+        let processed = report.processed;
         let begin = Instant::now();
         let stepped = step(item, system, outputs, &mut report);
         let end = Instant::now();
         report.frame_ms.push(ms(end - begin));
-        if let Some(pacer) = pacer.as_ref() {
+        // Output latency counts only pairs that produced a pose.
+        if let Some(pacer) = pacer.as_ref().filter(|_| report.processed > processed) {
             report
                 .latency_ms
                 .push(ms(pacer.lateness(timestamp_sec, end)));
