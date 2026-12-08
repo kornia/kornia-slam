@@ -197,3 +197,5 @@ jobs:
           persist-credentials: false
       - name: unittest
         run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
+      - name: node tests
+        run: for t in .github/scripts/test_*.mjs; do echo "== $t"; node "$t" || exit 1; done

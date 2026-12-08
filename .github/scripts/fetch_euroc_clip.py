@@ -46,9 +46,12 @@ class RangeFile(io.RawIOBase):
     def __init__(self, url, retries=3):
         self.url, self.retries, self.pos = url, retries, 0
         self.cache_start, self.cache = 0, b""
-        req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": USER_AGENT})
+        # The server answers HEAD without a length: a one-byte Range request gives it.
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Range": "bytes=0-0"})
         with self._open(req) as r:
-            self.size = int(r.headers["Content-Length"])
+            if r.status != 206:
+                raise OSError(f"HTTP {r.status} to a Range request")
+            self.size = int(r.headers["Content-Range"].rsplit("/", 1)[1])
             self.etag = (r.headers.get("ETag") or "").strip('"')
 
     def _open(self, req):

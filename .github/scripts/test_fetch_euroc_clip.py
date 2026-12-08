@@ -62,16 +62,15 @@ def nested_zip(files):
 
 
 def range_server(body):
-    """A local HTTP server for `body` that answers HEAD and single Range requests."""
+    """A local HTTP server for `body` that answers single Range requests."""
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
 
         def do_HEAD(self):
+            # As the real server: no length on HEAD.
             self.send_response(200)
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("ETag", '"abc123"')
             self.end_headers()
 
         def do_GET(self):
@@ -79,6 +78,8 @@ def range_server(body):
             part = body[int(lo) : int(hi) + 1]
             self.send_response(206)
             self.send_header("Content-Length", str(len(part)))
+            self.send_header("Content-Range", f"bytes {lo}-{hi}/{len(body)}")
+            self.send_header("ETag", '"abc123"')
             self.end_headers()
             self.wfile.write(part)
 
