@@ -43,10 +43,12 @@ with the nearest ground truth, with no time limit, after a Sim(3) alignment: a s
 reports SE(3) and Sim(3) ATE. `scripts/eval/run.sh` drops `EVALUATE`, and `evaluate.py` drops `--fmt kornia`,
 `--log` and `--nearest-gt`, which read those files.
 
-**Stereo-inertial VIO as its own pipeline (not scored on datasets).** `pipeline: Vio(..)` runs the
+**Stereo-inertial VIO as its own pipeline, scored on EuRoC.** `pipeline: Vio(..)` runs the
 sliding-window odometry of `kornia_slam::odometry` (a Basalt-style fixed-lag smoother) on a rectified stereo
 pair and the IMU, beside `OrbSlam(..)`; it builds no map and closes no loops. Default runs are unchanged: the
-default pipeline is still `OrbSlam` and its config header text is the same.
+default pipeline is still `OrbSlam` and its config header text is the same. Its EuRoC preset
+`configs/euroc-stereo-imu-vio.ron` is scored on all 11 sequences
+([#295](https://github.com/kornia/kornia-slam/pull/295); scores in [STATUS.md](STATUS.md)).
 - `VioSystem::build(config, rig)` runs it; `SlamSystem::build` refuses a Vio pipeline
   (`ConfigError::PipelineNotOrbSlam`) and `VioSystem::build` an OrbSlam one (`PipelineNotVio`). The Vio
   pipeline needs `sensors: (cameras: Stereo, imu: true)`. `VioPipeline` sets the IMU noise (`Rig` or

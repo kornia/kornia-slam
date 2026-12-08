@@ -1,7 +1,8 @@
 # Contributing
 
-Code conventions, build commands and architecture live in [CLAUDE.md](CLAUDE.md).
-Direction and lanes live in [ROADMAP.md](ROADMAP.md). This file says how to take and land work.
+Code conventions and build commands live in [CLAUDE.md](CLAUDE.md). The block diagrams, with the
+module that owns each block, are in [ARCHITECTURE.md](ARCHITECTURE.md). The goal and the ranked
+tracks live in [ROADMAP.md](ROADMAP.md). This file says how to take and land work.
 
 ## Agents and maintainers
 
@@ -37,6 +38,20 @@ gh issue list --repo kornia/kornia-slam --search 'is:blocked'
   they work across repositories, e.g. on a kornia-rs issue. `is:blocked` lists blocked issues.
 - `status:needs-data`: the decision needs dataset runs; a maintainer runs or schedules them.
 - `size:S/M/L`: under a day, a few days, a week or more.
+
+**Data tiers.** Each roadmap issue says which data its check needs:
+
+- `data:none`: unit and synthetic tests only. `cargo test --workspace` is the check.
+- `data:euroc`: the public EuRoC download. Runs and scores follow
+  [scripts/eval/README.md](scripts/eval/README.md).
+- `data:lamaria`: the LaMAria download plus the official evaluator setup. The check is
+  `scripts/lamaria/check.sh`. Until the one-command reproduction
+  ([#286](https://github.com/kornia/kornia-slam/issues/286)) and the setup guide land, ask a
+  maintainer before you take one.
+
+**Lanes.** `lane:*` labels sort issues by kind. `lane:slam` marks work on `pipeline: OrbSlam` (the
+SLAM column of the EuRoC table). It is off the goal path (ROADMAP.md, Goal) and gets a lower
+review priority. It stays open to contributors.
 
 New roadmap work uses the **Roadmap item** issue form.
 

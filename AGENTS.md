@@ -3,6 +3,8 @@
 Guide for AI coding agents in kornia-slam. Claude Code loads it through `CLAUDE.md`. Other agents:
 read [CLAUDE.md](CLAUDE.md) too, for code conventions, build commands and architecture.
 
+Before you change code, read [ARCHITECTURE.md](ARCHITECTURE.md): it names the module that owns each block.
+
 Rules come from [AI_POLICY.md](AI_POLICY.md) (org-wide), [CONTRIBUTING.md](CONTRIBUTING.md) (how to
 take and land work) and [ROADMAP.md](ROADMAP.md) (direction). If this file disagrees with them,
 they win.
