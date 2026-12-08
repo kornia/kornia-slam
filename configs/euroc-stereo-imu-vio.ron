@@ -5,7 +5,7 @@
     system: (
         version: 1,
         sensors: ( cameras: Stereo, imu: true ),
-        pipeline: Vio(( visual_jacobians: Current )),
+        pipeline: Vio(( visual_jacobians: BasaltHybrid )),
     ),
     rectification: FixedPoint,
 )
