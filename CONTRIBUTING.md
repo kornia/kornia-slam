@@ -17,17 +17,19 @@ open, assigned or blocked.
 Open the work queues (links in [ROADMAP.md](ROADMAP.md)) or list issues:
 
 ```bash
-gh issue list --repo kornia/kornia-slam --search 'label:agent-ready label:status:ready -is:blocked'
-gh issue list --repo kornia/kornia-slam --search 'label:lane:accuracy label:status:ready -is:blocked'
+gh issue list --repo kornia/kornia-slam --search 'label:"help wanted" label:agent-ready no:assignee -is:blocked'
+gh issue list --repo kornia/kornia-slam --search 'label:lane:accuracy label:"help wanted" no:assignee -is:blocked'
 gh issue list --repo kornia/kornia-slam --search 'is:blocked'
 ```
 
 - `agent-ready`: fully specified; an agent may implement it without asking about the spec (its
   submitter still asks to be assigned). A human submitter verifies, explains and answers for the
-  result. Never on the same issue as `good first issue`.
+  result. It may carry `help wanted`; never on the same issue as `good first issue`.
+- `help wanted`: open to contributors when the issue has no assignee; ask there to be assigned.
+  It is the only open signal, with `good first issue` for newcomers.
 - `good first issue`: for people learning the codebase; do not solve it with AI tools.
-- `status:ready`: sorted and unblocked; ask on the issue to be assigned. `status:blocked`: wait
-  for the issues it is blocked by.
+- `status:ready`: sorted and unblocked; on its own it does not open the issue to contributors.
+  `status:blocked`: wait for the issues it is blocked by.
 - `status:in-progress`: on an issue, assigned; on a PR, a draft. On issues the assignment
   workflow keeps it: assigning replaces `triage`, `assignment:requested` and `status:ready`
   with it, and removing the last assignee turns it into `status:ready`. `status:blocked` and
@@ -66,11 +68,12 @@ New roadmap work uses the **Roadmap item** issue form.
    linked issues to them automatically.
 3. An issue assigned only to core maintainers is reserved: its description starts with
    `**Reserved for maintainer**`, and it is not open for requests or outside PRs.
+   Issues filed by core maintainers start reserved this way: the workflow assigns them to the filer. Only `help wanted` and `good first issue` issues with no assignee are open to ask for, and only while you hold fewer than 2 open assignments and 3 open PRs in the repository; a request for a taken issue, or from someone at either limit, gets one automatic reply.
 4. Open a draft PR that links the issue (`Closes #N`) within 7 days of the assignment, or it
    lapses and a core maintainer may assign someone else. A PR that links no issue, or an issue
    a core maintainer did not assign to its author, is closed automatically. It reopens when a
    core maintainer assigns the issue, or on an edit of the description after that
-   ([AI_POLICY.md](AI_POLICY.md) section 6). Do not open a second PR instead. `Part of #N` counts only when the PR closes nothing. The core maintainers
+   ([AI_POLICY.md](AI_POLICY.md) section 6). Do not open a second PR instead. A PR opened while its author already has 3 other open PRs in the repository is closed the same way; it reopens on an edit of the description once one of them is merged or closed. `Part of #N` counts only when the PR closes nothing. The core maintainers
    and the bot accounts listed in `.github/workflows/issue-assignment.yml` are exempt.
 5. One assignment per issue. Your agents count as you; one agent per issue.
 
