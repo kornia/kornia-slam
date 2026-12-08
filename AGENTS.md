@@ -13,7 +13,8 @@ they win.
 
 - You work for a named human submitter. They verify, explain and answer for what you produce.
   Do not open pull requests, issues or comments that they did not ask for.
-- Find work in issues labelled `agent-ready` and `status:ready` that nothing blocks (`-is:blocked`).
+- Find work in issues labelled `agent-ready` and `help wanted`, with no assignee, that nothing
+  blocks (`label:"help wanted" label:agent-ready no:assignee -is:blocked`).
   Work on one only once your submitter is assigned (it then carries `status:in-progress`).
   Never take an issue labelled `good first issue`.
 - Check assignees, comments and linked pull requests. If the issue is assigned to someone else, stop.

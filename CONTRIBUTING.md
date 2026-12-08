@@ -17,17 +17,19 @@ open, assigned or blocked.
 Open the work queues (links in [ROADMAP.md](ROADMAP.md)) or list issues:
 
 ```bash
-gh issue list --repo kornia/kornia-slam --search 'label:agent-ready label:status:ready -is:blocked'
-gh issue list --repo kornia/kornia-slam --search 'label:lane:accuracy label:status:ready -is:blocked'
+gh issue list --repo kornia/kornia-slam --search 'label:"help wanted" label:agent-ready no:assignee -is:blocked'
+gh issue list --repo kornia/kornia-slam --search 'label:lane:accuracy label:"help wanted" no:assignee -is:blocked'
 gh issue list --repo kornia/kornia-slam --search 'is:blocked'
 ```
 
 - `agent-ready`: fully specified; an agent may implement it without asking about the spec (its
   submitter still asks to be assigned). A human submitter verifies, explains and answers for the
-  result. Never on the same issue as `good first issue`.
+  result. It may carry `help wanted`; never on the same issue as `good first issue`.
+- `help wanted`: open to contributors when the issue has no assignee; ask there to be assigned.
+  It is the only open signal, with `good first issue` for newcomers.
 - `good first issue`: for people learning the codebase; do not solve it with AI tools.
-- `status:ready`: sorted and unblocked; ask on the issue to be assigned. `status:blocked`: wait
-  for the issues it is blocked by.
+- `status:ready`: sorted and unblocked; on its own it does not open the issue to contributors.
+  `status:blocked`: wait for the issues it is blocked by.
 - `status:in-progress`: on an issue, assigned; on a PR, a draft. On issues the assignment
   workflow keeps it: assigning replaces `triage`, `assignment:requested` and `status:ready`
   with it, and removing the last assignee turns it into `status:ready`. `status:blocked` and

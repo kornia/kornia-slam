@@ -4,7 +4,7 @@ This roadmap sets a direction, not a commitment. It holds the goal, the ranked V
 we work. Per-item status lives in GitHub issue labels, not here. The tracking issue for the VIO
 task is [#331](https://github.com/kornia/kornia-slam/issues/331).
 
-**Work queues:** [ready for agents](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Aagent-ready+label%3Astatus%3Aready+-is%3Ablocked) · [ready](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Astatus%3Aready+-is%3Ablocked) · [blocked](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+is%3Ablocked) · [in progress](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Astatus%3Ain-progress) · [needs dataset runs](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Astatus%3Aneeds-data)
+**Work queues:** [open for agents](https://github.com/kornia/kornia-slam/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22+label%3Aagent-ready+no%3Aassignee+-is%3Ablocked) · [open for contributors](https://github.com/kornia/kornia-slam/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22+no%3Aassignee) · [good first issue](https://github.com/kornia/kornia-slam/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22+no%3Aassignee) · [blocked](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+is%3Ablocked) · [in progress](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Astatus%3Ain-progress) · [needs dataset runs](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Astatus%3Aneeds-data)
 
 **By data you need:** [no data](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Adata%3Anone) · [EuRoC](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Adata%3Aeuroc) · [LaMAria](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Adata%3Alamaria)
 
@@ -120,7 +120,8 @@ flowchart LR
 
 ## Take a task
 
-Pick by the data you have. The check command and the pass line are on each issue.
+Pick by the data you have. The check command and the pass line are on each issue. Open items
+carry `help wanted` and have no assignee ([search](https://github.com/kornia/kornia-slam/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22+no%3Aassignee)); the others are reserved or taken.
 
 | data tier | what you need | check | issues (track) |
 |---|---|---|---|

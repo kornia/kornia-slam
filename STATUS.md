@@ -371,6 +371,8 @@ Short 86.15 (1_19, 1_20), Long 41.90 (3_17, 3_18), Low light 42.16 (4_10, 4_11),
 **Who can take what**
 
 From the track table in [ROADMAP.md](ROADMAP.md). The data tier says what you need to download.
+Open items carry `help wanted` and have no assignee ([search](https://github.com/kornia/kornia-slam/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22+no%3Aassignee)); the others are reserved
+or taken.
 
 | track | `data:none` | `data:euroc` | `data:lamaria` |
 |---|---|---|---|
