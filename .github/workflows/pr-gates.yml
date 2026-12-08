@@ -1,0 +1,201 @@
+name: PR gates
+
+# Runs the PR's code with a read-only token. The golden job compares the default VIO output of
+# the base and the head on a 400-frame EuRoC clip and fails when it changed, unless a core
+# maintainer labelled the PR `changes-defaults`. It always reports: relevance is decided by step
+# conditions, never a job-level `if` (a skipped required check counts as passed).
+on:
+  pull_request:
+    branches: [main]
+  merge_group:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 5 * * 1,4"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: pr-gates-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  golden:
+    name: Golden (default output)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      EVENT: ${{ github.event_name }}
+      CLIP_KEY: euroc-clip-v1-mh01-f400-363f5c25
+      # Caches from main are readable by every PR; a PR's own caches are not.
+      SAVE_CACHES: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: head
+          fetch-depth: 2
+          persist-credentials: false
+
+      # pull_request and merge_group check out a merge commit and push the merged commit: its
+      # first parent is the base. schedule and dispatch compare one commit with itself.
+      - name: Base commit and relevance
+        id: base
+        run: |
+          head_sha=$(git -C head rev-parse HEAD)
+          case "$EVENT" in
+            schedule|workflow_dispatch) base_sha=$head_sha; relevant=true ;;
+            *)
+              base_sha=$(git -C head rev-parse HEAD^1)
+              if git -C head diff --name-only HEAD^1 HEAD | grep -qE \
+                  '^(crates/|apps/|Cargo\.toml$|Cargo\.lock$|configs/|scripts/eval/|\.github/workflows/pr-gates\.yml$|\.github/scripts/|\.github/golden/)'; then
+                relevant=true
+              else
+                relevant=false
+              fi ;;
+          esac
+          aa=false; [ "$base_sha" = "$head_sha" ] && aa=true
+          echo "base=$base_sha head=$head_sha relevant=$relevant aa=$aa"
+          { echo "sha=$base_sha"; echo "relevant=$relevant"; echo "aa=$aa"; } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        if: steps.base.outputs.relevant == 'true' && steps.base.outputs.aa != 'true'
+        with:
+          ref: ${{ steps.base.outputs.sha }}
+          path: base
+          persist-credentials: false
+
+      - uses: ./head/.github/actions/setup-rust-cache
+        if: steps.base.outputs.relevant == 'true'
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.base.outputs.relevant == 'true'
+
+      - name: Toolchain id
+        id: rustc
+        if: steps.base.outputs.relevant == 'true'
+        run: echo "id=$(rustc -V | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the EuRoC clip
+        id: clip
+        if: steps.base.outputs.relevant == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: clip
+          key: ${{ env.CLIP_KEY }}
+
+      # The licence allows no re-hosting: the clip is cut from the ETH archive on each cache miss.
+      - name: Fetch the EuRoC clip
+        if: steps.base.outputs.relevant == 'true' && steps.clip.outputs.cache-hit != 'true'
+        run: >-
+          python3 head/.github/scripts/fetch_euroc_clip.py --from-url --out clip --frames 400
+          --expect head/.github/golden/clip.sha256
+
+      - name: Save the EuRoC clip
+        if: steps.base.outputs.relevant == 'true' && steps.clip.outputs.cache-hit != 'true' && env.SAVE_CACHES == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: clip
+          key: ${{ env.CLIP_KEY }}
+
+      - name: Restore the base binary
+        id: basebin
+        if: steps.base.outputs.relevant == 'true' && steps.base.outputs.aa != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: golden-bin
+          key: golden-bin-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rustc.outputs.id }}-${{ steps.base.outputs.sha }}
+
+      - name: Build the base binary
+        if: steps.base.outputs.relevant == 'true' && steps.base.outputs.aa != 'true' && steps.basebin.outputs.cache-hit != 'true'
+        run: |
+          cargo build --release --locked --manifest-path base/apps/kornia-slam-app/Cargo.toml --no-default-features
+          mkdir -p golden-bin && cp base/target/release/kornia-slam golden-bin/
+
+      - name: Build the head binary
+        if: steps.base.outputs.relevant == 'true'
+        run: cargo build --release --locked --manifest-path head/apps/kornia-slam-app/Cargo.toml --no-default-features
+
+      # Read live: a label added after the run started counts on a re-run. Only a core
+      # maintainer's (base CODEOWNERS catch-all line) label counts.
+      - name: changes-defaults label
+        id: label
+        if: steps.base.outputs.relevant == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          MERGE_GROUP_REF: ${{ github.event.merge_group.head_ref }}
+          OWNERS_ROOT: ${{ steps.base.outputs.aa == 'true' && 'head' || 'base' }}
+        run: |
+          n=$PR_NUMBER
+          if [ "$EVENT" = merge_group ]; then
+            n=$(grep -oE 'pr-[0-9]+-' <<< "$MERGE_GROUP_REF" | head -1 | tr -dc 0-9)
+          fi
+          by=none
+          if [ -n "$n" ] && gh api "repos/$REPO/issues/$n/labels" --jq '.[].name' | grep -qx changes-defaults; then
+            actor=$(gh api --paginate "repos/$REPO/issues/$n/events" \
+              --jq '.[] | select(.event == "labeled" and .label.name == "changes-defaults") | .actor.login' | tail -1)
+            owners=$(grep -E '^\*[[:space:]]' "$OWNERS_ROOT/.github/CODEOWNERS" | tr -d '@' | cut -d' ' -f2-)
+            if [ -n "$actor" ] && tr ' ' '\n' <<< "$owners" | grep -qx "$actor"; then by=$actor; fi
+            echo "changes-defaults on #$n by ${actor:-?}; counts: $by"
+          fi
+          echo "by=$by" >> "$GITHUB_OUTPUT"
+
+      - name: Golden runs
+        if: steps.base.outputs.relevant == 'true'
+        env:
+          AA: ${{ steps.base.outputs.aa }}
+        run: |
+          base=base; base_bin=golden-bin/kornia-slam
+          if [ "$AA" = true ]; then base=head; base_bin=head/target/release/kornia-slam; fi
+          BASE_BIN=$base_bin HEAD_BIN=head/target/release/kornia-slam \
+            head/.github/scripts/golden.sh "$base" head clip out
+          cat out/golden.env
+
+      - name: Verdict
+        if: steps.base.outputs.relevant == 'true'
+        env:
+          LABEL_BY: ${{ steps.label.outputs.by }}
+        run: python3 head/.github/scripts/golden_verdict.py out --event "$EVENT" --label-by "$LABEL_BY"
+
+      - name: Verdict (nothing the gate covers changed)
+        if: steps.base.outputs.relevant != 'true'
+        run: python3 head/.github/scripts/golden_verdict.py out --event "$EVENT" --skip
+
+      - name: Summary
+        if: always() && hashFiles('out/summary.md') != ''
+        run: cat out/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.base.outputs.relevant == 'true'
+        with:
+          name: golden-result
+          path: out/
+          retention-days: 14
+
+      - name: Stage the head binary for the cache
+        if: success() && env.SAVE_CACHES == 'true' && steps.base.outputs.relevant == 'true'
+        run: rm -rf golden-bin && mkdir golden-bin && cp head/target/release/kornia-slam golden-bin/
+
+      # Next PRs compare against this commit; the cache key names it.
+      - name: Save the head binary
+        if: success() && env.SAVE_CACHES == 'true' && steps.base.outputs.relevant == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: golden-bin
+          key: golden-bin-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rustc.outputs.id }}-${{ github.sha }}
+
+  gate-scripts:
+    name: Gate script tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: unittest
+        run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
+      - name: node tests
+        run: for t in .github/scripts/test_*.mjs; do echo "== $t"; node "$t" || exit 1; done
