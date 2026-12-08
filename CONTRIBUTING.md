@@ -105,6 +105,17 @@ CI also builds the app with `--features uvc` (needs `libv4l-dev`) and checks the
 For changes that can affect accuracy or runtime, also run the issue's dataset A/B
 (`scripts/eval/README.md`) and paste the numbers in the PR.
 
+### Golden gate
+
+The `Golden (default output)` check (`.github/workflows/pr-gates.yml`) runs the base and the head
+with `configs/euroc-stereo-imu-vio.ron` on the first 400 frames of EuRoC MH_01_easy and fails when
+the trajectory or VIO states differ by one bit. Reproduce it locally with a release build
+(`--no-default-features`) in each tree, a clip from
+`python3 .github/scripts/fetch_euroc_clip.py --from-tree <MH_01_easy> --out <clip>`, then
+`.github/scripts/golden.sh <base tree> <head tree> <clip> <out>` and
+`.github/scripts/golden_verdict.py <out> --event pull_request`. A PR that means to change the
+default output says why, with numbers; a core maintainer then adds the `changes-defaults` label.
+
 ### Review
 
 A PR merges after green CI and one maintainer approval, given in person or by a core

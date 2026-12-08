@@ -1,0 +1,12 @@
+// The golden gate's control run: configs/euroc-stereo-imu-vio.ron with one
+// non-default knob. Its trajectory must differ from the default's, or the
+// gate could not see a change at all.
+(
+    source: Euroc(( data: "../data/euroc/MH_01_easy" )),
+    system: (
+        version: 1,
+        sensors: ( cameras: Stereo, imu: true ),
+        pipeline: Vio(( visual_jacobians: Current )),
+    ),
+    rectification: FixedPoint,
+)

@@ -1,0 +1,13 @@
+// The golden gate's report-only OrbSlam row: stereo-inertial without loop
+// closing or vocabulary. Synchronous mapping makes runs replay identically;
+// the default (Asynchronous) does not.
+(
+    source: Euroc(( data: "../data/euroc/MH_01_easy" )),
+    system: (
+        version: 1,
+        sensors: ( cameras: Stereo, imu: true ),
+        pipeline: OrbSlam((
+            mapping: ( execution: Synchronous ),
+        )),
+    ),
+)
