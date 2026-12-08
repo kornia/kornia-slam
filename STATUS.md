@@ -3,21 +3,31 @@
 The one page for where kornia-slam stands: goals, scores, what we have learned, what comes
 next, and the decisions that are open. Everything else links here.
 
-- Direction, lanes and how we work: [ROADMAP.md](ROADMAP.md).
+- Goal, tracks and how we work: [ROADMAP.md](ROADMAP.md).
+- How the code is built: [ARCHITECTURE.md](ARCHITECTURE.md).
 - How to pick up work: [CONTRIBUTING.md](CONTRIBUTING.md).
 - Per-item status: GitHub issues and labels.
 
 A PR that changes accuracy or speed compares against the scoreboard rows below. Once merged, it
 updates them.
 
-Snapshot: 2026-12-07, main code as of `bcfd686` plus the timing summary ([#320](https://github.com/kornia/kornia-slam/pull/320)); EuRoC accuracy and speed measured timestamp-paced on that code.
+Snapshot: 2026-12-08, main at `2b54aa8`. EuRoC accuracy and speed were measured timestamp-paced on
+`bcfd686` plus the timing summary ([#320](https://github.com/kornia/kornia-slam/pull/320)). That is
+the code of `2b54aa8`: the later commits change docs only.
+
+Code freeze since 2026-12-08 (ROADMAP.md). Unmerged experiment code was deleted. A result from it
+is marked "measured on an experiment branch, since deleted". Its findings are in kornia-ai-docs,
+`kornia-slam/findings-2026-12-08` (a private repository).
 
 ## Goals
 
 | benchmark | goal | today | gap |
 |---|---|---|---|
 | EuRoC, VIO task | causal ATE at half of fair Basalt's on all 11 sequences, and faster than Basalt | sum 1.362 m timestamp-paced (1.355 with every frame fed); 2 of 11 under fair Basalt, 0 at target. Speed on 4 sequences, timestamp-paced on 2 cores: latency p50 16–28 ms against Basalt's 37–40, half its CPU, but more late frames on MH_01 (0.8 % against 0.4 %) ([#254](https://github.com/kornia/kornia-slam/issues/254)) | target sum 0.599 (half of fair Basalt's 1.198) |
-| LaMAria | top 3 with the refined on-device trajectory ([#78](https://github.com/kornia/kornia-slam/issues/78), [#253](https://github.com/kornia/kornia-slam/issues/253)) | mean CP 65.23 on 10 local sequences, not yet on-device | board top 81.1 (test set; not directly comparable) |
+| LaMAria | #1 (board top mean 81.2 on 2026-12-08) by category mean, with the refined on-device trajectory ([#78](https://github.com/kornia/kornia-slam/issues/78), [#253](https://github.com/kornia/kornia-slam/issues/253)); milestones L1–L6 below, L5 top 3, L6 #1 | mean CP 65.23 on 10 local sequences, not yet on-device | board top mean 81.1 on 2026-12-03, 81.2 on 2026-12-08 (test set; not directly comparable) |
+
+LaMAria is the goal. EuRoC is the regression gate and the proving ground for mechanisms LaMAria
+shares; its milestone M1 is on the critical path (ROADMAP.md, Decisions).
 
 Causal means paced replay. Frames are fed at sensor rate on 2 cores, and each pose is written
 once, when its frame is tracked. Comparisons are like for like: VIO against VIO, SLAM against
@@ -72,7 +82,7 @@ Reproduce: `scripts/eval/README.md` with `RUNS=3 CPUS=0,1` and `PACE=timestamps`
 
 #### Speed (timestamp-paced, 2 cores)
 
-Main's VIO preset against fair Basalt and two frontend branches, on MH_01, MH_03, V1_01 and
+Main's VIO preset against fair Basalt and two frontend arms (H1, P2; measured on an experiment branch, since deleted; findings: kornia-ai-docs `kornia-slam/findings-2026-12-08` (a private repository)), on MH_01, MH_03, V1_01 and
 V2_03. Median of 3 runs, `PACE=timestamps` on cores 0–1, with no other SLAM run on the machine.
 
 - Late frames: camera images without an output pose. For main these are the frames the pacer
@@ -95,10 +105,10 @@ V2_03. Median of 3 runs, `PACE=timestamps` on cores 0–1, with no other SLAM ru
 - It drops more frames than Basalt on MH_01 (0.8 % against 0.4 %; the ranges of 3 runs overlap).
   So main does not yet meet the proposed speed line (open decision 4) on that sequence.
 - Main has 0 resets in these 12 runs.
-- The dense frontend branch (H1) is more accurate on this set (ATE sum 0.405 m, against main
+- The dense frontend arm (H1) is more accurate on this set (ATE sum 0.405 m, against main
   0.613 and Basalt 0.617). It drops 21–27 % of frames on MH_01, MH_03 and V1_01, at a
   latency p50 of 70–82 ms.
-- The pattern-kernel branch (P2) runs within 3.3 ms of main's latency p50 and 2.1 ms of its CPU.
+- The pattern-kernel arm (P2) runs within 3.3 ms of main's latency p50 and 2.1 ms of its CPU.
 
 ![speed of main, H1, P2 and fair Basalt](docs/img/status/speed.png)
 
@@ -125,23 +135,28 @@ The trajectory comes from four steps on main:
 
 The reference is the LaMAria baseline bundle adjustment (`ba.py`) on the same inputs.
 
-| sequence | VI-BA (main) | reference `ba.py` |
+Every row of the VI-BA column is arm FE: the four steps above, with revisit edges.
+
+| sequence | VI-BA (main, arm FE) | reference `ba.py` |
 |---|---:|---:|
-| R_11_5cp | 89.0 | 88.9 |
-| sequence_1_20 | 86.1 | 87.1 |
-| R_13_15cp | 78.3 | 81.5 |
-| R_12_10cp | 74.2 | 63.7 |
-| sequence_1_19 | 83.9 | 79.5 |
-| sequence_5_11 | 70.7 | 77.1 |
-| sequence_3_17 | 34.2 | 52.7 |
-| sequence_3_18 | 50.6 | 32.1 |
-| sequence_4_10 | 44.6 | 31.5 |
-| sequence_4_11 | 33.1 | 9.9 |
+| R_11_5cp | 88.84 | 88.9 |
+| sequence_1_20 | 88.52 | 87.1 |
+| R_13_15cp | 78.32 | 81.5 |
+| R_12_10cp | 74.06 | 63.7 |
+| sequence_1_19 | 83.78 | 79.5 |
+| sequence_5_11 | 70.64 | 77.1 |
+| sequence_3_17 | 33.92 | 52.7 |
+| sequence_3_18 | 49.88 | 32.1 |
+| sequence_4_10 | 44.66 | 31.5 |
+| sequence_4_11 | 39.66 | 9.9 |
 | **mean** | **65.23** (64.47 without revisit edges) | **60.40** |
 
-By board challenge (the board ranks by the mean of five challenge means): Short 85.0 (1_19, 1_20),
-Long 42.4 (3_17, 3_18), Low light 38.9 (4_10, 4_11), Moving platform 70.7 (5_11 only), Medium not
-measured.
+By board challenge (the board ranks by the mean of five challenge means), arm FE: Short 86.15
+(1_19, 1_20), Long 41.90 (3_17, 3_18), Low light 42.16 (4_10, 4_11), Moving platform 70.64 (5_11
+only), Medium not measured. Board best per challenge on 2026-12-08: Short 91.5, Medium 82.9, Long
+79.6, Low light 90.7, Moving platform 64.6 (ROADMAP.md, The gap).
+
+![LaMAria by challenge: local score against the board's best entry](docs/img/status/challenges.png)
 
 **Not on-device yet.** The seed poses and the tracks still come from the Python reference
 rebuild ([#290](https://github.com/kornia/kornia-slam/issues/290),
@@ -198,26 +213,27 @@ disproved.
 
 ## Next steps
 
-Ordered by value per cost. Each step is an issue with a theory, a numeric prediction and a pass
-line. Comment on the issue before you start, so work does not overlap.
+The ranked tracks (T0–T6) and their exit lines are in [ROADMAP.md](ROADMAP.md). These are the
+steps inside them, ordered by value per cost. Each step is an issue with a theory, a numeric
+prediction and a pass line. Comment on the issue before you start, so work does not overlap.
 
-Two mechanisms serve both goals, so they come first:
+Two mechanisms serve both LaMAria and EuRoC, so they come first:
 
 - the patch tracker (EuRoC frontend; LaMAria raw fisheye and low light);
 - lens-model window cameras (LaMAria rigs; EuRoC tracks in the image border).
 
 **EuRoC milestones**
 
-| milestone | exit line | main | best branch result |
+| milestone | exit line | main | experiment branch result (since deleted) |
 |---|---|---|---|
 | M1 | sum under fair Basalt's 1.198, timestamp-paced on 2 cores, no more late frames than Basalt, faster than Basalt | 1.362; faster than Basalt | 0.866 paced; drops 4–35 % of frames |
 | M2 | every sequence at or under fair Basalt | 2 of 11 | 7 of 11 paced (9 with every frame) |
 | M3 | every sequence at target (sum 0.599) | 0 of 11 | 1 of 11 |
 
-- The frontend port reached M1's accuracy on a branch: the normalised pattern kernel with a seed
+- The frontend port reached M1's accuracy, measured on an experiment branch, since deleted; findings: kornia-ai-docs `kornia-slam/findings-2026-12-08` (a private repository). The normalised pattern kernel with a seed
   in every empty cell scores 0.826 on the sum of 11 and 0.614 on the sum of 10 (fair Basalt 1.198
   and 0.755), in three samples.
-- It does not count yet. Timestamp-paced on 2 cores, with the identical-output speed work so far
+- It does not count. It is not on main, and it was not real time. Timestamp-paced on 2 cores, with the identical-output speed work so far
   (seeding per cell row, a pose table, patch tracks on 2 threads), the branch keeps the accuracy
   (sum 0.866, sum of 10 0.639) but drops 4–35 % of frames against Basalt's 0.1–0.4 %.
 - M2, paced, misses MH_04 (1.01x), V1_01 (1.01x), V1_03 (1.06x) and V2_02 (1.14x).
@@ -226,8 +242,12 @@ Two mechanisms serve both goals, so they come first:
 
 **EuRoC**
 
-1. Make the dense frontend real time ([#254](https://github.com/kornia/kornia-slam/issues/254),
-   [#303](https://github.com/kornia/kornia-slam/issues/303), [#308](https://github.com/kornia/kornia-slam/issues/308)).
+1. Rebuild the patch frontend from main, one opt-in knob per mechanism ([#299](https://github.com/kornia/kornia-slam/issues/299)): harness
+   hooks, the normalised pattern kernel, a seed in every empty cell, the round trip. The deleted
+   branch's numbers are the prediction.
+
+   Exit: every-frame sum of 11 at 0.826 within the run-to-twin spread; defaults bit-identical.
+2. Make it real time ([#254](https://github.com/kornia/kornia-slam/issues/254), [#303](https://github.com/kornia/kornia-slam/issues/303), [#308](https://github.com/kornia/kornia-slam/issues/308)).
    Measure first: frame time p50 and p99, CPU ms per frame and late frames for both systems,
    timestamp-paced on 2 cores, 4 sequences. Then, with identical output: seeding without the
    thread pool ([#313](https://github.com/kornia/kornia-slam/issues/313)), patch tracks on two flow workers ([#311](https://github.com/kornia/kornia-slam/issues/311)), the window's landmark
@@ -237,14 +257,11 @@ Two mechanisms serve both goals, so they come first:
    p50 frame time and CPU ms per frame under Basalt's on the 4 sequences, timestamp-paced.
    If the identical-output work stays slower than Basalt: a seeding ceiling from the frame
    budget ([#316](https://github.com/kornia/kornia-slam/issues/316)).
-2. M1 gate: all 11 sequences, timestamp-paced, median of 3.
+3. M1 gate, then promotion ([#226](https://github.com/kornia/kornia-slam/issues/226)): all 11 sequences, timestamp-paced, median of 3; then the
+   shipped VIO preset (maintainer decision).
 
-   Exit: sum under 1.198, sum of 10 under 0.755, no more late frames than Basalt, 0 resets.
-3. Land and promote ([#299](https://github.com/kornia/kornia-slam/issues/299),
-   [#226](https://github.com/kornia/kornia-slam/issues/226)): harness hooks, the kernel, the
-   seeding and the speed work as PRs, then the shipped VIO preset (maintainer decision).
-
-   Exit: M1 on main, the table above updated.
+   Exit: sum under 1.198, sum of 10 under 0.755, no more late frames than Basalt, 0 resets; M1 on
+   main and the table above updated.
 4. Where the early-flight error enters. On MH_01 and MH_02 the trajectory takes a 0.06 to 0.10 m
    step 5 to 20 s after take-off. Measurement first ([#314](https://github.com/kornia/kornia-slam/issues/314)), then one fix card.
 
@@ -279,9 +296,9 @@ Two mechanisms serve both goals, so they come first:
 
 **LaMAria milestones**
 
-The board ranks by the mean of five challenge means. Our local sequences by challenge: Short
-85.0 (1_19, 1_20), Long 42.4 (3_17, 3_18), Low light 38.9 (4_10, 4_11), Moving platform 70.7
-(5_11 only), Medium not measured. Long and Low light are the gap.
+The board ranks by the mean of five challenge means. Our local sequences by challenge, arm FE:
+Short 86.15 (1_19, 1_20), Long 41.90 (3_17, 3_18), Low light 42.16 (4_10, 4_11), Moving platform
+70.64 (5_11 only), Medium not measured. Long and Low light are the gap. The goal is L6.
 
 | milestone | exit line | today |
 |---|---|---|
@@ -289,7 +306,8 @@ The board ranks by the mean of five challenge means. Our local sequences by chal
 | L2 | the same scores from one process, no Python: each challenge within 3 of L1 | not on-device |
 | L3 | first test-set submission, Short challenge, accepted by the evaluator | none |
 | L4 | finalisation within 10 % of the recording on 2 cores, 10 of 10 | 0 of 10 |
-| L5 | top 3: mean of the five challenges above third place (77.9 on 2026-12-06) | |
+| L5 | top 3: mean of the five challenges above third place (78.3 on 2026-12-08) | |
+| L6 | #1: mean of the five challenges above the top entry (81.2 on 2026-12-08; 81.1 on 2026-12-03) | |
 
 **LaMAria**
 
@@ -317,7 +335,7 @@ The board ranks by the mean of five challenge means. Our local sequences by chal
       images agree the rig is still. Fix the detector first: vote against the previous frame,
       and pin a state only after its IMU chunk is judged still. V2_03 no longer needs it (0.18
       to 0.25 without it);
-   3. raw fisheye with the patch kernel of EuRoC step 3, after a diagnosis of R_11 240–477 s.
+   3. raw fisheye with the patch kernel of EuRoC step 1, after a diagnosis of R_11 240–477 s.
 
    Exit: one segment and a pose for every image on the 9 local sequences without a moving
    platform; seed CP on R_11 ≥ 61; frontend ≤ 20 ms on one core; EuRoC rows unchanged.
@@ -352,19 +370,29 @@ The board ranks by the mean of five challenge means. Our local sequences by chal
 
 **Who can take what**
 
-- Agent-ready now, with a pass line on the issue:
-  [#248](https://github.com/kornia/kornia-slam/issues/248) midpoint IMU;
-  [#292](https://github.com/kornia/kornia-slam/issues/292) eval tooling, noise-floor compare
-  first; [#301](https://github.com/kornia/kornia-slam/issues/301) a 4-sequence screen with a twin arm; [#303](https://github.com/kornia/kornia-slam/issues/303) a criterion bench for the
-  VIO window and flow step;
-  [#285](https://github.com/kornia/kornia-slam/issues/285) error bins on the VIO preset.
-- Agent-ready once we attach the files: [#302](https://github.com/kornia/kornia-slam/issues/302) a fair-Basalt runner, so the goal's
-  reference can be reproduced.
+From the track table in [ROADMAP.md](ROADMAP.md). The data tier says what you need to download.
+
+| track | `data:none` | `data:euroc` | `data:lamaria` |
+|---|---|---|---|
+| T0 Open the work | | [#301](https://github.com/kornia/kornia-slam/issues/301) (agent-ready), [#292](https://github.com/kornia/kornia-slam/issues/292) (agent-ready), [#302](https://github.com/kornia/kornia-slam/issues/302), [#328](https://github.com/kornia/kornia-slam/issues/328) | [#286](https://github.com/kornia/kornia-slam/issues/286), [#305](https://github.com/kornia/kornia-slam/issues/305), [#327](https://github.com/kornia/kornia-slam/issues/327) |
+| T1 Shared frontend | [#303](https://github.com/kornia/kornia-slam/issues/303) (agent-ready), [#308](https://github.com/kornia/kornia-slam/issues/308) (agent-ready, after [#299](https://github.com/kornia/kornia-slam/issues/299)) | [#299](https://github.com/kornia/kornia-slam/issues/299), [#311](https://github.com/kornia/kornia-slam/issues/311), [#312](https://github.com/kornia/kornia-slam/issues/312), [#313](https://github.com/kornia/kornia-slam/issues/313), [#316](https://github.com/kornia/kornia-slam/issues/316), [#304](https://github.com/kornia/kornia-slam/issues/304) | |
+| T2 Never-reset rig VIO | | [#248](https://github.com/kornia/kornia-slam/issues/248) (agent-ready), [#300](https://github.com/kornia/kornia-slam/issues/300) | [#290](https://github.com/kornia/kornia-slam/issues/290), [#325](https://github.com/kornia/kornia-slam/issues/325), [#214](https://github.com/kornia/kornia-slam/issues/214) |
+| T3 Refiner accuracy | | | [#289](https://github.com/kornia/kornia-slam/issues/289), [#288](https://github.com/kornia/kornia-slam/issues/288), [#322](https://github.com/kornia/kornia-slam/issues/322), [#323](https://github.com/kornia/kornia-slam/issues/323), [#324](https://github.com/kornia/kornia-slam/issues/324), [#249](https://github.com/kornia/kornia-slam/issues/249), [#68](https://github.com/kornia/kornia-slam/issues/68) |
+| T4 Refiner on-device | [#166](https://github.com/kornia/kornia-slam/issues/166) | | [#306](https://github.com/kornia/kornia-slam/issues/306), [#307](https://github.com/kornia/kornia-slam/issues/307), [#291](https://github.com/kornia/kornia-slam/issues/291), [#287](https://github.com/kornia/kornia-slam/issues/287) |
+| T5 Submission | | | [#305](https://github.com/kornia/kornia-slam/issues/305), [#78](https://github.com/kornia/kornia-slam/issues/78), [#326](https://github.com/kornia/kornia-slam/issues/326) |
+| T6 Docs and API | [#336](https://github.com/kornia/kornia-slam/issues/336), [#333](https://github.com/kornia/kornia-slam/issues/333), [#334](https://github.com/kornia/kornia-slam/issues/334), [#335](https://github.com/kornia/kornia-slam/issues/335) | [#330](https://github.com/kornia/kornia-slam/issues/330) | |
+
+- EuRoC M2 measurements, after T1: [#285](https://github.com/kornia/kornia-slam/issues/285) (agent-ready), [#314](https://github.com/kornia/kornia-slam/issues/314), [#315](https://github.com/kornia/kornia-slam/issues/315).
+- `data:lamaria` items need the LaMAria download and the evaluator setup. Until [#286](https://github.com/kornia/kornia-slam/issues/286) and
+  [#327](https://github.com/kornia/kornia-slam/issues/327) land, maintainers run them.
 - After EuRoC step 3: the patch kernel upstream in kornia-rs.
-- Maintainers: the frontend port, the rest start, the tracker (#290), the refiner (#291), and
-  every item that needs the local LaMAria seeds until #286 lands.
+- `pipeline: OrbSlam` items are `lane:slam` (ROADMAP.md, SLAM items): off the goal path, lower
+  review priority.
 
 ## Open decisions (maintainers)
+
+Decided on 2026-12-08 (ROADMAP.md, Decisions): the goal is #1 on LaMAria; fair Basalt is the EuRoC
+reference; there is no SLAM task goal for now, and `pipeline: OrbSlam` work is `lane:slam`.
 
 1. **IMU noise per platform.** Calibrate noise values once per platform, or keep datasheet
    values only? If we calibrate, fair Basalt gets the same values and the target moves.
@@ -376,16 +404,14 @@ The board ranks by the mean of five challenge means. Our local sequences by chal
    both p50 frame time and CPU ms per frame under Basalt's; each stage may use both cores.
 5. **First LaMAria submission.** Short challenge only at L2, before the 10 % finalisation budget
    is met? Is an earlier format-check submission from the offline chain allowed?
-6. **Cores for LaMAria L2 and L3.** One core for the pose plus one for the refiner, as the goal
-   states, or more while accuracy is being proven?
+6. **Cores for LaMAria L2 and L3.** One core for the pose plus one for the refiner, or more while
+   accuracy is being proven? The rule caps recording at 4 cores.
 7. **Promotion.** The shipped VIO preset after M1, and the patch kernel upstream in kornia-rs.
-8. **SLAM task goal.** A like-for-like goal against ORB-SLAM3 after the VIO goal's first
-   milestone: wanted or not?
-9. **CI.** Allow `pull_request_target` in Actions settings, so the issue-assignment gate can
+8. **CI.** Allow `pull_request_target` in Actions settings, so the issue-assignment gate can
    run.
-10. **Dense seeding as the base.** It is worse than the sparse kernel on MH_02 and V1_01 and better
-    on 7 sequences; accept it as the base?
-11. **`wide` for the SIMD patch loop.** Already in the build through kornia-imgproc; proposed: put
+9. **Dense seeding as the base.** On the deleted experiment branch it was worse than the sparse
+   kernel on MH_02 and V1_01 and better on 7 sequences; accept it as the base of the [#299](https://github.com/kornia/kornia-slam/issues/299) rebuild?
+10. **`wide` for the SIMD patch loop.** Already in the build through kornia-imgproc; proposed: put
     the kernel in kornia-imgproc and reuse its lanes.
 
 ## Measuring a change

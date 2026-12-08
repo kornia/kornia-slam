@@ -1,68 +1,144 @@
 # Roadmap
 
-This roadmap sets a direction, not a commitment. It holds goals, lanes and how we work.
-Per-item status lives in GitHub issue labels, not here.
+This roadmap sets a direction, not a commitment. It holds the goal, the ranked VIO task, and how
+we work. Per-item status lives in GitHub issue labels, not here. The tracking issue for the VIO
+task is [#331](https://github.com/kornia/kornia-slam/issues/331).
 
 **Work queues:** [ready for agents](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Aagent-ready+label%3Astatus%3Aready+-is%3Ablocked) · [ready](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Astatus%3Aready+-is%3Ablocked) · [blocked](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+is%3Ablocked) · [in progress](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Astatus%3Ain-progress) · [needs dataset runs](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Astatus%3Aneeds-data)
 
-How to pick up and land work: [CONTRIBUTING.md](CONTRIBUTING.md). Where we stand, what we
-learned and what comes next: [STATUS.md](STATUS.md).
+**By data you need:** [no data](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Adata%3Anone) · [EuRoC](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Adata%3Aeuroc) · [LaMAria](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Adata%3Alamaria)
 
-## Vision
+- How to pick up and land work: [CONTRIBUTING.md](CONTRIBUTING.md).
+- Where we stand, what we learned, scores: [STATUS.md](STATUS.md).
+- How the code is built, block by block: [ARCHITECTURE.md](ARCHITECTURE.md).
 
-kornia-slam grows from a visual-inertial SLAM library into a general SLAM stack: more
-sensors, richer maps, embedded targets, and a map that other systems and agents can query.
+## Goal
 
-Deployment realism guides the backlog and evaluation, from studies of industrial and
-egocentric deployments. Public benchmarks are the yardstick: results are reported like for
-like, with the commands that reproduce them.
+**#1 on the [LaMAria leaderboard](https://www.lamaria.ethz.ch/leaderboard) by category mean,
+with the refined on-device trajectory:** a real-time pose from our tracker, refined by a
+background global visual-inertial BA in the same process, with a pose for every image.
 
-- Dynamic-object-aware tracking ([#139](https://github.com/kornia/kornia-slam/issues/139))
-- Long-sequence consistency ([#140](https://github.com/kornia/kornia-slam/issues/140))
-- Dense/TSDF consistency from fixed poses ([#141](https://github.com/kornia/kornia-slam/issues/141))
-- Monocular metric scale ([#71](https://github.com/kornia/kornia-slam/issues/71))
-- Place recognition and loop features ([#48](https://github.com/kornia/kornia-slam/issues/48))
-- Appearance-robust relocalization ([#68](https://github.com/kornia/kornia-slam/issues/68))
-- Egocentric evaluation on LaMAria ([#78](https://github.com/kornia/kornia-slam/issues/78))
-- Multi-camera + IMU ([#138](https://github.com/kornia/kornia-slam/issues/138))
+- The board has no mean column. We rank by the mean of the five challenge scores. The top mean was
+  81.1 on 2026-12-03. On 2026-12-08 it is 81.2 (Ariadne-S), computed from the board.
+- Top 3 is an intermediate milestone (L5). Third place on 2026-12-08: 78.3 (Sinanju).
+- **EuRoC** is the regression gate and the proving ground for mechanisms that LaMAria shares.
+  Milestone M1 (fair Basalt's sum, real time) is on the critical path, because the patch frontend
+  is shared. M2 and M3 (every sequence at fair Basalt, then at half of it) stay as goals but rank
+  behind every LaMAria step.
 
-## Goals, scores and next steps
+### The gap, by challenge
 
-The goals, the scoreboard, what we have learned and the ordered next steps live on one page:
-[STATUS.md](STATUS.md). This file keeps the direction, the lanes and how we work.
+Local scores are on training and validation sequences with local ground truth. The board scores
+the test set. The two are not directly comparable.
 
-Both goals are reached by milestones, each with a measurable exit line (STATUS.md, "Next
-steps"). Mechanisms that serve both goals come first: the patch tracker and lens-model window
-cameras.
+| challenge | local sequences | local CP (VI-BA, arm FE) | board best per challenge | board top entry by mean (Ariadne-S) | local minus board best |
+|---|---|---:|---:|---:|---:|
+| Short | sequence_1_19, sequence_1_20 | 86.15 | 91.5 (Sinanju) | 90.9 | −5.4 |
+| Medium | none yet ([#305](https://github.com/kornia/kornia-slam/issues/305)) | not measured | 82.9 (Ariadne-M) | 80.6 | — |
+| Long | sequence_3_17, sequence_3_18 | 41.90 | 79.6 (Ariadne-M) | 79.3 | −37.7 |
+| Low light | sequence_4_10, sequence_4_11 | 42.16 | 90.7 (Ariadne-S) | 90.7 | −48.5 |
+| Moving platform | sequence_5_11 only | 70.64 | 64.6 (Ariadne-S) | 64.6 | +6.0 |
+| **mean** | | not complete | | **81.2** | |
 
-## Lanes
+- Board numbers read on 2026-12-08. The best per challenge comes from different entries.
+- Arm FE is the VI-BA on main with revisit edges (local mean 65.23 on 10 sequences, STATUS.md).
+  Without revisit edges (mean 64.47) the challenge means are Short 85.0, Long 42.4, Low light 38.9,
+  Moving platform 70.7.
+- **Long and Low light are the gap.** Medium is not measured. The scored chain still uses Python
+  seeds and tracks, so it is not on-device yet.
 
-Each lane links its open issues. Status, owner and dependencies are on the issues. Dependencies
-are native GitHub "blocked by" relationships, which also link issues in other repositories.
+![LaMAria by challenge: local score against the board's best entry](docs/img/status/challenges.png)
 
-- **Reviewable code** ([open](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Alane%3Areviewable)).
-  Code that people and agents can review and change safely: small modules, clear state
-  ownership, tests for every review follow-up. Why: every other lane lands faster on it.
-- **Accuracy** ([open](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Alane%3Aaccuracy)).
-  Lower causal error on EuRoC in the VIO task. The frontend port reached fair Basalt's sum on
-  a branch, in runs not yet timestamp-paced, so the result is not yet causal. Next are the
-  error that enters in early flight, track precision under fast rotation, and thresholds from
-  the sensor model. Why: the goal is half of fair Basalt's error on every sequence, reached by
-  the milestones in [STATUS.md](STATUS.md).
-- **Real time** ([open](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Alane%3Arealtime)).
-  Hold the frame period on 2 cores under timestamp pacing: flow and solve each use both
-  cores, no hot-path allocations, SIMD in the patch kernel, and one speed protocol for us and
-  for the reference system. Why: an accuracy result counts only when it is causal, and the
-  goal is to be faster than Basalt.
-- **LaMAria** ([open](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Alane%3Alamaria)).
-  The refined on-device trajectory: a tracker that never resets on raw fisheye rigs, and a
-  background global VI-BA with calibration per recording, in one process, with a pose for
-  every image. Why: egocentric data breaks assumptions that EuRoC does not test.
-- **Upstream** ([kornia-slam](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Alane%3Aupstream),
-  [kornia-rs](https://github.com/kornia/kornia-rs/issues?q=is%3Aopen+label%3Alane%3Aupstream)).
-  General kernels (solvers, camera models, image ops) move to
-  [kornia-rs](https://github.com/kornia/kornia-rs). Why: one implementation, shared by
-  every kornia user.
+## Code freeze (2026-12-08)
+
+- No `.rs`, config or script change reaches `main` until the maintainers start the next step from
+  this roadmap. Docs, issues, labels and milestones still change.
+- Unmerged experiment code was deleted, not merged. Its findings (logs, numbers, diagnoses) are
+  saved in kornia-ai-docs, `kornia-slam/findings-2026-12-08` (a private repository). Each
+  mechanism is an issue below, to be rebuilt from `main`, with the saved numbers as its
+  prediction.
+
+## Decisions (2026-12-08)
+
+These are the defaults the roadmap uses. A maintainer can change them on the tracking issue.
+
+- **Goal:** #1 on LaMAria by category mean, with the refined on-device trajectory. Top 3 is L5.
+- **EuRoC role:** regression gate and proving ground. M1 stays on the critical path. M2 and M3
+  rank behind every LaMAria step. Fair Basalt is the EuRoC reference.
+- **OrbSlam (SLAM column) items:** kept open under `lane:slam`, off the goal path, reviewed at
+  lower priority. Nothing a contributor already holds is closed.
+- **Rules:** see [Rules](#rules).
+
+## VIO task: the tracks
+
+Seven tracks, ranked by points per cost. Each track is one milestone with an exit line. Each
+issue states its data tier, check command, numeric pass line, what blocks it, and its size.
+
+| track | what | issues | exit line |
+|---|---|---|---|
+| **T0 Open the work** | reproduction, runners, eval scripts, setup guide | [#286](https://github.com/kornia/kornia-slam/issues/286), [#302](https://github.com/kornia/kornia-slam/issues/302), [#301](https://github.com/kornia/kornia-slam/issues/301), [#292](https://github.com/kornia/kornia-slam/issues/292), [#305](https://github.com/kornia/kornia-slam/issues/305), [#327](https://github.com/kornia/kornia-slam/issues/327), [#328](https://github.com/kornia/kornia-slam/issues/328), [PR #281](https://github.com/kornia/kornia-slam/pull/281), [PR #229](https://github.com/kornia/kornia-slam/pull/229) | a second checkout reproduces R_11_5cp at 88.99 ± 0.5 and the EuRoC VIO row |
+| **T1 Shared frontend** | the patch tracker and its speed | [#299](https://github.com/kornia/kornia-slam/issues/299), [#303](https://github.com/kornia/kornia-slam/issues/303), [#308](https://github.com/kornia/kornia-slam/issues/308), [#311](https://github.com/kornia/kornia-slam/issues/311), [#312](https://github.com/kornia/kornia-slam/issues/312), [#313](https://github.com/kornia/kornia-slam/issues/313), [#316](https://github.com/kornia/kornia-slam/issues/316), [#304](https://github.com/kornia/kornia-slam/issues/304) | EuRoC M1: sum under 1.198 timestamp-paced on 2 cores, no more late frames than Basalt |
+| **T2 Never-reset rig VIO** | raw fisheye, lens-model window cameras, rest start | [#290](https://github.com/kornia/kornia-slam/issues/290), [#325](https://github.com/kornia/kornia-slam/issues/325), [#300](https://github.com/kornia/kornia-slam/issues/300), [#214](https://github.com/kornia/kornia-slam/issues/214), [#248](https://github.com/kornia/kornia-slam/issues/248) | one segment on the 9 local sequences without a moving platform; seed CP on R_11_5cp ≥ 61; frontend ≤ 20 ms on one core |
+| **T3 Refiner accuracy** | Long and Low light: start basin, yaw-rate mode, bias model, dark images | [#289](https://github.com/kornia/kornia-slam/issues/289), [#288](https://github.com/kornia/kornia-slam/issues/288), [#322](https://github.com/kornia/kornia-slam/issues/322), [#323](https://github.com/kornia/kornia-slam/issues/323), [#324](https://github.com/kornia/kornia-slam/issues/324), [#249](https://github.com/kornia/kornia-slam/issues/249), [#68](https://github.com/kornia/kornia-slam/issues/68) | L1: local mean ≥ 68.5 with sequence_1_20 and R_11_5cp within 2 of today; then Long ≥ 65 and Low light ≥ 60 |
+| **T4 Refiner on-device** | Rust tracks, Rust revisits and pose graph, background thread, time budget | [#306](https://github.com/kornia/kornia-slam/issues/306), [#307](https://github.com/kornia/kornia-slam/issues/307), [#166](https://github.com/kornia/kornia-slam/issues/166), [#291](https://github.com/kornia/kornia-slam/issues/291), [#287](https://github.com/kornia/kornia-slam/issues/287), [kornia-rs #1588](https://github.com/kornia/kornia-rs/issues/1588) | L2: the same scores from one process, no Python; L4: finalisation ≤ 10 % of the recording on 2 cores |
+| **T5 Submission** | per-challenge scoring, Moving platform, uploads | [#305](https://github.com/kornia/kornia-slam/issues/305), [#78](https://github.com/kornia/kornia-slam/issues/78), [#326](https://github.com/kornia/kornia-slam/issues/326) | L3: first Short submission; L5: top 3; L6: #1 |
+| **T6 Docs and API** | architecture, API docs, Python API | [ARCHITECTURE.md](ARCHITECTURE.md), [#336](https://github.com/kornia/kornia-slam/issues/336), [#333](https://github.com/kornia/kornia-slam/issues/333), [#334](https://github.com/kornia/kornia-slam/issues/334), [#335](https://github.com/kornia/kornia-slam/issues/335), [#330](https://github.com/kornia/kornia-slam/issues/330) | ARCHITECTURE.md on `main`; `cargo doc` clean with `missing_docs`; `pip install kornia-slam` runs EuRoC VIO from Python |
+
+Each track's code is listed in [ARCHITECTURE.md](ARCHITECTURE.md), "Where each roadmap track
+touches the code".
+
+### Milestones
+
+| milestone | exit line |
+|---|---|
+| M1 | EuRoC sum under fair Basalt's 1.198, timestamp-paced on 2 cores, no more late frames than Basalt, faster than Basalt |
+| L1 | hard sequences out of the wrong basin, offline chain: local mean ≥ 68.5 |
+| L2 | the same scores from one process, no Python: each challenge within 3 of L1 |
+| L3 | first test-set submission, Short challenge, accepted by the evaluator |
+| L4 | finalisation within 10 % of the recording on 2 cores, 10 of 10 sequences |
+| L5 | top 3: category mean above third place (78.3 on 2026-12-08) |
+| L6 | #1: category mean above the top entry (81.2 on 2026-12-08) |
+
+### Order
+
+```mermaid
+flowchart LR
+    T0["T0 Open the work"] --> T1["T1 Shared frontend"]
+    T0 --> T3["T3 Refiner accuracy"]
+    T1 --> T2["T2 Never-reset rig VIO"]
+    T3 --> T2
+    T2 --> T4["T4 Refiner on-device"]
+    T4 --> T5["T5 Submission"]
+    T0 -.-> T6a["T6 Architecture and API docs"]
+    T2 -.-> T6b["T6 Python API"]
+```
+
+- Critical path: T0, then T1 and T3 in parallel, then T2, T4 and T5.
+- T3 runs on the offline chain now. It does not wait for T2 or T4.
+- T6's architecture and API docs land with T0: a new contributor reads them first. The Python API
+  follows once the `pipeline: Vio` API is stable, after T2.
+
+## Take a task
+
+Pick by the data you have. The check command and the pass line are on each issue.
+
+| data tier | what you need | check | issues (track) |
+|---|---|---|---|
+| `data:none` | the Rust toolchain only: unit and synthetic tests | `cargo test --workspace` (CONTRIBUTING.md, Local gate) | [#303](https://github.com/kornia/kornia-slam/issues/303) (T1), [#308](https://github.com/kornia/kornia-slam/issues/308) (T1), [#166](https://github.com/kornia/kornia-slam/issues/166) (T4), [#336](https://github.com/kornia/kornia-slam/issues/336), [#333](https://github.com/kornia/kornia-slam/issues/333), [#334](https://github.com/kornia/kornia-slam/issues/334), [#335](https://github.com/kornia/kornia-slam/issues/335) (T6), [#318](https://github.com/kornia/kornia-slam/issues/318), [#279](https://github.com/kornia/kornia-slam/issues/279) |
+| `data:euroc` | the public EuRoC download | [scripts/eval/README.md](scripts/eval/README.md) | [#301](https://github.com/kornia/kornia-slam/issues/301), [#292](https://github.com/kornia/kornia-slam/issues/292), [#302](https://github.com/kornia/kornia-slam/issues/302), [#328](https://github.com/kornia/kornia-slam/issues/328) (T0); [#299](https://github.com/kornia/kornia-slam/issues/299), [#311](https://github.com/kornia/kornia-slam/issues/311), [#312](https://github.com/kornia/kornia-slam/issues/312), [#313](https://github.com/kornia/kornia-slam/issues/313), [#316](https://github.com/kornia/kornia-slam/issues/316), [#304](https://github.com/kornia/kornia-slam/issues/304) (T1); [#248](https://github.com/kornia/kornia-slam/issues/248), [#300](https://github.com/kornia/kornia-slam/issues/300) (T2); [#330](https://github.com/kornia/kornia-slam/issues/330) (T6) |
+| `data:lamaria` | the LaMAria download and the evaluator setup ([#327](https://github.com/kornia/kornia-slam/issues/327), [#286](https://github.com/kornia/kornia-slam/issues/286)) | `scripts/lamaria/check.sh <seq> [window]` | [#286](https://github.com/kornia/kornia-slam/issues/286), [#305](https://github.com/kornia/kornia-slam/issues/305), [#327](https://github.com/kornia/kornia-slam/issues/327) (T0); [#290](https://github.com/kornia/kornia-slam/issues/290), [#325](https://github.com/kornia/kornia-slam/issues/325), [#214](https://github.com/kornia/kornia-slam/issues/214) (T2); [#289](https://github.com/kornia/kornia-slam/issues/289), [#288](https://github.com/kornia/kornia-slam/issues/288), [#322](https://github.com/kornia/kornia-slam/issues/322), [#323](https://github.com/kornia/kornia-slam/issues/323), [#324](https://github.com/kornia/kornia-slam/issues/324), [#249](https://github.com/kornia/kornia-slam/issues/249), [#68](https://github.com/kornia/kornia-slam/issues/68) (T3); [#306](https://github.com/kornia/kornia-slam/issues/306), [#307](https://github.com/kornia/kornia-slam/issues/307), [#291](https://github.com/kornia/kornia-slam/issues/291), [#287](https://github.com/kornia/kornia-slam/issues/287) (T4); [#78](https://github.com/kornia/kornia-slam/issues/78), [#326](https://github.com/kornia/kornia-slam/issues/326) (T5) |
+
+- Comment on the issue before you start, so work does not overlap (CONTRIBUTING.md, Ask to be
+  assigned).
+- EuRoC M2 measurements, after T1: [#285](https://github.com/kornia/kornia-slam/issues/285), [#314](https://github.com/kornia/kornia-slam/issues/314), [#315](https://github.com/kornia/kornia-slam/issues/315).
+
+## Rules
+
+- No GPS.
+- No joint solve over several sequences.
+- No learned features.
+- Calibration per recording.
+- At most 4 cores while recording.
 
 ## How we work
 
@@ -70,8 +146,8 @@ are native GitHub "blocked by" relationships, which also link issues in other re
   prediction in the issue. A better number without a reason is not a fix.
 - **Opt-in knobs.** New behaviour ships behind a config knob that defaults to the old
   behaviour. Defaults stay bit-identical.
-- **Promotion via [#226](https://github.com/kornia/kornia-slam/issues/226).** A knob is
-  promoted into a shipped config, or deleted, only after dataset runs tracked there.
+- **Promotion via [#226](https://github.com/kornia/kornia-slam/issues/226).** A knob is promoted into a shipped config, or deleted, only after
+  dataset runs tracked there.
 - **Scoreboard.** A PR that changes accuracy or speed reports the [STATUS.md](STATUS.md)
   rows it moves, base against branch, with the commands used. A merged change updates them.
 - **General purpose.** A new rig or dataset needs only its sensor model (calibration, IMU
@@ -83,55 +159,68 @@ are native GitHub "blocked by" relationships, which also link issues in other re
 - **Reference before the next lever.** When a lever fails, compare with a known-good external
   system (swap tracks or seeds) before trying another lever.
 
+## Lanes
+
+Lanes are issue labels. They sort issues by kind; the tracks above rank them.
+
+- `lane:lamaria`, `lane:accuracy`, `lane:realtime`, `lane:reviewable`, `lane:upstream`: as before.
+- `lane:slam` ([open](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Alane%3Aslam)):
+  `pipeline: OrbSlam` work. Off the goal path, lower review priority.
+- General kernels (solvers, camera models, image ops) move to
+  [kornia-rs](https://github.com/kornia/kornia-rs): one implementation for every kornia user.
+
+## SLAM items (`lane:slam`)
+
+These act on `pipeline: OrbSlam`. They move the SLAM column of the EuRoC table, not the goal.
+
+- real time without losing V1_03: [#259](https://github.com/kornia/kornia-slam/issues/259), [#257](https://github.com/kornia/kornia-slam/issues/257);
+- match search after a frame gap: [#251](https://github.com/kornia/kornia-slam/issues/251);
+- velocity write-back bound: [#250](https://github.com/kornia/kornia-slam/issues/250);
+- stereo depth noise: [#249](https://github.com/kornia/kornia-slam/issues/249) (also T3, because it touches the global VI-BA problem);
+- map culling against the reference keyframe: [#144](https://github.com/kornia/kornia-slam/issues/144);
+- keyframe management in one module: [#159](https://github.com/kornia/kornia-slam/issues/159);
+- hot-path allocations and local BA cost: [#177](https://github.com/kornia/kornia-slam/issues/177), [#178](https://github.com/kornia/kornia-slam/issues/178);
+- system refactors: [#232](https://github.com/kornia/kornia-slam/issues/232), [#233](https://github.com/kornia/kornia-slam/issues/233);
+- thresholds from the sensor model: [#252](https://github.com/kornia/kornia-slam/issues/252);
+- loop closing follow-ups: [#256](https://github.com/kornia/kornia-slam/issues/256), [#310](https://github.com/kornia/kornia-slam/issues/310);
+- loop recognition off the tracking thread: [#254](https://github.com/kornia/kornia-slam/issues/254) (part B).
+
 ## Longer term
 
-- GPU acceleration of the per-frame hot paths (feature extraction, matching, KLT), starting
-  with the KLT frontend from Rerun's
-  [slam-rs](https://github.com/rerun-io/examples-monorepo/tree/main/packages/slam-rs)
-- Match ORB-SLAM3 on trajectory accuracy and tracking robustness
-- Pluggable feature frontend for non-ORB and learned features, e.g. XFeat ([#49](https://github.com/kornia/kornia-slam/issues/49))
-- Pluggable place recognition, including learned global descriptors such as DINOv3 ([#48](https://github.com/kornia/kornia-slam/issues/48))
-- Multi-camera rigs (2+ cameras) ([#138](https://github.com/kornia/kornia-slam/issues/138))
-- [Atlas](https://github.com/kornia/kornia-slam/issues/59), a manifold-native estimation and
-  factor-graph foundation for BA, VI-BA and pose-graph optimization
-- Per-sensor input API ([#163](https://github.com/kornia/kornia-slam/issues/163))
-- Pixi environment for reproducible builds ([#77](https://github.com/kornia/kornia-slam/issues/77))
-- ROS 2 integration via [ros2_rust](https://github.com/ros2-rust/ros2_rust) ([#75](https://github.com/kornia/kornia-slam/issues/75))
-- RGB-D, LiDAR and GNSS estimators, and estimator fusion in odometry ([#186](https://github.com/kornia/kornia-slam/issues/186))
-- Map representations beyond sparse landmarks: dense, TSDF, voxel, Gaussian splats ([#141](https://github.com/kornia/kornia-slam/issues/141))
-- Embedded compute targets alongside desktop and server
-- A map server that exposes pose and map queries over MCP
-- Agentic SLAM: agents that monitor subsystems at runtime, switch strategies and tune parameters
+Parked under `vision`, not on the goal path:
+
+- learned features and place recognition: XFeat [#49](https://github.com/kornia/kornia-slam/issues/49), DINOv3 descriptors [#48](https://github.com/kornia/kornia-slam/issues/48), CLIDD [#262](https://github.com/kornia/kornia-slam/issues/262);
+- dynamic-object-aware tracking [#139](https://github.com/kornia/kornia-slam/issues/139);
+- dense and TSDF maps from fixed poses [#141](https://github.com/kornia/kornia-slam/issues/141);
+- monocular metric scale [#71](https://github.com/kornia/kornia-slam/issues/71);
+- line features for low-texture scenes [#164](https://github.com/kornia/kornia-slam/issues/164);
+- multi-sensor fusion and range odometry [#186](https://github.com/kornia/kornia-slam/issues/186), [#196](https://github.com/kornia/kornia-slam/issues/196);
+- a map anchored to the pose graph (submaps, save and load) [#187](https://github.com/kornia/kornia-slam/issues/187);
+- Atlas, a manifold-native estimation foundation [#59](https://github.com/kornia/kornia-slam/issues/59);
+- GPU acceleration of the per-frame hot paths;
+- ROS 2 integration;
+- embedded compute targets;
+- a map server that exposes pose and map queries over MCP.
 
 ## Done
 
-The [#180 stack](https://github.com/kornia/kornia-slam/pull/180) (PRs [#209](https://github.com/kornia/kornia-slam/pull/209) to [#247](https://github.com/kornia/kornia-slam/pull/247)) landed on main:
-
-- [#180](https://github.com/kornia/kornia-slam/pull/180) split into stacked, reviewable PRs
-- General kernels moved to kornia-rs: Fisheye624, `Pose3d::camera_centre`, two-camera
-  triangulation, rig PnP, analytic pose refine, dense Cholesky and Schur complement, table
-  remap, GFTT and sub-pixel corners, window-only LK
-- Opt-in, awaiting promotion in [#226](https://github.com/kornia/kornia-slam/issues/226):
-  pose-inertial tracking, coast-speed gate, background loop closing, keyframe growth on the
-  mapping worker, flow-first tracking, relocalization while lost and into an older segment,
-  online and offline calibration states, rig tracking on raw fisheye cameras
-- Sliding-window stereo-inertial odometry as its own pipeline (`pipeline: Vio(..)`)
-- Wheel odometry factors in the local VI-BA
-
-The offline refiner for LaMAria landed in
-[#271](https://github.com/kornia/kornia-slam/pull/271) to
-[#275](https://github.com/kornia/kornia-slam/pull/275) and
-[#280](https://github.com/kornia/kornia-slam/pull/280): factory IMU clock offsets, offline
-VI-BA convergence and speed (gain-ratio damping, conditioning gate, `fix_poses`, landmark work
-on N threads, `lambda_min`), `session-build` and `densify` subcommands, and the LaMAria
-window check script.
-
-Since then: the `pipeline: Vio` EuRoC preset and its score
-([#284](https://github.com/kornia/kornia-slam/issues/284),
-[#295](https://github.com/kornia/kornia-slam/pull/295)), revisit edges as relative-pose factors
-([#294](https://github.com/kornia/kornia-slam/pull/294)), the LM step trace
-([#296](https://github.com/kornia/kornia-slam/pull/296)), and the status page
-([#297](https://github.com/kornia/kornia-slam/pull/297),
-[#298](https://github.com/kornia/kornia-slam/pull/298)).
-
-See the closing comment on [#180](https://github.com/kornia/kornia-slam/pull/180) for details.
+- The [#180 stack](https://github.com/kornia/kornia-slam/pull/180) (PRs
+  [#209](https://github.com/kornia/kornia-slam/pull/209) to
+  [#247](https://github.com/kornia/kornia-slam/pull/247)): general kernels moved to kornia-rs;
+  opt-in knobs awaiting promotion in [#226](https://github.com/kornia/kornia-slam/issues/226); `pipeline: Vio(..)`; wheel odometry factors in the
+  local VI-BA.
+- The offline refiner for LaMAria
+  ([#271](https://github.com/kornia/kornia-slam/pull/271) to
+  [#275](https://github.com/kornia/kornia-slam/pull/275),
+  [#280](https://github.com/kornia/kornia-slam/pull/280)): factory IMU clock offsets, offline
+  VI-BA convergence and speed, `session-build` and `densify`, the LaMAria window check.
+- The `pipeline: Vio` EuRoC preset and its score
+  ([#295](https://github.com/kornia/kornia-slam/pull/295)), revisit edges as relative-pose factors
+  ([#294](https://github.com/kornia/kornia-slam/pull/294)), the LM step trace
+  ([#296](https://github.com/kornia/kornia-slam/pull/296)), the status page
+  ([#297](https://github.com/kornia/kornia-slam/pull/297),
+  [#298](https://github.com/kornia/kornia-slam/pull/298)), VIO speed and paced accuracy against
+  fair Basalt ([#319](https://github.com/kornia/kornia-slam/pull/319),
+  [#320](https://github.com/kornia/kornia-slam/pull/320),
+  [#321](https://github.com/kornia/kornia-slam/pull/321)).
+- Per-sensor input API ([#163](https://github.com/kornia/kornia-slam/issues/163)) and the Pixi environment ([#77](https://github.com/kornia/kornia-slam/issues/77)).
