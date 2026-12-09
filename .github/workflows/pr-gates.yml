@@ -188,6 +188,111 @@ jobs:
           path: golden-bin
           key: golden-bin-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rustc.outputs.id }}-${{ github.sha }}
 
+  # Advisory until it has a record (no false fail in 20 runs): not a required check. No bench
+  # target in the head tree reports no-benches; none in the base only, no-benches-in-base.
+  bench:
+    name: Bench (base vs head)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      EVENT: ${{ github.event_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: head
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Base commit and relevance
+        id: base
+        run: |
+          head_sha=$(git -C head rev-parse HEAD)
+          case "$EVENT" in
+            schedule|workflow_dispatch) base_sha=$head_sha; relevant=true ;;
+            *)
+              base_sha=$(git -C head rev-parse HEAD^1)
+              if git -C head diff --name-only HEAD^1 HEAD | grep -qE \
+                  '^(crates/|apps/|Cargo\.toml$|Cargo\.lock$|\.github/workflows/pr-gates\.yml$|\.github/scripts/bench_compare\.py$)'; then
+                relevant=true
+              else
+                relevant=false
+              fi ;;
+          esac
+          aa=false; [ "$base_sha" = "$head_sha" ] && aa=true
+          { echo "sha=$base_sha"; echo "relevant=$relevant"; echo "aa=$aa"; } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        if: steps.base.outputs.relevant == 'true' && steps.base.outputs.aa != 'true'
+        with:
+          ref: ${{ steps.base.outputs.sha }}
+          path: base
+          persist-credentials: false
+
+      # One line per package with a bench target.
+      - name: Bench targets
+        id: targets
+        if: steps.base.outputs.relevant == 'true'
+        env:
+          AA: ${{ steps.base.outputs.aa }}
+        run: |
+          list() { cargo metadata --no-deps --format-version 1 --manifest-path "$1/Cargo.toml" \
+            | jq -r '[.packages[] | select(any(.targets[]; .kind | index("bench"))) | .name] | unique | .[]'; }
+          head_pkgs=$(list head)
+          base_pkgs=$head_pkgs; [ "$AA" = true ] || base_pkgs=$(list base)
+          pkgs=$(comm -12 <(sort <<< "$base_pkgs") <(sort <<< "$head_pkgs") | tr '\n' ' ')
+          echo "base: ${base_pkgs:-none}; head: ${head_pkgs:-none}; both: ${pkgs:-none}"
+          if [ -z "$head_pkgs" ]; then none=no-benches
+          elif [ -z "$pkgs" ]; then none=no-benches-in-base
+          else none=""; fi
+          { echo "pkgs=$pkgs"; echo "none=$none"; } >> "$GITHUB_OUTPUT"
+
+      - uses: ./head/.github/actions/setup-rust-cache
+        if: steps.targets.outputs.pkgs != ''
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.targets.outputs.pkgs != ''
+
+      # Rounds alternate base and head so drift of the shared runner hits both alike; a commit
+      # against itself (schedule, dispatch) runs one tree twice and measures the false-fail rate.
+      - name: cargo bench, 3 interleaved rounds
+        if: steps.targets.outputs.pkgs != ''
+        env:
+          PKGS: ${{ steps.targets.outputs.pkgs }}
+          AA: ${{ steps.base.outputs.aa }}
+        run: |
+          base=base; [ "$AA" = true ] && base=head
+          for tree in $base head; do
+            for p in $PKGS; do (cd "$tree" && cargo bench --locked -p "$p" --bench '*' --no-run); done
+          done
+          for k in 1 2 3; do
+            for side in b h; do
+              tree=head; [ "$side" = b ] && tree=$base
+              for p in $PKGS; do
+                (cd "$tree" && taskset -c 0,1 cargo bench --locked -p "$p" --bench '*' -- --save-baseline "$side$k" --noplot)
+              done
+            done
+          done
+          echo "BASE_CRITERION=$base/target/criterion" >> "$GITHUB_ENV"
+
+      - name: Verdict
+        if: always() && steps.base.outputs.relevant == 'true'
+        env:
+          NONE: ${{ steps.targets.outputs.none }}
+        run: |
+          if [ -n "$NONE" ]; then
+            python3 head/.github/scripts/bench_compare.py --none "$NONE" --out out-bench
+          else
+            python3 head/.github/scripts/bench_compare.py --base "$BASE_CRITERION" --head head/target/criterion --out out-bench
+          fi
+
+      - name: Verdict (nothing the gate covers changed)
+        if: steps.base.outputs.relevant != 'true'
+        run: python3 head/.github/scripts/bench_compare.py --none skipped --out out-bench
+
+      - name: Summary
+        if: always() && hashFiles('out-bench/summary.md') != ''
+        run: cat out-bench/summary.md >> "$GITHUB_STEP_SUMMARY"
+
   gate-scripts:
     name: Gate script tests
     runs-on: ubuntu-latest
