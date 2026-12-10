@@ -1614,7 +1614,7 @@ impl SlamSystem {
         images: &[&Image<u8, 1>],
         timestamp_sec: f64,
     ) -> Result<TrackingResult, ProcessError> {
-        let result =
+        let mut result =
             self.tracking_step(source, previous_image, current_image, images, timestamp_sec)?;
 
         if result.status == TrackingStatus::KeyframeAccepted
@@ -1684,13 +1684,11 @@ impl SlamSystem {
             );
             match init_result {
                 Some(init) => {
-                    let applied = self.apply_inertial_initialization(init, start_idx);
-                    match applied {
-                        Ok(applied) => self.resume_tracking_after_viba0(timestamp_sec, applied),
+                    if let Err(error) =
+                        self.accept_viba0(init, start_idx, timestamp_sec, &mut result)
+                    {
                         // Staying in ImuInit lets the retry throttle re-solve later.
-                        Err(error) => {
-                            debug_line!(self, "[imu_init] VIBA0 alignment refused: {error}");
-                        }
+                        debug_line!(self, "[imu_init] VIBA0 alignment refused: {error}");
                     }
                 }
                 None => {
@@ -1735,7 +1733,14 @@ impl SlamSystem {
             .map(|kf| kf.frame.pose_world_to_cam)
     }
 
-    fn resume_tracking_after_viba0(&mut self, timestamp_sec: f64, applied: AppliedInitialization) {
+    fn accept_viba0(
+        &mut self,
+        init: ImuInitResult,
+        start_idx: usize,
+        timestamp_sec: f64,
+        result: &mut TrackingResult,
+    ) -> Result<(), InertialAlignmentError> {
+        let applied = self.apply_inertial_initialization(init, start_idx)?;
         // Mirrors ORB-SLAM3: IMU is marked initialized (and tracking resumes)
         // immediately after VIBA0 succeeds — VIBA1/VIBA2 refine
         // bg/ba/scale/gravity further in the background (see
@@ -1746,6 +1751,8 @@ impl SlamSystem {
             self.dbg("[local_mapping] worker is unavailable".into());
         }
         self.apply_local_mapping_results();
+        // The caller anchors this frame against the aligned map.
+        result.pose_world_to_cam = self.state.pose_world_to_cam;
         let AppliedInitialization {
             scale,
             gravity_world: gravity,
@@ -1763,6 +1770,7 @@ impl SlamSystem {
             bg.y,
             bg.z
         );
+        Ok(())
     }
 
     /// Local BA updates keyframe state asynchronously, so the cached IMU

@@ -60,6 +60,54 @@ fn config(cameras: CameraSelection, imu: bool, loop_closing: LoopClosingMode) ->
 }
 
 #[test]
+fn viba0_returns_the_pose_in_the_aligned_map() {
+    use crate::tracking::parallax::tests::frame_seeing_points;
+
+    let mut system = SlamSystem::build(
+        config(CameraSelection::Stereo, true, LoopClosingMode::Disabled),
+        stereo_imu_rig(),
+    )
+    .unwrap();
+    let kf = 4;
+    let original = Pose3d::new(
+        kornia_algebra::Mat3F64::IDENTITY,
+        Vec3F64::new(0.3, -0.2, 0.7),
+    );
+    system
+        .map
+        .lock()
+        .unwrap()
+        .insert_keyframe(Keyframe::from_frame(frame_seeing_points(kf, original, &[])))
+        .unwrap();
+    system.state.current_keyframe_idx = Some(kf);
+    system.state.last_keyframe_idx = Some(kf);
+    system.state.pose_world_to_cam = original;
+    system.state.mode = SystemMode::ImuInit;
+    let mut result = system.frame_result(TrackingStatus::KeyframeAccepted);
+    let init = |scale| ImuInitResult {
+        scale,
+        gravity_world: Vec3F64::new(0.0, 0.0, 9.81),
+        velocities_world: vec![Vec3F64::ZERO],
+        bias: system.inertial.bias,
+    };
+    let invalid = init(0.0);
+    let valid = init(1.0);
+
+    assert!(system.accept_viba0(invalid, kf, 1.0, &mut result).is_err());
+    assert_eq!(result.pose_world_to_cam, original);
+    assert_eq!(system.state.mode, SystemMode::ImuInit);
+
+    system.accept_viba0(valid, kf, 1.0, &mut result).unwrap();
+
+    let aligned_keyframe = system.keyframe_poses_of(&[kf]).get(kf).unwrap();
+    assert_ne!(aligned_keyframe, original);
+    assert_eq!(result.pose_world_to_cam, aligned_keyframe);
+    assert_eq!(result.status, TrackingStatus::KeyframeAccepted);
+    assert_eq!(result.skip, None);
+    assert_eq!(system.state.mode, SystemMode::Tracking);
+}
+
+#[test]
 fn slam_system_refuses_a_vio_pipeline() {
     let config = SystemConfig {
         sensors: SensorSelection {
