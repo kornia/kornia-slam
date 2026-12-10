@@ -1,35 +1,113 @@
-// PR triage: one label, one comment and one board line per open pull request, recomputed from
-// the live state on every run (stateless). Called by .github/workflows/pr-triage.yml through
-// actions/github-script; never runs pull request code. Text from pull requests (titles, check
-// annotations) is data: titles are escaped, annotations parsed as strict JSON and never echoed.
+// Maintainer inbox: labels each open pull request by whose turn it is and by risk, and keeps one
+// board issue, recomputed from the live state on every run (stateless). Called by
+// .github/workflows/pr-triage.yml through actions/github-script; never runs pull request code.
+// Text from pull requests (titles, file names, patches, check annotations) is data: titles are
+// escaped, patches only pattern-matched, annotations parsed as strict JSON, and none is run.
+// This file is identical in kornia-rs and kornia-slam; differences live in triage.config.json.
 // Test: node .github/scripts/test_pr_triage.mjs
 
-export const LABELS = {
-  ready: 'triage:ready-for-human',
-  author: 'triage:needs-author',
-  blocked: 'triage:blocked',
-  stale: 'triage:stale',
-};
+export const AUTHOR = 'waiting:author';
+export const MAINTAINER = 'waiting:maintainer';
+export const PROGRESS = 'status:in-progress';
+export const RISK = 'risk:high';
+const TURNS = [AUTHOR, MAINTAINER, PROGRESS];
+const READY = 'ready-to-merge';
+const REVIEW_AGAIN = 're-review';
+const REQUESTED = 'assignment:requested';
+const UNTRIAGED = 'triage';
+const OPEN_LABELS = ['help wanted', 'good first issue'];
 export const MARK = '<!-- pr-triage -->';
 export const BOARD_MARK = '<!-- pr-triage-board -->';
-export const BOARD_TITLE = 'PR triage board';
-export const STALE_DAYS = 30;
+export const BOARD_TITLE = 'Maintainer inbox';
 const BOT = 'github-actions[bot]';
-const CODERABBIT = 'coderabbitai[bot]';
-const GOLDEN = 'Golden (default output)';
-const BENCH = 'Bench (base vs head)';
+const CODERABBIT = 'coderabbitai';
 const DAY = 24 * 3600 * 1000;
 const GOLDEN_VERDICTS = ['identical', 'changed', 'changed-allowed', 'unstable', 'invalid', 'skipped'];
 const GOLDEN_ROWS = ['identical', 'changed', 'unstable', 'error'];
 const BENCH_VERDICTS = ['no-benches', 'no-benches-in-base', 'skipped', 'ok', 'inconclusive', 'regress'];
 
 const same = (a, b) => String(a).toLowerCase() === String(b).toLowerCase();
-const gateFile = (f) => f.startsWith('.github/') || f.startsWith('scripts/eval/') || f === 'CODEOWNERS' || f.endsWith('/CODEOWNERS');
 
-// The catch-all line of CODEOWNERS: `* @a @b`.
-export function coreFromCodeowners(text) {
-  const line = text.split('\n').find(l => /^\*\s/.test(l.trim()));
-  return line ? line.trim().split(/\s+/).slice(1).map(x => x.replace(/^@/, '')).filter(x => !x.includes('/')) : [];
+// `**/` any directories, `**` anything, `*` within one path segment, `{a,b}` alternatives.
+export function globToRegExp(glob) {
+  const token = (t) => ({ '**/': '(?:.*/)?', '**': '.*', '*': '[^/]*', '{': '(?:', '}': ')', ',': '|' })[t] ?? t.replace(/[.+?^$()|[\]\\]/g, '\\$&');
+  return new RegExp(`^${glob.replace(/\*\*\/|\*\*|[\s\S]/g, token)}$`);
+}
+const matcher = (globs = []) => {
+  const all = globs.map(g => [g, globToRegExp(g)]);
+  return (file) => all.find(([, re]) => re.test(file))?.[0];
+};
+
+const COMMENT_LINE = /^[+-]\s*(?:\/\/.*)?$/;
+const changedLines = (f) => f.patch.split('\n').filter(l => /^[+-]/.test(l));
+// GitHub omits the patch of a large file; a short one is as unreadable as a missing one.
+const readable = (f) => typeof f.patch === 'string'
+  && (f.additions === undefined || changedLines(f).filter(l => l[0] === '+').length === f.additions);
+// Every changed line is blank or a `//` comment. Fails closed on Python and on an unreadable patch.
+export function onlyComments(f) {
+  if (/\.py$/i.test(f.filename) || !readable(f)) return false;
+  const changed = changedLines(f);
+  return changed.length > 0 && changed.every(l => COMMENT_LINE.test(l));
+}
+
+// Why a pull request is delicate; empty when it is not. Reasons name our globs and patterns, never
+// the pull request's own file names.
+export function riskReasons(files, changedFiles, risk) {
+  const always = matcher(risk.always), high = matcher(risk.high), exempt = matcher(risk.exempt), source = matcher(risk.source);
+  const touched = (risk.touched || []).map(p => new RegExp(p)), removed = (risk.removed || []).map(p => new RegExp(p));
+  const out = new Set();
+  if (files.length < changedFiles) out.add('not every changed file could be read');
+  for (const f of files) {
+    // A rename counts under both names, so moving a file out of the core does not hide it.
+    const names = [f.filename, f.previous_filename].filter(Boolean);
+    for (const name of names) if (always(name)) out.add(`\`${always(name)}\``);
+    const live = names.filter(name => !exempt(name));
+    if (!live.length || onlyComments(f)) continue;
+    for (const name of live) if (high(name)) out.add(`\`${high(name)}\``);
+    if (!live.some(source)) continue;
+    if (!readable(f)) { out.add('a source patch could not be read'); continue; }
+    const code = changedLines(f).filter(l => !COMMENT_LINE.test(l));
+    for (const re of touched) if (code.some(l => re.test(l.slice(1)))) out.add(`changes \`${re.source}\``);
+    // Single lines only: a change inside a signature that spans several lines is not seen.
+    // A line that comes back unchanged elsewhere in the file was moved, not removed.
+    const added = new Set(code.filter(l => l[0] === '+').map(l => l.slice(1).trim()));
+    const gone = code.filter(l => l[0] === '-').map(l => l.slice(1).trim()).filter(l => !added.has(l));
+    if (removed.some(re => gone.some(l => re.test(l)))) out.add('removes or changes a public item');
+  }
+  return [...out];
+}
+
+// The core maintainers, from the issue-assignment gate so the two never disagree.
+export function coreFromGate(yaml) {
+  const list = yaml.match(/^\s*const CORE = \[([^\]]*)\];/m);
+  const core = list ? [...list[1].matchAll(/['"]([\w-]+)['"]/g)].map(m => m[1]) : [];
+  if (!core.length) throw new Error('no core maintainers in the issue-assignment gate');
+  return core;
+}
+
+// Required checks from the rulesets and from classic branch protection; a repository may use either.
+export async function requiredChecks(github, owner, repo, branch) {
+  const { data: rules } = await github.request('GET /repos/{owner}/{repo}/rules/branches/{branch}', { owner, repo, branch, per_page: 100 });
+  const { data: info } = await github.request('GET /repos/{owner}/{repo}/branches/{branch}', { owner, repo, branch });
+  const names = [
+    ...rules.filter(r => r.type === 'required_status_checks').flatMap(r => r.parameters.required_status_checks.map(c => c.context)),
+    ...(info.protection?.required_status_checks?.contexts || []),
+  ];
+  if (!names.length) throw new Error(`no required checks found for ${branch}`);
+  return [...new Set(names)];
+}
+
+// Answers a repeated paginated read from memory: the gate's dry run and this script read the same
+// lists, and the Actions token allows about 1000 REST requests an hour per repository.
+export function remembering(github) {
+  const seen = new Map();
+  const paginate = (fn, params) => {
+    if (!seen.has(fn)) seen.set(fn, new Map());
+    const calls = seen.get(fn), key = JSON.stringify(params);
+    if (!calls.has(key)) calls.set(key, github.paginate(fn, params));
+    return calls.get(key);
+  };
+  return new Proxy(github, { get: (t, name) => (name === 'paginate' ? paginate : t[name]) });
 }
 
 // The issue-assignment gate's script: block, run as its own dispatch dry run. Reused as is so the
@@ -78,7 +156,9 @@ export async function assignmentProblems(github, context, gateYaml) {
   const ctx = { eventName: 'workflow_dispatch', repo: context.repo, payload: { inputs: { dry_run: 'true' }, sender: { login: BOT } } };
   await run(readOnly(github), ctx, core);
   const out = new Map();
+  const total = summary.match(/^Would close (\d+) pull requests/m);
   for (const m of summary.matchAll(/^- #(\d+) @(\S+) (.+)$/gm)) out.set(Number(m[1]), m[3]);
+  if (!total || Number(total[1]) !== out.size) throw new Error('could not read the assignment dry run');
   return out;
 }
 
@@ -104,116 +184,174 @@ export function parseResult(message, kind) {
   return { verdict: v.verdict, worst_slowdown: v.worst_slowdown ?? null };
 }
 
-// Titles and logins are pull request text: no markup, no mentions, bounded length.
+// Titles and logins are pull request text: no markup, no mentions, no links, bounded length.
 export function escapeText(s, max = 80) {
-  const t = String(s).replace(/[\r\n]+/g, ' ').replace(/@/g, '').replace(/[\\`*_[\]<>|#~!]/g, (c) => '\\' + c);
+  const t = String(s).replace(/[\r\n]+/g, ' ').replace(/@/g, '').replace(/[\\`*_[\]<>|#~!&]/g, (c) => '\\' + c)
+    .replace(/:(?=\/\/)/g, '\\:').replace(/www\./gi, (m) => m.slice(0, 3) + '\\.');
   return t.length > max ? t.slice(0, max - 1) + '…' : t;
 }
 
+const PR_QUERY = `query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){
+  headRefOid additions deletions changedFiles mergeable reviewDecision
+  reviewThreads(first:100){pageInfo{hasNextPage} nodes{isResolved}}
+  reviews(last:100){nodes{author{login} state submittedAt body commit{oid}}}
+  commits(last:1){nodes{commit{committedDate}}}}}}`;
+
+const AGENT_LINE = /^[\s*_]*(?:<sub>)?Posted on behalf of\b/im;
+// The agent review limit: after `limit` change requests posted by agents a person takes over, until
+// a core maintainer reviews by hand. A comment review without a body is only a thread reply, which
+// agents also post under a maintainer's login, so it does not count as that review.
+export function agentLimitReached(reviews, limit, isCore) {
+  const byAgent = (r) => AGENT_LINE.test(r.body || '');
+  const last = reviews.filter(r => r.state === 'CHANGES_REQUESTED' && byAgent(r))[limit - 1];
+  return Boolean(last) && !reviews.slice(reviews.indexOf(last) + 1)
+    .some(r => r.author && isCore(r.author.login) && !byAgent(r) && !(r.state === 'COMMENTED' && !r.body));
+}
+
+// Whether the author has answered the latest of these change requests: GitHub keeps the review
+// decision until the reviewer acts. A newer head commit or a new request to that reviewer counts.
+export function answered(requests, headDate, events) {
+  const last = requests.at(-1);
+  return Boolean(last) && (headDate > last.submittedAt || events.some(e => e.event === 'review_requested'
+    && e.created_at > last.submittedAt && last.author && e.requested_reviewer && same(last.author.login, e.requested_reviewer.login)));
+}
+
 async function gather(github, owner, repo, pr, ctx) {
-  const n = pr.number;
-  const { data: full } = await github.rest.pulls.get({ owner, repo, pull_number: n });
-  const files = (await github.paginate(github.rest.pulls.listFiles, { owner, repo, pull_number: n, per_page: 100 })).map(f => f.filename);
-  const runs = await github.paginate(github.rest.checks.listForRef, { owner, repo, ref: full.head.sha, per_page: 100 });
+  const { config } = ctx;
+  const n = pr.number, login = pr.user.login;
+  const read = (fn, params) => github.paginate(fn, { owner, repo, ...params, per_page: 100 });
+  const g = (await github.graphql(PR_QUERY, { o: owner, r: repo, n })).repository.pullRequest;
+  const sha = g.headRefOid; // the listed head may be older than the files and reviews read here
+  const files = await read(github.rest.pulls.listFiles, { pull_number: n });
+  const runs = await read(github.rest.checks.listForRef, { ref: sha });
+  const comments = await read(github.rest.issues.listComments, { issue_number: n });
+  const events = await read(github.rest.issues.listEvents, { issue_number: n });
   const latest = new Map();
   for (const r of runs) {
     const prev = latest.get(r.name);
     if (!prev || r.id > prev.id) latest.set(r.name, r);
   }
-  const reviews = await github.paginate(github.rest.pulls.listReviews, { owner, repo, pull_number: n, per_page: 100 });
-  const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: n, per_page: 100 });
-  const commits = await github.paginate(github.rest.pulls.listCommits, { owner, repo, pull_number: n, per_page: 100 });
-  const events = await github.paginate(github.rest.issues.listEvents, { owner, repo, issue_number: n, per_page: 100 });
-  const { data: waiting } = await github.rest.actions.listWorkflowRunsForRepo({ owner, repo, head_sha: full.head.sha, status: 'action_required', per_page: 1 });
-  const q = `query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){reviewDecision reviewThreads(first:100){nodes{isResolved}}}}}`;
-  const g = (await github.graphql(q, { o: owner, r: repo, n })).repository.pullRequest;
+  const missing = ctx.required.some(name => !latest.has(name));
+  // Runs held for approval start no checks, so only a missing required check can mean one.
+  const waiting = missing && (await github.rest.actions.listWorkflowRunsForRepo({ owner, repo, head_sha: sha, status: 'action_required', per_page: 1 })).data.total_count !== 0;
   const result = async (name, title, kind) => {
     const run = latest.get(name);
     if (!run) return { state: 'missing' };
     if (run.status !== 'completed') return { state: 'pending' };
-    const notes = await github.paginate(github.rest.checks.listAnnotations, { owner, repo, check_run_id: run.id, per_page: 100 });
+    const notes = await read(github.rest.checks.listAnnotations, { check_run_id: run.id });
     const note = notes.find(a => a.title === title);
     return { state: run.conclusion, parsed: note ? parseResult(note.message, kind) : null };
   };
-  const login = pr.user.login;
-  if (!ctx.merged.has(login)) {
+  if (config.comment && !ctx.merged.has(login)) {
     const { data } = await github.request('GET /search/issues', { q: `org:${owner} is:pr is:merged author:${login}`, per_page: 1 });
     ctx.merged.set(login, data.total_count);
   }
-  const rabbit = reviews.filter(r => r.user && r.user.login === CODERABBIT).pop();
-  const by = (who) => [
-    ...comments.filter(c => c.user && who(c.user.login)).map(c => c.created_at),
-    ...reviews.filter(r => r.user && who(r.user.login)).map(r => r.submitted_at),
-  ];
-  const authorDates = [...by(l => same(l, login)), ...commits.map(c => c.commit?.committer?.date), full.created_at].filter(Boolean);
-  const coreDates = by(ctx.isCore).filter(Boolean);
-  const lastLabel = events.filter(e => e.label && e.label.name === 'changes-defaults' && (e.event === 'labeled' || e.event === 'unlabeled')).pop();
+  const reviews = g.reviews.nodes;
+  const rabbits = reviews.filter(r => r.author?.login === CODERABBIT), rabbit = rabbits.at(-1);
+  const headDate = g.commits.nodes[0].commit.committedDate;
+  const asksChange = (r) => r.state === 'CHANGES_REQUESTED';
+  const authorDates = [
+    ...comments.filter(c => c.user && same(c.user.login, login)).map(c => c.created_at),
+    ...reviews.filter(r => r.author && same(r.author.login, login)).map(r => r.submittedAt),
+    headDate,
+    pr.created_at,
+  ].filter(Boolean);
+  const labelled = (name, kinds) => events.filter(e => e.label && e.label.name === name && kinds.includes(e.event)).pop();
+  const lastDefaults = labelled(config.defaultsLabel, ['labeled', 'unlabeled']);
   return {
-    pr: full, files, latest, reviews, comments, events,
-    golden: await result(GOLDEN, 'golden-result', 'golden'),
-    bench: await result(BENCH, 'bench-result', 'bench'),
-    waiting: waiting.total_count > 0,
+    pr, files, latest, comments, waiting,
+    additions: g.additions, deletions: g.deletions, changedFiles: g.changedFiles, mergeable: g.mergeable,
+    // This workflow's own run does not count: it is always in progress here.
+    running: runs.some(r => r.status !== 'completed' && !(r.details_url || '').includes(`/runs/${ctx.runId}/`)),
+    golden: config.goldenCheck ? await result(config.goldenCheck, 'golden-result', 'golden') : null,
+    bench: config.benchCheck ? await result(config.benchCheck, 'bench-result', 'bench') : null,
     reviewDecision: g.reviewDecision,
+    answered: answered(reviews.filter(asksChange), headDate, events),
     unresolved: g.reviewThreads.nodes.filter(t => !t.isResolved).length,
+    threadsUnread: g.reviewThreads.pageInfo.hasNextPage,
     merged: ctx.merged.get(login),
-    rabbit: rabbit ? { state: rabbit.state, onHead: rabbit.commit_id === full.head.sha } : null,
+    rabbit: rabbit ? { state: rabbit.state, onHead: rabbit.commit?.oid === sha, answered: answered(rabbits.filter(asksChange), headDate, events) } : null,
+    agentLimit: agentLimitReached(reviews, config.agentReviewLimit, ctx.isCore),
     lastAuthor: authorDates.sort().pop(),
-    lastCore: coreDates.sort().pop() || null,
-    defaultsDroppedByBot: Boolean(lastLabel && lastLabel.event === 'unlabeled' && lastLabel.actor && lastLabel.actor.login === BOT),
+    defaultsDroppedByBot: lastDefaults?.event === 'unlabeled' && lastDefaults.actor?.login === BOT,
+    riskByBot: labelled(RISK, ['labeled'])?.actor?.login === BOT,
   };
 }
 
-// The label and the rows of the comment for one non-core pull request.
-export function classify(info, { required, assignment, now, mainBranch }) {
+const verdict = (r) => (r.parsed ? r.parsed.verdict : ['missing', 'pending'].includes(r.state) ? r.state : 'unreadable');
+
+// Whose turn one outside pull request is, its risk, and the rows of its comment. `pending` holds
+// what nobody acts on but still keeps a pull request out of the quick merges.
+export function classify(info, { config, required, assignment, now, mainBranch }) {
   const { pr } = info;
-  const blocked = [], author = [], maintainer = [];
-  const rows = [];
+  const blocked = [], author = [], maintainer = [], pending = [], rows = [];
   const labels = pr.labels.map(l => l.name);
+  const gate = matcher(config.gateFiles), dependency = matcher(config.dependencyFiles);
   if (labels.includes('status:blocked')) blocked.push('labelled `status:blocked`');
   if (pr.base.ref !== mainBranch) blocked.push(`base is \`${escapeText(pr.base.ref, 40)}\`, not \`${mainBranch}\``);
   if (assignment) blocked.push(`assignment: ${escapeText(assignment, 160)}`);
-  const gates = info.files.filter(gateFile);
-  if (gates.length) maintainer.push(`edits gate files (${gates.length}): a core maintainer reviews them; golden and bench results are not trusted`);
+  const gates = info.files.filter(f => [f.filename, f.previous_filename].some(name => name && gate(name)));
+  if (gates.length) maintainer.push(`edits gate files (${gates.length}): its own check results are not trusted`);
+  if (info.agentLimit) maintainer.unshift('agent review limit reached');
   if (info.waiting) maintainer.push('a workflow run awaits a maintainer\'s approval');
-  if (pr.draft) author.push('draft');
   for (const name of required) {
     const run = info.latest.get(name);
-    const state = !run ? 'missing' : run.status !== 'completed' ? 'pending' : run.conclusion;
+    const state = !run ? (info.running ? 'pending' : 'missing') : run.status !== 'completed' ? 'pending' : run.conclusion;
     rows.push([name, state, 'required']);
-    if (state !== 'success' && state !== 'pending' && state !== 'skipped' && state !== 'neutral' && !info.waiting) author.push(`required check ${name}: ${state}`);
+    if (state === 'pending') pending.push(`${name}: pending`);
+    else if (!['success', 'skipped', 'neutral'].includes(state) && !(state === 'missing' && info.waiting)) author.push(`required check ${name}: ${state}`);
   }
   const trusted = gates.length === 0;
-  const g = info.golden;
-  const gv = g.parsed ? g.parsed.verdict : g.state === 'missing' || g.state === 'pending' ? g.state : 'unreadable';
-  const gdetail = !trusted ? 'not trusted: the PR edits gate files'
-    : g.parsed && g.parsed.first_diff_line ? `first differing pose: line ${g.parsed.first_diff_line}` : '';
-  rows.push([GOLDEN, gv, gdetail]);
-  if (trusted && ['changed', 'invalid', 'unstable', 'unreadable'].includes(gv) && g.state !== 'pending') author.push(`golden: ${gv}`);
-  const b = info.bench;
-  const bv = b.parsed ? b.parsed.verdict : b.state === 'missing' || b.state === 'pending' ? b.state : 'unreadable';
-  rows.push([BENCH, bv, !trusted ? 'not trusted: the PR edits gate files' : 'advisory']);
-  if (trusted && bv === 'regress') author.push('bench: regression');
-  if (pr.mergeable === false) author.push('merge conflict');
-  if (info.reviewDecision === 'CHANGES_REQUESTED') author.push('open change request');
-  if (info.rabbit && info.rabbit.state === 'CHANGES_REQUESTED') author.push('CodeRabbit requested changes');
-  if (info.unresolved > 0) author.push(`${info.unresolved} unresolved review threads`);
+  const golden = info.golden && verdict(info.golden);
+  if (golden) {
+    const line = info.golden.parsed?.first_diff_line;
+    rows.push([config.goldenCheck, golden, !trusted ? 'not trusted: the PR edits gate files' : line ? `first differing pose: line ${line}` : '']);
+    if (trusted && ['changed', 'invalid', 'unstable', 'unreadable'].includes(golden)) author.push(`golden: ${golden}`);
+    if (['missing', 'pending'].includes(golden)) pending.push(`golden: ${golden}`);
+  }
+  if (info.bench) {
+    rows.push([config.benchCheck, verdict(info.bench), !trusted ? 'not trusted: the PR edits gate files' : 'advisory']);
+    if (trusted && verdict(info.bench) === 'regress') author.push('bench: regression');
+  }
+  if (info.mergeable === 'CONFLICTING') author.push('merge conflict');
+  else if (info.mergeable !== 'MERGEABLE') pending.push('mergeability unknown');
+  const settled = !info.threadsUnread && info.unresolved === 0;
+  const requests = [
+    info.reviewDecision === 'CHANGES_REQUESTED' && ['open change request', info.answered],
+    info.rabbit?.state === 'CHANGES_REQUESTED' && ['CodeRabbit requested changes', info.rabbit.answered],
+  ].filter(Boolean);
+  for (const [text, done] of requests) if (!settled || !done) author.push(text);
+  if (requests.length && settled && requests.every(([, done]) => done)) pending.unshift(REVIEW_AGAIN);
+  if (info.threadsUnread) author.push('over 100 review threads');
+  else if (info.unresolved > 0) author.push(`${info.unresolved} unresolved review threads`);
   rows.push(['CodeRabbit', info.rabbit ? info.rabbit.state.toLowerCase() : 'none', info.rabbit && !info.rabbit.onHead ? 'on an older commit' : '']);
-  rows.push(['Size', `+${pr.additions} -${pr.deletions}`, `${pr.changed_files} files`]);
+  rows.push(['Size', `+${info.additions} -${info.deletions}`, `${info.changedFiles} files`]);
   rows.push(['Merged PRs in the org', String(info.merged), '']);
-  const inactive = (now - Date.parse(info.lastAuthor)) / DAY >= STALE_DAYS;
-  let label;
-  // Gate-file edits and runs awaiting approval block too: only a maintainer can clear them.
-  if (blocked.length || maintainer.length) label = LABELS.blocked;
-  else if (author.length) label = inactive ? LABELS.stale : LABELS.author;
-  else label = LABELS.ready;
-  return { label, blocked, author, maintainer, rows };
+
+  const risk = riskReasons(info.files, info.changedFiles, config.risk);
+  if (['changed', 'changed-allowed'].includes(golden)) risk.push(`golden: ${golden}`);
+  const riskFound = risk.length > 0;
+  if (!riskFound && labels.includes(RISK) && !info.riskByBot) risk.push('labelled by a person');
+
+  const label = pr.draft ? PROGRESS : author.length && !info.agentLimit ? AUTHOR : MAINTAINER;
+  const inactive = (now - Date.parse(info.lastAuthor)) / DAY >= config.staleDays;
+  const state = pr.draft ? 'draft' : info.agentLimit ? 'maintainer' : blocked.length ? 'blocked'
+    : author.length ? (inactive ? 'stale' : 'author') : maintainer.length ? 'maintainer' : 'ready';
+  return {
+    label, state, blocked, author, maintainer, pending, rows, risk, riskFound, golden,
+    dependencies: info.files.some(f => dependency(f.filename)),
+    size: info.additions + info.deletions,
+    merge: state === 'ready' && !pending.length && labels.includes(READY),
+  };
 }
 
 const NEXT = {
-  [LABELS.ready]: 'Next: a maintainer reviews this pull request.',
-  [LABELS.author]: 'Next: the author fixes the items above.',
-  [LABELS.stale]: `Next: the author fixes the items above; nothing from the author for ${STALE_DAYS} days.`,
-  [LABELS.blocked]: 'Next: resolve the blocking items above first.',
+  ready: 'Next: a maintainer reviews this pull request.',
+  maintainer: 'Next: a maintainer clears the items above.',
+  draft: 'Next: the author marks it ready for review.',
+  author: 'Next: the author fixes the items above.',
+  stale: 'Next: the author fixes the items above; it has been quiet for a while.',
+  blocked: 'Next: resolve the blocking items above first.',
 };
 
 export function commentBody(c, droppedDefaults) {
@@ -223,30 +361,104 @@ export function commentBody(c, droppedDefaults) {
   for (const x of c.blocked) lines.push(`- Blocked: ${x}`);
   for (const x of c.maintainer) lines.push(`- Maintainer: ${x}`);
   for (const x of c.author) lines.push(`- Author: ${x}`);
-  if (droppedDefaults) lines.push('- `changes-defaults` was removed after a push by an account that is not a core maintainer; a core maintainer adds it again after checking the new commits.');
-  lines.push('', `Label: \`${c.label}\`. ${NEXT[c.label]}`, '', '<sub>Recomputed on every pull request event, check run and daily; this comment is edited in place.</sub>');
+  for (const x of c.risk) lines.push(`- High risk: ${x}`);
+  if (droppedDefaults) lines.push('- The label that allows changed defaults was removed after a push by an account that is not a core maintainer; a core maintainer adds it again after checking the new commits.');
+  lines.push('', `Label: \`${c.label}\`. ${NEXT[c.state]}`, '', '<sub>Recomputed by the PR triage workflow; this comment is edited in place.</sub>');
   return lines.join('\n');
 }
 
-export function boardBody(entries) {
-  const line = (e) => `- #${e.number} ${escapeText(e.title)} (${escapeText(e.login, 40)})${e.why ? ': ' + escapeText(e.why, 120) : ''}`;
-  const section = (title, list) => [`### ${title} (${list.length})`, '', ...(list.length ? list.map(line) : ['- none']), ''];
-  const by = (pred) => entries.filter(pred).sort((a, b) => a.number - b.number);
+const day = (date) => (date ? date.slice(0, 10) : 'an unknown date');
+const byDate = (a, b) => (a.since || '').localeCompare(b.since || '') || a.number - b.number;
+
+function conflicts(names) {
+  const has = (l) => names.includes(l);
+  const status = names.filter(l => l.startsWith('status:'));
   return [
-    BOARD_MARK, '## Open pull requests by whose turn it is', '',
-    ...section('Ready for human', by(e => e.label === LABELS.ready)),
-    ...section('Needs a maintainer action', by(e => e.maintainerAction)),
-    ...section('Needs author', by(e => e.label === LABELS.author)),
-    ...section('Blocked', by(e => e.label === LABELS.blocked && !e.maintainerAction)),
-    ...section('Stale', by(e => e.label === LABELS.stale)),
-    ...section('Core maintainers', by(e => e.core)),
+    ...OPEN_LABELS.filter(l => has(RISK) && has(l)).map(l => `\`${RISK}\` and \`${l}\``),
+    ...(has('good first issue') && has('agent-ready') ? ['`good first issue` and `agent-ready`'] : []),
+    ...(status.length > 1 ? [`${status.length} status labels`] : []),
+  ];
+}
+
+// The issue sections of the board: asks, untriaged, lapsed assignments and label conflicts.
+export async function issueLists(github, { owner, repo, issues, pulls, isCore, config, now }) {
+  const open = issues.map(i => ({ number: i.number, title: i.title, names: i.labels.map(l => l.name ?? l), user: i.user, created: i.created_at, assignees: i.assignees.map(a => a.login) }));
+  // Any mention counts as a link: a missed lapse costs less than a wrong one.
+  const linked = (i) => {
+    const re = new RegExp(`(?:^|[^\\w/])#${i.number}\\b|\\b${owner}/${repo}(?:#|/issues/)${i.number}\\b`, 'i');
+    return pulls.some(p => same(p.user.login, i.login) && re.test(p.body || ''));
+  };
+  const recent = (date) => now - Date.parse(date) <= config.lapseDays * DAY;
+  // One REST read per issue: a batched GraphQL timeline query drops events without an error.
+  const dated = async (list, pred) => {
+    const out = [];
+    for (const i of list) {
+      const events = await github.paginate(github.rest.issues.listEvents, { owner, repo, issue_number: i.number, per_page: 100 });
+      out.push({ ...i, since: events.filter(e => pred(e, i)).map(e => e.created_at).sort().pop() });
+    }
+    return out;
+  };
+  const asks = await dated(open.filter(i => i.names.includes(REQUESTED)), e => e.event === 'labeled' && e.label?.name === REQUESTED);
+  const held = open.flatMap(i => i.assignees.filter(a => !isCore(a)).map(login => ({ ...i, login }))).filter(i => !recent(i.created) && !linked(i));
+  const lapsed = await dated(held, (e, i) => e.event === 'assigned' && e.assignee && same(e.assignee.login, i.login));
+  return {
+    asks: asks.map(i => ({ ...i, note: `asked ${day(i.since)}${i.names.includes(RISK) ? ', **hand-assign only**' : ''}` })).sort(byDate),
+    untriaged: open.filter(i => !i.assignees.length && (i.names.includes(UNTRIAGED) || (!i.names.length && !isCore(i.user.login)))),
+    lapsed: lapsed.filter(i => !recent(i.since)).map(i => ({ ...i, note: `assigned ${day(i.since)}` })).sort(byDate),
+    conflicts: open.map(i => ({ ...i, note: conflicts(i.names).join('; ') })).filter(i => i.note),
+  };
+}
+
+const goldenFirst = (a, b) => Number(b.golden === 'identical') - Number(a.golden === 'identical') || a.number - b.number;
+
+export function boardBody({ prs, lists, config, owner, repo, core }) {
+  const url = (kind, q) => `https://github.com/${owner}/${repo}/${kind}?q=${encodeURIComponent(`${kind === 'pulls' ? 'is:pr' : 'is:issue'} is:open ${q}`)}`;
+  const cap = config.sectionCap;
+  const line = (e) => `- #${e.number} ${escapeText(e.title)}${e.login ? ` (${escapeText(e.login, 40)})` : ''}${e.note ? `: ${e.note}` : ''}`;
+  const section = (title, list, more) => [
+    `### ${title} (${list.length})`, '', ...(list.length ? list.slice(0, cap).map(line) : ['- none']),
+    ...(list.length > cap ? [`- [+${list.length - cap} more](${more})`] : []), '',
+  ];
+  const numbers = (list) => (list.length ? `: ${list.slice(0, cap).map(e => `#${e.number}${e.pending.includes(REVIEW_AGAIN) ? ` (${REVIEW_AGAIN})` : ''}`).join(' ')}${list.length > cap ? ` +${list.length - cap} more` : ''}` : '');
+  const outside = prs.filter(p => !p.core).sort((a, b) => a.number - b.number);
+  const review = (p) => ({ ...p, note: [p.merge && '**ready to merge**', p.risk.length && p.golden && `golden ${p.golden}`, `+${p.additions} -${p.deletions}`, p.dependencies && 'changes dependencies', ...p.pending.filter(x => !(p.risk.length && x.startsWith('golden')))].filter(Boolean).join(', ') });
+  const ready = outside.filter(p => p.state === 'ready').map(review);
+  const low = ready.filter(p => !p.risk.length), high = ready.filter(p => p.risk.length);
+  const isQuick = (p) => !p.pending.length && !p.dependencies && p.size <= config.quickLines;
+  const waiting = outside.filter(p => p.state === 'author').map(p => ({ ...p, note: [p.author[0], ...p.maintainer].join('; ') }));
+  const state = (s) => outside.filter(p => p.state === s);
+  const others = waiting.filter(p => !p.risk.length), drafts = state('draft'), cores = prs.filter(p => p.core);
+  const mine = `label:"${MAINTAINER}"`, theirs = `label:"${AUTHOR}"`;
+  return [
+    BOARD_MARK, 'Outside pull requests and issues that need a core maintainer, most useful first.', '',
+    ...section('Quick merges', low.filter(isQuick).sort((a, b) => a.size - b.size || a.number - b.number), url('pulls', `${mine} -label:"${RISK}"`)),
+    ...section('Other low-risk pull requests', low.filter(p => !isQuick(p)), url('pulls', `${mine} -label:"${RISK}"`)),
+    ...section('High-risk pull requests ready for review', high.sort(goldenFirst), url('pulls', `${mine} label:"${RISK}"`)),
+    ...section('Needs a maintainer action', state('maintainer').map(p => ({ ...p, note: [...p.maintainer, ...p.pending.filter(x => x === REVIEW_AGAIN)].join('; ') })), url('pulls', mine)),
+    ...section('Assignment requests', lists.asks, url('issues', `label:"${REQUESTED}"`)),
+    ...section('Untriaged issues', lists.untriaged, url('issues', `label:"${UNTRIAGED}"`)),
+    ...section('Lapsed assignments', lists.lapsed, url('issues', 'assignee:*')),
+    ...section('Label conflicts', lists.conflicts, url('issues', `label:"${RISK}","good first issue"`)),
+    ...section('High-risk pull requests waiting on their author', waiting.filter(p => p.risk.length), url('pulls', `${theirs} label:"${RISK}"`)),
+    '### Not waiting on a maintainer', '',
+    `- [Other pull requests waiting on their author](${url('pulls', `${theirs} -label:"${RISK}"`)}): ${others.length}`,
+    `- [Drafts](${url('pulls', `label:"${PROGRESS}"`)}): ${drafts.length}`,
+    `- Blocked (${state('blocked').length})${numbers(state('blocked'))}`,
+    `- Stale, no author activity for ${config.staleDays} days (${state('stale').length})${numbers(state('stale'))}`,
+    `- [Core maintainers](${url('pulls', core.map(c => `author:${c}`).join(' '))}) and bots: ${cores.length}`, '',
     '<sub>Maintained by the PR triage workflow; edits are overwritten.</sub>',
   ].join('\n');
 }
 
-export async function triage({ github, context, core, gateYaml, live, now = Date.now() }) {
+// Counts every HTTP request the client sends, pages included.
+function countRequests(github) {
+  const count = { rest: 0, graphql: 0 };
+  github.hook?.before('request', (o) => { count[/\/graphql$/.test(o.url) ? 'graphql' : 'rest']++; });
+  return count;
+}
+
+export async function triage({ github: client, context, core, gateYaml, config, live, now = Date.now() }) {
   const { owner, repo } = context.repo;
-  const mainBranch = context.payload?.repository?.default_branch || 'main';
   const log = [];
   let writes = 0;
   const write = async (what, fn) => {
@@ -254,52 +466,69 @@ export async function triage({ github, context, core, gateYaml, live, now = Date
     writes++;
     if (live) return fn();
   };
-  const { data: owners } = await github.rest.repos.getContent({ owner, repo, path: '.github/CODEOWNERS', ref: mainBranch });
-  const CORE = coreFromCodeowners(Buffer.from(owners.content, 'base64').toString('utf8'));
+  const removeLabel = (n, name) => write(`remove ${name} from #${n}`, async () => {
+    try {
+      await client.rest.issues.removeLabel({ owner, repo, issue_number: n, name });
+    } catch (e) {
+      if (e.status !== 404) throw e; // already gone
+    }
+  });
+  const CORE = coreFromGate(gateYaml);
   const isCore = (l) => CORE.some(c => same(c, l));
-  const { data: rules } = await github.request('GET /repos/{owner}/{repo}/rules/branches/{branch}', { owner, repo, branch: mainBranch });
-  const required = rules.filter(r => r.type === 'required_status_checks')
-    .flatMap(r => r.parameters.required_status_checks.map(c => c.context));
-  let assignment = new Map();
-  try {
-    assignment = await assignmentProblems(github, context, gateYaml);
-  } catch (e) {
-    core.warning(`assignment dry run failed: ${e.message}`);
-  }
-  const ctx = { merged: new Map(), isCore };
-  const pulls = await github.paginate(github.rest.pulls.list, { owner, repo, state: 'open', per_page: 100 });
+  // A push by an outsider ends the approval of changed defaults. Only this run sees the push, so
+  // this comes before anything that can stop the run.
   const event = context.eventName === 'pull_request_target' ? context.payload : null;
-  const entries = [];
+  const revoked = event?.action === 'synchronize' && !isCore(event.sender.login)
+    && event.pull_request.labels.some(l => l.name === config.defaultsLabel) ? event.pull_request.number : null;
+  if (revoked) await removeLabel(revoked, config.defaultsLabel);
+  // Free to read. Stopping here leaves the hourly budget to the workflows that gate pull requests.
+  const { remaining } = (await client.request('GET /rate_limit')).data.resources.core;
+  if (!(remaining >= config.minRemaining)) {
+    await core.summary.addRaw(`### PR triage: skipped\n\n${remaining} REST requests left this hour, ${config.minRemaining} needed. No pull request was read.\n\n${log.map(l => `- ${l}`).join('\n')}\n`).write();
+    return { writes, log, board: null, requests: { rest: 0, graphql: 0 } };
+  }
+  const requests = countRequests(client);
+  const github = remembering(client);
+  const mainBranch = context.payload?.repository?.default_branch || 'main';
+  const addLabel = (n, name) => write(`add ${name} to #${n}`, () => github.rest.issues.addLabels({ owner, repo, issue_number: n, labels: [name] }));
+  const required = await requiredChecks(github, owner, repo, mainBranch);
+  if (!config.risk?.high?.length) throw new Error('no risk globs in the triage config');
+  // A failed assignment run throws too: without it a pull request the gate would close looks ready.
+  const assignment = await assignmentProblems(github, context, gateYaml);
+  const ctx = { config, required, isCore, merged: new Map(), runId: context.runId };
+  const pulls = await github.paginate(github.rest.pulls.list, { owner, repo, state: 'open', per_page: 100 });
+  const prs = [];
   for (const pr of pulls) {
-    const login = pr.user.login;
+    const n = pr.number, login = pr.user.login;
     const names = pr.labels.map(l => l.name);
-    const triageLabels = names.filter(l => l.startsWith('triage:') && Object.values(LABELS).includes(l));
+    for (const l of names.filter(l => l.startsWith('triage:'))) await removeLabel(n, l); // the retired label set
     if (isCore(login) || pr.user.type === 'Bot') {
-      for (const l of triageLabels) await write(`remove ${l} from #${pr.number}`, () => github.rest.issues.removeLabel({ owner, repo, issue_number: pr.number, name: l }));
-      entries.push({ number: pr.number, title: pr.title, login, core: true });
+      prs.push({ number: n, core: true });
       continue;
     }
     const info = await gather(github, owner, repo, pr, ctx);
-    let dropped = info.defaultsDroppedByBot;
-    if (event && event.action === 'synchronize' && event.pull_request.number === pr.number
-        && !isCore(event.sender.login) && names.includes('changes-defaults')) {
-      await write(`remove changes-defaults from #${pr.number}`, () => github.rest.issues.removeLabel({ owner, repo, issue_number: pr.number, name: 'changes-defaults' }));
-      dropped = true;
+    const dropped = info.defaultsDroppedByBot || revoked === n;
+    const c = classify(info, { config, required, assignment: assignment.get(n), now, mainBranch });
+    for (const l of names.filter(l => TURNS.includes(l) && l !== c.label)) await removeLabel(n, l);
+    if (!names.includes(c.label)) await addLabel(n, c.label);
+    if (c.riskFound && !names.includes(RISK)) await addLabel(n, RISK);
+    if (!c.riskFound && names.includes(RISK) && info.riskByBot) await removeLabel(n, RISK);
+    if (config.comment) {
+      const body = commentBody(c, dropped);
+      const mine = info.comments.find(x => x.user && x.user.login === BOT && (x.body || '').startsWith(MARK));
+      if (!mine) await write(`comment on #${n}`, () => github.rest.issues.createComment({ owner, repo, issue_number: n, body }));
+      else if (mine.body !== body) await write(`edit the comment on #${n}`, () => github.rest.issues.updateComment({ owner, repo, comment_id: mine.id, body }));
     }
-    const c = classify(info, { required, assignment: assignment.get(pr.number), now, mainBranch });
-    for (const l of triageLabels.filter(l => l !== c.label)) await write(`remove ${l} from #${pr.number}`, () => github.rest.issues.removeLabel({ owner, repo, issue_number: pr.number, name: l }));
-    if (!triageLabels.includes(c.label)) await write(`add ${c.label} to #${pr.number}`, () => github.rest.issues.addLabels({ owner, repo, issue_number: pr.number, labels: [c.label] }));
-    const body = commentBody(c, dropped);
-    const mine = info.comments.find(x => x.user && x.user.login === BOT && (x.body || '').startsWith(MARK));
-    if (!mine) await write(`comment on #${pr.number}`, () => github.rest.issues.createComment({ owner, repo, issue_number: pr.number, body }));
-    else if (mine.body !== body) await write(`edit the comment on #${pr.number}`, () => github.rest.issues.updateComment({ owner, repo, comment_id: mine.id, body }));
-    const why = [...c.blocked, ...c.maintainer, ...c.author][0] || '';
-    entries.push({ number: pr.number, title: pr.title, login, label: c.label, why, maintainerAction: c.maintainer.length > 0 && c.label === LABELS.blocked && !c.blocked.length });
-    log.push(`#${pr.number} @${login}: ${c.label}${why ? ' (' + why + ')' : ''}`);
+    prs.push({ ...c, number: n, title: pr.title, login, additions: info.additions, deletions: info.deletions });
+    const why = [...c.blocked, ...c.maintainer, ...c.author, ...c.pending].join('; ');
+    log.push(`#${n} @${login}: ${c.state}, ${c.label}${why ? ` (${why})` : ''}${c.risk.length ? `; ${RISK}: ${c.risk.join(', ')}` : ''}`);
   }
-  const board = boardBody(entries);
-  const issues = await github.paginate(github.rest.issues.listForRepo, { owner, repo, state: 'open', creator: BOT, per_page: 100 });
-  const existing = issues.find(i => !i.pull_request && (i.body || '').startsWith(BOARD_MARK));
+  const items = await github.paginate(github.rest.issues.listForRepo, { owner, repo, state: 'open', per_page: 100 });
+  const isBoard = (i) => i.user.login === BOT && (i.body || '').startsWith(BOARD_MARK);
+  const issues = items.filter(i => !i.pull_request);
+  const existing = issues.find(isBoard);
+  const lists = await issueLists(github, { owner, repo, issues: issues.filter(i => !isBoard(i)), pulls, isCore, config, now });
+  const board = boardBody({ prs, lists, config, owner, repo, core: CORE });
   if (!existing) {
     const made = await write('create the board issue', () => github.rest.issues.create({ owner, repo, title: BOARD_TITLE, body: board }));
     if (live && made) {
@@ -313,8 +542,8 @@ export async function triage({ github, context, core, gateYaml, live, now = Date
     await write(`edit the board #${existing.number}`, () => github.rest.issues.update({ owner, repo, issue_number: existing.number, body: board }));
   }
   await core.summary.addRaw([
-    `### PR triage: ${live ? 'live' : 'dry run'}`, '', `${pulls.length} open pull requests, ${writes} writes.`, '',
+    `### PR triage: ${live ? 'live' : 'dry run'}`, '', `${pulls.length} open pull requests, ${writes} writes, ${requests.rest} REST and ${requests.graphql} GraphQL requests.`, '',
     ...log.map(l => `- ${l}`), '', '<details><summary>Board</summary>', '', board, '', '</details>', '',
   ].join('\n')).write();
-  return { writes, log, board };
+  return { writes, log, board, requests };
 }
