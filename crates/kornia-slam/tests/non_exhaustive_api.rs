@@ -3,9 +3,13 @@
 //! literal of one is E0639 here, so every value below goes through a
 //! constructor, `Default` or a public field assignment.
 
+use kornia_3d::pose::Pose3d;
+use kornia_image::ImageSize;
+use kornia_slam::frame::RigFeatures;
 use kornia_slam::mapping::culling::KeyframeCullingConfig;
 use kornia_slam::mapping::map::{StillNeighbour, StillSide};
 use kornia_slam::tracking::{KeyframeEvidence, KeyframePolicy};
+use kornia_slam::{Features, Frame, RBrief};
 
 #[test]
 fn keyframe_evidence_and_culling_config_from_outside() {
@@ -43,4 +47,30 @@ fn still_neighbour_from_outside() {
     );
     assert_eq!(n, StillNeighbour::new(42, StillSide::After, 3.5));
     assert_ne!(n, StillNeighbour::new(42, StillSide::Before, 3.5));
+}
+
+#[test]
+fn frame_from_outside() {
+    let mut frame = Frame::<RBrief>::new(
+        7,
+        Features {
+            keypoints_xy: vec![[3.0, 4.0]],
+            ..Features::<RBrief>::default()
+        },
+        Pose3d::IDENTITY,
+        ImageSize {
+            width: 640,
+            height: 480,
+        },
+    );
+    frame.keypoint_colors = vec![[1, 2, 3]];
+    frame.u_right = vec![-1.0];
+    frame.depth = vec![-1.0];
+    frame.keypoints_undist = vec![[3.0, 4.0]];
+    frame.rig = RigFeatures::default();
+
+    assert_eq!(frame.idx, 7);
+    assert_eq!(frame.features.keypoints_xy, vec![[3.0, 4.0]]);
+    assert_eq!(frame.image_size.width, 640);
+    assert_eq!(frame.keypoint_colors.len(), 1);
 }
