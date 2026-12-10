@@ -5,6 +5,7 @@
   "lapseDays": 7,
   "staleDays": 30,
   "agentReviewLimit": 3,
+  "minRemaining": 200,
   "goldenCheck": "Golden (default output)",
   "benchCheck": "Bench (base vs head)",
   "defaultsLabel": "changes-defaults",
