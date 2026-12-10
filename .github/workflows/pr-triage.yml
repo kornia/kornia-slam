@@ -23,9 +23,10 @@ on:
 permissions: {}
 
 # Every run recomputes every pull request: a queued run makes an older one redundant, but a
-# running one is left to finish its writes.
+# running one is left to finish its writes. A push has its own group per pull request: its run
+# may end the approval of changed defaults, and no later run repeats that.
 concurrency:
-  group: pr-triage
+  group: pr-triage${{ github.event.action == 'synchronize' && format('-{0}', github.event.pull_request.number) || '' }}
   cancel-in-progress: false
 
 jobs:
