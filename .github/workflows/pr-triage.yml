@@ -22,16 +22,47 @@ on:
 
 permissions: {}
 
-# Every run recomputes every pull request: a queued run makes an older one redundant, but a
-# running one is left to finish its writes. A push has its own group per pull request: its run
-# may end the approval of changed defaults, and no later run repeats that.
-concurrency:
-  group: pr-triage${{ github.event.action == 'synchronize' && format('-{0}', github.event.pull_request.number) || '' }}
-  cancel-in-progress: false
-
 jobs:
+  # A push by an outsider ends a maintainer's approval of changed defaults, and no later run knows
+  # who pushed. This job has no concurrency group, so no other run can drop or delay it.
+  revoke:
+    name: Revoke changed defaults
+    if: github.event_name == 'pull_request_target' && github.event.action == 'synchronize'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: .github
+          persist-credentials: false
+
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          LIVE: ${{ vars.PR_TRIAGE_LIVE == 'true' }}
+        with:
+          script: |
+            const fs = require('fs');
+            const root = process.env.GITHUB_WORKSPACE;
+            const { revokeDefaults } = await import(`${root}/.github/scripts/pr_triage.mjs`);
+            const gateYaml = fs.readFileSync(`${root}/.github/workflows/issue-assignment.yml`, 'utf8');
+            const config = JSON.parse(fs.readFileSync(`${root}/.github/triage.config.json`, 'utf8'));
+            await revokeDefaults({ github, context, core, gateYaml, config, live: process.env.LIVE === 'true' });
+
+  # One run at a time in the repository: two at once could leave two turn labels or two boards.
+  # Every run recomputes every pull request, so a queued run makes an older queued one redundant,
+  # and a running one is left to finish its writes. It follows `revoke` to read the label after the
+  # removal, and runs whether that job was skipped, passed or failed.
   triage:
     name: Triage
+    needs: revoke
+    if: ${{ !cancelled() }}
+    concurrency:
+      group: pr-triage
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
