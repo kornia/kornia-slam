@@ -1,0 +1,35 @@
+{
+  "comment": false,
+  "sectionCap": 15,
+  "quickLines": 200,
+  "lapseDays": 7,
+  "staleDays": 30,
+  "agentReviewLimit": 3,
+  "goldenCheck": "Golden (default output)",
+  "benchCheck": "Bench (base vs head)",
+  "defaultsLabel": "changes-defaults",
+  "gateFiles": [
+    ".github/**",
+    "scripts/eval/**",
+    "**/CODEOWNERS"
+  ],
+  "dependencyFiles": [
+    "**/Cargo.toml",
+    "**/Cargo.lock",
+    "**/pixi.toml",
+    "**/pixi.lock"
+  ],
+  "risk": {
+    "high": [
+      "crates/{kornia-slam,kornia-factors}/src/**",
+      "crates/kornia-sensors/src/{imu,rig_calibration}.rs",
+      "configs/**",
+      ".github/golden/**"
+    ],
+    "exempt": [
+      "**/{tests,benches,examples}/**",
+      "**/{tests,bench,*_tests,*_test}.rs",
+      "**/*.md"
+    ]
+  }
+}

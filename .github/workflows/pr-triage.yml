@@ -1,6 +1,7 @@
 name: PR triage
 
-# Labels each open pull request by whose turn it is, keeps one comment on it and a board issue.
+# Labels each open outside pull request by whose turn it is and by risk, and keeps one board issue.
+# Globs and limits come from .github/triage.config.json.
 # Holds a write token, so it never checks out or runs pull request code: the script comes from
 # the default branch and reads pull requests through the API only. Writes only when the
 # repository variable PR_TRIAGE_LIVE is 'true'; a dispatch is a dry run unless dry_run is false.
@@ -53,4 +54,5 @@ jobs:
             const root = process.env.GITHUB_WORKSPACE;
             const { triage } = await import(`${root}/.github/scripts/pr_triage.mjs`);
             const gateYaml = fs.readFileSync(`${root}/.github/workflows/issue-assignment.yml`, 'utf8');
-            await triage({ github, context, core, gateYaml, live: process.env.LIVE === 'true' });
+            const config = JSON.parse(fs.readFileSync(`${root}/.github/triage.config.json`, 'utf8'));
+            await triage({ github, context, core, gateYaml, config, live: process.env.LIVE === 'true' });
