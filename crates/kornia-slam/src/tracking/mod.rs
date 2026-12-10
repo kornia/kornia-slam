@@ -3,6 +3,8 @@
 //! measure the keyframe policy can key off.
 
 pub(crate) mod flow_config;
+pub(crate) mod flow_counters;
+pub(crate) mod flow_first;
 pub(crate) mod flow_pool;
 pub(crate) mod flow_tracker;
 pub mod local_map;

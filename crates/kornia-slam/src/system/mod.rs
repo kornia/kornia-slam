@@ -21,7 +21,6 @@ mod counters;
 mod estimator;
 #[cfg(feature = "serde")]
 mod file;
-mod flow_counters;
 mod innovation;
 pub(crate) mod input;
 mod recovery;
@@ -31,6 +30,7 @@ mod stillness;
 mod validation;
 mod wheel;
 
+pub use crate::tracking::flow_counters::FlowCounters;
 pub use build::BuildError;
 pub use config::{
     CameraSelection, FixedPointFlow, FlowCameras, FlowConfig, FlowKernel, FlowOnlyFrames, FlowPose,
@@ -44,7 +44,6 @@ pub use config::{
 pub use counters::{CoastCounters, RunCounters, SkipKind, StageCounters, StillnessCounters};
 #[cfg(feature = "serde")]
 pub use file::LoadError;
-pub use flow_counters::FlowCounters;
 pub use input::ProcessError;
 pub use recovery::{
     BridgeBias, RecoveryConfig, RelocalizationCounters, ReseedCounters, SeedPlacement,
@@ -62,6 +61,10 @@ use crate::tracking::{
     median_parallax_px,
 };
 
+use crate::tracking::flow_first::{
+    Capture, Estimation, FlowAttempt, FlowAttemptInput, FlowFirst, FlowFrame, FlowOnly,
+    FrameSource, PendingFrame, TrackedFrame,
+};
 use crate::tracking::flow_tracker::{
     FlowStepInput, RefillCameras, RigFlow, RigFlowCamera, RigFlowSettings,
 };
@@ -75,7 +78,7 @@ use crate::tracking::pose_estimation::Estimate;
 use crate::tracking::pose_estimation::map_projection::MapProjectionRejectReason;
 use crate::tracking::pose_gate::{GateReference, PoseGate};
 use crate::tracking::timings::TrackingTimings;
-use crate::tracking::tracker::{AnalyticSeedSource, FlowGuess, FrameInput, Tracker};
+use crate::tracking::tracker::{FlowGuess, FrameInput, Tracker};
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -115,76 +118,6 @@ use kornia_image::Image;
 use kornia_sensors::SensorRig;
 use kornia_sensors::imu::ImuMeasurement;
 use kornia_sensors::wheel::WheelMeasurement;
-
-/// The images of one capture, kept until its features are extracted.
-#[derive(Clone, Copy)]
-enum Capture<'a> {
-    Mono(&'a Image<u8, 1>),
-    Stereo(&'a Image<u8, 1>, &'a Image<u8, 1>),
-    Rig(&'a [&'a Image<u8, 1>]),
-}
-
-/// A capture numbered as frame `idx`, not yet extracted.
-#[derive(Clone, Copy)]
-struct PendingFrame<'a> {
-    idx: usize,
-    capture: Capture<'a>,
-}
-
-/// A frame's features: extracted, or deferred until tracking needs them.
-enum FrameSource<'a> {
-    Ready(Box<Frame>),
-    Deferred(PendingFrame<'a>),
-}
-
-impl FrameSource<'_> {
-    fn idx(&self) -> usize {
-        match self {
-            Self::Ready(frame) => frame.idx,
-            Self::Deferred(pending) => pending.idx,
-        }
-    }
-}
-
-/// The frame tracking settled on: an ORB frame, or the source of one that
-/// optical flow tracked without ORB.
-enum TrackedFrame<'a> {
-    Orb(Box<Frame>),
-    Flow(FrameSource<'a>),
-}
-
-/// Per-frame estimation inputs from the motion model and loss state.
-struct Estimation {
-    candidate_pose: Pose3d,
-    pose_before: Pose3d,
-    lost_for_sec: f64,
-    trusted_prediction: bool,
-}
-
-/// What tracking a deferred frame from its flow survivors alone gave.
-enum FlowOnly {
-    /// Too few survivors with a map point, or no flow at all.
-    Unavailable,
-    /// The flow-only pose was not accepted.
-    Refused,
-    /// The flow-only pose was accepted, but the frame is due as a keyframe,
-    /// which needs ORB; the pose seeds the full estimate.
-    KeyframeDue(Pose3d),
-    /// Tracked without ORB, on the tracker's flow stand-in frame; the tracks
-    /// advance once the pose is accepted.
-    Tracked(Estimate, FlowFrame),
-}
-
-/// What a flow-tracked frame records once its pose is accepted.
-#[derive(Debug, Clone, Copy)]
-struct FlowFrame {
-    n_seeded: usize,
-    secondary: usize,
-    analytic: bool,
-    /// The frontend observes the seeds' pixels, not the stand-in frame's
-    /// (`WindowedU8` with the analytic pose).
-    seed_pixels: bool,
-}
 
 /// The tracks a frame's estimate has not settled yet.
 enum Unsettled {
@@ -275,19 +208,13 @@ pub struct SlamSystem {
     tracking_timings: TrackingTimings,
     /// Extraction time of a deferred frame, kept out of `tracking_duration`.
     deferred_extraction: Duration,
-    /// Survivors with a map point a frame needs to be tracked by optical flow
-    /// alone (`flow.first`); `None` extracts ORB on every frame.
-    klt_min_tracks: Option<usize>,
-    flow_counters: FlowCounters,
+    flow_first: FlowFirst,
     counters: RunCounters,
     coast_counters: CoastCounters,
     reseed_counters: ReseedCounters,
     relocalization_counters: RelocalizationCounters,
     /// The still run since the last keyframe (`keyframes.stillness`).
     stillness: stillness::StillnessState,
-    /// `(max_level, max_iter)` of the optical-flow search from a trusted
-    /// inertial prediction; `None` searches the full pyramid.
-    klt_prediction: Option<(usize, usize)>,
     flow: FlowSettings,
     /// `WindowedU8` flow: level-0 frames, shards and workers; `None` on the
     /// full-pyramid kernels.
@@ -420,14 +347,12 @@ impl SlamSystem {
             tracking_duration: Duration::ZERO,
             tracking_timings: TrackingTimings::default(),
             deferred_extraction: Duration::ZERO,
-            klt_min_tracks: settings.klt_min_tracks,
-            flow_counters: FlowCounters::default(),
+            flow_first: FlowFirst::new(settings.klt_min_tracks, flow.pose, settings.klt_prediction),
             counters: RunCounters::default(),
             coast_counters: CoastCounters::default(),
             reseed_counters: ReseedCounters::default(),
             relocalization_counters: RelocalizationCounters::default(),
             stillness: stillness::StillnessState::default(),
-            klt_prediction: settings.klt_prediction,
             flow,
             rig_flow,
             previous_secondary: Vec::new(),
@@ -591,10 +516,11 @@ impl SlamSystem {
             Capture::Rig(images) => images,
             Capture::Mono(_) | Capture::Stereo(..) => &primary_only,
         };
-        let deferrable = self.klt_min_tracks.is_some()
-            && self.state.mode != SystemMode::Bootstrap
-            && (self.previous_image.is_some()
-                || self.rig_flow.as_ref().is_some_and(RigFlow::has_frames));
+        let deferrable = self.flow_first.defers(
+            self.state.mode == SystemMode::Bootstrap,
+            self.previous_image.is_some()
+                || self.rig_flow.as_ref().is_some_and(RigFlow::has_frames),
+        );
         let source = if deferrable {
             FrameSource::Deferred(pending)
         } else {
@@ -777,7 +703,7 @@ impl SlamSystem {
         FlowCounters {
             klt_errors,
             snap_errors,
-            ..self.flow_counters
+            ..self.flow_first.counters()
         }
     }
 
@@ -1937,7 +1863,7 @@ impl SlamSystem {
                     }
                 };
                 if deferred {
-                    self.count_flow_decision(&outcome);
+                    self.flow_first.count_decision(&outcome);
                 }
                 let candidate_pose = match outcome {
                     FlowOnly::KeyframeDue(pose) => pose,
@@ -1992,7 +1918,8 @@ impl SlamSystem {
         };
         self.settle_tracks(frame_idx, &tracked, &result, unsettled, survivors.take());
         self.tracker.spawn_refills();
-        self.flow_counters.flow_due_orb_rejected += u64::from(flow_due && result.is_err());
+        self.flow_first
+            .count_due_rejected(flow_due && result.is_err());
 
         let (mut status, (matches, withheld), tracked_inliers, reject_reason) = match result {
             Ok(estimate) => {
@@ -2176,7 +2103,7 @@ impl SlamSystem {
                     self.tracker.recycle_survivors(survivors);
                 }
                 Err(_) => {
-                    self.flow_counters.flow_refused += 1;
+                    self.flow_first.count_refused();
                     self.tracker.settle_refused_flow(survivors);
                 }
             },
@@ -2725,170 +2652,36 @@ impl SlamSystem {
         estimation: &Estimation,
         timestamp_sec: f64,
     ) -> FlowOnly {
-        let (Some(min_tracks), Some(survivors)) = (self.klt_min_tracks, survivors) else {
+        let Some(survivors) = survivors else {
             return FlowOnly::Unavailable;
         };
-        if let FlowPose::AnalyticGn { max_iter } = self.flow.pose
-            && let Some(outcome) = self.track_flow_analytic(
-                idx,
-                current_image,
-                survivors,
-                estimation,
-                timestamp_sec,
-                (min_tracks, max_iter),
-            )
-        {
-            return outcome;
-        }
-        let map = self
-            .map
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(seeded) = self.tracker.flow_frame(
+        let input = FlowAttemptInput {
             idx,
+            image_size: current_image.size(),
             survivors,
-            &map,
-            current_image.size(),
-            min_tracks,
-            &self.camera,
-        ) else {
-            return FlowOnly::Unavailable;
+            estimation,
+            current_keyframe_idx: self.state.current_keyframe_idx,
+            map: &self.map,
+            camera: &self.camera,
+            rig_flow: self.rig_flow.as_ref(),
+            debug: self.debug,
         };
-        let n_seeded = seeded.len();
-        let result = self.tracker.estimate_flow_only(
-            flow_input(
-                self.tracker.flow_stand_in(),
-                estimation,
-                self.state.current_keyframe_idx,
-            ),
-            seeded,
-            &map,
-            &self.camera,
-            &mut self.tracking_timings,
-        );
-        let secondary = match &result {
-            Ok(estimate) if self.debug && self.tracker.flow_stand_in().is_rig() => {
-                let threshold_px = self
-                    .tracker
-                    .map_projection_config()
-                    .pnp
-                    .final_reproj_threshold_px;
-                secondary_inliers(
-                    self.tracker.flow_stand_in(),
-                    &estimate.matches,
-                    &map,
-                    &estimate.pose,
-                    threshold_px,
-                )
-            }
-            _ => 0,
-        };
-        drop(map);
-        let Ok(estimate) = result else {
-            if self.debug {
-                debug_line!(self, "[klt-first] frame={idx} refused seeded={n_seeded}");
-            }
-            return FlowOnly::Refused;
-        };
-
-        let evidence = self.flow_keyframe_evidence(
-            self.tracker.flow_stand_in(),
-            &estimate.pose,
-            estimate.inliers,
-            &estimate.matches,
-        );
-        let image = self.image_still_vote(self.tracker.flow_stand_in(), &estimate.matches);
-        if self.keyframe_due(&evidence, image, timestamp_sec) {
-            if self.debug {
-                debug_line!(
-                    self,
-                    "[klt-first] frame={idx} keyframe due seeded={n_seeded} inliers={}",
-                    estimate.inliers
-                );
-            }
-            return FlowOnly::KeyframeDue(estimate.pose);
-        }
-        FlowOnly::Tracked(
-            estimate,
-            FlowFrame {
-                n_seeded,
-                secondary,
-                analytic: false,
-                seed_pixels: false,
-            },
-        )
-    }
-
-    /// [`Self::track_flow_only`] by the analytic flow pose
-    /// (`FlowPose::AnalyticGn`); `None` when it falls back to RANSAC PnP. On
-    /// `WindowedU8` the seeds are built from the tracks' stored positions,
-    /// without the map lock.
-    fn track_flow_analytic(
-        &mut self,
-        idx: usize,
-        current_image: &Image<u8, 1>,
-        survivors: &[FlowSurvivor],
-        estimation: &Estimation,
-        timestamp_sec: f64,
-        (min_tracks, max_iter): (usize, usize),
-    ) -> Option<FlowOnly> {
-        let windowed = self.rig_flow.is_some();
-        let seeded = match self.rig_flow.as_ref() {
-            Some(rig_flow) => self
-                .tracker
-                .analytic_seeds(AnalyticSeedSource::Windowed(rig_flow), min_tracks)
-                .is_some(),
-            None => {
-                let map = self
-                    .map
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                self.tracker
-                    .flow_frame(
-                        idx,
-                        survivors,
-                        &map,
-                        current_image.size(),
-                        min_tracks,
-                        &self.camera,
-                    )
-                    .and_then(|seeded| {
-                        self.tracker.analytic_seeds(
-                            AnalyticSeedSource::Frame {
-                                seeded: &seeded,
-                                map: &map,
-                            },
-                            min_tracks,
-                        )
-                    })
-                    .is_some()
-            }
-        };
-        if !seeded {
-            return Some(FlowOnly::Unavailable);
-        }
-        let n_seeded = self.tracker.flow_seeds().len();
-        let started = Instant::now();
-        let solved = self.tracker.estimate_flow_analytic(
-            &estimation.candidate_pose,
-            estimation.trusted_prediction,
-            &self.camera,
-            max_iter,
-        );
-        self.tracking_timings.flow_pose += started.elapsed();
-        let (estimate, secondary) = match solved? {
-            Ok(solved) => solved,
-            Err(_) => {
-                if self.debug {
+        let (estimate, flow_frame) =
+            match self
+                .flow_first
+                .attempt(&mut self.tracker, &input, &mut self.tracking_timings)
+            {
+                FlowAttempt::Unavailable => return FlowOnly::Unavailable,
+                FlowAttempt::Refused { n_seeded } => {
                     debug_line!(self, "[klt-first] frame={idx} refused seeded={n_seeded}");
+                    return FlowOnly::Refused;
                 }
-                return Some(FlowOnly::Refused);
-            }
-        };
+                FlowAttempt::Solved(estimate, flow_frame) => (estimate, flow_frame),
+            };
         // The matches of a windowed frame index the seeds, not a frame's
         // features, so its image does not vote: only a quiet IMU vouches,
         // inside a run the image already vouched for.
-        let (evidence, image) = if windowed {
+        let (evidence, image) = if flow_frame.seed_pixels {
             (self.seeds_keyframe_evidence(idx, &estimate), None)
         } else {
             let stand_in = self.tracker.flow_stand_in();
@@ -2903,22 +2696,15 @@ impl SlamSystem {
             )
         };
         if self.keyframe_due(&evidence, image, timestamp_sec) {
-            if self.debug {
-                debug_line!(
-                    self,
-                    "[klt-first] frame={idx} keyframe due seeded={n_seeded} inliers={}",
-                    estimate.inliers
-                );
-            }
-            return Some(FlowOnly::KeyframeDue(estimate.pose));
+            debug_line!(
+                self,
+                "[klt-first] frame={idx} keyframe due seeded={} inliers={}",
+                flow_frame.n_seeded,
+                estimate.inliers
+            );
+            return FlowOnly::KeyframeDue(estimate.pose);
         }
-        let flow_frame = FlowFrame {
-            n_seeded,
-            secondary,
-            analytic: true,
-            seed_pixels: windowed,
-        };
-        Some(FlowOnly::Tracked(estimate, flow_frame))
+        FlowOnly::Tracked(estimate, flow_frame)
     }
 
     /// Counts a frame tracked from flow alone.
@@ -2930,9 +2716,7 @@ impl SlamSystem {
         secondary: usize,
         analytic: bool,
     ) {
-        self.flow_counters.flow_frames += 1;
-        self.flow_counters.flow_seeds += n_seeded as u64;
-        self.flow_counters.flow_inliers += estimate.inliers as u64;
+        self.flow_first.count_tracked(n_seeded, estimate);
         if self.debug && (self.flow.rig == FlowCameras::AllCameras || self.rig_flow.is_some()) {
             debug_line!(
                 self,
@@ -2943,31 +2727,17 @@ impl SlamSystem {
         }
     }
 
-    /// Counts what a deferred frame's flow-only attempt gave; `flow_frames`
-    /// counts the tracked ones where they are accepted.
-    fn count_flow_decision(&mut self, flow_only: &FlowOnly) {
-        let counter = match flow_only {
-            FlowOnly::Unavailable => &mut self.flow_counters.flow_unavailable,
-            FlowOnly::Refused => &mut self.flow_counters.flow_refused,
-            FlowOnly::KeyframeDue(_) => &mut self.flow_counters.flow_keyframe_due,
-            FlowOnly::Tracked(..) => return,
-        };
-        *counter += 1;
-    }
-
     /// The `(max_level, max_iter)` of `flow.prediction` when this frame's
-    /// pose comes from a trusted inertial prediction; a trusted IMU whose
-    /// window held no samples falls back to the visual model, too weak a
-    /// start for the shallow search. A lost frame is a coast whose error
-    /// grows with the coast, so it keeps the full pyramid.
+    /// pose comes from a trusted inertial prediction and the system is not
+    /// lost.
     fn predicted_flow_search(
         &self,
         trusted_prediction: bool,
         inertial_prediction: bool,
     ) -> Option<(usize, usize)> {
-        self.klt_prediction.filter(|_| {
-            trusted_prediction && inertial_prediction && self.state.lost_since_sec.is_none()
-        })
+        self.flow_first.predicted_search(
+            trusted_prediction && inertial_prediction && self.state.lost_since_sec.is_none(),
+        )
     }
 
     /// The optical-flow survivors of the current frame, searched from the
@@ -3976,38 +3746,6 @@ fn format_loop_timing(outcome: &LoopClosingOutcome) -> String {
 /// Low-match two-view rejections a monocular bootstrap reference survives.
 const MAX_LOW_MATCH_REJECTIONS: usize = 10;
 
-/// How many of `matches` are rig cameras 1 and up within `threshold_px` of
-/// their map point at `pose`.
-fn secondary_inliers(
-    frame: &Frame,
-    matches: &[(usize, usize)],
-    map: &Map,
-    pose: &Pose3d,
-    threshold_px: f64,
-) -> usize {
-    let threshold_sq = threshold_px * threshold_px;
-    matches
-        .iter()
-        .filter(|&&(mp_idx, kp_idx)| {
-            let (Some(view), Some(mp), Some(pixel)) = (
-                frame.secondary_view(kp_idx),
-                map.map_points().get(mp_idx),
-                frame.keypoints_undist.get(kp_idx),
-            ) else {
-                return false;
-            };
-            view.pinhole
-                .reprojection_error_sq_world(
-                    &view.pose(pose),
-                    &mp.position,
-                    pixel[0] as f64,
-                    pixel[1] as f64,
-                )
-                .is_some_and(|error_sq| error_sq <= threshold_sq)
-        })
-        .count()
-}
-
 /// The `WindowedU8` flow knobs of `settings`; without a prediction search LK
 /// runs kornia-imgproc's default pyramid, as the full-pyramid kernels do.
 fn rig_flow_settings(settings: &SystemSettings) -> RigFlowSettings {
@@ -4048,22 +3786,6 @@ fn rig_flow_cameras(
             camera: rig.primary().pinhole(),
             camera_from_primary: None,
         }],
-    }
-}
-
-/// The estimation inputs of `frame` from this frame's `estimation`.
-fn flow_input<'a>(
-    frame: &'a Frame,
-    estimation: &Estimation,
-    current_keyframe_idx: Option<usize>,
-) -> FrameInput<'a> {
-    FrameInput {
-        frame,
-        candidate_pose: estimation.candidate_pose,
-        pose_before: estimation.pose_before,
-        current_keyframe_idx,
-        lost_for_sec: estimation.lost_for_sec,
-        trusted_prediction: estimation.trusted_prediction,
     }
 }
 
