@@ -23,11 +23,11 @@ on:
 permissions: {}
 
 jobs:
-  # A push by an outsider ends a maintainer's approval of changed defaults, and no later run knows
-  # who pushed. This job has no concurrency group, so no other run can drop or delay it.
+  # A push by an outsider, or a reopening, ends a maintainer's approval of changed defaults, and no
+  # later run knows of it. This job has no concurrency group, so no other run can drop or delay it.
   revoke:
     name: Revoke changed defaults
-    if: github.event_name == 'pull_request_target' && github.event.action == 'synchronize'
+    if: github.event_name == 'pull_request_target' && contains(fromJSON('["synchronize", "reopened"]'), github.event.action)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
