@@ -243,6 +243,108 @@ fn wheel_input_is_ignored_without_wheels() {
 }
 
 #[test]
+fn a_trajectory_anchor_keeps_the_reference_from_tracking() {
+    let mut config = config(CameraSelection::Stereo, false, LoopClosingMode::Disabled);
+    let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline else {
+        unreachable!()
+    };
+    orb.mapping.execution = LocalMappingMode::Asynchronous;
+    let rig = SensorRig::rectified_stereo(camera(), IMAGE_SIZE, 0.11);
+    let mut system = SlamSystem::build(config, rig).unwrap();
+    let mut trajectory = KeyframeAnchoredTrajectory::default();
+
+    let left = textured(0);
+    let right = textured(8);
+    let input = Capture::Stereo(&left, &right);
+    let (tracked, anchor) = system
+        .process_with_trajectory(stamp(0), input, &trajectory)
+        .unwrap();
+    assert_eq!(tracked.status, TrackingStatus::KeyframeAccepted);
+    let reference = system.current_keyframe_idx().unwrap();
+    let original = system
+        .keyframe_poses_of(&[reference])
+        .get(reference)
+        .unwrap();
+    assert_eq!(tracked.pose_world_to_cam, original);
+
+    // Publish a keyframe correction after tracking, before the caller writes.
+    let corrected = Pose3d::new(
+        original.rotation,
+        original.translation + Vec3F64::new(1.0, 0.0, 0.0),
+    );
+    {
+        let _publication = system
+            .map_publication_gate
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap();
+        system
+            .map
+            .lock()
+            .unwrap()
+            .set_keyframe_pose_for_test(reference, corrected);
+    }
+
+    let live = system.keyframe_poses_of(&[reference]);
+    let mut late_read = KeyframeAnchoredTrajectory::default();
+    late_read.record(0, &tracked.pose_world_to_cam, Some(reference), &live);
+    assert_eq!(late_read.final_poses(&live), (vec![(0, original)], 0));
+
+    trajectory.record_anchor(0, anchor);
+    assert_eq!(trajectory.final_poses(&live), (vec![(0, corrected)], 0));
+    assert!(
+        system
+            .process_with_trajectory(stamp(0), input, &trajectory)
+            .is_err()
+    );
+    assert_eq!(trajectory.frame_count(), 1);
+}
+
+#[test]
+fn the_async_mapper_cannot_publish_during_trajectory_capture() {
+    let mut config = mono();
+    let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline else {
+        unreachable!()
+    };
+    orb.mapping.execution = LocalMappingMode::Asynchronous;
+    let mut system = SlamSystem::build(config, mono_rig()).unwrap();
+    let gate = Arc::clone(system.map_publication_gate.as_ref().unwrap());
+    let image = textured(0);
+    let (_, held) = system
+        .process_capture(stamp(0), Capture::Mono(&image), |_, _| {
+            matches!(gate.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+        })
+        .unwrap();
+    assert!(held);
+    assert!(gate.try_lock().is_ok());
+}
+
+#[test]
+fn a_rig_trajectory_without_a_reference_keeps_the_tracked_pose() {
+    let rig = config(CameraSelection::Rig, true, LoopClosingMode::Disabled);
+    let mut system = SlamSystem::build(rig.clone(), stereo_imu_rig()).unwrap();
+    let mut plain = SlamSystem::build(rig, stereo_imu_rig()).unwrap();
+    let mut trajectory = KeyframeAnchoredTrajectory::default();
+    let dark = Image::from_size_val(IMAGE_SIZE, 0u8).unwrap();
+    let images = [&dark, &dark];
+    let expected = plain.process_rig(stamp(0), &images).unwrap();
+    let (tracked, anchor) = system
+        .process_with_trajectory(stamp(0), Capture::Rig(&images), &trajectory)
+        .unwrap();
+    assert_eq!(tracked.status, expected.status);
+    assert_eq!(tracked.skip, expected.skip);
+    assert_eq!(tracked.pose_world_to_cam, expected.pose_world_to_cam);
+    assert_eq!(system.current_keyframe_idx(), None);
+    trajectory.record_anchor(0, anchor);
+    assert_eq!(trajectory.unreferenced(), 1);
+    assert_eq!(
+        trajectory.final_poses(&system.keyframe_poses()),
+        (vec![(0, expected.pose_world_to_cam)], 1)
+    );
+}
+
+#[test]
 fn stereo_input_without_a_right_image_changes_nothing() {
     let stereo = config(CameraSelection::Stereo, true, LoopClosingMode::Disabled);
     let mut system = SlamSystem::build(stereo, stereo_imu_rig()).unwrap();
