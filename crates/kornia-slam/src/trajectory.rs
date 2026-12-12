@@ -32,6 +32,15 @@ impl KeyframePoses {
     }
 }
 
+/// World-to-camera poses of a frame and its reference from one map state.
+#[derive(Debug)]
+pub struct TrajectoryAnchor {
+    pose_world_to_cam: Pose3d,
+    reference: Option<(usize, Pose3d)>,
+    parent: Option<(usize, Pose3d)>,
+    world_scale: f64,
+}
+
 /// Each scored frame stored against its reference keyframe, so its pose can be
 /// re-read from that keyframe's pose at shutdown. A keyframe culled by then
 /// stands in through its parent, the reference keyframe it replaced, as
@@ -74,8 +83,35 @@ struct AnchoredFrame {
 }
 
 impl KeyframeAnchoredTrajectory {
+    pub(crate) fn capture_anchor(
+        &self,
+        pose_world_to_cam: Pose3d,
+        reference_kf: Option<usize>,
+        world_scale: f64,
+        get: impl Fn(usize) -> Option<Pose3d>,
+    ) -> TrajectoryAnchor {
+        let lookup = |id| get(id).map(|pose| (id, pose));
+        let reference = reference_kf.and_then(lookup);
+        // A repeated reference's recorded parent can differ from the last reference.
+        let parent = reference
+            .and_then(|(id, _)| match self.parents.get(&id) {
+                Some(link) => Some(link.parent),
+                None => self.last_reference.filter(|&kf| kf != id),
+            })
+            .and_then(lookup);
+        TrajectoryAnchor {
+            pose_world_to_cam,
+            reference,
+            parent,
+            world_scale,
+        }
+    }
+
     /// Records a scored frame against `reference_kf`, with `poses` read at
-    /// this frame (they must hold `reference_kf` and [`Self::last_reference`]).
+    /// this frame (the reference and its parent, or [`Self::last_reference`]
+    /// for a new reference). With an asynchronous mapper, use
+    /// [`crate::SlamSystem::process_with_trajectory`] and [`Self::record_anchor`]
+    /// so a map correction cannot land between tracking and the pose reads.
     /// A frame without a reference keyframe the map holds keeps only its
     /// causal pose and is counted as unreferenced.
     pub fn record(
@@ -85,8 +121,23 @@ impl KeyframeAnchoredTrajectory {
         reference_kf: Option<usize>,
         poses: &KeyframePoses,
     ) {
-        let world_scale = poses.world_scale();
-        let reference = reference_kf.and_then(|kf| poses.get(kf).map(|pose| (kf, pose)));
+        let anchor = self.capture_anchor(
+            *pose_world_to_cam,
+            reference_kf,
+            poses.world_scale(),
+            |kf| poses.get(kf),
+        );
+        self.record_anchor(timestamp_ns, anchor);
+    }
+
+    /// Records the next scored frame from [`SlamSystem::process_with_trajectory`](crate::SlamSystem::process_with_trajectory).
+    pub fn record_anchor(&mut self, timestamp_ns: i64, anchor: TrajectoryAnchor) {
+        let TrajectoryAnchor {
+            pose_world_to_cam,
+            reference,
+            parent,
+            world_scale,
+        } = anchor;
         let Some((reference_kf, reference_pose)) = reference else {
             self.unreferenced += 1;
             self.frames.push(AnchoredFrame {
@@ -94,19 +145,13 @@ impl KeyframeAnchoredTrajectory {
                 reference_kf: None,
                 frame_from_kf: Pose3d::IDENTITY,
                 world_scale,
-                pose_world_to_cam: *pose_world_to_cam,
+                pose_world_to_cam,
             });
             return;
         };
-        let parent = match self.parents.get(&reference_kf) {
-            Some(link) => Some(link.parent),
-            None => self.last_reference.filter(|&kf| kf != reference_kf),
-        };
         // Both poses now, while both keyframes live: a pose read earlier may
         // predate a correction that moved only one of them.
-        if let Some(parent) = parent
-            && let Some(parent_pose) = poses.get(parent)
-        {
+        if let Some((parent, parent_pose)) = parent {
             self.parents.insert(
                 reference_kf,
                 ParentLink {
@@ -120,9 +165,9 @@ impl KeyframeAnchoredTrajectory {
         self.frames.push(AnchoredFrame {
             timestamp_ns,
             reference_kf: Some(reference_kf),
-            frame_from_kf: Pose3d::between(&reference_pose, pose_world_to_cam),
+            frame_from_kf: Pose3d::between(&reference_pose, &pose_world_to_cam),
             world_scale,
-            pose_world_to_cam: *pose_world_to_cam,
+            pose_world_to_cam,
         });
     }
 
