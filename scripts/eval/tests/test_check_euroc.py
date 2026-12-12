@@ -46,8 +46,8 @@ class CheckEurocTest(unittest.TestCase):
             scaled = [(r, p * (1 + delta / radius)) for r, p in poses]
             synth.write_tum(self.root / f'{name}.txt', synth.stamps(120), scaled)
 
-    def check(self, preset=PRESET):
-        return subprocess.run(['bash', CHECK, 'trial', preset], env=self.env, capture_output=True, text=True)
+    def check(self, preset=PRESET, arm='trial'):
+        return subprocess.run(['bash', CHECK, arm, preset], env=self.env, capture_output=True, text=True)
 
     def test_paired_screen(self):
         self.env.update(RUNS='3', START_FRAME='9', MAX_FRAMES='2', PACE='timestamps', KNOBS='unused: true,')
@@ -74,6 +74,11 @@ class CheckEurocTest(unittest.TestCase):
         self.assertIn('trial-twin', result.stderr)
         self.assertNotIn('sum', result.stdout)
 
+    def test_dot_prefixed_arm_is_scored(self):
+        result = self.check(arm='.trial')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('.trial sum 0.0400 m | twin sum 0.1200 m', result.stdout)
+
     def test_non_vio_preset_fails_before_running(self):
         result = self.check(ROOT / 'configs/euroc-stereo-imu-loop.ron')
         self.assertNotEqual(result.returncode, 0)
@@ -86,4 +91,12 @@ class CheckEurocTest(unittest.TestCase):
         result = self.check(preset)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('default rig noise', result.stderr)
+        self.assertFalse((self.root / 'calls').exists())
+
+    def test_rig_calibration_can_override_the_default_noise(self):
+        preset = self.root / 'calibrated.ron'
+        preset.write_text(PRESET.read_text().replace('system:', 'rig_calibration: "/tmp/rig.ron",\n    system:'))
+        result = self.check(preset)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('rig_calibration', result.stderr)
         self.assertFalse((self.root / 'calls').exists())

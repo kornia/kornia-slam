@@ -30,8 +30,8 @@ preset = re.sub(r'//.*', '', Path(sys.argv[1]).read_text())
 noise = ('imu_noise: Explicit((gyro_noise: 1.6968e-4, accel_noise: 2.02e-3, '
          'gyro_bias_noise: 1.9393e-5, accel_bias_noise: 3.0e-3)),')
 twin, count = re.subn(r'\bpipeline:\s*Vio\s*\(\s*\(', lambda m: m[0] + noise, preset)
-if count != 1 or re.search(r'\bimu_noise\s*:', preset):
-    sys.exit('check-euroc.sh: expected a Vio preset with the default rig noise (omit imu_noise)')
+if count != 1 or re.search(r'\b(?:imu_noise|rig_calibration)\s*:', preset):
+    sys.exit('check-euroc.sh: expected a Vio preset with the default rig noise (omit imu_noise and rig_calibration)')
 Path(sys.argv[2]).write_text(twin)
 PY
 
@@ -40,7 +40,7 @@ export RUNS=1 JOBS=2 START_FRAME=0 MAX_FRAMES=0 PACE=app DEBUG=0
 unset KNOBS RUN_FLAGS
 "$here/run.sh" "$arm" "$preset" "$out" "${data[@]}"
 "$here/run.sh" "$arm-twin" "$out/twin.ron" "$out" "${data[@]}"
-python "$here/score.py" "$out"/*_s0_r1 > "$out/scores.jsonl"
+python "$here/score.py" "$out/$arm"*_s0_r1 > "$out/scores.jsonl"
 python - "$out/scores.jsonl" "$arm" "${seqs[@]}" <<'PY'
 import json
 import math
