@@ -106,7 +106,7 @@ use crate::mapping::session::{
     ImuSample, SESSION_DUMP_VERSION, SessionDump, nearest_ns, session_rig, snapshot_map,
 };
 use crate::mapping::{GrowthNeighbours, KeyframeGrowth, KeyframeJob, LocalMapping};
-use crate::trajectory::KeyframePoses;
+use crate::trajectory::{KeyframeAnchoredTrajectory, KeyframePoses, TrajectoryAnchor};
 use build::{FlowSettings, SystemSettings};
 use kornia_3d::camera::PinholeCamera;
 use kornia_3d::pose::Pose3d;
@@ -116,11 +116,14 @@ use kornia_sensors::SensorRig;
 use kornia_sensors::imu::ImuMeasurement;
 use kornia_sensors::wheel::WheelMeasurement;
 
-/// The images of one capture, kept until its features are extracted.
+/// Grayscale images from the same capture timestamp.
 #[derive(Clone, Copy)]
-enum Capture<'a> {
+pub enum Capture<'a> {
+    /// Image from the mono camera.
     Mono(&'a Image<u8, 1>),
+    /// Rectified left and right stereo images, in that order.
     Stereo(&'a Image<u8, 1>, &'a Image<u8, 1>),
+    /// Images in [SensorRig::cameras] order.
     Rig(&'a [&'a Image<u8, 1>]),
 }
 
@@ -514,18 +517,8 @@ impl SlamSystem {
         timestamp_sec: f64,
         image: &Image<u8, 1>,
     ) -> Result<TrackingResult, ProcessError> {
-        input::validate_image(
-            timestamp_sec,
-            self.inertial.latest_image_timestamp_sec,
-            image,
-        )?;
-        if self.stereo_baseline_m.is_some() {
-            return Err(ProcessError::StereoRequired);
-        }
-        if self.multi_camera {
-            return Err(ProcessError::RigRequired);
-        }
-        self.track_capture(Capture::Mono(image), image, timestamp_sec)
+        self.process_capture(timestamp_sec, Capture::Mono(image), |_, _| ())
+            .map(|(result, ())| result)
     }
 
     /// Like [`Self::process_image`] for a rectified stereo pair; a mono
@@ -536,19 +529,8 @@ impl SlamSystem {
         left: &Image<u8, 1>,
         right: &Image<u8, 1>,
     ) -> Result<TrackingResult, ProcessError> {
-        input::validate_stereo_pair(
-            timestamp_sec,
-            self.inertial.latest_image_timestamp_sec,
-            left,
-            right,
-        )?;
-        if self.multi_camera {
-            return Err(ProcessError::RigRequired);
-        }
-        if self.stereo_baseline_m.is_none() {
-            return Err(ProcessError::MonoPipeline);
-        }
-        self.track_capture(Capture::Stereo(left, right), left, timestamp_sec)
+        self.process_capture(timestamp_sec, Capture::Stereo(left, right), |_, _| ())
+            .map(|(result, ())| result)
     }
 
     /// Like [`Self::process_image`] for one capture of a multi-camera rig:
@@ -559,29 +541,80 @@ impl SlamSystem {
         timestamp_sec: f64,
         images: &[&Image<u8, 1>],
     ) -> Result<TrackingResult, ProcessError> {
-        if !self.multi_camera {
-            return Err(ProcessError::NotARig);
-        }
-        input::validate_rig_images(
-            timestamp_sec,
-            self.inertial.latest_image_timestamp_sec,
-            images,
-            self.rig.cameras(),
-        )?;
-        let Some(&primary) = images.first() else {
-            return Err(ProcessError::NotARig);
-        };
-        self.track_capture(Capture::Rig(images), primary, timestamp_sec)
+        self.process_capture(timestamp_sec, Capture::Rig(images), |_, _| ())
+            .map(|(result, ())| result)
     }
 
-    /// Extracts the capture's features now, or defers extraction to tracking
-    /// when optical flow may carry the frame alone.
-    fn track_capture(
+    /// Tracks a capture at `timestamp_sec` and copies its trajectory anchor
+    /// before the mapper can publish another pose correction. For a scored
+    /// frame, call [`KeyframeAnchoredTrajectory::record_anchor`] on the same
+    /// trajectory before processing the next capture.
+    ///
+    /// # Errors
+    ///
+    /// The same input and feature-extraction errors as the corresponding
+    /// mono, stereo, or rig entry point.
+    pub fn process_with_trajectory(
         &mut self,
-        capture: Capture<'_>,
-        image: &Image<u8, 1>,
         timestamp_sec: f64,
-    ) -> Result<TrackingResult, ProcessError> {
+        capture: Capture<'_>,
+        trajectory: &KeyframeAnchoredTrajectory,
+    ) -> Result<(TrackingResult, TrajectoryAnchor), ProcessError> {
+        self.process_capture(timestamp_sec, capture, |system, result| {
+            // As in keyframe_poses_of, a poisoned map supplies no reference.
+            let map = system.map.lock().ok();
+            trajectory.capture_anchor(
+                result.pose_world_to_cam,
+                system.state.current_keyframe_idx,
+                map.as_ref().map_or(1.0, |map| map.world_scale()),
+                |id| {
+                    map.as_ref()?
+                        .get_keyframe(id)
+                        .map(|kf| kf.frame.pose_world_to_cam)
+                },
+            )
+        })
+    }
+
+    fn process_capture<T>(
+        &mut self,
+        timestamp_sec: f64,
+        capture: Capture<'_>,
+        snapshot: impl FnOnce(&Self, &TrackingResult) -> T,
+    ) -> Result<(TrackingResult, T), ProcessError> {
+        let latest = self.inertial.latest_image_timestamp_sec;
+        let image = match capture {
+            Capture::Mono(image) => {
+                input::validate_image(timestamp_sec, latest, image)?;
+                if self.stereo_baseline_m.is_some() {
+                    return Err(ProcessError::StereoRequired);
+                }
+                if self.multi_camera {
+                    return Err(ProcessError::RigRequired);
+                }
+                image
+            }
+            Capture::Stereo(left, right) => {
+                input::validate_stereo_pair(timestamp_sec, latest, left, right)?;
+                if self.multi_camera {
+                    return Err(ProcessError::RigRequired);
+                }
+                if self.stereo_baseline_m.is_none() {
+                    return Err(ProcessError::MonoPipeline);
+                }
+                left
+            }
+            Capture::Rig(images) => {
+                if !self.multi_camera {
+                    return Err(ProcessError::NotARig);
+                }
+                input::validate_rig_images(timestamp_sec, latest, images, self.rig.cameras())?;
+                let Some(&primary) = images.first() else {
+                    return Err(ProcessError::NotARig);
+                };
+                primary
+            }
+        };
         let pending = PendingFrame {
             idx: self.next_frame_idx,
             capture,
@@ -600,7 +633,7 @@ impl SlamSystem {
         } else {
             FrameSource::Ready(Box::new(self.extract(pending)?))
         };
-        self.track_frame(source, image, images, timestamp_sec)
+        self.track_frame(source, image, images, timestamp_sec, snapshot)
     }
 
     /// ORB features of a capture.
@@ -642,13 +675,14 @@ impl SlamSystem {
     /// Takes a prepared or deferred frame as the next one and tracks it. On
     /// an error, from a deferred extraction, the system is left as it was,
     /// but for `WindowedU8`'s flow frames, which already hold this capture.
-    fn track_frame(
+    fn track_frame<T>(
         &mut self,
         source: FrameSource<'_>,
         image: &Image<u8, 1>,
         images: &[&Image<u8, 1>],
         timestamp_sec: f64,
-    ) -> Result<TrackingResult, ProcessError> {
+        snapshot: impl FnOnce(&Self, &TrackingResult) -> T,
+    ) -> Result<(TrackingResult, T), ProcessError> {
         let next_frame_idx = self.next_frame_idx;
         let latest_image_timestamp_sec = self.inertial.latest_image_timestamp_sec;
         let tracking_timings = self.tracking_timings;
@@ -670,8 +704,9 @@ impl SlamSystem {
             image,
             images,
             timestamp_sec,
+            snapshot,
         ) {
-            Ok(mut result) => {
+            Ok((mut result, anchor)) => {
                 if result.status != TrackingStatus::Skipped {
                     self.last_skip = None;
                 }
@@ -690,7 +725,7 @@ impl SlamSystem {
                 if let Some(session) = self.session.as_mut() {
                     session.record_frame(next_frame_idx, timestamp_sec);
                 }
-                Ok(result)
+                Ok((result, anchor))
             }
             Err(error) => {
                 self.next_frame_idx = next_frame_idx;
@@ -852,14 +887,15 @@ impl SlamSystem {
     }
 
     /// Tracks one frame of prepared or deferred features.
-    fn process_prepared(
+    fn process_prepared<T>(
         &mut self,
         source: FrameSource<'_>,
         previous_image: Option<&Image<u8, 1>>,
         current_image: &Image<u8, 1>,
         images: &[&Image<u8, 1>],
         timestamp_sec: f64,
-    ) -> Result<TrackingResult, ProcessError> {
+        snapshot: impl FnOnce(&Self, &TrackingResult) -> T,
+    ) -> Result<(TrackingResult, T), ProcessError> {
         // Local-BA snapshots, merges, and their correction messages can only
         // cross this boundary between complete tracking frames.
         let publication_gate = self.map_publication_gate.clone();
@@ -881,7 +917,7 @@ impl SlamSystem {
             deferred => deferred,
         };
 
-        match self.state.mode {
+        let result = match self.state.mode {
             SystemMode::Bootstrap => {
                 let frame = self.resolve(source)?;
                 Ok(self.bootstrap_step(*frame, timestamp_sec))
@@ -896,7 +932,9 @@ impl SlamSystem {
             SystemMode::Tracking => {
                 self.tracking_step(source, previous_image, current_image, images, timestamp_sec)
             }
-        }
+        }?;
+        let captured = snapshot(self, &result);
+        Ok((result, captured))
     }
 
     /// Runs `f` against the live map points, holding the map lock only for the
