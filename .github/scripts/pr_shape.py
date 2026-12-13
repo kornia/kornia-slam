@@ -26,7 +26,8 @@ import sys
 import tomllib
 from collections import defaultdict
 
-DEP_TABLES = ("dependencies", "dev-dependencies", "build-dependencies")
+# Every key ending in `dependencies`: Cargo also accepts `dev_dependencies` and `build_dependencies`.
+DEP_TABLE = re.compile(r"dependencies\Z")
 
 
 def glob_regex(pattern):
@@ -118,10 +119,10 @@ def dep_names(manifest):
     dependencies (crates of this repository). A renamed dependency counts by its `package`.
     """
     data = tomllib.loads(manifest)
-    tables = [data.get(t, {}) for t in DEP_TABLES]
+    tables = [v for k, v in data.items() if DEP_TABLE.search(k)]
     tables.append(data.get("workspace", {}).get("dependencies", {}))
     for target in data.get("target", {}).values():
-        tables += [target.get(t, {}) for t in DEP_TABLES]
+        tables += [v for k, v in target.items() if DEP_TABLE.search(k)]
     tables += list(data.get("patch", {}).values())
     names = set()
     for table in tables:

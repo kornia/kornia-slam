@@ -240,6 +240,14 @@ class PrShapeTest(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("`evil`", out)
 
+    def test_underscore_dependency_tables_are_checked(self):
+        self.repo.write("crates/core/Cargo.toml", MANIFEST + '[dev_dependencies]\nrand = "0.9"\n'
+                        + "[target.'cfg(windows)'.build_dependencies]\ncc = \"1\"\n")
+        rc, out = self.run_gate("deps")
+        self.assertEqual(rc, 1)
+        self.assertIn("`rand`", out)
+        self.assertIn("`cc`", out)
+
     def test_cold_path_needs_no_bench(self):
         self.repo.write("crates/core/src/cold.rs", "fn f() {}\n")
         rc, out = self.run_gate("bench")
