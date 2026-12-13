@@ -2724,3 +2724,71 @@ fn a_relocalization_then_a_reseed_both_culled_keep_the_reseed() {
         )])
     );
 }
+
+/// `solve_in_graph` over `keyframes` with no gaps, scalar weights and no inertial context.
+fn solve_plain(
+    keyframes: &[(usize, Pose3d)],
+    loops: &[VerifiedLoopEdge],
+) -> Result<PgoResult, PgoError> {
+    solve_in_graph(
+        keyframes,
+        &HashMap::new(),
+        loops,
+        &PgoConfig::default(),
+        LoopGraphSettings {
+            information: LoopGraphInformation::ScalarWeights,
+        },
+        None,
+    )
+}
+
+fn two_keyframes() -> Vec<(usize, Pose3d)> {
+    vec![
+        (0, Pose3d::IDENTITY),
+        (
+            1,
+            Pose3d::new(Mat3F64::IDENTITY, Vec3F64::new(0.2, 0.0, 0.0)),
+        ),
+    ]
+}
+
+#[test]
+fn pgo_error_reports_a_duplicate_keyframe_as_an_invalid_graph() {
+    let mut keyframes = two_keyframes();
+    keyframes.push((1, Pose3d::IDENTITY));
+    let error = solve_plain(&keyframes, &[verified_edge(1, 0, 35, 0.8, 1.0, 8)]).unwrap_err();
+    assert!(
+        matches!(&error, PgoError::InvalidGraph(reason) if reason == "keyframe 1 already has a node"),
+        "{error:?}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "invalid pose graph: keyframe 1 already has a node"
+    );
+}
+
+#[test]
+fn pgo_error_reports_a_self_loop_as_an_invalid_graph() {
+    let error = solve_plain(&two_keyframes(), &[verified_edge(1, 1, 35, 0.8, 1.0, 8)]).unwrap_err();
+    assert!(
+        matches!(&error, PgoError::InvalidGraph(reason) if reason == "a loop edge needs two distinct nodes"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn pgo_error_reports_a_sparse_solve_failure_with_one_prefix_per_layer() {
+    let mut keyframes = two_keyframes();
+    keyframes[1].1.translation.x = f64::NAN;
+    let error = solve_plain(&keyframes, &[verified_edge(1, 0, 35, 0.8, 1.0, 8)]).unwrap_err();
+    let PgoError::Solver(reason) = &error else {
+        panic!("a sparse-solve failure must be PgoError::Solver: {error:?}");
+    };
+    assert!(reason.starts_with("invalid input: "), "{reason}");
+    assert!(
+        error
+            .to_string()
+            .starts_with("pose graph optimization failed: invalid input: "),
+        "{error}"
+    );
+}

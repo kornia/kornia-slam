@@ -95,8 +95,10 @@ pub(crate) enum PoseGraphError {
     UnknownKeyframe(usize),
     #[error("a loop edge needs two distinct nodes")]
     SelfLoop,
-    #[error("pose-graph solve failed: {0}")]
-    Solver(String),
+    #[error("no loop edge to add")]
+    NoLoopEdge,
+    #[error(transparent)]
+    Solver(#[from] SparsePgoError),
 }
 
 /// A graph node: the keyframe's world-to-camera pose as the map held it, and as solved.
@@ -292,10 +294,7 @@ impl PoseGraph {
                 kind: EdgeKind::Loop,
             });
         }
-        let new_loop = *self
-            .loops
-            .last()
-            .ok_or_else(|| PoseGraphError::Solver("no loop edge to add".into()))?;
+        let new_loop = *self.loops.last().ok_or(PoseGraphError::NoLoopEdge)?;
         let (poses, report) = self.solve(&new_loop)?;
         for (node, pose) in self.nodes.iter_mut().zip(poses) {
             node.pose = pose;
@@ -330,16 +329,13 @@ impl PoseGraph {
             gradient_tolerance: self.config.gradient_tolerance,
             initial_lambda: self.config.initial_lambda,
         };
-        let solver = |error: SparsePgoError| PoseGraphError::Solver(error.to_string());
         let result: SparsePgoResult = match self.config.manifold {
             GraphManifold::Se3 => {
-                sparse_pose_graph_optimize(&poses, &edges, &[0], &params, &Se3Manifold)
-                    .map_err(solver)?
+                sparse_pose_graph_optimize(&poses, &edges, &[0], &params, &Se3Manifold)?
             }
             GraphManifold::Gravity(gravity) => {
-                let manifold = GravityManifold::new(gravity).map_err(solver)?;
-                sparse_pose_graph_optimize(&poses, &edges, &[0], &params, &manifold)
-                    .map_err(solver)?
+                let manifold = GravityManifold::new(gravity)?;
+                sparse_pose_graph_optimize(&poses, &edges, &[0], &params, &manifold)?
             }
         };
         let new_loop = self.information_edge(new_loop);

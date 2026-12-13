@@ -1236,6 +1236,19 @@ pub(super) fn keyframe_poses<D: Descriptor>(map: &Map<D>) -> Vec<(usize, Pose3d)
         .collect()
 }
 
+/// A pose-graph failure as the closer reports it: a malformed graph (a keyframe added twice, a
+/// self-loop, a keyframe link or loop list that names nothing) is `InvalidGraph`, and only the sparse
+/// solve's own failure is `Solver`.
+fn pgo_error(error: PoseGraphError) -> PgoError {
+    match error {
+        PoseGraphError::Solver(_) => PgoError::Solver(error.to_string()),
+        PoseGraphError::DuplicateKeyframe(_)
+        | PoseGraphError::UnknownKeyframe(_)
+        | PoseGraphError::SelfLoop
+        | PoseGraphError::NoLoopEdge => PgoError::InvalidGraph(error.to_string()),
+    }
+}
+
 /// Builds the pose graph of `keyframes` (map order, world-to-camera), each joined across its
 /// entry in `gaps` as the gap says, adds `loops` (the last is the new one) and solves. A loop
 /// whose keyframe is not among `keyframes` is refused.
@@ -1248,7 +1261,6 @@ pub(super) fn solve_in_graph(
     inertial: Option<InertialPgoContext>,
 ) -> Result<PgoResult, PgoError> {
     let information = settings.information;
-    let solver = |error: PoseGraphError| PgoError::Solver(error.to_string());
     if keyframes.len() < 2 {
         return Err(PgoError::TooFewKeyframes);
     }
@@ -1265,7 +1277,7 @@ pub(super) fn solve_in_graph(
             }
             None => graph.add_keyframe(kf, pose),
         }
-        .map_err(solver)?;
+        .map_err(pgo_error)?;
     }
     let measured = loops.iter().map(|edge| {
         let measurement = LoopMeasurement {
@@ -1279,7 +1291,7 @@ pub(super) fn solve_in_graph(
         .add_loop_edges(measured)
         .map_err(|error| match error {
             PoseGraphError::UnknownKeyframe(_) => PgoError::MissingLoopKeyframe,
-            error => PgoError::Solver(error.to_string()),
+            error => pgo_error(error),
         })?;
     let (keyframe_indices, original_poses, optimized_poses) = graph.poses_before_after();
     let gravity_error = inertial.map(|context| {

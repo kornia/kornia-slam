@@ -95,6 +95,8 @@ pub enum PgoError {
     TooFewKeyframes,
     #[error("loop edge references a keyframe outside the map snapshot")]
     MissingLoopKeyframe,
+    #[error("invalid pose graph: {0}")]
+    InvalidGraph(String),
     #[error("pose graph optimization failed: {0}")]
     Solver(String),
 }

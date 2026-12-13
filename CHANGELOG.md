@@ -28,6 +28,13 @@ now counted. CLI: `--trace-out FILE` writes one `key=value` line per processed f
 keyframe, map points, times, position and the cumulative counter fields), and `--trace-frames FROM..TO` limits
 it to a source frame range (`TO` excluded; `FROM..`, `..TO` and `N` also work).
 
+**New: `PgoError::InvalidGraph`.** A pose graph that names a keyframe twice, links to a keyframe it does not
+hold, or closes a loop on a single keyframe now fails with `InvalidGraph` instead of `Solver`, so a loop
+event's `PgoFailed` reason no longer reads as an optimization failure. `Solver` keeps the sparse solve's own
+failures, with one prefix per layer: "pose graph optimization failed: sparse Cholesky factorization failed:
+…" instead of "pose graph optimization failed: pose-graph solve failed: sparse Cholesky factorization failed:
+…". A `match` on `PgoError` needs the new arm.
+
 **Renamed: `kornia_sensors::imu::ImuCalib` is now `ImuNoise`.** It holds only the noise densities, and the old
 name read like `ImuCalibration` (noise plus `T_BC`). Fields and serialized form are unchanged; rename the type
 in your code.
