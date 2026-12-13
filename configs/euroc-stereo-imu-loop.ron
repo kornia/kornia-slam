@@ -8,6 +8,17 @@
         sensors: ( cameras: Stereo, imu: true ),
         pipeline: OrbSlam((
             loop_closing: Enabled(vocabulary: "../weights/ORBvoc.txt"),
+            mapping: (
+                execution: Asynchronous,
+                keyframe_observations: PnpInliers,
+                local_ba: (
+                    max_iterations: 7,
+                    initial_lambda: 1e-4,
+                    merge: PropagateToNewer,
+                    outlier_erase: ChiSquare(()),
+                ),
+            ),
         )),
     ),
+    rectification: FixedPoint,
 )
