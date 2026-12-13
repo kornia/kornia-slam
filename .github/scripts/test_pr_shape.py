@@ -270,6 +270,13 @@ class PrShapeTest(unittest.TestCase):
     def test_backtick_in_a_path_cannot_break_the_report(self):
         self.assertEqual(ps.code("a`b"), "`a'b`")
 
+    def test_attribute_and_deref_lines_are_code(self):
+        self.repo.write("crates/core/src/hot/a.rs", "fn f(d: &mut u8) {\n    *d = 1;\n}\n")
+        self.base = self.repo.commit("more base")
+        self.repo.write("crates/core/src/hot/a.rs", "#[inline(always)]\nfn f(d: &mut u8) {\n    *d = 2 * 3;\n}\n")
+        rc, out = self.run_gate("bench")
+        self.assertEqual(rc, 1, out)
+
     def test_cold_path_needs_no_bench(self):
         self.repo.write("crates/core/src/cold.rs", "fn f() {}\n")
         rc, out = self.run_gate("bench")

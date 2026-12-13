@@ -190,11 +190,13 @@ def section(body, heading):
     return re.sub(r"<!--.*?-->", "", m.group(1), flags=re.S).strip()
 
 
-COMMENT_OR_BLANK = re.compile(r"\s*(?://.*|/\*.*|\*.*|#.*)?\Z")
+# Only `//` lines (rustdoc included) and blank lines are not code. `#` starts a Rust attribute
+# and `*` a dereference or a product, so any other line counts as code: when in doubt, code.
+COMMENT_OR_BLANK = re.compile(r"\s*(?://.*)?\Z")
 
 
 def code_changed(base, head, path):
-    """False when every changed line of PATH is blank or a comment (rustdoc, `//`, `#`)."""
+    """False when every changed line of PATH is blank or a `//` comment (rustdoc included)."""
     merge_base = git("merge-base", base, head).strip()
     env = {**os.environ, "GIT_ATTR_SOURCE": merge_base}
     patch = git("diff", "-U0", "--no-ext-diff", "--no-textconv", "-M", f"{merge_base}..{head}",
@@ -214,7 +216,7 @@ def check_bench(cfg, rows, labels, body, base=None, head=None):
     if not hot:
         return True, ["### Benchmarks: pass", "No code changed in a hot path (comments and blank lines "
                       "do not count)."]
-    hot_crates = {crate_of(p) for p in hot}
+    hot_crates = {crate_of(p) for p in hot} - {None}
     benches = [p for p, n in rows if n and matches(p, cfg["bench_paths"]) and crate_of(p) in hot_crates]
     has_section = bool(NUMBER_WITH_UNIT.search(section(body, heading)))
     ok = bool(benches) or has_section or label in labels
