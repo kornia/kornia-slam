@@ -455,6 +455,21 @@ class PrShapeTest(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("### Benchmarks: FAIL", out)
 
+    def test_path_dependency_outside_the_repository_is_new(self):
+        for target in ("/opt/vendor/evil", "../../../outside"):
+            self.repo.write("crates/core/Cargo.toml", MANIFEST + f'evil = {{ path = "{target}" }}\n')
+            rc, out = self.run_gate("deps")
+            self.assertEqual(rc, 1, target)
+            self.assertIn("`evil`", out)
+
+    def test_code_after_another_line_break_counts(self):
+        self.repo.write("crates/core/benches/b.py", "x = 1\n")
+        self.repo.write("crates/core/src/hot/a.rs", "fn f() {}\n")
+        self.base = self.repo.commit("more base")
+        self.repo.write("crates/core/src/hot/a.rs", "fn f() {}\n// note\u2028let x = 2;\n")
+        rc, out = self.run_gate("bench")
+        self.assertEqual(rc, 1, out)
+
     def test_cold_path_needs_no_bench(self):
         self.repo.write("crates/core/src/cold.rs", "fn f() {}\n")
         rc, out = self.run_gate("bench")

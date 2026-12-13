@@ -235,8 +235,9 @@ def check_deps(cfg, base, head, rows, labels, size_exclude=()):
         for name, target in sorted(local):
             where = posixpath.normpath(posixpath.join(posixpath.dirname(path), target))
             existed = git("cat-file", "-t", f"{merge_base}:{where}/Cargo.toml", check=False).strip()
-            if not existed and (matches(where + "/Cargo.toml", size_exclude) or where.startswith("..")):
-                new.setdefault(f"{code(name)} from {code('path:' + where)} (a new crate where size is not counted)", []).append(path)
+            outside = posixpath.isabs(target) or where == ".." or where.startswith("../")
+            if outside or (not existed and matches(where + "/Cargo.toml", size_exclude)):
+                new.setdefault(f"{code(name)} from {code('path:' + where)} (outside the repository, or a new crate where size is not counted)", []).append(path)
         for name, source in sorted(names - before):
             new.setdefault(f"{code(name)} from {code(source)}", []).append(path)
     for link in sorted(links_after - links_before):
@@ -296,6 +297,8 @@ def section(body, heading):
 # Only `//` lines (rustdoc included) and blank lines are not code. `#` starts a Rust attribute
 # and `*` a dereference or a product, so any other line counts as code: when in doubt, code.
 COMMENT_OR_BLANK = re.compile(r"\s*(?://.*)?\Z")
+# A changed line holding another line break (a Python or editor newline) always counts as code.
+OTHER_LINE_BREAKS = re.compile("[\r\v\f\x1c-\x1e\x85\u2028\u2029]")
 # Python files (benches, bindings): `#` starts a comment there, and `//` is floor division.
 PY_COMMENT_OR_BLANK = re.compile(r"\s*(?:#.*)?\Z")
 
@@ -312,7 +315,9 @@ def code_paths(base, head):
     # File headers (---/+++) are read only between `diff --git` and the first hunk of each file,
     # so a content line that starts with `++ ` cannot switch files.
     paths, seen, current, in_header = set(), set(), None, False
-    for line in patch.splitlines():
+    # Split on "\n" only: str.splitlines() also splits on \r, \f, U+2028 and others, which
+    # would let code hide behind a comment on the same git line.
+    for line in patch.split("\n"):
         if line.startswith("diff --git "):
             current, in_header = None, True
         elif in_header and line.startswith("+++ "):
@@ -322,7 +327,7 @@ def code_paths(base, head):
             in_header = False
         elif current and not in_header and line[:1] in "+-":
             rule = PY_COMMENT_OR_BLANK if current.endswith((".py", ".pyi")) else COMMENT_OR_BLANK
-            if not rule.match(line[1:]):
+            if OTHER_LINE_BREAKS.search(line) or not rule.match(line[1:]):
                 paths.add(current)
     return paths, seen
 
