@@ -1,0 +1,43 @@
+{
+  "size": {
+    "max_changed_lines": 600,
+    "override_label": "large-pr-ok",
+    "exclude": [
+      "Cargo.lock",
+      "**/tests/**",
+      "**/tests.rs",
+      "**/*_tests.rs",
+      "**/test_*.py",
+      "**/test_*.mjs",
+      "**/*.md",
+      ".github/golden/**"
+    ]
+  },
+  "dependencies": {
+    "override_label": "deps-approved"
+  },
+  "bench": {
+    "override_label": "no-bench-needed",
+    "hot_paths": [
+      "crates/kornia-slam/src/frontend/**",
+      "crates/kornia-slam/src/tracking/**",
+      "crates/kornia-slam/src/odometry/**",
+      "crates/kornia-slam/src/inertial/**",
+      "crates/kornia-slam/src/mapping/**",
+      "crates/kornia-slam/src/solver/**",
+      "crates/kornia-slam/src/loop_closure/**",
+      "crates/kornia-factors/src/**"
+    ],
+    "bench_paths": [
+      "**/benches/**",
+      "**/bench.rs",
+      "**/bench/**"
+    ],
+    "body_heading": "Benchmarks",
+    "exclude": [
+      "**/tests/**",
+      "**/tests.rs",
+      "**/*_tests.rs"
+    ]
+  }
+}
