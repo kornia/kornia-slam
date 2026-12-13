@@ -91,7 +91,7 @@ New roadmap work uses the **Roadmap item** issue form.
 - The PR shape gates (`.github/workflows/pr-shape.yml`, limits in `.github/pr-shape.json`) check
   every PR:
   - **size**: at most 600 changed lines outside tests, docs, lockfiles and golden files; a wholly
-    deleted file counts 0.
+    deleted file counts 0, and a file moved out of those paths counts whole.
     Above that, split the work into stacked PRs; the gate's report groups the changed lines by
     module as a starting point. A maintainer can accept a larger PR with `large-pr-ok`.
   - **deps**: no new external dependency name in any `Cargo.toml` (dependency and `[patch]`
@@ -102,8 +102,8 @@ New roadmap work uses the **Roadmap item** issue form.
     with `deps-approved` after it is discussed on the issue.
   - **bench**: a code change in a hot path (tracking, frontend, odometry, inertial, mapping,
     solver, loop closing, factors; tests, comments and blank lines excluded) changes a bench of
-    the same crate, or puts base-vs-head numbers with units under `## Benchmarks` in the PR body.
-    A maintainer can waive it with `no-bench-needed`.
+    each crate with changed code, or puts base-vs-head numbers with units under `## Benchmarks`
+    in the PR body. A maintainer can waive it with `no-bench-needed`.
   - The gates run as `pull_request_target`: the workflow file comes from the PR's base branch,
     the script and config from the default branch, so no PR can change its own gate; no code
     from the PR runs.

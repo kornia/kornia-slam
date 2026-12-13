@@ -67,7 +67,7 @@ def git(*args, env=None, check=True):
                           env=env).stdout
 
 
-def numstat(base, head):
+def numstat(base, head, exclude=()):
     """[(path, changed lines)] between the merge base of BASE and HEAD, and HEAD.
 
     NUL-separated (`-z`), so paths are never quoted; a rename reports its new path, and a wholly
@@ -83,13 +83,17 @@ def numstat(base, head):
     rows, i = [], 0
     while i < len(fields) and fields[i]:
         added, deleted_lines, path = fields[i].split("\t", 2)
+        old = None
         if path:
             i += 1
         else:
-            path = fields[i + 2]
+            old, path = fields[i + 1], fields[i + 2]
             i += 3
         if path in deleted:
             lines = 0
+        elif old and matches(old, exclude) and not matches(path, exclude):
+            # Moved out of a path the size gate does not count: count the whole file.
+            lines = git("cat-file", "blob", f"{head}:{path}").count("\n") + 1
         elif added == "-":
             # git calls a file binary when it holds a NUL byte; a source file must still count,
             # so count the lines of its new blob.
@@ -103,6 +107,11 @@ def numstat(base, head):
 TEXT_EXT = (".rs", ".py", ".pyi", ".toml", ".c", ".h", ".cc", ".cpp", ".hpp", ".cu", ".cuh",
             ".md", ".yml", ".yaml", ".json", ".sh", ".txt")
 BENCH_EXT = (".rs", ".py")
+
+
+def is_manifest(path):
+    """Cargo.toml, or a Cargo.toml.in template that a build script stages as one."""
+    return posixpath.basename(path) in ("Cargo.toml", "Cargo.toml.in")
 
 
 def code(text):
@@ -190,7 +199,7 @@ def gitlinks(rev):
 
 def manifests_at(rev):
     paths = [p for p in git("ls-tree", "-r", "-z", "--name-only", rev).split("\0")
-             if p == "Cargo.toml" or p.endswith("/Cargo.toml")]
+             if is_manifest(p)]
     return {p: git("show", f"{rev}:{p}") for p in paths}
 
 
@@ -199,15 +208,14 @@ def check_deps(cfg, base, head, rows, labels, size_exclude=()):
     links_before, links_after = gitlinks(git("merge-base", base, head).strip()), gitlinks(head)
     if links_before != links_after or any(p == ".gitmodules" for p, _ in rows):
         pass
-    elif not any(p == "Cargo.toml" or p.endswith("/Cargo.toml")
-               or re.match(r"(.*/)?\.cargo/config(\.toml)?\Z", p) for p, _ in rows):
+    elif not any(is_manifest(p) or re.match(r"(.*/)?\.cargo/config(\.toml)?\Z", p) for p, _ in rows):
         return True, ["### Dependencies: pass", "No Cargo.toml or .cargo/config changed."]
     merge_base = git("merge-base", base, head).strip()
     before = set().union(*(dep_names(m) for m in manifests_at(merge_base).values()))
     new, broken = {}, []
     at_head = manifests_at(head)
     for path, _ in rows:
-        if (path == "Cargo.toml" or path.endswith("/Cargo.toml")) and path not in at_head:
+        if is_manifest(path) and path not in at_head:
             if git("cat-file", "-t", f"{head}:{path}", check=False).strip() == "blob":
                 broken.append(f"- {code(path)}: changed but not listed")
     for path, text in at_head.items():
@@ -253,7 +261,8 @@ NUMBER_WITH_UNIT = re.compile(
 def crate_of(path):
     """Package root: the path before its first `src`, `benches`, `benchmarks`, `python` or `include`."""
     m = re.match(r"(.*?)/(?:src|benches|benchmarks|python|include)/", path)
-    return m.group(1) if m else None
+    # A crate's `device/` sub-package (CUDA kernels) is benched by the crate itself.
+    return re.sub(r"/device\Z", "", m.group(1)) if m else None
 
 
 def section(body, heading):
@@ -322,12 +331,17 @@ def check_bench(cfg, rows, labels, body, base=None, head=None):
                and crate_of(p) in hot_crates
                and (with_code is None or p in with_code or p not in seen)]
     has_section = len(NUMBER_WITH_UNIT.findall(section(body, heading))) >= 2
-    ok = bool(benches) or has_section or label in labels
+    missing = sorted(hot_crates - {crate_of(p) for p in benches})
+    ok = not missing or has_section or label in labels
     lines = [f"### Benchmarks: {'pass' if ok else 'FAIL'}",
              f"Hot paths changed: {', '.join(code(p) for p in hot[:10])}"
              + (f" and {len(hot) - 10} more" if len(hot) > 10 else "") + "."]
     if benches:
         lines.append(f"Bench changed: {', '.join(code(p) for p in benches)}.")
+    if missing and benches:
+        lines.append(f"Crates with changed code but no changed bench: {', '.join(code(c) for c in missing)}.")
+    if not missing:
+        pass
     elif has_section:
         lines.append(f"The pull-request body has before/after numbers under `{heading}`.")
     elif label in labels:
@@ -356,7 +370,7 @@ def main(argv=None):
     if args.body_file:
         with open(args.body_file) as fh:
             body = fh.read()
-    rows = numstat(args.base, args.head)
+    rows = numstat(args.base, args.head, cfg["size"]["exclude"])
     results = []
     if args.check in ("all", "size"):
         results.append(check_size(cfg["size"], rows, labels))

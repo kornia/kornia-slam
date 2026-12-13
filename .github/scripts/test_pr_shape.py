@@ -21,7 +21,7 @@ CONFIG = {
     "size": {"max_changed_lines": 20, "override_label": "large-pr-ok",
              "exclude": ["Cargo.lock", "**/tests/**", "**/*.md"]},
     "dependencies": {"override_label": "deps-approved"},
-    "bench": {"override_label": "no-bench-needed", "hot_paths": ["crates/core/src/hot/**"],
+    "bench": {"override_label": "no-bench-needed", "hot_paths": ["crates/*/src/hot/**"],
               "bench_paths": ["**/benches/**"], "exclude": ["**/tests.rs"],
               "body_heading": "Benchmarks"},
 }
@@ -407,6 +407,27 @@ class PrShapeTest(unittest.TestCase):
     def test_a_tilde_line_inside_a_backtick_fence_does_not_close_it(self):
         body = "## Benchmarks\n\n```\n~~~\n## not a heading\n```\nbefore 10 ms after 5 ms\n"
         self.assertIn("5 ms", ps.section(body, "Benchmarks"))
+
+    def test_cargo_toml_in_is_a_manifest(self):
+        self.repo.write("crates/core/device/Cargo.toml.in", '[package]\nname = "d"\n[dependencies]\nevil = { git = "https://e/evil" }\n')
+        rc, out = self.run_gate("deps")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("`evil`", out)
+
+    def test_each_hot_crate_needs_its_own_bench(self):
+        self.repo.write("crates/core/src/hot/a.rs", "fn f() {}\n")
+        self.repo.write("crates/two/src/hot/b.rs", "fn g() {}\n")
+        self.repo.write("crates/core/benches/b.rs", "fn b() {}\n")
+        rc, out = self.run_gate("bench")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("`crates/two`", out)
+
+    def test_moving_a_file_out_of_tests_counts_it_whole(self):
+        self.repo.write("crates/core/tests/big.rs", self.lines(500))
+        self.base = self.repo.commit("tests")
+        self.repo.git("mv", "crates/core/tests/big.rs", "crates/core/src/big.rs")
+        rc, out = self.run_gate("size")
+        self.assertEqual(rc, 1, out)
 
     def test_cold_path_needs_no_bench(self):
         self.repo.write("crates/core/src/cold.rs", "fn f() {}\n")
