@@ -886,13 +886,13 @@ fn validate_correction(config: &LoopClosingConfig) -> Result<(), ConfigError> {
         AT_LEAST_ONE,
     )?;
     check(
-        at("verification.pnp_ransac.reproj_threshold_px"),
-        ransac.reproj_threshold_px.into(),
+        at("verification.pnp_ransac.threshold"),
+        ransac.threshold,
         POSITIVE,
     )?;
     check(
         at("verification.pnp_ransac.confidence"),
-        ransac.confidence.into(),
+        ransac.confidence,
         OPEN_UNIT,
     )?;
     check(

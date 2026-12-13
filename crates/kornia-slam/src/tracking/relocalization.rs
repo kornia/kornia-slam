@@ -51,7 +51,10 @@ pub enum RelocalizationSolver {
     /// EPnP RANSAC on primary-camera matches.
     #[default]
     PrimaryEpnp,
-    /// AP3P RANSAC on primary-camera matches: a minimal set of 3, not 5.
+    /// Three-point RANSAC on primary-camera matches: a minimal set of 3, not 5.
+    /// The kernel is the P3P solver of Ding et al. (CVPR 2023), which returns
+    /// the poses AP3P returns and also the real roots AP3P's quartic misses.
+    /// The variant keeps its name so existing run files still parse.
     PrimaryAp3p,
     /// AP3P on the camera with the most matches, lifted to the rig and scored
     /// on every camera's rays, then refined by rig PnP.
@@ -194,7 +197,7 @@ fn hypothesis<D: Descriptor>(
     };
     match config.solver {
         RelocalizationSolver::PrimaryEpnp => pnp(PnPMethod::EPnPDefault),
-        RelocalizationSolver::PrimaryAp3p => pnp(PnPMethod::AP3PDefault),
+        RelocalizationSolver::PrimaryAp3p => pnp(PnPMethod::P3P),
         RelocalizationSolver::RigAp3p => rig_ransac_pose(
             frame,
             map,
@@ -256,7 +259,7 @@ fn ransac_pose<D: Descriptor>(
         method,
         &RansacParams {
             max_iterations: config.ransac_iterations,
-            reproj_threshold_px: config.ransac_threshold_px,
+            threshold: f64::from(config.ransac_threshold_px),
             random_seed: Some(seed),
             ..RansacParams::default()
         },
@@ -352,7 +355,7 @@ fn rig_ransac_pose<D: Descriptor>(
         &rays,
         counts[hypothesis_camera],
         f64::from(config.ransac_threshold_px),
-        u32::try_from(config.ransac_iterations).unwrap_or(u32::MAX),
+        config.ransac_iterations,
         seed,
     )
     .ok()

@@ -38,13 +38,12 @@ impl Default for LoopVerificationConfig {
             min_occupied_cells: 6,
             pnp_ransac: RansacParams {
                 max_iterations: 500,
-                reproj_threshold_px: 3.0,
+                threshold: 3.0,
                 confidence: 0.999,
                 // Fixed so loop decisions, and the corrections they trigger,
                 // replay identically across runs.
                 random_seed: Some(0),
-                refine: true,
-                sprt: None,
+                ..RansacParams::DEFAULT
             },
         }
     }
@@ -149,7 +148,9 @@ pub fn verify_loop_candidate<D: Descriptor>(
         &input.image_points,
         &intrinsics,
         None,
-        PnPMethod::AP3PDefault,
+        // Ding et al.'s P3P: the AP3P pose set plus the roots AP3P's quartic
+        // misses, and faster per draw (kornia-rs #1716).
+        PnPMethod::P3P,
         &config.pnp_ransac,
     )
     .map_err(|error| LoopVerificationReject::PnpFailed(error.to_string()))?;
