@@ -332,6 +332,29 @@ class PrShapeTest(unittest.TestCase):
         rc, _ = self.run_gate("bench", body="## Benchmarks\n\nNot needed, 0% impact expected.\n")
         self.assertEqual(rc, 1)
 
+    def test_a_content_line_starting_with_plus_plus_is_not_a_file_header(self):
+        self.repo.write("crates/core/src/hot/a.rs", "fn f() {}\n")
+        self.base = self.repo.commit("more base")
+        self.repo.write("crates/core/src/hot/a.rs", "fn f() {}\n++ x\nlet y = compute();\n")
+        rc, out = self.run_gate("bench")
+        self.assertEqual(rc, 1, out)
+
+    def test_comment_only_bench_edit_does_not_count(self):
+        self.repo.write("crates/core/benches/b.rs", "fn b() {}\n")
+        self.base = self.repo.commit("more base")
+        self.repo.write("crates/core/src/hot/a.rs", "fn f() {}\n")
+        self.repo.write("crates/core/benches/b.rs", "// edited\nfn b() {}\n")
+        rc, out = self.run_gate("bench")
+        self.assertEqual(rc, 1, out)
+
+    def test_kernel_sizes_are_not_measurements(self):
+        self.assertEqual(ps.NUMBER_WITH_UNIT.findall("uses 3 x 3 and 5 x 5 kernels"), [])
+        self.assertEqual(len(ps.NUMBER_WITH_UNIT.findall("speedup 2.0x, 12% less")), 2)
+
+    def test_tilde_fence_does_not_end_the_section(self):
+        body = "## Benchmarks\n\n~~~\n## out\n~~~\nbefore 10 ms after 5 ms\n"
+        self.assertIn("5 ms", ps.section(body, "Benchmarks"))
+
     def test_cold_path_needs_no_bench(self):
         self.repo.write("crates/core/src/cold.rs", "fn f() {}\n")
         rc, out = self.run_gate("bench")

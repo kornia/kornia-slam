@@ -193,7 +193,7 @@ def check_deps(cfg, base, head, rows, labels):
 
 
 NUMBER_WITH_UNIT = re.compile(
-    r"\d[\d.,]*\s*(?:ns|µs|us|ms|s|%|x|×|fps|it/s|ops/s|[kMG]?B/s|[kMG]?elem/s)(?!\w)", re.I)
+    r"\d[\d.,]*(?:[x×%]|\s*(?:ns|µs|us|ms|s|fps|it/s|ops/s|[kMG]?B/s|[kMG]?elem/s))(?!\w)", re.I)
 
 
 def crate_of(path):
@@ -207,7 +207,7 @@ def section(body, heading):
     body = re.sub(r"<!--.*?-->", "", body, flags=re.S)
     out, inside, fenced = [], False, False
     for line in body.splitlines():
-        if line.lstrip().startswith("```"):
+        if line.lstrip().startswith(("```", "~~~")):
             fenced = not fenced
         elif not fenced and re.match(r"#{1,6}\s+\S", line):
             if inside:
@@ -233,14 +233,18 @@ def code_paths(base, head):
     env = {**os.environ, "GIT_ATTR_SOURCE": merge_base}
     patch = git("-c", "core.quotePath=false", "diff", "-U0", "--no-ext-diff", "--no-textconv",
                 "-M", "--no-color", f"{merge_base}..{head}", env=env)
-    paths, seen, current = set(), set(), None
+    # File headers (---/+++) are read only between `diff --git` and the first hunk of each file,
+    # so a content line that starts with `++ ` cannot switch files.
+    paths, seen, current, in_header = set(), set(), None, False
     for line in patch.splitlines():
         if line.startswith("diff --git "):
-            current = None
-        elif line.startswith("+++ "):
+            current, in_header = None, True
+        elif in_header and line.startswith("+++ "):
             current = line[4:].removeprefix("b/")
             seen.add(current)
-        elif current and line[:1] in "+-" and not line.startswith("--- "):
+        elif line.startswith("@@"):
+            in_header = False
+        elif current and not in_header and line[:1] in "+-":
             if not COMMENT_OR_BLANK.match(line[1:]):
                 paths.add(current)
     return paths, seen
@@ -256,7 +260,8 @@ def check_bench(cfg, rows, labels, body, base=None, head=None):
         return True, ["### Benchmarks: pass", "No code changed in a hot path (comments and blank lines "
                       "do not count)."]
     hot_crates = {crate_of(p) for p in hot} - {None}
-    benches = [p for p, n in rows if n and matches(p, cfg["bench_paths"]) and crate_of(p) in hot_crates]
+    benches = [p for p, n in rows if n and matches(p, cfg["bench_paths"]) and crate_of(p) in hot_crates
+               and (with_code is None or p in with_code or p not in seen)]
     has_section = len(NUMBER_WITH_UNIT.findall(section(body, heading))) >= 2
     ok = bool(benches) or has_section or label in labels
     lines = [f"### Benchmarks: {'pass' if ok else 'FAIL'}",
