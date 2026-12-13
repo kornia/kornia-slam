@@ -363,6 +363,51 @@ class PrShapeTest(unittest.TestCase):
             self.assertEqual(rc, 1, spec)
             self.assertIn("`serde`", out)
 
+    def test_nul_byte_does_not_hide_a_source_file(self):
+        self.repo.write("crates/core/src/hot/big.rs", "// \0\n" + "pub fn f() {}\n" * 500)
+        rc, out = self.run_gate("all")
+        self.assertIn("### Size: FAIL", out)
+        self.assertIn("### Benchmarks: FAIL", out)
+
+    def test_path_dependency_into_a_new_excluded_crate_is_new(self):
+        self.repo.write("crates/core/tests/vendor/evil/Cargo.toml", '[package]\nname = "evil"\n')
+        self.repo.write("crates/core/tests/vendor/evil/src/lib.rs", self.lines(500))
+        self.repo.write("crates/core/Cargo.toml", MANIFEST + 'evil = { path = "tests/vendor/evil" }\n')
+        rc, out = self.run_gate("deps")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("`evil`", out)
+
+    def test_path_dependency_on_an_existing_crate_passes(self):
+        self.repo.write("crates/other/Cargo.toml", '[package]\nname = "other"\n')
+        self.base = self.repo.commit("other crate")
+        self.repo.write("crates/core/Cargo.toml", MANIFEST + 'other = { path = "../other" }\n')
+        rc, out = self.run_gate("deps")
+        self.assertEqual(rc, 0, out)
+
+    def test_new_submodule_fails_deps(self):
+        sub = Path(self.repo.root, "crates/core/vendor/ext")
+        sub.mkdir(parents=True)
+        for cmd in (["init", "-q"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q",
+                                     "--allow-empty", "-m", "s"]):
+            subprocess.run(["git", "-C", str(sub), *cmd], check=True, capture_output=True)
+        rc, out = self.run_gate("deps")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("submodule", out)
+
+    def test_text_file_in_benches_does_not_count(self):
+        self.repo.write("crates/core/src/hot/a.rs", "fn f() {}\n")
+        self.repo.write("crates/core/benches/notes.txt", "todo\n")
+        rc, out = self.run_gate("bench")
+        self.assertEqual(rc, 1, out)
+
+    def test_numbers_under_a_subheading_count(self):
+        body = "## Benchmarks\n\n### Results\n\nbefore 10 ms, after 5 ms\n\n## Next\nx 1 ms 2 ms\n"
+        self.assertEqual(ps.section(body, "Benchmarks").count("ms"), 2)
+
+    def test_a_tilde_line_inside_a_backtick_fence_does_not_close_it(self):
+        body = "## Benchmarks\n\n```\n~~~\n## not a heading\n```\nbefore 10 ms after 5 ms\n"
+        self.assertIn("5 ms", ps.section(body, "Benchmarks"))
+
     def test_cold_path_needs_no_bench(self):
         self.repo.write("crates/core/src/cold.rs", "fn f() {}\n")
         rc, out = self.run_gate("bench")

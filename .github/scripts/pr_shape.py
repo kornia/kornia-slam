@@ -8,8 +8,9 @@ usage: pr_shape.py --config .github/pr-shape.json --base SHA --head SHA
          `size.max_changed_lines`. Above it, the report groups the changes by module so the
          work can be split into stacked pull requests.
 - deps:  no external dependency (name and source: git URL or registry; dependency, patch and
-         replace tables) may appear in any Cargo.toml that no Cargo.toml had at the base, and
-         `.cargo/config*` may not change. Version and rev bumps pass.
+         replace tables) may appear in any Cargo.toml that no Cargo.toml had at the base; no
+         submodule, no path dependency on a new crate in a size-excluded path, and no change to
+         `.cargo/config*`. Version and rev bumps pass.
 - bench: a change to a hot path (outside `bench.exclude`) must change a bench in the same crate, or
          carry numbers with units under the section headed `bench.body_heading` in the body.
 
@@ -21,6 +22,7 @@ come from the config.
 import argparse
 import json
 import os
+import posixpath
 import re
 import subprocess
 import sys
@@ -86,9 +88,21 @@ def numstat(base, head):
         else:
             path = fields[i + 2]
             i += 3
-        lines = 0 if added == "-" or path in deleted else int(added) + int(deleted_lines)
+        if path in deleted:
+            lines = 0
+        elif added == "-":
+            # git calls a file binary when it holds a NUL byte; a source file must still count,
+            # so count the lines of its new blob.
+            lines = git("cat-file", "blob", f"{head}:{path}").count("\n") + 1 if path.endswith(TEXT_EXT) else 0
+        else:
+            lines = int(added) + int(deleted_lines)
         rows.append((path, lines))
     return rows
+
+
+TEXT_EXT = (".rs", ".py", ".pyi", ".toml", ".c", ".h", ".cc", ".cpp", ".hpp", ".cu", ".cuh",
+            ".md", ".yml", ".yaml", ".json", ".sh", ".txt")
+BENCH_EXT = (".rs", ".py")
 
 
 def code(text):
@@ -123,7 +137,7 @@ def check_size(cfg, rows, labels):
     return ok, lines
 
 
-def dep_names(manifest):
+def dep_names(manifest, paths=None):
     """(name, source) of the external dependencies a Cargo.toml declares, in every dependency,
     patch and replace table. The source is the git URL or the registry; version and rev bumps keep it.
 
@@ -141,7 +155,11 @@ def dep_names(manifest):
     for table in tables:
         for key, spec in table.items():
             if isinstance(spec, dict):
-                if spec.get("workspace") or "path" in spec:
+                if spec.get("workspace"):
+                    continue
+                if "path" in spec:
+                    if paths is not None:
+                        paths.add((spec.get("package", key), spec["path"]))
                     continue
                 if "git" in spec:
                     source = spec["git"].rstrip("/").removesuffix(".git")
@@ -160,15 +178,28 @@ def dep_names(manifest):
     return names
 
 
+def gitlinks(rev):
+    """(path, commit) of every submodule entry (mode 160000) in REV."""
+    out = set()
+    for entry in git("ls-tree", "-r", "-z", rev).split("\0"):
+        if entry.startswith("160000 "):
+            meta, path = entry.split("\t", 1)
+            out.add(f"{path}@{meta.split()[2][:12]}")
+    return out
+
+
 def manifests_at(rev):
     paths = [p for p in git("ls-tree", "-r", "-z", "--name-only", rev).split("\0")
              if p == "Cargo.toml" or p.endswith("/Cargo.toml")]
     return {p: git("show", f"{rev}:{p}") for p in paths}
 
 
-def check_deps(cfg, base, head, rows, labels):
+def check_deps(cfg, base, head, rows, labels, size_exclude=()):
     label = cfg["override_label"]
-    if not any(p == "Cargo.toml" or p.endswith("/Cargo.toml")
+    links_before, links_after = gitlinks(git("merge-base", base, head).strip()), gitlinks(head)
+    if links_before != links_after or any(p == ".gitmodules" for p, _ in rows):
+        pass
+    elif not any(p == "Cargo.toml" or p.endswith("/Cargo.toml")
                or re.match(r"(.*/)?\.cargo/config(\.toml)?\Z", p) for p, _ in rows):
         return True, ["### Dependencies: pass", "No Cargo.toml or .cargo/config changed."]
     merge_base = git("merge-base", base, head).strip()
@@ -180,13 +211,23 @@ def check_deps(cfg, base, head, rows, labels):
             if git("cat-file", "-t", f"{head}:{path}", check=False).strip() == "blob":
                 broken.append(f"- {code(path)}: changed but not listed")
     for path, text in at_head.items():
+        local = set()
         try:
-            names = dep_names(text)
+            names = dep_names(text, local)
         except tomllib.TOMLDecodeError as err:
             broken.append(f"- {code(path)}: {err}")
             continue
+        for name, target in sorted(local):
+            where = posixpath.normpath(posixpath.join(posixpath.dirname(path), target))
+            existed = git("cat-file", "-t", f"{merge_base}:{where}/Cargo.toml", check=False).strip()
+            if not existed and (matches(where + "/Cargo.toml", size_exclude) or where.startswith("..")):
+                new.setdefault(f"{code(name)} from {code('path:' + where)} (a new crate where size is not counted)", []).append(path)
         for name, source in sorted(names - before):
             new.setdefault(f"{code(name)} from {code(source)}", []).append(path)
+    for link in sorted(links_after - links_before):
+        new.setdefault(f"submodule {code(link)}", []).append(".gitmodules")
+    if any(p == ".gitmodules" for p, _ in rows) and links_after == links_before:
+        new.setdefault("submodule configuration", []).append(".gitmodules")
     config_changed = [p for p, _ in rows if re.match(r"(.*/)?\.cargo/config(\.toml)?\Z", p)]
     for path in config_changed:
         new.setdefault("cargo configuration (sources, registries)", []).append(path)
@@ -218,15 +259,19 @@ def crate_of(path):
 def section(body, heading):
     """Text under `## <heading>` up to the next heading outside a code fence, without HTML comments."""
     body = re.sub(r"<!--.*?-->", "", body, flags=re.S)
-    out, inside, fenced = [], False, False
+    out, level, fence = [], 0, None
     for line in body.splitlines():
-        if line.lstrip().startswith(("```", "~~~")):
-            fenced = not fenced
-        elif not fenced and re.match(r"#{1,6}\s+\S", line):
-            if inside:
+        marker = re.match(r"\s*(`{3,}|~{3,})", line)
+        if marker and (fence is None or marker.group(1)[0] == fence[0] and len(marker.group(1)) >= len(fence)):
+            fence = marker.group(1) if fence is None else None
+        elif fence is None and (m := re.match(r"(#{1,6})\s+\S", line)):
+            if level and len(m.group(1)) <= level:
                 break
-            inside = bool(re.match(rf"#{{1,6}}\s+{re.escape(heading)}\s*\Z", line, re.I))
-            continue
+            if not level:
+                if re.match(rf"#{{1,6}}\s+{re.escape(heading)}\s*\Z", line, re.I):
+                    level = len(m.group(1))
+                continue
+        inside = level > 0
         if inside:
             out.append(line)
     return "\n".join(out).strip()
@@ -273,7 +318,8 @@ def check_bench(cfg, rows, labels, body, base=None, head=None):
         return True, ["### Benchmarks: pass", "No code changed in a hot path (comments and blank lines "
                       "do not count)."]
     hot_crates = {crate_of(p) for p in hot} - {None}
-    benches = [p for p, n in rows if n and matches(p, cfg["bench_paths"]) and crate_of(p) in hot_crates
+    benches = [p for p, n in rows if n and matches(p, cfg["bench_paths"]) and p.endswith(BENCH_EXT)
+               and crate_of(p) in hot_crates
                and (with_code is None or p in with_code or p not in seen)]
     has_section = len(NUMBER_WITH_UNIT.findall(section(body, heading))) >= 2
     ok = bool(benches) or has_section or label in labels
@@ -315,7 +361,8 @@ def main(argv=None):
     if args.check in ("all", "size"):
         results.append(check_size(cfg["size"], rows, labels))
     if args.check in ("all", "deps"):
-        results.append(check_deps(cfg["dependencies"], args.base, args.head, rows, labels))
+        results.append(check_deps(cfg["dependencies"], args.base, args.head, rows, labels,
+                                  cfg["size"]["exclude"]))
     if args.check in ("all", "bench"):
         results.append(check_bench(cfg["bench"], rows, labels, body, args.base, args.head))
     print("\n\n".join("\n".join(lines) for _, lines in results))
