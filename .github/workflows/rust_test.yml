@@ -63,6 +63,12 @@ jobs:
             test_cmd: cargo test -p kornia-slam
             build_cmd: cargo build -p kornia-slam
 
+          # Bench fixtures: their tests, and the benches build.
+          - name: slam-bench
+            apt: ""
+            test_cmd: cargo test -p kornia-slam --features bench --lib odometry::bench
+            build_cmd: cargo bench -p kornia-slam --features bench --no-run
+
           # App with no default features — just confirms the non-viz build
           # links and the CLI parses.
           - name: app-no-default

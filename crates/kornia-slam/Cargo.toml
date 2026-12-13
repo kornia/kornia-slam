@@ -32,6 +32,16 @@ serde = { version = "1", features = ["derive"], optional = true }
 [features]
 # Serialization of the system configuration and its RON file loading.
 serde = ["dep:serde", "dep:ron", "kornia-sensors/serde"]
+# Synthetic fixtures for `benches/`; not part of the public API.
+bench = []
+
+[dev-dependencies]
+criterion = "0.8"
+
+[[bench]]
+name = "vio"
+harness = false
+required-features = ["bench"]
 
 [package.metadata.docs.rs]
 features = ["serde"]

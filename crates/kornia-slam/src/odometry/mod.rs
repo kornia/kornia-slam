@@ -5,6 +5,9 @@
 //! and the window, and reads nothing but its inputs. [`VioSystem`] runs it
 //! as the `pipeline: Vio(..)` of a system configuration.
 
+#[cfg(feature = "bench")]
+#[doc(hidden)]
+pub mod bench;
 mod config;
 mod frontend;
 mod init;
@@ -14,7 +17,8 @@ mod linearize;
 mod marginalize;
 mod solve;
 mod state;
-#[cfg(test)]
+#[cfg(any(test, feature = "bench"))]
+#[cfg_attr(not(test), allow(dead_code))]
 mod synthetic;
 mod system;
 #[cfg(test)]

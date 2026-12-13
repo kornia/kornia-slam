@@ -150,6 +150,12 @@ jobs:
             command: >-
               cargo clippy -p kornia-slam --all-targets -- -D warnings
 
+          # Library with its bench fixtures, so `benches/` is linted.
+          - name: slam-bench
+            apt: ""
+            command: >-
+              cargo clippy -p kornia-slam --features bench --all-targets -- -D warnings
+
           # App with no default features — exercises the non-viz, non-rerun
           # build path. TUI deps are now unconditional, so this also verifies
           # the app still compiles without the rerun integration.
