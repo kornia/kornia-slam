@@ -101,7 +101,9 @@ New roadmap work uses the **Roadmap item** issue form.
   - **bench**: a change to a hot path (tracking, frontend, odometry, inertial, mapping, solver,
     loop closing, factors) changes a bench of the same crate, or puts base-vs-head numbers with
     units under `## Benchmarks` in the PR body. A maintainer can waive it with `no-bench-needed`.
-  - The gates run the script and config of the base branch, so a PR cannot loosen its own limits.
+  - The gates run as `pull_request_target` from the base branch (workflow, script and config),
+    so a PR cannot change its own gate; no code from the PR runs. "Gate script tests" runs the
+    script's unit tests on the PR itself.
 - Never force-push a shared branch. Force-push your own branch only before review starts.
 - The PR description follows [the PR template](.github/pull_request_template.md): what changed
   and why, breaking changes, numbers where relevant, and the AI disclosure.

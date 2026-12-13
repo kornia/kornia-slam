@@ -19,6 +19,7 @@ come from the config.
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -54,16 +55,22 @@ def matches(path, patterns):
     return any(glob_regex(p).match(path) for p in patterns)
 
 
-def git(*args):
-    return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout
+def git(*args, env=None):
+    return subprocess.run(["git", *args], check=True, capture_output=True, text=True,
+                          env=env).stdout
 
 
 def numstat(base, head):
     """[(path, changed lines)] between the merge base of BASE and HEAD, and HEAD.
 
-    NUL-separated (`-z`), so paths are never quoted; a rename reports its new path.
+    NUL-separated (`-z`), so paths are never quoted; a rename reports its new path. Attributes come
+    from the merge base, and no external diff or textconv runs, so a pull request cannot mark its
+    own files binary (counted as 0 lines) through `.gitattributes`.
     """
-    fields = git("diff", "--numstat", "-z", "-M", f"{base}...{head}").split("\0")
+    merge_base = git("merge-base", base, head).strip()
+    env = {**os.environ, "GIT_ATTR_SOURCE": merge_base}
+    fields = git("diff", "--numstat", "-z", "-M", "--no-ext-diff", "--no-textconv",
+                 f"{merge_base}..{head}", env=env).split("\0")
     rows, i = [], 0
     while i < len(fields) and fields[i]:
         added, deleted, path = fields[i].split("\t", 2)
@@ -128,10 +135,6 @@ def dep_names(manifest):
     return names
 
 
-def package_name(manifest):
-    return tomllib.loads(manifest).get("package", {}).get("name")
-
-
 def manifests_at(rev):
     paths = [p for p in git("ls-tree", "-r", "--name-only", rev).splitlines()
              if p == "Cargo.toml" or p.endswith("/Cargo.toml")]
@@ -144,11 +147,9 @@ def check_deps(cfg, base, head, rows, labels):
         return True, ["### Dependencies: pass", "No Cargo.toml changed."]
     merge_base = git("merge-base", base, head).strip()
     before = set().union(*(dep_names(m) for m in manifests_at(merge_base).values()))
-    at_head = manifests_at(head)
-    own = {package_name(text) for text in at_head.values()}
     new = {}
-    for path, text in at_head.items():
-        for name in sorted(dep_names(text) - before - own):
+    for path, text in manifests_at(head).items():
+        for name in sorted(dep_names(text) - before):
             new.setdefault(name, []).append(path)
     ok = not new or label in labels
     lines = [f"### Dependencies: {'pass' if ok else 'FAIL'}"]

@@ -202,7 +202,7 @@ class PrShapeTest(unittest.TestCase):
     def test_path_dependency_and_new_member_crate_are_not_new(self):
         self.repo.write("crates/fresh/Cargo.toml", '[package]\nname = "fresh"\n')
         self.repo.write("crates/core/Cargo.toml", MANIFEST + 'fresh = { path = "../fresh" }\n')
-        self.repo.write("crates/other/Cargo.toml", '[package]\nname = "o"\n[dependencies]\nfresh = "0.1"\n')
+        self.repo.write("crates/other/Cargo.toml", '[package]\nname = "o"\n[dependencies]\nfresh = { path = "../fresh", version = "0.1" }\n')
         rc, out = self.run_gate("deps")
         self.assertEqual(rc, 0, out)
 
@@ -225,6 +225,20 @@ class PrShapeTest(unittest.TestCase):
         self.repo.write("crates/core/src/hot/a.rs", "fn g() {}\n")
         rc, out = self.run_gate("bench", body="## Benchmarks\n\nresize: 2.1x faster, 410 µs -> 195 µs\n")
         self.assertEqual(rc, 0, out)
+
+    def test_gitattributes_in_the_pull_request_cannot_hide_lines(self):
+        self.repo.write(".gitattributes", "*.rs binary\n")
+        self.repo.write("crates/core/src/a.rs", self.lines(50))
+        rc, out = self.run_gate("size")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("| `crates/core/src` | 50 |", out)
+
+    def test_a_crate_named_like_a_registry_dependency_does_not_hide_it(self):
+        self.repo.write("crates/fake/Cargo.toml", '[package]\nname = "evil"\n')
+        self.repo.write("crates/core/Cargo.toml", MANIFEST + 'evil = "1"\n')
+        rc, out = self.run_gate("deps")
+        self.assertEqual(rc, 1)
+        self.assertIn("`evil`", out)
 
     def test_cold_path_needs_no_bench(self):
         self.repo.write("crates/core/src/cold.rs", "fn f() {}\n")

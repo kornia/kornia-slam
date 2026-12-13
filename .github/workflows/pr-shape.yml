@@ -3,8 +3,13 @@ name: PR shape
 # Size, new dependencies and benchmarks for hot paths (.github/pr-shape.json,
 # .github/scripts/pr_shape.py). Each gate passes with its override label, so a body edit or a
 # label re-runs them.
+#
+# pull_request_target: this workflow, the script and the config all come from the base branch, so
+# a pull request cannot change its own gate. The head is fetched only as git objects that the base
+# script reads (diff counts and Cargo.toml text); no code from the pull request runs, and the token
+# can only read.
 on:
-  pull_request:
+  pull_request_target:
     types: [opened, synchronize, reopened, edited, labeled, unlabeled, ready_for_review]
 
 permissions:
@@ -24,10 +29,17 @@ jobs:
       matrix:
         check: [size, deps, bench]
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out the base branch
+        uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.base.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Fetch the pull request as git objects only
+        env:
+          PR: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: git fetch --no-tags "https://github.com/$REPO" "+refs/pull/$PR/head:refs/remotes/pr/head"
       - name: Check
         env:
           CHECK: ${{ matrix.check }}
@@ -37,17 +49,8 @@ jobs:
           BODY: ${{ github.event.pull_request.body }}
         run: |
           printf '%s' "$BODY" > "$RUNNER_TEMP/body.md"
-          # The gate comes from the base, so a pull request cannot loosen its own limits. Only a
-          # pull request that adds the gate runs its own copy.
-          for f in .github/pr-shape.json .github/scripts/pr_shape.py; do
-            if git cat-file -e "$BASE:$f" 2>/dev/null; then
-              git show "$BASE:$f" > "$RUNNER_TEMP/$(basename "$f")"
-            else
-              cp "$f" "$RUNNER_TEMP/$(basename "$f")"
-            fi
-          done
           set +e
-          python3 "$RUNNER_TEMP/pr_shape.py" --config "$RUNNER_TEMP/pr-shape.json" \
+          python3 .github/scripts/pr_shape.py --config .github/pr-shape.json \
             --base "$BASE" --head "$HEAD" --labels "$LABELS" \
             --body-file "$RUNNER_TEMP/body.md" --check "$CHECK" > "$RUNNER_TEMP/report.md"
           rc=$?
