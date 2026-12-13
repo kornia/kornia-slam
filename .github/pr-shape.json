@@ -3,7 +3,7 @@
     "max_changed_lines": 600,
     "override_label": "large-pr-ok",
     "exclude": [
-      "Cargo.lock",
+      "**/*.lock",
       "**/tests/**",
       "**/tests.rs",
       "**/*_tests.rs",

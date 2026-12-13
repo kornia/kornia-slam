@@ -3,8 +3,14 @@ name: PR shape
 # Size, new dependencies and benchmarks for hot paths (.github/pr-shape.json,
 # .github/scripts/pr_shape.py). Each gate passes with its override label, so a body edit or a
 # label re-runs them.
+#
+# pull_request_target: GitHub runs this workflow file from the pull request's base branch; the
+# script and config are checked out from the default branch, also for stacked pull requests, so
+# no pull request can change its own gate.
+# The base and head commits are fetched by SHA only as git objects that the script reads (diff
+# counts and Cargo.toml text); no code from the pull request runs, and the token can only read.
 on:
-  pull_request:
+  pull_request_target:
     types: [opened, synchronize, reopened, edited, labeled, unlabeled, ready_for_review]
 
 permissions:
@@ -24,10 +30,21 @@ jobs:
       matrix:
         check: [size, deps, bench]
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out the default branch
+        uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.repository.default_branch }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Fetch the base and head commits as git objects only
+        env:
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git fetch --no-tags "https://github.com/$REPO" "$BASE" "+refs/pull/$PR/head:refs/remotes/pr/head"
+          git cat-file -e "$HEAD^{commit}" || git fetch --no-tags "https://github.com/$REPO" "$HEAD"
       - name: Check
         env:
           CHECK: ${{ matrix.check }}

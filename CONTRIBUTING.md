@@ -90,15 +90,24 @@ New roadmap work uses the **Roadmap item** issue form.
 - One concern per PR. Large work lands as stacked PRs, each reviewable on its own.
 - The PR shape gates (`.github/workflows/pr-shape.yml`, limits in `.github/pr-shape.json`) check
   every PR:
-  - **size**: at most 600 changed lines outside tests, docs, `Cargo.lock` and golden files.
+  - **size**: at most 600 changed lines outside tests, docs, lockfiles and golden files; a wholly
+    deleted file counts 0, and a file moved out of those paths counts whole.
     Above that, split the work into stacked PRs; the gate's report groups the changed lines by
     module as a starting point. A maintainer can accept a larger PR with `large-pr-ok`.
-  - **deps**: no new dependency name in any `Cargo.toml`. Version and rev bumps are fine. Keep
-    the footprint low and reuse what the workspace has; a maintainer approves a new dependency
+  - **deps**: no new external dependency name in any `Cargo.toml` (dependency and `[patch]`
+    tables; path dependencies and workspace members excluded). Version and rev bumps are fine; a
+    new source (git URL or registry) for an existing name counts as new, and so do a submodule,
+    a path dependency on a new crate in a path the size gate does not count, and any change to
+    `.cargo/config`. Keep the footprint low and reuse what the workspace has; a maintainer approves a new dependency
     with `deps-approved` after it is discussed on the issue.
-  - **bench**: a change to a hot path (tracking, frontend, odometry, inertial, mapping, solver,
-    loop closing, factors) changes a bench, or puts base-vs-head numbers under `## Benchmarks`
+  - **bench**: a code change in a hot path (tracking, frontend, odometry, inertial, mapping,
+    solver, loop closing, factors; tests, comments and blank lines excluded) changes a bench of
+    each crate with changed code, or puts base-vs-head numbers with units under `## Benchmarks`
     in the PR body. A maintainer can waive it with `no-bench-needed`.
+  - The gates run as `pull_request_target`: the workflow file comes from the PR's base branch,
+    the script and config from the default branch, so no PR can change its own gate; no code
+    from the PR runs.
+    "Gate script tests" runs the script's unit tests on the PR itself.
 - Never force-push a shared branch. Force-push your own branch only before review starts.
 - The PR description follows [the PR template](.github/pull_request_template.md): what changed
   and why, breaking changes, numbers where relevant, and the AI disclosure.
