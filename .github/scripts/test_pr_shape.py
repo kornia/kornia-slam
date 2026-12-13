@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Tests for pr_shape.py on a throwaway git repository.
+
+Run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
+"""
+
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import pr_shape as ps  # noqa: E402
+
+CONFIG = {
+    "size": {"max_changed_lines": 20, "override_label": "large-pr-ok",
+             "exclude": ["Cargo.lock", "**/tests/**", "**/*.md"]},
+    "dependencies": {"override_label": "deps-approved"},
+    "bench": {"override_label": "no-bench-needed", "hot_paths": ["crates/core/src/hot/**"],
+              "bench_paths": ["**/benches/**"], "exclude": ["**/tests.rs"],
+              "body_heading": "Benchmarks"},
+}
+
+MANIFEST = """[package]
+name = "core"
+[dependencies]
+serde = "1"
+renamed = { package = "real-name", version = "1" }
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+"""
+
+
+class Repo:
+    def __init__(self, root):
+        self.root = root
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.email", "t@example.com")
+        self.git("config", "user.name", "t")
+
+    def git(self, *args):
+        return subprocess.run(["git", *args], cwd=self.root, check=True, capture_output=True,
+                              text=True).stdout.strip()
+
+    def write(self, path, text):
+        p = Path(self.root, path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+
+    def commit(self, msg="c"):
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", msg)
+        return self.git("rev-parse", "HEAD")
+
+
+class PrShapeTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.aux = tempfile.TemporaryDirectory()
+        self.repo = Repo(self.tmp.name)
+        self.repo.write("crates/core/Cargo.toml", MANIFEST)
+        self.repo.write("crates/core/src/lib.rs", "pub fn a() {}\n")
+        self.base = self.repo.commit("base")
+        self.cfg = Path(self.aux.name, "cfg.json")
+        self.cfg.write_text(json.dumps(CONFIG))
+        self.cwd = os.getcwd()
+        os.chdir(self.tmp.name)
+
+    def tearDown(self):
+        os.chdir(self.cwd)
+        self.tmp.cleanup()
+        self.aux.cleanup()
+
+    def run_gate(self, check, labels="", body=""):
+        head = self.repo.commit("head")
+        body_file = Path(self.aux.name, "body.md")
+        body_file.write_text(body)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = ps.main(["--config", str(self.cfg), "--base", self.base, "--head", head,
+                          "--labels", labels, "--body-file", str(body_file), "--check", check])
+        return rc, out.getvalue()
+
+    def lines(self, n):
+        return "".join(f"x{i}\n" for i in range(n))
+
+    def test_glob_spans_directories_only_with_double_star(self):
+        self.assertTrue(ps.matches("a/b/tests/c.rs", ["**/tests/**"]))
+        self.assertTrue(ps.matches("Cargo.lock", ["Cargo.lock"]))
+        self.assertFalse(ps.matches("a/Cargo.lock", ["Cargo.lock"]))
+        self.assertTrue(ps.matches("crates/core/src/hot/x/y.rs", ["crates/core/src/hot/**"]))
+        self.assertFalse(ps.matches("crates/core/src/x.rs", ["crates/*.rs"]))
+
+    def test_small_change_passes_size(self):
+        self.repo.write("crates/core/src/a.rs", self.lines(10))
+        rc, out = self.run_gate("size")
+        self.assertEqual(rc, 0, out)
+
+    def test_large_change_fails_size_and_groups_by_module(self):
+        self.repo.write("crates/core/src/hot/a.rs", self.lines(15))
+        self.repo.write("crates/core/src/cold/b.rs", self.lines(10))
+        rc, out = self.run_gate("size")
+        self.assertEqual(rc, 1)
+        self.assertIn("25 changed lines", out)
+        self.assertIn("| `crates/core/src/hot` | 15 |", out)
+        self.assertIn("stacked pull requests", out)
+
+    def test_excluded_paths_do_not_count(self):
+        self.repo.write("crates/core/tests/big.rs", self.lines(100))
+        self.repo.write("README.md", self.lines(100))
+        self.repo.write("Cargo.lock", self.lines(100))
+        rc, out = self.run_gate("size")
+        self.assertEqual(rc, 0, out)
+
+    def test_label_passes_large_change(self):
+        self.repo.write("crates/core/src/a.rs", self.lines(50))
+        rc, out = self.run_gate("size", labels="large-pr-ok")
+        self.assertEqual(rc, 0, out)
+
+    def test_version_bump_is_not_a_new_dependency(self):
+        self.repo.write("crates/core/Cargo.toml", MANIFEST.replace('serde = "1"', 'serde = "2"'))
+        rc, out = self.run_gate("deps")
+        self.assertEqual(rc, 0, out)
+
+    def test_new_dependency_fails_with_its_manifest(self):
+        self.repo.write("crates/core/Cargo.toml", MANIFEST + 'rand = "0.9"\n')
+        rc, out = self.run_gate("deps")
+        self.assertEqual(rc, 1)
+        self.assertIn("`rand` in `crates/core/Cargo.toml`", out)
+
+    def test_renamed_dependency_is_known_by_its_package(self):
+        self.repo.write("crates/other/Cargo.toml", '[package]\nname = "o"\n[dependencies]\nreal-name = "1"\n')
+        rc, out = self.run_gate("deps")
+        self.assertEqual(rc, 0, out)
+
+    def test_dependency_moved_to_a_new_crate_is_not_new(self):
+        self.repo.write("crates/other/Cargo.toml", '[package]\nname = "o"\n[dependencies]\nlibc = "0.2"\n')
+        rc, out = self.run_gate("deps")
+        self.assertEqual(rc, 0, out)
+
+    def test_label_approves_new_dependency(self):
+        self.repo.write("crates/core/Cargo.toml", MANIFEST + 'rand = "0.9"\n')
+        rc, out = self.run_gate("deps", labels="deps-approved")
+        self.assertEqual(rc, 0, out)
+
+    def test_hot_path_without_bench_fails(self):
+        self.repo.write("crates/core/src/hot/a.rs", "fn f() {}\n")
+        rc, out = self.run_gate("bench")
+        self.assertEqual(rc, 1)
+        self.assertIn("`crates/core/src/hot/a.rs`", out)
+
+    def test_hot_path_with_bench_change_passes(self):
+        self.repo.write("crates/core/src/hot/a.rs", "fn f() {}\n")
+        self.repo.write("crates/core/benches/a.rs", "fn b() {}\n")
+        rc, out = self.run_gate("bench")
+        self.assertEqual(rc, 0, out)
+
+    def test_benchmarks_section_passes_but_the_template_comment_alone_does_not(self):
+        self.repo.write("crates/core/src/hot/a.rs", "fn f() {}\n")
+        rc, _ = self.run_gate("bench", body="## Benchmarks\n\n<!-- numbers here -->\n\n## Next\nx\n")
+        self.assertEqual(rc, 1)
+        self.repo.write("crates/core/src/hot/a.rs", "fn g() {}\n")
+        rc, out = self.run_gate("bench", body="## Benchmarks\n\nf: 1.20 ms -> 1.10 ms\n")
+        self.assertEqual(rc, 0, out)
+
+    def test_tests_inside_a_hot_path_need_no_bench(self):
+        self.repo.write("crates/core/src/hot/tests.rs", "fn t() {}\n")
+        rc, out = self.run_gate("bench")
+        self.assertEqual(rc, 0, out)
+
+    def test_cold_path_needs_no_bench(self):
+        self.repo.write("crates/core/src/cold.rs", "fn f() {}\n")
+        rc, out = self.run_gate("bench")
+        self.assertEqual(rc, 0, out)
+
+
+if __name__ == "__main__":
+    unittest.main()

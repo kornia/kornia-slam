@@ -11,6 +11,11 @@
 <!-- Local gate from CONTRIBUTING.md; what passed, failed or was not run.
 Accuracy- or runtime-sensitive change: dataset A/B numbers against the base branch. -->
 
+## Benchmarks
+
+<!-- Required when the change touches a hot path (.github/pr-shape.json): base-vs-head numbers,
+with the command and the machine, or a changed bench. Otherwise delete this section. -->
+
 ## AI usage disclosure
 
 <!-- See AI_POLICY.md. No AI used: write `none` for Agent + version and leave Model empty. -->
