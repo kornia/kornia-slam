@@ -28,6 +28,9 @@ import tomllib
 from collections import defaultdict
 
 # Every key ending in `dependencies`: Cargo also accepts `dev_dependencies` and `build_dependencies`.
+KNOWN_DEP_KEYS = {"version", "features", "optional", "default-features", "default_features",
+                  "package", "git", "rev", "tag", "branch", "registry", "registry-index", "path",
+                  "workspace", "public", "artifact", "lib", "target"}
 DEP_TABLE = re.compile(r"dependencies\Z")
 
 
@@ -140,8 +143,18 @@ def dep_names(manifest):
             if isinstance(spec, dict):
                 if spec.get("workspace") or "path" in spec:
                     continue
-                source = spec.get("git", "registry:" + spec.get("registry", "crates-io"))
-                names.add((spec.get("package", key), source.rstrip("/").removesuffix(".git")))
+                if "git" in spec:
+                    source = spec["git"].rstrip("/").removesuffix(".git")
+                elif "registry-index" in spec:
+                    source = "index:" + spec["registry-index"]
+                else:
+                    source = "registry:" + spec.get("registry", "crates-io")
+                # A key outside the known ones may select a source: it becomes part of the
+                # source, so the dependency counts as new unless the base had the same keys.
+                unknown = sorted(set(spec) - KNOWN_DEP_KEYS)
+                if unknown:
+                    source += " +" + ",".join(unknown)
+                names.add((spec.get("package", key), source))
             else:
                 names.add((key, "registry:crates-io"))
     return names

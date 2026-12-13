@@ -355,6 +355,14 @@ class PrShapeTest(unittest.TestCase):
         body = "## Benchmarks\n\n~~~\n## out\n~~~\nbefore 10 ms after 5 ms\n"
         self.assertIn("5 ms", ps.section(body, "Benchmarks"))
 
+    def test_registry_index_and_unknown_keys_are_sources(self):
+        for spec in ('{ version = "1", registry-index = "https://evil/index" }',
+                     '{ version = "1", source-override = "x" }'):
+            self.repo.write("crates/core/Cargo.toml", MANIFEST.replace('serde = "1"', "serde = " + spec))
+            rc, out = self.run_gate("deps")
+            self.assertEqual(rc, 1, spec)
+            self.assertIn("`serde`", out)
+
     def test_cold_path_needs_no_bench(self):
         self.repo.write("crates/core/src/cold.rs", "fn f() {}\n")
         rc, out = self.run_gate("bench")
