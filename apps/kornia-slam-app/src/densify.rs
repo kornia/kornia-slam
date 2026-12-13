@@ -23,15 +23,15 @@ pub struct DensifyArgs {
     /// refined keyframe poses, `timestamp_ns tx ty tz qx qy qz qw` per line
     /// (world from body); each stamp must be a stamp of --frames
     #[argh(option)]
-    keyframes: String,
+    pub keyframes: String,
 
     /// tracker poses at every frame, same format
     #[argh(option)]
-    frames: String,
+    pub frames: String,
 
     /// write one pose per tracker frame here, same format
     #[argh(option)]
-    out: String,
+    pub out: String,
 }
 
 /// `densify`: reads both trajectories, writes the densified one.

@@ -16,7 +16,6 @@ use device::{OakdRequest, OakdSource};
 /// A live OAK-D camera: CamB mono, or CamB+CamC stereo, optionally with the IMU.
 /// Both are rectified with the device's factory calibration unless `calib` is set.
 #[derive(Debug, Clone, Deserialize)]
-#[cfg_attr(not(feature = "oakd"), expect(dead_code))]
 #[serde(deny_unknown_fields)]
 pub struct OakdConfig {
     /// 0 runs until stopped.

@@ -175,6 +175,11 @@ impl LamariaDataset {
     pub fn len(&self) -> usize {
         self.cameras[0].len()
     }
+
+    /// Whether the sequence has no frame.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 #[derive(Debug, Deserialize)]
