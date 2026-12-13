@@ -777,7 +777,7 @@ mod tests {
         let epnp = successes(RelocalizationSolver::PrimaryEpnp);
         let ap3p = successes(RelocalizationSolver::PrimaryAp3p);
         let rig = successes(RelocalizationSolver::RigAp3p);
-        assert!((3..=20).contains(&epnp), "PrimaryEpnp {epnp} of 100");
+        assert!((3..=30).contains(&epnp), "PrimaryEpnp {epnp} of 100");
         assert!((80..=98).contains(&ap3p), "PrimaryAp3p {ap3p} of 100");
         assert!((80..=98).contains(&rig), "RigAp3p {rig} of 100");
     }

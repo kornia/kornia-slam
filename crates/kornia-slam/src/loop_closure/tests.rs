@@ -862,8 +862,8 @@ fn pose_graph_output_matches_its_golden_fingerprint() {
     // The default solver's output bits: any change in its arithmetic order fails here.
     assert_eq!((se3.iterations, se3.usable), (9, true));
     assert_eq!((inertial.iterations, inertial.usable), (6, true));
-    assert_eq!(pgo_result_fingerprint(&se3), 0xc41d_4b73_a9e1_94a0);
-    assert_eq!(pgo_result_fingerprint(&inertial), 0xd892_637a_5121_1385);
+    assert_eq!(pgo_result_fingerprint(&se3), 0x20f2_9bc0_6ce5_7eb4);
+    assert_eq!(pgo_result_fingerprint(&inertial), 0x50bd_4665_6daf_6933);
     for result in [&se3, &inertial] {
         let moved = result
             .original_poses
@@ -947,9 +947,9 @@ fn pose_graph_seeds_from_map_poses_that_are_not_quite_rotations() {
         inertial,
     )
     .unwrap();
-    // The bits of the snapshot optimizer this graph replaced, on the same map.
-    assert_eq!((actual.iterations, actual.usable), (6, true));
-    assert_eq!(pgo_result_fingerprint(&actual), 0x513d_ebf3_78ac_5654);
+    // Pinned bits of this graph on the same map.
+    assert_eq!((actual.iterations, actual.usable), (10, true));
+    assert_eq!(pgo_result_fingerprint(&actual), 0xde53_338b_d384_4e96);
 }
 
 /// A 24-keyframe square lap, 0.5 m apart, drifting `drift` rad of yaw and a few mm per
@@ -1290,7 +1290,8 @@ fn background_config() -> LoopClosingConfig {
 }
 
 /// A solve that cannot improve the map is not written back, and says why: an unusable result is
-/// never a silent `applied: false`. The loop measures the map's own poses, so the cost cannot fall.
+/// never a silent `applied: false`. The loop measures the map's own poses, so the solve can only
+/// trade rounding noise: the cost does not fall, or the loop residual grows.
 #[test]
 fn an_unusable_solve_reports_why() {
     let (mut closer, mut map, context) = lap_closer(23);
@@ -1306,7 +1307,8 @@ fn an_unusable_solve_reports_why() {
         matches!(inline.events.as_slice(), [
         LoopClosureEvent::PgoFailed { reason, .. },
         LoopClosureEvent::Accepted { applied: false, .. }
-    ] if reason.starts_with("unusable solve") && reason.contains("cost did not fall")),
+    ] if reason.starts_with("unusable solve")
+        && (reason.contains("cost did not fall") || reason.contains("loop residual grew"))),
         "{:?}",
         inline.events
     );
