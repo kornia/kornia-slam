@@ -6,6 +6,8 @@ use kornia_algebra::{Mat15F64, SMatF64, SO3F64, SVecF64, Vec3F64};
 use kornia_factors::inertial::NavState;
 use kornia_sensors::imu::ImuBias;
 
+use crate::mapping::Keyframe;
+
 /// The inertial state of one frame: world-to-camera pose, world velocity and
 /// IMU bias.
 #[derive(Debug, Clone, Copy)]
@@ -16,6 +18,15 @@ pub(crate) struct FrameNavState {
 }
 
 impl FrameNavState {
+    /// A keyframe's inertial state, copied out of the map.
+    pub(crate) fn of_keyframe(kf: &Keyframe) -> Self {
+        Self {
+            pose_cw: kf.frame.pose_world_to_cam,
+            velocity: kf.velocity_world,
+            bias: kf.imu_bias,
+        }
+    }
+
     pub(crate) fn nav_state(&self) -> NavState<'_> {
         NavState {
             pose_cw: &self.pose_cw,

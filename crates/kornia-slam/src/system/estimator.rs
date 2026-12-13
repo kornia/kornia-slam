@@ -15,7 +15,7 @@ use crate::Frame;
 use crate::inertial::trust::{ImuTrust, ImuTrustMode};
 use crate::mapping::ba::schur::RigObservationCamera;
 use crate::mapping::map::ImuFactor;
-use crate::mapping::{Keyframe, Map, MapPoint};
+use crate::mapping::{Map, MapPoint};
 use crate::tracking::motion::{InertialPrediction, predict_pose};
 use crate::tracking::pose_estimation::Estimate;
 use crate::tracking::pose_estimation::map_projection::{
@@ -94,31 +94,6 @@ enum SolveAnchor {
     /// The previous frame under its prior; boxed, as it is ten times the
     /// keyframe variant.
     Frame(Box<NavPrior>),
-}
-
-/// A keyframe's inertial state, copied out of the map.
-struct KeyframeNav {
-    pose_cw: Pose3d,
-    velocity: Vec3F64,
-    bias: ImuBias,
-}
-
-impl KeyframeNav {
-    fn of(kf: &Keyframe) -> Self {
-        Self {
-            pose_cw: kf.frame.pose_world_to_cam,
-            velocity: kf.velocity_world,
-            bias: kf.imu_bias,
-        }
-    }
-
-    fn nav_state(&self) -> NavState<'_> {
-        NavState {
-            pose_cw: &self.pose_cw,
-            velocity: self.velocity,
-            bias: self.bias,
-        }
-    }
 }
 
 impl SlamSystem {
@@ -281,7 +256,7 @@ impl SlamSystem {
                 .iter()
                 .position(|kf| kf.frame.idx == marginal_kf)?;
             let mut covariance = marginal;
-            let mut current = KeyframeNav::of(&keyframes[start]);
+            let mut current = FrameNavState::of_keyframe(&keyframes[start]);
             let mut current_idx = marginal_kf;
             for next_kf in &keyframes[start + 1..] {
                 if current_idx == last_kf {
@@ -289,7 +264,7 @@ impl SlamSystem {
                 }
                 let next_idx = next_kf.frame.idx;
                 let edge = edges.get(&(current_idx, next_idx))?;
-                let next = KeyframeNav::of(next_kf);
+                let next = FrameNavState::of_keyframe(next_kf);
                 covariance = propagate_state_covariance(
                     current.nav_state(),
                     &covariance,
@@ -327,7 +302,7 @@ impl SlamSystem {
     pub(super) fn keyframe_prediction(&self, window: &PreintegratedImu) -> Option<Pose3d> {
         let keyframe = {
             let map = self.map.lock().ok()?;
-            KeyframeNav::of(map.get_keyframe(self.state.last_keyframe_idx?)?)
+            FrameNavState::of_keyframe(map.get_keyframe(self.state.last_keyframe_idx?)?)
         };
         let (pose, _) = predict_pose(
             keyframe.pose_cw,
@@ -548,11 +523,7 @@ impl SlamSystem {
         let map = self.map.lock().ok()?;
         let kf = map.get_keyframe(self.state.last_keyframe_idx?)?;
         Some(SolveAnchor::Keyframe(
-            FrameNavState {
-                pose_cw: kf.frame.pose_world_to_cam,
-                velocity: kf.velocity_world,
-                bias: kf.imu_bias,
-            },
+            FrameNavState::of_keyframe(kf),
             kf_sec,
         ))
     }
