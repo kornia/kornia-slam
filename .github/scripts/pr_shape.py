@@ -63,8 +63,15 @@ def matches(path, patterns):
 
 
 def git(*args, env=None, check=True):
-    return subprocess.run(["git", *args], check=check, capture_output=True, text=True,
-                          env=env).stdout
+    # surrogateescape: a file with bytes that are not UTF-8 must not crash the gate.
+    return subprocess.run(["git", *args], check=check, capture_output=True, encoding="utf-8",
+                          errors="surrogateescape", env=env).stdout
+
+
+def blob_lines(rev, path):
+    """Logical lines of PATH at REV (a final line without a newline counts too)."""
+    text = git("cat-file", "blob", f"{rev}:{path}")
+    return text.count("\n") + (1 if text and not text.endswith("\n") else 0)
 
 
 def numstat(base, head, exclude=()):
@@ -93,11 +100,11 @@ def numstat(base, head, exclude=()):
             lines = 0
         elif old and matches(old, exclude) and not matches(path, exclude):
             # Moved out of a path the size gate does not count: count the whole file.
-            lines = git("cat-file", "blob", f"{head}:{path}").count("\n") + 1
+            lines = blob_lines(head, path)
         elif added == "-":
             # git calls a file binary when it holds a NUL byte; a source file must still count,
             # so count the lines of its new blob.
-            lines = git("cat-file", "blob", f"{head}:{path}").count("\n") + 1 if path.endswith(TEXT_EXT) else 0
+            lines = blob_lines(head, path) if path.endswith(TEXT_EXT) else 0
         else:
             lines = int(added) + int(deleted_lines)
         rows.append((path, lines))
@@ -259,8 +266,8 @@ NUMBER_WITH_UNIT = re.compile(
 
 
 def crate_of(path):
-    """Package root: the path before its first `src`, `benches`, `benchmarks`, `python` or `include`."""
-    m = re.match(r"(.*?)/(?:src|benches|benchmarks|python|include)/", path)
+    """Package root: the path before its first `src`, `benches`, `bench`, `benchmarks`, `python` or `include`."""
+    m = re.match(r"(.*?)/(?:src|benches|bench|benchmarks|python|include)/", path)
     # A crate's `device/` sub-package (CUDA kernels) is benched by the crate itself.
     return re.sub(r"/device\Z", "", m.group(1)) if m else None
 
@@ -289,6 +296,8 @@ def section(body, heading):
 # Only `//` lines (rustdoc included) and blank lines are not code. `#` starts a Rust attribute
 # and `*` a dereference or a product, so any other line counts as code: when in doubt, code.
 COMMENT_OR_BLANK = re.compile(r"\s*(?://.*)?\Z")
+# Python files (benches, bindings): `#` starts a comment there, and `//` is floor division.
+PY_COMMENT_OR_BLANK = re.compile(r"\s*(?:#.*)?\Z")
 
 
 def code_paths(base, head):
@@ -312,7 +321,8 @@ def code_paths(base, head):
         elif line.startswith("@@"):
             in_header = False
         elif current and not in_header and line[:1] in "+-":
-            if not COMMENT_OR_BLANK.match(line[1:]):
+            rule = PY_COMMENT_OR_BLANK if current.endswith((".py", ".pyi")) else COMMENT_OR_BLANK
+            if not rule.match(line[1:]):
                 paths.add(current)
     return paths, seen
 

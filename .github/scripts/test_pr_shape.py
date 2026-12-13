@@ -429,6 +429,32 @@ class PrShapeTest(unittest.TestCase):
         rc, out = self.run_gate("size")
         self.assertEqual(rc, 1, out)
 
+    def test_blob_lines_do_not_add_a_line_after_the_last_newline(self):
+        self.repo.write("crates/core/tests/big.rs", self.lines(400))
+        self.base = self.repo.commit("tests")
+        self.repo.git("mv", "crates/core/tests/big.rs", "crates/core/src/big.rs")
+        rc, out = self.run_gate("size")
+        self.assertIn("400 changed lines", out)
+
+    def test_python_comment_only_bench_edit_does_not_count(self):
+        self.repo.write("crates/core/benches/b.py", "x = 1\n")
+        self.base = self.repo.commit("more base")
+        self.repo.write("crates/core/src/hot/a.rs", "fn f() {}\n")
+        self.repo.write("crates/core/benches/b.py", "# why\nx = 1\n")
+        rc, out = self.run_gate("bench")
+        self.assertEqual(rc, 1, out)
+
+    def test_bench_directory_maps_to_its_crate(self):
+        self.assertEqual(ps.crate_of("crates/k/bench/a.rs"), ps.crate_of("crates/k/src/lib.rs"))
+
+    def test_non_utf8_content_does_not_crash(self):
+        Path(self.repo.root, "docs").mkdir(exist_ok=True)
+        Path(self.repo.root, "docs/latin1.txt").write_bytes(b"caf\xe9\n")
+        self.repo.write("crates/core/src/hot/a.rs", "fn f() {}\n")
+        rc, out = self.run_gate("bench")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("### Benchmarks: FAIL", out)
+
     def test_cold_path_needs_no_bench(self):
         self.repo.write("crates/core/src/cold.rs", "fn f() {}\n")
         rc, out = self.run_gate("bench")
