@@ -2879,6 +2879,19 @@ mod ron_files {
             local_ba.max_iterations,
             LocalBaConfig::default().max_iterations
         );
+        assert_eq!(local_ba.stereo_depth_sigma, StereoDepthSigma::Fixed);
+        let disparity = parse(
+            "(version: 1, pipeline: OrbSlam((mapping: (local_ba: (stereo_depth_sigma: Disparity(sigma_px: 0.5))))))",
+        )
+        .unwrap();
+        assert_eq!(
+            orb(&disparity).mapping.local_ba.stereo_depth_sigma,
+            StereoDepthSigma::Disparity { sigma_px: 0.5 }
+        );
+        assert_eq!(
+            orb(&parse(&ron(&disparity)).unwrap()).mapping,
+            orb(&disparity).mapping
+        );
         assert_eq!(
             orb(&parse(&ron(&config)).unwrap()).mapping,
             orb(&config).mapping

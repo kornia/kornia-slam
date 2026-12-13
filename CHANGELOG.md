@@ -10,6 +10,13 @@ written for users of the `kornia-slam` and `kornia-sensors` crates and the
 
 ## [Unreleased]
 
+**Opt-in stereo depth noise from disparity.** New `mapping.local_ba.stereo_depth_sigma` and
+`offline_ba.stereo_depth_sigma`. `Fixed` (the default, unchanged results) keeps the depth weight
+`max(0.05·z, 0.02 m)`. `Disparity(sigma_px: σ_d)` uses `z²·σ_d/(f·b)` from the stereo pair, floored at
+0.02 m: stereo depth noise grows with the square of the depth, so far points are trusted less, and the local
+BA outlier erase tests their depth rows against that sigma. Without a rectified stereo pair it acts as
+`Fixed`; sessions from `session-build` carry no depth, so their offline BA does not change.
+
 **Offline global VI-BA for whole recordings.** `offline-ba` refines a session written by the new
 `session-build` subcommand (tracks plus seed poses), and `densify` puts a pose on every tracker frame from
 the refined keyframes. New opt-in `offline_ba` knobs: gain-ratio damping, a conditioning gate, `fix_poses`,
