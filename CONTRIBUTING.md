@@ -96,8 +96,8 @@ New roadmap work uses the **Roadmap item** issue form.
     module as a starting point. A maintainer can accept a larger PR with `large-pr-ok`.
   - **deps**: no new external dependency name in any `Cargo.toml` (dependency and `[patch]`
     tables; path dependencies and workspace members excluded). Version and rev bumps are fine; a
-    source change of an existing dependency is not checked. Keep
-    the footprint low and reuse what the workspace has; a maintainer approves a new dependency
+    new source (git URL or registry) for an existing name counts as new, and so does any change
+    to `.cargo/config`. Keep the footprint low and reuse what the workspace has; a maintainer approves a new dependency
     with `deps-approved` after it is discussed on the issue.
   - **bench**: a code change in a hot path (tracking, frontend, odometry, inertial, mapping,
     solver, loop closing, factors; tests, comments and blank lines excluded) changes a bench of

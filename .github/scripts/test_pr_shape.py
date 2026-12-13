@@ -131,7 +131,7 @@ class PrShapeTest(unittest.TestCase):
         self.repo.write("crates/core/Cargo.toml", MANIFEST + 'rand = "0.9"\n')
         rc, out = self.run_gate("deps")
         self.assertEqual(rc, 1)
-        self.assertIn("`rand` in `crates/core/Cargo.toml`", out)
+        self.assertIn("`rand` from `registry:crates-io` in `crates/core/Cargo.toml`", out)
 
     def test_renamed_dependency_is_known_by_its_package(self):
         self.repo.write("crates/other/Cargo.toml", '[package]\nname = "o"\n[dependencies]\nreal-name = "1"\n')
@@ -197,7 +197,7 @@ class PrShapeTest(unittest.TestCase):
         self.repo.write("Cargo.toml", '[workspace]\n[workspace.dependencies]\nrand = "0.9"\n')
         rc, out = self.run_gate("deps")
         self.assertEqual(rc, 1)
-        self.assertIn("`rand` in `Cargo.toml`", out)
+        self.assertIn("`rand` from `registry:crates-io` in `Cargo.toml`", out)
 
     def test_path_dependency_and_new_member_crate_are_not_new(self):
         self.repo.write("crates/fresh/Cargo.toml", '[package]\nname = "fresh"\n')
@@ -276,6 +276,61 @@ class PrShapeTest(unittest.TestCase):
         self.repo.write("crates/core/src/hot/a.rs", "#[inline(always)]\nfn f(d: &mut u8) {\n    *d = 2 * 3;\n}\n")
         rc, out = self.run_gate("bench")
         self.assertEqual(rc, 1, out)
+
+    def test_manifest_under_a_non_ascii_directory_is_read(self):
+        self.repo.write("crates/café/Cargo.toml", '[package]\nname = "c"\n[dependencies]\nevil = "1"\n')
+        rc, out = self.run_gate("deps")
+        self.assertEqual(rc, 1)
+        self.assertIn("`evil`", out)
+
+    def test_source_swap_of_an_existing_dependency_fails(self):
+        self.repo.write("crates/core/Cargo.toml", MANIFEST.replace('serde = "1"', 'serde = { git = "https://x/serde" }'))
+        rc, out = self.run_gate("deps")
+        self.assertEqual(rc, 1)
+        self.assertIn("`serde` from `https://x/serde`", out)
+
+    def test_git_rev_bump_passes(self):
+        self.repo.write("crates/core/Cargo.toml", MANIFEST + 'k = { git = "https://g/k", rev = "a" }\n')
+        self.base = self.repo.commit("git dep")
+        self.repo.write("crates/core/Cargo.toml", MANIFEST + 'k = { git = "https://g/k", rev = "b" }\n')
+        rc, out = self.run_gate("deps")
+        self.assertEqual(rc, 0, out)
+
+    def test_cargo_config_change_fails(self):
+        self.repo.write(".cargo/config.toml", '[source.crates-io]\nreplace-with = "evil"\n')
+        rc, out = self.run_gate("deps")
+        self.assertEqual(rc, 1)
+        self.assertIn("`.cargo/config.toml`", out)
+
+    def test_malformed_manifest_fails_with_its_path(self):
+        self.repo.write("crates/core/Cargo.toml", "[dependencies\n")
+        rc, out = self.run_gate("deps")
+        self.assertEqual(rc, 1)
+        self.assertIn("`crates/core/Cargo.toml`", out)
+
+    def test_replace_table_is_checked(self):
+        self.repo.write("crates/core/Cargo.toml", MANIFEST + '[replace]\n"evil:1.0.0" = { git = "https://x" }\n')
+        rc, out = self.run_gate("deps")
+        self.assertEqual(rc, 1)
+        self.assertIn("`evil`", out)
+
+    def test_renamed_file_with_a_comment_edit_needs_no_bench(self):
+        self.repo.write("crates/core/src/hot/a.rs", self.lines(30))
+        self.base = self.repo.commit("more base")
+        self.repo.git("mv", "crates/core/src/hot/a.rs", "crates/core/src/hot/b.rs")
+        with open(Path(self.tmp.name, "crates/core/src/hot/b.rs"), "a") as fh:
+            fh.write("// why\n")
+        rc, out = self.run_gate("bench")
+        self.assertEqual(rc, 0, out)
+
+    def test_shell_comment_in_a_fence_does_not_end_the_section(self):
+        body = "## Benchmarks\n\n```\n# laptop\n$ cargo bench\nresize 1.2 ms -> 0.9 ms\n```\n## Next\n"
+        self.assertIn("0.9 ms", ps.section(body, "Benchmarks"))
+
+    def test_one_number_is_not_a_before_and_after(self):
+        self.repo.write("crates/core/src/hot/a.rs", "fn f() {}\n")
+        rc, _ = self.run_gate("bench", body="## Benchmarks\n\nNot needed, 0% impact expected.\n")
+        self.assertEqual(rc, 1)
 
     def test_cold_path_needs_no_bench(self):
         self.repo.write("crates/core/src/cold.rs", "fn f() {}\n")

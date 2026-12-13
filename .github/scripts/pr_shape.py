@@ -7,8 +7,9 @@ usage: pr_shape.py --config .github/pr-shape.json --base SHA --head SHA
 - size:  changed lines (added + deleted) outside the excluded paths must stay under
          `size.max_changed_lines`. Above it, the report groups the changes by module so the
          work can be split into stacked pull requests.
-- deps:  no external dependency name (dependency and patch tables) may appear in any Cargo.toml
-         that no Cargo.toml had at the base. A source change of an existing name is not checked.
+- deps:  no external dependency (name and source: git URL or registry; dependency, patch and
+         replace tables) may appear in any Cargo.toml that no Cargo.toml had at the base, and
+         `.cargo/config*` may not change. Version and rev bumps pass.
 - bench: a change to a hot path (outside `bench.exclude`) must change a bench in the same crate, or
          carry numbers with units under the section headed `bench.body_heading` in the body.
 
@@ -56,8 +57,8 @@ def matches(path, patterns):
     return any(glob_regex(p).match(path) for p in patterns)
 
 
-def git(*args, env=None):
-    return subprocess.run(["git", *args], check=True, capture_output=True, text=True,
+def git(*args, env=None, check=True):
+    return subprocess.run(["git", *args], check=check, capture_output=True, text=True,
                           env=env).stdout
 
 
@@ -120,7 +121,8 @@ def check_size(cfg, rows, labels):
 
 
 def dep_names(manifest):
-    """External dependency names a Cargo.toml declares, in every dependency and patch table.
+    """(name, source) of the external dependencies a Cargo.toml declares, in every dependency,
+    patch and replace table. The source is the git URL or the registry; version and rev bumps keep it.
 
     Skipped: `workspace = true` entries (the workspace table is read itself) and `path`
     dependencies (crates of this repository). A renamed dependency counts by its `package`.
@@ -131,41 +133,59 @@ def dep_names(manifest):
     for target in data.get("target", {}).values():
         tables += [v for k, v in target.items() if DEP_TABLE.search(k)]
     tables += list(data.get("patch", {}).values())
+    tables.append({k.split(":")[0]: v for k, v in data.get("replace", {}).items()})
     names = set()
     for table in tables:
         for key, spec in table.items():
             if isinstance(spec, dict):
                 if spec.get("workspace") or "path" in spec:
                     continue
-                names.add(spec.get("package", key))
+                source = spec.get("git", "registry:" + spec.get("registry", "crates-io"))
+                names.add((spec.get("package", key), source.rstrip("/").removesuffix(".git")))
             else:
-                names.add(key)
+                names.add((key, "registry:crates-io"))
     return names
 
 
 def manifests_at(rev):
-    paths = [p for p in git("ls-tree", "-r", "--name-only", rev).splitlines()
+    paths = [p for p in git("ls-tree", "-r", "-z", "--name-only", rev).split("\0")
              if p == "Cargo.toml" or p.endswith("/Cargo.toml")]
     return {p: git("show", f"{rev}:{p}") for p in paths}
 
 
 def check_deps(cfg, base, head, rows, labels):
     label = cfg["override_label"]
-    if not any(p == "Cargo.toml" or p.endswith("/Cargo.toml") for p, _ in rows):
-        return True, ["### Dependencies: pass", "No Cargo.toml changed."]
+    if not any(p == "Cargo.toml" or p.endswith("/Cargo.toml")
+               or re.match(r"(.*/)?\.cargo/config(\.toml)?\Z", p) for p, _ in rows):
+        return True, ["### Dependencies: pass", "No Cargo.toml or .cargo/config changed."]
     merge_base = git("merge-base", base, head).strip()
     before = set().union(*(dep_names(m) for m in manifests_at(merge_base).values()))
-    new = {}
-    for path, text in manifests_at(head).items():
-        for name in sorted(dep_names(text) - before):
-            new.setdefault(name, []).append(path)
-    ok = not new or label in labels
+    new, broken = {}, []
+    at_head = manifests_at(head)
+    for path, _ in rows:
+        if (path == "Cargo.toml" or path.endswith("/Cargo.toml")) and path not in at_head:
+            if git("cat-file", "-t", f"{head}:{path}", check=False).strip() == "blob":
+                broken.append(f"- {code(path)}: changed but not listed")
+    for path, text in at_head.items():
+        try:
+            names = dep_names(text)
+        except tomllib.TOMLDecodeError as err:
+            broken.append(f"- {code(path)}: {err}")
+            continue
+        for name, source in sorted(names - before):
+            new.setdefault(f"{code(name)} from {code(source)}", []).append(path)
+    config_changed = [p for p, _ in rows if re.match(r"(.*/)?\.cargo/config(\.toml)?\Z", p)]
+    for path in config_changed:
+        new.setdefault("cargo configuration (sources, registries)", []).append(path)
+    ok = (not new or label in labels) and not broken
     lines = [f"### Dependencies: {'pass' if ok else 'FAIL'}"]
+    if broken:
+        lines += ["Manifests that do not parse:", "", *broken, ""]
     if not new:
         lines.append("No new dependency.")
     else:
-        lines += ["New dependencies (none of the base manifests names them):", ""]
-        lines += [f"- {code(n)} in {', '.join(code(p) for p in ps)}" for n, ps in sorted(new.items())]
+        lines += ["New dependencies or sources (no base manifest has this name from this source):", ""]
+        lines += [f"- {n} in {', '.join(code(p) for p in ps)}" for n, ps in sorted(new.items())]
         lines += ["", "Keep the dependency footprint low: reuse what the workspace already has. "
                   f"A maintainer approves a new dependency with the `{label}` label, after it is "
                   "discussed on the issue."]
@@ -177,17 +197,26 @@ NUMBER_WITH_UNIT = re.compile(
 
 
 def crate_of(path):
-    """`crates/<name>` style root: the path before `/src/` or `/benches/`."""
-    m = re.match(r"(.*?)/(?:src|benches)/", path)
+    """Package root: the path before its first `src`, `benches`, `benchmarks`, `python` or `include`."""
+    m = re.match(r"(.*?)/(?:src|benches|benchmarks|python|include)/", path)
     return m.group(1) if m else None
 
 
 def section(body, heading):
-    """Text under `## <heading>` up to the next heading, without HTML comments."""
-    m = re.search(rf"^#+\s*{re.escape(heading)}\s*$(.*?)(?=^#+\s|\Z)", body, re.M | re.S | re.I)
-    if not m:
-        return ""
-    return re.sub(r"<!--.*?-->", "", m.group(1), flags=re.S).strip()
+    """Text under `## <heading>` up to the next heading outside a code fence, without HTML comments."""
+    body = re.sub(r"<!--.*?-->", "", body, flags=re.S)
+    out, inside, fenced = [], False, False
+    for line in body.splitlines():
+        if line.lstrip().startswith("```"):
+            fenced = not fenced
+        elif not fenced and re.match(r"#{1,6}\s+\S", line):
+            if inside:
+                break
+            inside = bool(re.match(rf"#{{1,6}}\s+{re.escape(heading)}\s*\Z", line, re.I))
+            continue
+        if inside:
+            out.append(line)
+    return "\n".join(out).strip()
 
 
 # Only `//` lines (rustdoc included) and blank lines are not code. `#` starts a Rust attribute
@@ -195,30 +224,40 @@ def section(body, heading):
 COMMENT_OR_BLANK = re.compile(r"\s*(?://.*)?\Z")
 
 
-def code_changed(base, head, path):
-    """False when every changed line of PATH is blank or a `//` comment (rustdoc included)."""
+def code_paths(base, head):
+    """(paths with a changed line that is not blank or a `//` comment, every path in the patch).
+
+    A hot path missing from the second set (a header git had to quote) is treated as code.
+    """
     merge_base = git("merge-base", base, head).strip()
     env = {**os.environ, "GIT_ATTR_SOURCE": merge_base}
-    patch = git("diff", "-U0", "--no-ext-diff", "--no-textconv", "-M", f"{merge_base}..{head}",
-                "--", path, env=env)
+    patch = git("-c", "core.quotePath=false", "diff", "-U0", "--no-ext-diff", "--no-textconv",
+                "-M", "--no-color", f"{merge_base}..{head}", env=env)
+    paths, seen, current = set(), set(), None
     for line in patch.splitlines():
-        if line[:1] in "+-" and not line.startswith(("+++", "---")):
+        if line.startswith("diff --git "):
+            current = None
+        elif line.startswith("+++ "):
+            current = line[4:].removeprefix("b/")
+            seen.add(current)
+        elif current and line[:1] in "+-" and not line.startswith("--- "):
             if not COMMENT_OR_BLANK.match(line[1:]):
-                return True
-    return False
+                paths.add(current)
+    return paths, seen
 
 
 def check_bench(cfg, rows, labels, body, base=None, head=None):
     label, heading = cfg["override_label"], cfg["body_heading"]
     skip = cfg["bench_paths"] + cfg.get("exclude", [])
+    with_code, seen = (None, None) if base is None else code_paths(base, head)
     hot = [p for p, n in rows if n and matches(p, cfg["hot_paths"]) and not matches(p, skip)
-           and (base is None or code_changed(base, head, p))]
+           and (with_code is None or p in with_code or p not in seen)]
     if not hot:
         return True, ["### Benchmarks: pass", "No code changed in a hot path (comments and blank lines "
                       "do not count)."]
     hot_crates = {crate_of(p) for p in hot} - {None}
     benches = [p for p, n in rows if n and matches(p, cfg["bench_paths"]) and crate_of(p) in hot_crates]
-    has_section = bool(NUMBER_WITH_UNIT.search(section(body, heading)))
+    has_section = len(NUMBER_WITH_UNIT.findall(section(body, heading))) >= 2
     ok = bool(benches) or has_section or label in labels
     lines = [f"### Benchmarks: {'pass' if ok else 'FAIL'}",
              f"Hot paths changed: {', '.join(code(p) for p in hot[:10])}"
@@ -226,12 +265,12 @@ def check_bench(cfg, rows, labels, body, base=None, head=None):
     if benches:
         lines.append(f"Bench changed: {', '.join(code(p) for p in benches)}.")
     elif has_section:
-        lines.append(f"The pull-request body has numbers under `{heading}`.")
+        lines.append(f"The pull-request body has before/after numbers under `{heading}`.")
     elif label in labels:
         lines.append(f"Passed by the `{label}` label.")
     else:
         lines.append(f"Add or extend a bench in the crate of the changed code, or put base-vs-head "
-                     f"numbers with units (ms, ns, %, x, ...) under a `## {heading}` section of the "
+                     f"numbers with units (at least two: before and after) under a `## {heading}` section of the "
                      f"pull-request body, with the command and the machine. A maintainer can waive it "
                      f"with the `{label}` label.")
     return ok, lines
