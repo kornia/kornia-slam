@@ -248,6 +248,28 @@ class PrShapeTest(unittest.TestCase):
         self.assertIn("`rand`", out)
         self.assertIn("`cc`", out)
 
+    def test_wholly_deleted_file_counts_zero(self):
+        self.repo.write("crates/core/src/old.rs", self.lines(100))
+        self.base = self.repo.commit("more base")
+        self.repo.git("rm", "-q", "crates/core/src/old.rs")
+        rc, out = self.run_gate("size")
+        self.assertEqual(rc, 0, out)
+
+    def test_benchmark_numbers_end_in_percent_or_times(self):
+        for text, ok in [("resize: -12%", True), ("speedup 2.0×", True), ("1.2 ms -> 1.1 ms", True),
+                         ("n/a", False), ("see issue 12", False)]:
+            self.assertEqual(bool(ps.NUMBER_WITH_UNIT.search(text)), ok, text)
+
+    def test_comment_only_edit_of_a_hot_path_needs_no_bench(self):
+        self.repo.write("crates/core/src/hot/a.rs", "fn f() {}\n")
+        self.base = self.repo.commit("more base")
+        self.repo.write("crates/core/src/hot/a.rs", "/// Does f.\n\n// why\nfn f() {}\n")
+        rc, out = self.run_gate("bench")
+        self.assertEqual(rc, 0, out)
+
+    def test_backtick_in_a_path_cannot_break_the_report(self):
+        self.assertEqual(ps.code("a`b"), "`a'b`")
+
     def test_cold_path_needs_no_bench(self):
         self.repo.write("crates/core/src/cold.rs", "fn f() {}\n")
         rc, out = self.run_gate("bench")

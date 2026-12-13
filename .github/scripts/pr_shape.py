@@ -64,25 +64,32 @@ def git(*args, env=None):
 def numstat(base, head):
     """[(path, changed lines)] between the merge base of BASE and HEAD, and HEAD.
 
-    NUL-separated (`-z`), so paths are never quoted; a rename reports its new path. Attributes come
+    NUL-separated (`-z`), so paths are never quoted; a rename reports its new path, and a wholly
+    deleted file counts 0. Attributes come
     from the merge base, and no external diff or textconv runs, so a pull request cannot mark its
     own files binary (counted as 0 lines) through `.gitattributes`.
     """
     merge_base = git("merge-base", base, head).strip()
     env = {**os.environ, "GIT_ATTR_SOURCE": merge_base}
-    fields = git("diff", "--numstat", "-z", "-M", "--no-ext-diff", "--no-textconv",
-                 f"{merge_base}..{head}", env=env).split("\0")
+    args = ("-z", "-M", "--no-ext-diff", "--no-textconv", f"{merge_base}..{head}")
+    deleted = set(git("diff", "--name-only", "--diff-filter=D", *args, env=env).split("\0"))
+    fields = git("diff", "--numstat", *args, env=env).split("\0")
     rows, i = [], 0
     while i < len(fields) and fields[i]:
-        added, deleted, path = fields[i].split("\t", 2)
+        added, deleted_lines, path = fields[i].split("\t", 2)
         if path:
             i += 1
         else:
             path = fields[i + 2]
             i += 3
-        changed = 0 if added == "-" else int(added) + int(deleted)
-        rows.append((path, changed))
+        lines = 0 if added == "-" or path in deleted else int(added) + int(deleted_lines)
+        rows.append((path, lines))
     return rows
+
+
+def code(text):
+    """A Markdown code span that a backtick in a pull-request path cannot break."""
+    return "`" + text.replace("`", "'") + "`"
 
 
 def module_of(path, depth=4):
@@ -104,7 +111,7 @@ def check_size(cfg, rows, labels):
         lines += ["", "Split this into stacked pull requests, one concern each, each under the limit "
                   "and reviewable on its own. Changed lines by module, a starting point for the split:",
                   "", "| module | changed lines |", "|---|---:|"]
-        lines += [f"| `{m}` | {n} |" for m, n in sorted(groups.items(), key=lambda kv: -kv[1])]
+        lines += [f"| {code(m)} | {n} |" for m, n in sorted(groups.items(), key=lambda kv: -kv[1])]
         if label in labels:
             lines += ["", f"Passed by the `{label}` label."]
         else:
@@ -158,7 +165,7 @@ def check_deps(cfg, base, head, rows, labels):
         lines.append("No new dependency.")
     else:
         lines += ["New dependencies (none of the base manifests names them):", ""]
-        lines += [f"- `{n}` in {', '.join(f'`{p}`' for p in ps)}" for n, ps in sorted(new.items())]
+        lines += [f"- {code(n)} in {', '.join(code(p) for p in ps)}" for n, ps in sorted(new.items())]
         lines += ["", "Keep the dependency footprint low: reuse what the workspace already has. "
                   f"A maintainer approves a new dependency with the `{label}` label, after it is "
                   "discussed on the issue."]
@@ -166,7 +173,7 @@ def check_deps(cfg, base, head, rows, labels):
 
 
 NUMBER_WITH_UNIT = re.compile(
-    r"\d[\d.,]*\s*(?:ns|µs|us|ms|s|%|x|×|fps|it/s|ops/s|[kMG]?B/s|[kMG]?elem/s)\b", re.I)
+    r"\d[\d.,]*\s*(?:ns|µs|us|ms|s|%|x|×|fps|it/s|ops/s|[kMG]?B/s|[kMG]?elem/s)(?!\w)", re.I)
 
 
 def crate_of(path):
@@ -183,21 +190,39 @@ def section(body, heading):
     return re.sub(r"<!--.*?-->", "", m.group(1), flags=re.S).strip()
 
 
-def check_bench(cfg, rows, labels, body):
+COMMENT_OR_BLANK = re.compile(r"\s*(?://.*|/\*.*|\*.*|#.*)?\Z")
+
+
+def code_changed(base, head, path):
+    """False when every changed line of PATH is blank or a comment (rustdoc, `//`, `#`)."""
+    merge_base = git("merge-base", base, head).strip()
+    env = {**os.environ, "GIT_ATTR_SOURCE": merge_base}
+    patch = git("diff", "-U0", "--no-ext-diff", "--no-textconv", "-M", f"{merge_base}..{head}",
+                "--", path, env=env)
+    for line in patch.splitlines():
+        if line[:1] in "+-" and not line.startswith(("+++", "---")):
+            if not COMMENT_OR_BLANK.match(line[1:]):
+                return True
+    return False
+
+
+def check_bench(cfg, rows, labels, body, base=None, head=None):
     label, heading = cfg["override_label"], cfg["body_heading"]
     skip = cfg["bench_paths"] + cfg.get("exclude", [])
-    hot = [p for p, n in rows if n and matches(p, cfg["hot_paths"]) and not matches(p, skip)]
+    hot = [p for p, n in rows if n and matches(p, cfg["hot_paths"]) and not matches(p, skip)
+           and (base is None or code_changed(base, head, p))]
     if not hot:
-        return True, ["### Benchmarks: pass", "No hot path changed."]
+        return True, ["### Benchmarks: pass", "No code changed in a hot path (comments and blank lines "
+                      "do not count)."]
     hot_crates = {crate_of(p) for p in hot}
     benches = [p for p, n in rows if n and matches(p, cfg["bench_paths"]) and crate_of(p) in hot_crates]
     has_section = bool(NUMBER_WITH_UNIT.search(section(body, heading)))
     ok = bool(benches) or has_section or label in labels
     lines = [f"### Benchmarks: {'pass' if ok else 'FAIL'}",
-             f"Hot paths changed: {', '.join(f'`{p}`' for p in hot[:10])}"
+             f"Hot paths changed: {', '.join(code(p) for p in hot[:10])}"
              + (f" and {len(hot) - 10} more" if len(hot) > 10 else "") + "."]
     if benches:
-        lines.append(f"Bench changed: {', '.join(f'`{p}`' for p in benches)}.")
+        lines.append(f"Bench changed: {', '.join(code(p) for p in benches)}.")
     elif has_section:
         lines.append(f"The pull-request body has numbers under `{heading}`.")
     elif label in labels:
@@ -233,7 +258,7 @@ def main(argv=None):
     if args.check in ("all", "deps"):
         results.append(check_deps(cfg["dependencies"], args.base, args.head, rows, labels))
     if args.check in ("all", "bench"):
-        results.append(check_bench(cfg["bench"], rows, labels, body))
+        results.append(check_bench(cfg["bench"], rows, labels, body, args.base, args.head))
     print("\n\n".join("\n".join(lines) for _, lines in results))
     return 0 if all(ok for ok, _ in results) else 1
 

@@ -4,10 +4,10 @@ name: PR shape
 # .github/scripts/pr_shape.py). Each gate passes with its override label, so a body edit or a
 # label re-runs them.
 #
-# pull_request_target: this workflow, the script and the config all come from the base branch, so
-# a pull request cannot change its own gate. The head is fetched only as git objects that the base
-# script reads (diff counts and Cargo.toml text); no code from the pull request runs, and the token
-# can only read.
+# pull_request_target: this workflow, the script and the config all come from the default branch,
+# also for stacked pull requests into another branch, so no pull request can change its own gate.
+# The base and head commits are fetched by SHA only as git objects that the script reads (diff
+# counts and Cargo.toml text); no code from the pull request runs, and the token can only read.
 on:
   pull_request_target:
     types: [opened, synchronize, reopened, edited, labeled, unlabeled, ready_for_review]
@@ -29,17 +29,21 @@ jobs:
       matrix:
         check: [size, deps, bench]
     steps:
-      - name: Check out the base branch
+      - name: Check out the default branch
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ github.event.repository.default_branch }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Fetch the pull request as git objects only
+      - name: Fetch the base and head commits as git objects only
         env:
-          PR: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
-        run: git fetch --no-tags "https://github.com/$REPO" "+refs/pull/$PR/head:refs/remotes/pr/head"
+          PR: ${{ github.event.pull_request.number }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git fetch --no-tags "https://github.com/$REPO" "$BASE" "+refs/pull/$PR/head:refs/remotes/pr/head"
+          git cat-file -e "$HEAD^{commit}" || git fetch --no-tags "https://github.com/$REPO" "$HEAD"
       - name: Check
         env:
           CHECK: ${{ matrix.check }}
