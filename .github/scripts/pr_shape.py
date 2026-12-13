@@ -7,9 +7,10 @@ usage: pr_shape.py --config .github/pr-shape.json --base SHA --head SHA
 - size:  changed lines (added + deleted) outside the excluded paths must stay under
          `size.max_changed_lines`. Above it, the report groups the changes by module so the
          work can be split into stacked pull requests.
-- deps:  no dependency name may appear in any Cargo.toml that no Cargo.toml had at the base.
-- bench: a change to a hot path (outside `bench.exclude`) must change a bench, or carry a non-empty section headed
-         `bench.body_heading` in the pull-request body.
+- deps:  no external dependency name (dependency and patch tables) may appear in any Cargo.toml
+         that no Cargo.toml had at the base. A source change of an existing name is not checked.
+- bench: a change to a hot path (outside `bench.exclude`) must change a bench in the same crate, or
+         carry numbers with units under the section headed `bench.body_heading` in the body.
 
 Each gate passes when the pull request carries its override label (a maintainer decision).
 Prints a Markdown report; exits 1 if any gate fails. Repository-agnostic: all paths and limits
@@ -58,13 +59,19 @@ def git(*args):
 
 
 def numstat(base, head):
-    """[(path, changed lines)] between the merge base of BASE and HEAD, and HEAD."""
-    rows = []
-    for line in git("diff", "--numstat", "-M", f"{base}...{head}").splitlines():
-        added, deleted, path = line.split("\t", 2)
-        if " => " in path:
-            path = re.sub(r"\{[^{}]* => ([^{}]*)\}", r"\1", path).replace("//", "/")
-            path = path.split(" => ")[-1]
+    """[(path, changed lines)] between the merge base of BASE and HEAD, and HEAD.
+
+    NUL-separated (`-z`), so paths are never quoted; a rename reports its new path.
+    """
+    fields = git("diff", "--numstat", "-z", "-M", f"{base}...{head}").split("\0")
+    rows, i = [], 0
+    while i < len(fields) and fields[i]:
+        added, deleted, path = fields[i].split("\t", 2)
+        if path:
+            i += 1
+        else:
+            path = fields[i + 2]
+            i += 3
         changed = 0 if added == "-" else int(added) + int(deleted)
         rows.append((path, changed))
     return rows
@@ -98,17 +105,31 @@ def check_size(cfg, rows, labels):
 
 
 def dep_names(manifest):
-    """Dependency names a Cargo.toml declares, in every dependency table it has."""
+    """External dependency names a Cargo.toml declares, in every dependency and patch table.
+
+    Skipped: `workspace = true` entries (the workspace table is read itself) and `path`
+    dependencies (crates of this repository). A renamed dependency counts by its `package`.
+    """
     data = tomllib.loads(manifest)
     tables = [data.get(t, {}) for t in DEP_TABLES]
     tables.append(data.get("workspace", {}).get("dependencies", {}))
     for target in data.get("target", {}).values():
         tables += [target.get(t, {}) for t in DEP_TABLES]
+    tables += list(data.get("patch", {}).values())
     names = set()
     for table in tables:
         for key, spec in table.items():
-            names.add(spec.get("package", key) if isinstance(spec, dict) else key)
+            if isinstance(spec, dict):
+                if spec.get("workspace") or "path" in spec:
+                    continue
+                names.add(spec.get("package", key))
+            else:
+                names.add(key)
     return names
+
+
+def package_name(manifest):
+    return tomllib.loads(manifest).get("package", {}).get("name")
 
 
 def manifests_at(rev):
@@ -123,9 +144,11 @@ def check_deps(cfg, base, head, rows, labels):
         return True, ["### Dependencies: pass", "No Cargo.toml changed."]
     merge_base = git("merge-base", base, head).strip()
     before = set().union(*(dep_names(m) for m in manifests_at(merge_base).values()))
+    at_head = manifests_at(head)
+    own = {package_name(text) for text in at_head.values()}
     new = {}
-    for path, text in manifests_at(head).items():
-        for name in sorted(dep_names(text) - before):
+    for path, text in at_head.items():
+        for name in sorted(dep_names(text) - before - own):
             new.setdefault(name, []).append(path)
     ok = not new or label in labels
     lines = [f"### Dependencies: {'pass' if ok else 'FAIL'}"]
@@ -138,6 +161,16 @@ def check_deps(cfg, base, head, rows, labels):
                   f"A maintainer approves a new dependency with the `{label}` label, after it is "
                   "discussed on the issue."]
     return ok, lines
+
+
+NUMBER_WITH_UNIT = re.compile(
+    r"\d[\d.,]*\s*(?:ns|µs|us|ms|s|%|x|×|fps|it/s|ops/s|[kMG]?B/s|[kMG]?elem/s)\b", re.I)
+
+
+def crate_of(path):
+    """`crates/<name>` style root: the path before `/src/` or `/benches/`."""
+    m = re.match(r"(.*?)/(?:src|benches)/", path)
+    return m.group(1) if m else None
 
 
 def section(body, heading):
@@ -154,8 +187,9 @@ def check_bench(cfg, rows, labels, body):
     hot = [p for p, n in rows if n and matches(p, cfg["hot_paths"]) and not matches(p, skip)]
     if not hot:
         return True, ["### Benchmarks: pass", "No hot path changed."]
-    benches = [p for p, n in rows if n and matches(p, cfg["bench_paths"])]
-    has_section = bool(section(body, heading))
+    hot_crates = {crate_of(p) for p in hot}
+    benches = [p for p, n in rows if n and matches(p, cfg["bench_paths"]) and crate_of(p) in hot_crates]
+    has_section = bool(NUMBER_WITH_UNIT.search(section(body, heading)))
     ok = bool(benches) or has_section or label in labels
     lines = [f"### Benchmarks: {'pass' if ok else 'FAIL'}",
              f"Hot paths changed: {', '.join(f'`{p}`' for p in hot[:10])}"
@@ -163,13 +197,14 @@ def check_bench(cfg, rows, labels, body):
     if benches:
         lines.append(f"Bench changed: {', '.join(f'`{p}`' for p in benches)}.")
     elif has_section:
-        lines.append(f"The pull-request body has a `{heading}` section.")
+        lines.append(f"The pull-request body has numbers under `{heading}`.")
     elif label in labels:
         lines.append(f"Passed by the `{label}` label.")
     else:
-        lines.append(f"Add or extend a bench for the changed code, or put base-vs-head numbers under a "
-                     f"`## {heading}` section of the pull-request body (command, machine, before and "
-                     f"after). A maintainer can waive it with the `{label}` label.")
+        lines.append(f"Add or extend a bench in the crate of the changed code, or put base-vs-head "
+                     f"numbers with units (ms, ns, %, x, ...) under a `## {heading}` section of the "
+                     f"pull-request body, with the command and the machine. A maintainer can waive it "
+                     f"with the `{label}` label.")
     return ok, lines
 
 

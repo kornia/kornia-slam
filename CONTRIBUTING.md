@@ -93,12 +93,15 @@ New roadmap work uses the **Roadmap item** issue form.
   - **size**: at most 600 changed lines outside tests, docs, `Cargo.lock` and golden files.
     Above that, split the work into stacked PRs; the gate's report groups the changed lines by
     module as a starting point. A maintainer can accept a larger PR with `large-pr-ok`.
-  - **deps**: no new dependency name in any `Cargo.toml`. Version and rev bumps are fine. Keep
+  - **deps**: no new external dependency name in any `Cargo.toml` (dependency and `[patch]`
+    tables; path dependencies and workspace members excluded). Version and rev bumps are fine; a
+    source change of an existing dependency is not checked. Keep
     the footprint low and reuse what the workspace has; a maintainer approves a new dependency
     with `deps-approved` after it is discussed on the issue.
   - **bench**: a change to a hot path (tracking, frontend, odometry, inertial, mapping, solver,
-    loop closing, factors) changes a bench, or puts base-vs-head numbers under `## Benchmarks`
-    in the PR body. A maintainer can waive it with `no-bench-needed`.
+    loop closing, factors) changes a bench of the same crate, or puts base-vs-head numbers with
+    units under `## Benchmarks` in the PR body. A maintainer can waive it with `no-bench-needed`.
+  - The gates run the script and config of the base branch, so a PR cannot loosen its own limits.
 - Never force-push a shared branch. Force-push your own branch only before review starts.
 - The PR description follows [the PR template](.github/pull_request_template.md): what changed
   and why, breaking changes, numbers where relevant, and the AI disclosure.

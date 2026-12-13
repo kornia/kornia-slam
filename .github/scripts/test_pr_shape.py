@@ -173,6 +173,59 @@ class PrShapeTest(unittest.TestCase):
         rc, out = self.run_gate("bench")
         self.assertEqual(rc, 0, out)
 
+    def test_renamed_file_counts_under_its_new_path(self):
+        self.repo.write("crates/core/src/hot/a.rs", self.lines(30))
+        self.base = self.repo.commit("more base")
+        self.repo.git("mv", "crates/core/src/hot/a.rs", "crates/core/src/cold.rs")
+        rows = dict(ps.numstat(self.base, self.repo.commit("mv")))
+        self.assertEqual(rows, {"crates/core/src/cold.rs": 0})
+
+    def test_non_ascii_path_is_not_quoted(self):
+        self.repo.write("crates/core/src/hot/café.rs", "fn f() {}\n")
+        rc, out = self.run_gate("bench")
+        self.assertEqual(rc, 1)
+        self.assertIn("`crates/core/src/hot/café.rs`", out)
+
+    def test_workspace_member_entry_is_not_new(self):
+        self.repo.write("Cargo.toml", '[workspace]\n[workspace.dependencies]\nfoo = { package = "bar", version = "1" }\n')
+        self.base = self.repo.commit("ws")
+        self.repo.write("crates/other/Cargo.toml", '[package]\nname = "o"\n[dependencies]\nfoo = { workspace = true }\n')
+        rc, out = self.run_gate("deps")
+        self.assertEqual(rc, 0, out)
+
+    def test_new_workspace_dependency_is_new(self):
+        self.repo.write("Cargo.toml", '[workspace]\n[workspace.dependencies]\nrand = "0.9"\n')
+        rc, out = self.run_gate("deps")
+        self.assertEqual(rc, 1)
+        self.assertIn("`rand` in `Cargo.toml`", out)
+
+    def test_path_dependency_and_new_member_crate_are_not_new(self):
+        self.repo.write("crates/fresh/Cargo.toml", '[package]\nname = "fresh"\n')
+        self.repo.write("crates/core/Cargo.toml", MANIFEST + 'fresh = { path = "../fresh" }\n')
+        self.repo.write("crates/other/Cargo.toml", '[package]\nname = "o"\n[dependencies]\nfresh = "0.1"\n')
+        rc, out = self.run_gate("deps")
+        self.assertEqual(rc, 0, out)
+
+    def test_patch_table_is_checked(self):
+        self.repo.write("crates/core/Cargo.toml", MANIFEST + '[patch.crates-io]\nzstd = { git = "https://example.com/z" }\n')
+        rc, out = self.run_gate("deps")
+        self.assertEqual(rc, 1)
+        self.assertIn("`zstd`", out)
+
+    def test_bench_in_another_crate_does_not_count(self):
+        self.repo.write("crates/core/src/hot/a.rs", "fn f() {}\n")
+        self.repo.write("crates/other/benches/b.rs", "fn b() {}\n")
+        rc, out = self.run_gate("bench")
+        self.assertEqual(rc, 1, out)
+
+    def test_benchmarks_section_needs_numbers_with_units(self):
+        self.repo.write("crates/core/src/hot/a.rs", "fn f() {}\n")
+        rc, _ = self.run_gate("bench", body="## Benchmarks\n\nn/a\n")
+        self.assertEqual(rc, 1)
+        self.repo.write("crates/core/src/hot/a.rs", "fn g() {}\n")
+        rc, out = self.run_gate("bench", body="## Benchmarks\n\nresize: 2.1x faster, 410 µs -> 195 µs\n")
+        self.assertEqual(rc, 0, out)
+
     def test_cold_path_needs_no_bench(self):
         self.repo.write("crates/core/src/cold.rs", "fn f() {}\n")
         rc, out = self.run_gate("bench")
