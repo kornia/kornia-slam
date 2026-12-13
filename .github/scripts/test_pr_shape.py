@@ -470,6 +470,45 @@ class PrShapeTest(unittest.TestCase):
         rc, out = self.run_gate("bench")
         self.assertEqual(rc, 1, out)
 
+    def test_code_after_a_carriage_return_counts(self):
+        self.repo.write("crates/core/src/hot/a.py", "x = 1\n")
+        self.base = self.repo.commit("more base")
+        with open(Path(self.repo.root, "crates/core/src/hot/a.py"), "a", newline="") as fh:
+            fh.write("# note\rx = 2\n")
+        rc, out = self.run_gate("bench")
+        self.assertEqual(rc, 1, out)
+
+    def test_each_versioned_replace_entry_is_kept(self):
+        two = '[replace]\n"foo:1.0.0" = { git = "https://a/foo" }\n"foo:2.0.0" = { git = "https://b/foo" }\n'
+        self.repo.write("crates/core/Cargo.toml", MANIFEST + two)
+        self.base = self.repo.commit("replace")
+        self.repo.write("crates/core/Cargo.toml", MANIFEST + two.replace("https://a/foo", "https://evil/foo"))
+        rc, out = self.run_gate("deps")
+        self.assertEqual(rc, 1, out)
+
+    def test_deleting_a_hot_file_needs_a_bench(self):
+        self.repo.write("crates/core/src/hot/a.rs", "fn f() {}\n")
+        self.base = self.repo.commit("more base")
+        self.repo.git("rm", "-q", "crates/core/src/hot/a.rs")
+        rc, out = self.run_gate("bench")
+        self.assertEqual(rc, 1, out)
+
+    def test_block_comment_only_edit_needs_no_bench(self):
+        self.repo.write("crates/core/src/hot/a.rs", "/* old */\nfn f() {}\n")
+        self.base = self.repo.commit("more base")
+        self.repo.write("crates/core/src/hot/a.rs", "/* new */\nfn f() {}\n")
+        rc, out = self.run_gate("bench")
+        self.assertEqual(rc, 0, out)
+        self.assertFalse(ps.COMMENT_OR_BLANK.match("/* a */ let x = 1; /* b */"))
+
+    def test_comment_edit_of_a_bench_with_a_space_does_not_count(self):
+        self.repo.write("crates/core/benches/a b.rs", "fn b() {}\n")
+        self.base = self.repo.commit("more base")
+        self.repo.write("crates/core/src/hot/a.rs", "fn f() {}\n")
+        self.repo.write("crates/core/benches/a b.rs", "// x\nfn b() {}\n")
+        rc, out = self.run_gate("bench")
+        self.assertEqual(rc, 1, out)
+
     def test_cold_path_needs_no_bench(self):
         self.repo.write("crates/core/src/cold.rs", "fn f() {}\n")
         rc, out = self.run_gate("bench")

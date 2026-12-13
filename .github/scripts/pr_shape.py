@@ -64,8 +64,9 @@ def matches(path, patterns):
 
 def git(*args, env=None, check=True):
     # surrogateescape: a file with bytes that are not UTF-8 must not crash the gate.
-    return subprocess.run(["git", *args], check=check, capture_output=True, encoding="utf-8",
-                          errors="surrogateescape", env=env).stdout
+    # Decoded by hand: text mode would turn a lone \r into a line break.
+    out = subprocess.run(["git", *args], check=check, capture_output=True, env=env).stdout
+    return out.decode("utf-8", "surrogateescape")
 
 
 def blob_lines(rev, path):
@@ -166,7 +167,7 @@ def dep_names(manifest, paths=None):
     for target in data.get("target", {}).values():
         tables += [v for k, v in target.items() if DEP_TABLE.search(k)]
     tables += list(data.get("patch", {}).values())
-    tables.append({k.split(":")[0]: v for k, v in data.get("replace", {}).items()})
+    tables.append(data.get("replace", {}))  # keys like "foo:1.0.0", one entry per version
     names = set()
     for table in tables:
         for key, spec in table.items():
@@ -188,9 +189,9 @@ def dep_names(manifest, paths=None):
                 unknown = sorted(set(spec) - KNOWN_DEP_KEYS)
                 if unknown:
                     source += " +" + ",".join(unknown)
-                names.add((spec.get("package", key), source))
+                names.add((spec.get("package", key.split(":")[0]), source))
             else:
-                names.add((key, "registry:crates-io"))
+                names.add((key.split(":")[0], "registry:crates-io"))
     return names
 
 
@@ -296,7 +297,7 @@ def section(body, heading):
 
 # Only `//` lines (rustdoc included) and blank lines are not code. `#` starts a Rust attribute
 # and `*` a dereference or a product, so any other line counts as code: when in doubt, code.
-COMMENT_OR_BLANK = re.compile(r"\s*(?://.*)?\Z")
+COMMENT_OR_BLANK = re.compile(r"\s*(?://.*|/\*(?:(?!\*/).)*\*/\s*)?\Z")
 # A changed line holding another line break (a Python or editor newline) always counts as code.
 OTHER_LINE_BREAKS = re.compile("[\r\v\f\x1c-\x1e\x85\u2028\u2029]")
 # Python files (benches, bindings): `#` starts a comment there, and `//` is floor division.
@@ -314,14 +315,19 @@ def code_paths(base, head):
                 "-M", "--no-color", f"{merge_base}..{head}", env=env)
     # File headers (---/+++) are read only between `diff --git` and the first hunk of each file,
     # so a content line that starts with `++ ` cannot switch files.
-    paths, seen, current, in_header = set(), set(), None, False
+    paths, seen, current, in_header, old_path = set(), set(), None, False, None
     # Split on "\n" only: str.splitlines() also splits on \r, \f, U+2028 and others, which
     # would let code hide behind a comment on the same git line.
     for line in patch.split("\n"):
         if line.startswith("diff --git "):
             current, in_header = None, True
+        elif in_header and line.startswith("--- "):
+            old_path = line[4:].removesuffix("\t").removeprefix("a/")
         elif in_header and line.startswith("+++ "):
-            current = line[4:].removeprefix("b/")
+            # git ends a header path with a tab when it holds a space; a deleted file has
+            # "+++ /dev/null", so its removed lines belong to the old path.
+            current = line[4:].removesuffix("\t")
+            current = old_path if current == "/dev/null" else current.removeprefix("b/")
             seen.add(current)
         elif line.startswith("@@"):
             in_header = False
@@ -336,15 +342,16 @@ def check_bench(cfg, rows, labels, body, base=None, head=None):
     label, heading = cfg["override_label"], cfg["body_heading"]
     skip = cfg["bench_paths"] + cfg.get("exclude", [])
     with_code, seen = (None, None) if base is None else code_paths(base, head)
-    hot = [p for p, n in rows if n and matches(p, cfg["hot_paths"]) and not matches(p, skip)
-           and (with_code is None or p in with_code or p not in seen)]
+    # A deleted file counts 0 for size but its removed code still needs a bench.
+    hot = [p for p, n in rows if matches(p, cfg["hot_paths"]) and not matches(p, skip)
+           and (n if with_code is None else (p in with_code or (n and p not in seen)))]
     if not hot:
         return True, ["### Benchmarks: pass", "No code changed in a hot path (comments and blank lines "
                       "do not count)."]
     hot_crates = {crate_of(p) for p in hot} - {None}
     benches = [p for p, n in rows if n and matches(p, cfg["bench_paths"]) and p.endswith(BENCH_EXT)
                and crate_of(p) in hot_crates
-               and (with_code is None or p in with_code or p not in seen)]
+               and (with_code is None or p in with_code)]  # evidence must be parsed code
     has_section = len(NUMBER_WITH_UNIT.findall(section(body, heading))) >= 2
     missing = sorted(hot_crates - {crate_of(p) for p in benches})
     ok = not missing or has_section or label in labels
