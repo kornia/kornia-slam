@@ -606,6 +606,23 @@ fn offline_settings_are_checked_by_field() {
         },
         "offline_ba.tight_outlier_px",
     );
+    for sigma_px in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        refused(
+            OfflineBaConfig {
+                stereo_depth_sigma: StereoDepthSigma::Disparity { sigma_px },
+                ..OfflineBaConfig::default()
+            },
+            "offline_ba.stereo_depth_sigma",
+        );
+    }
+    assert!(
+        OfflineBaConfig {
+            stereo_depth_sigma: StereoDepthSigma::Disparity { sigma_px: 0.25 },
+            ..OfflineBaConfig::default()
+        }
+        .validate()
+        .is_ok()
+    );
     refused(
         OfflineBaConfig {
             calibration: OfflineCalibrationConfig {

@@ -1146,6 +1146,15 @@ fn local_ba_settings_out_of_range_are_refused_by_name() {
             "mapping.local_ba.initial_lambda"
         );
     }
+    for sigma_px in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        assert_eq!(
+            refused(LocalBaConfig {
+                stereo_depth_sigma: StereoDepthSigma::Disparity { sigma_px },
+                ..default
+            }),
+            "mapping.local_ba.stereo_depth_sigma"
+        );
+    }
     let mut largest = SystemConfig::default();
     orb_mut(&mut largest).mapping.local_ba.active_keyframes = MAX_ACTIVE_KEYFRAMES;
     assert!(largest.validate().is_ok());
