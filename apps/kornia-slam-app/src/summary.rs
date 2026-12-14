@@ -641,7 +641,8 @@ mod tests {
         );
     }
 
-    /// Only the two loop presets turn a group on: loop closing.
+    /// Only the loop presets turn a group on: loop closing. The stereo loop
+    /// preset also tunes the local BA, so its writeback line prints too.
     #[test]
     fn shipped_run_files_turn_on_only_the_loop_summary() {
         let mut checked = 0;
@@ -657,6 +658,7 @@ mod tests {
             let name = path.file_name().unwrap().to_string_lossy();
             let expected = SummaryGroups {
                 loop_closure: name.ends_with("-loop.ron"),
+                ba_writeback: name == "euroc-stereo-imu-loop.ron",
                 ..SummaryGroups::default()
             };
             assert_eq!(SummaryGroups::of(orb), expected, "{name}");
