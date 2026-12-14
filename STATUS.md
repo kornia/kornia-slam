@@ -23,7 +23,7 @@ is marked "measured on an experiment branch, since deleted". Its findings are in
 
 | benchmark | goal | today | gap |
 |---|---|---|---|
-| EuRoC, VIO task | causal ATE at half of fair Basalt's on all 11 sequences, and faster than Basalt | sum 1.362 m timestamp-paced (1.355 with every frame fed); 2 of 11 under fair Basalt, 0 at target. Speed on 4 sequences, timestamp-paced on 2 cores: latency p50 16–28 ms against Basalt's 37–40, half its CPU, but more late frames on MH_01 (0.8 % against 0.4 %) ([#254](https://github.com/kornia/kornia-slam/issues/254)) | target sum 0.599 (half of fair Basalt's 1.198) |
+| EuRoC, VIO task | causal ATE at half of fair Basalt's on all 11 sequences, and faster than Basalt | sum 1.386 m timestamp-paced (1.355 with every frame fed, previous pin); 2 of 11 under fair Basalt, 0 at target. Speed on 4 sequences, timestamp-paced on 2 cores: latency p50 16–28 ms against Basalt's 37–40, half its CPU, but more late frames on MH_01 (0.8 % against 0.4 %) ([#254](https://github.com/kornia/kornia-slam/issues/254)) | target sum 0.599 (half of fair Basalt's 1.198) |
 | LaMAria | #1 (board top mean 81.2 on 2026-12-08) by category mean, with the refined on-device trajectory ([#78](https://github.com/kornia/kornia-slam/issues/78), [#253](https://github.com/kornia/kornia-slam/issues/253)); milestones L1–L6 below, L5 top 3, L6 #1 | mean CP 65.23 on 10 local sequences, not yet on-device | board top mean 81.1 on 2026-12-03, 81.2 on 2026-12-08 (test set; not directly comparable) |
 
 LaMAria is the goal. EuRoC is the regression gate and the proving ground for mechanisms LaMAria
@@ -41,6 +41,10 @@ SE(3) ATE RMSE in metres, median of 3 runs on 2 cores, scored with `scripts/eval
 "VIO, paced" feeds frames at their timestamps (`PACE=timestamps`), so late frames are dropped.
 "VIO, every frame" and SLAM feed every frame (`PACE=app`).
 
+"VIO, paced" and SLAM are measured on main with the kornia-rs pin `4414701b`
+([#379](https://github.com/kornia/kornia-slam/pull/379)). "VIO, every frame" is from the previous
+pin `1740a108` and has not been re-measured.
+
 - VIO is `configs/euroc-stereo-imu-vio.ron` (`pipeline: Vio`, no loop closing).
 - SLAM is `configs/euroc-stereo-imu-loop.ron` (`pipeline: OrbSlam` with loop closing).
 - Stock Basalt is its EuRoC configuration (IMU noise tuned to EuRoC), listed for reference.
@@ -51,22 +55,27 @@ SE(3) ATE RMSE in metres, median of 3 runs on 2 cores, scored with `scripts/eval
 
 | sequence | stock Basalt | fair Basalt | target | VIO, paced | VIO, paced / fair Basalt | VIO, every frame | SLAM |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| MH_01_easy | 0.067 | 0.071 | 0.035 | 0.047 | 0.67 | 0.061 | 0.054 |
-| MH_02_easy | 0.048 | 0.067 | 0.034 | 0.095 | 1.41 | 0.077 | 0.035 |
-| MH_03_medium | 0.062 | 0.052 | 0.026 | 0.128 | 2.44 | 0.113 | 0.037 |
-| MH_04_difficult | 0.114 | 0.073 | 0.036 | 0.122 | 1.67 | 0.128 | 0.281 |
-| MH_05_difficult | 0.144 | 0.170 | 0.085 | 0.218 | 1.28 | 0.222 | 0.076 |
-| V1_01_easy | 0.043 | 0.045 | 0.022 | 0.059 | 1.33 | 0.060 | 0.052 |
-| V1_02_medium | 0.045 | 0.072 | 0.036 | 0.084 | 1.17 | 0.084 | 0.043 |
-| V1_03_difficult | 0.053 | 0.089 | 0.045 | 0.101 | 1.13 | 0.101 | 0.132 |
-| V2_01_easy | 0.039 | 0.044 | 0.022 | 0.049 | 1.11 | 0.051 | 0.045 |
-| V2_02_medium | 0.049 | 0.072 | 0.036 | 0.081 | 1.13 | 0.081 | 0.087 |
-| V2_03_difficult | 0.230 | 0.442 | 0.221 | 0.378 | 0.86 | 0.378 | 0.563 |
-| **sum** | **0.894** | **1.198** | **0.599** | **1.362** | **1.14** | **1.355** | **1.404** |
+| MH_01_easy | 0.067 | 0.071 | 0.035 | 0.055 | 0.77 | 0.061 | 0.047 |
+| MH_02_easy | 0.048 | 0.067 | 0.034 | 0.091 | 1.36 | 0.077 | 0.033 |
+| MH_03_medium | 0.062 | 0.052 | 0.026 | 0.118 | 2.27 | 0.113 | 0.052 |
+| MH_04_difficult | 0.114 | 0.073 | 0.036 | 0.122 | 1.67 | 0.128 | 0.190 |
+| MH_05_difficult | 0.144 | 0.170 | 0.085 | 0.208 | 1.22 | 0.222 | 0.116 |
+| V1_01_easy | 0.043 | 0.045 | 0.022 | 0.057 | 1.27 | 0.060 | 0.043 |
+| V1_02_medium | 0.045 | 0.072 | 0.036 | 0.103 | 1.43 | 0.084 | 0.055 |
+| V1_03_difficult | 0.053 | 0.089 | 0.045 | 0.103 | 1.16 | 0.101 | 0.106 |
+| V2_01_easy | 0.039 | 0.044 | 0.022 | 0.052 | 1.18 | 0.051 | 0.056 |
+| V2_02_medium | 0.049 | 0.072 | 0.036 | 0.079 | 1.10 | 0.081 | 0.124 |
+| V2_03_difficult | 0.230 | 0.442 | 0.221 | 0.398 | 0.90 | 0.378 | 0.777 |
+| **sum** | **0.894** | **1.198** | **0.599** | **1.386** | **1.16** | **1.355** | **1.600** |
 
 ![main VIO, timestamp-paced and with every frame, against fair Basalt on 11 sequences](docs/img/status/paced11.png)
 
-- Pacing drops 0.0–1.1 % of frames and moves the sum by 0.007 m. It moves single sequences
+- The kornia-rs pin `4414701b` moved the paced VIO sum from 1.362 to 1.386 m and the SLAM sum
+  from 1.404 to 1.600 m. Almost all of the SLAM rise is V2_03 (0.563 to 0.777). Without V2_03 the
+  SLAM sum is 0.823 against 0.841. Three runs of each binary side by side on V2_03 give 0.734
+  (0.671–0.798) on the old pin and 0.627 (0.532–0.633) on the new one, so the V2_03 row is run
+  noise of about 0.3 m, and 0.563 no longer reproduces on the old pin either.
+- Pacing drops 0.0–1.1 % of frames and moves the sum by 0.007 m (measured on the previous pin). It moves single sequences
   more: MH_02 0.077 to 0.095 (its 3 paced runs span 0.084–0.126), MH_03 0.113 to 0.128.
 
 - VIO carries the goal (rule fixed in [#284](https://github.com/kornia/kornia-slam/issues/284)):
@@ -136,6 +145,8 @@ The trajectory comes from four steps on main:
 The reference is the LaMAria baseline bundle adjustment (`ba.py`) on the same inputs.
 
 Every row of the VI-BA column is arm FE: the four steps above, with revisit edges.
+
+Re-measured on main 39f7ae2, with the kornia-rs pin `4414701b` ([#379](https://github.com/kornia/kornia-slam/pull/379)): the 9 seeded rows reproduce the scores below to the last digit, with the same solver cost and iteration counts. sequence_1_19 has no seed and was not re-run.
 
 Reproduce: `scripts/lamaria/reproduce.sh <seq>` with `SEED`, `LAMARIA_DATA`, `LAMARIA_EVAL`,
 `LAMARIA_PY` and `CV2_PY` set (its header lists them). It runs the Python front end, revisits and pose
@@ -233,7 +244,7 @@ Two mechanisms serve both LaMAria and EuRoC, so they come first:
 
 | milestone | exit line | main | experiment branch result (since deleted) |
 |---|---|---|---|
-| M1 | sum under fair Basalt's 1.198, timestamp-paced on 2 cores, no more late frames than Basalt, faster than Basalt | 1.362; faster than Basalt | 0.866 paced; drops 4–35 % of frames |
+| M1 | sum under fair Basalt's 1.198, timestamp-paced on 2 cores, no more late frames than Basalt, faster than Basalt | 1.386; faster than Basalt | 0.866 paced; drops 4–35 % of frames |
 | M2 | every sequence at or under fair Basalt | 2 of 11 | 7 of 11 paced (9 with every frame) |
 | M3 | every sequence at target (sum 0.599) | 0 of 11 | 1 of 11 |
 
