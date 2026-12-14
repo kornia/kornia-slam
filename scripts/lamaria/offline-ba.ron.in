@@ -1,0 +1,32 @@
+// reproduce.sh template: the offline chain's run file. `session-build` reads the source, `offline-ba`
+// the offline_ba block. @SEQ@ and @DATA@ are filled in.
+// 1000 iterations, gain-ratio damping down to lambda_min 1e-16 (Ceres' bound), no camera-state
+// reintegration, 2 threads, revisit edges at the reference BA's weights, camera rotation and focal states.
+(
+    source: Lamaria((
+        data: "@DATA@/@SEQ@/asl/@SEQ@",
+        calib: "@DATA@/@SEQ@/pinhole_calibrations/@SEQ@.json",
+        factory_calib: "@DATA@/../factory/@SEQ@.factory.json",
+        start_sec: Some(0),
+        end_sec: None,
+    )),
+    system: (
+        version: 1,
+        sensors: ( cameras: Rig, imu: true ),
+        pipeline: OrbSlam(()),
+    ),
+    offline_ba: (
+        max_iterations: 1000,
+        min_parallax_deg: 1.0,
+        min_landmark_depth_m: 0.1,
+        lambda_update: GainRatio,
+        lambda_min: 1e-16,
+        reintegrate_for_camera_states: false,
+        threads: 2,
+        revisit_edges: Some((sigma_rot_deg: 0.2864788975654116, sigma_trans_m: 0.15, cauchy_scale: 1.0)),
+        calibration: (
+            camera_rotation: Some((step_sigma_deg: 0.05, value_sigma_deg: 1.0)),
+            camera_focal: Some((step_sigma: 5e-4, value_sigma: 0.01)),
+        ),
+    ),
+)
