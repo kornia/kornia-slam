@@ -35,6 +35,12 @@ CHECK=${CHECK:-$here/check.sh}
 CPUS=${CPUS:-0,1}
 need_file "$SEED" "SEED"
 need_file "$LAMARIA_DATA/$seq" "sequence folder"
+need_file "$LAMARIA_EVAL/evaluate_wrt_control_points.py" "LAMARIA_EVAL evaluator"
+# The run file is read relative to its own folder and check.sh scores from inside LAMARIA_EVAL, so
+# every path handed on is absolute.
+SEED=$(realpath "$SEED"); LAMARIA_DATA=$(cd "$LAMARIA_DATA" && pwd); export LAMARIA_DATA
+case $LAMARIA_DATA in *[\&\|\"\\]*)
+  echo "reproduce.sh: LAMARIA_DATA must not contain & | \" or \\: $LAMARIA_DATA" >&2; exit 2 ;; esac
 need_file "$BIN" "BIN (build with: cargo build --release -p kornia-slam-app)"
 need_file "$CONFIG" "CONFIG"
 for py in "$LAMARIA_PY" "$CV2_PY"; do
@@ -42,7 +48,7 @@ for py in "$LAMARIA_PY" "$CV2_PY"; do
 done
 export LAMARIA_REPO=${LAMARIA_REPO:-$LAMARIA_EVAL}
 
-out=${OUT:-$repo/target/lamaria-reproduce}/$seq; mkdir -p "$out/logs"
+out=${OUT:-$repo/target/lamaria-reproduce}/$seq; mkdir -p "$out/logs"; out=$(cd "$out" && pwd)
 sed -e "s|@SEQ@|$seq|g" -e "s|@DATA@|$LAMARIA_DATA|g" "$CONFIG" > "$out/run.ron"
 echo "seq=$seq sha=$(git -C "$repo" rev-parse --short HEAD) bin_md5=$(md5sum "$BIN" | cut -c1-8) cpus=$CPUS seed=$SEED"
 
@@ -57,7 +63,11 @@ stage() {
 }
 
 sd=$here/sd_ref
-stage front "$out/front.tracks.npz" "$CV2_PY" -I "$sd/frontend.py" "$LAMARIA_DATA" "$seq" "$SEED" "$out/front"
+# The front end writes two files; they take their final names only once both are complete.
+stage front "$out/front.tracks.npz" "$CV2_PY" -I "$sd/frontend.py" "$LAMARIA_DATA" "$seq" "$SEED" "$out/front.part"
+if [ -s "$out/front.part.tracks.npz" ]; then
+  mv -f "$out/front.part.desc.npz" "$out/front.desc.npz"; mv -f "$out/front.part.tracks.npz" "$out/front.tracks.npz"
+fi
 stage revisit "$out/revisit.npz" "$CV2_PY" -I "$sd/revisit.py" "$SEED" "$out/front" "$out/revisit"
 stage pgo "$out/pgo.kf.txt" "$LAMARIA_PY" -I "$sd/pgo.py" "$SEED" "$out/front" "$out/revisit" "$out/pgo.kf.txt"
 stage tracks "$out/tracks.txt" "$CV2_PY" -I "$sd/npz_extra_tracks.py" "$LAMARIA_DATA" "$seq" "$out/front" "$out/tracks.txt"
@@ -66,4 +76,7 @@ stage session "$out/session.cbor" "$BIN" --config "$out/run.ron" session-build -
 stage offline-ba "$out/kf.txt" "$BIN" --config "$out/run.ron" offline-ba --session "$out/session.cbor" \
   --trajectory-out "$out/kf.txt" --report "$out/report.json"
 stage densify "$out/traj.txt" "$BIN" densify --keyframes "$out/kf.txt" --frames "$SEED" --out "$out/traj.txt"
-TRAJ=$out/traj.txt OUT=$out/check CPUS=$CPUS BIN=$BIN "$CHECK" "$seq" 0 end reproduce | tail -n 1
+result=$(TRAJ=$out/traj.txt OUT=$out/check CPUS=$CPUS BIN=$BIN "$CHECK" "$seq" 0 end reproduce | tail -n 1)
+echo "$result"
+# check.sh reports an evaluator failure as cp_score=FAIL and still exits 0.
+[[ $result =~ cp_score=[0-9] ]] || { echo "reproduce.sh: no CP score, see $out/check" >&2; exit 1; }

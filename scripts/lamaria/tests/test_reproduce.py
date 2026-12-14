@@ -15,7 +15,7 @@ script=$(basename "$1"); shift
 echo "$script $*" >> "$STUB_CALLS"
 [ "${STUB_FAIL:-}" = "$script" ] && { echo "boom" >&2; exit 4; }
 case $script in
-  frontend.py) echo npz > "$4.tracks.npz" ;;
+  frontend.py) echo npz > "$4.tracks.npz"; echo npz > "$4.desc.npz" ;;
   revisit.py) echo npz > "$3.npz" ;;
   pgo.py) echo kf > "$4" ;;
   npz_extra_tracks.py) echo tracks > "$4" ;;
@@ -34,7 +34,7 @@ done
 CHECK_STUB = '''#!/bin/bash
 echo "check $* traj=$TRAJ" >> "$STUB_CALLS"
 echo "scoring"
-echo "$1 0-ends cp_score=12.34 frames_without_pose=0"
+echo "$1 0-ends cp_score=${STUB_SCORE:-12.34} frames_without_pose=0"
 '''
 
 
@@ -60,6 +60,8 @@ class ReproduceTest(unittest.TestCase):
         with open(self.seed, 'w') as f:
             f.write('0 0 0 0 0 0 0 1\n')
         self.out = os.path.join(t, 'out')
+        with open(os.path.join(t, 'evaluate_wrt_control_points.py'), 'w') as f:
+            f.write('')
         self.calls_path = os.path.join(t, 'calls')
 
     def tearDown(self):
@@ -70,6 +72,7 @@ class ReproduceTest(unittest.TestCase):
                  LAMARIA_PY=self.py, CV2_PY=self.py, BIN=self.bin, CHECK=self.check, OUT=self.out,
                  CPUS='0', STUB_CALLS=self.calls_path)
         e.pop('STUB_FAIL', None)
+        e.pop('STUB_SCORE', None)
         e.update(over)
         return {k: v for k, v in e.items() if v is not None}
 
@@ -90,7 +93,7 @@ class ReproduceTest(unittest.TestCase):
         self.assertEqual(self.calls(), [])
 
     def test_missing_files_and_tools_stop_before_any_stage(self):
-        cases = {'BIN': 'BIN', 'SEED': 'SEED', 'CV2_PY': 'not executable'}
+        cases = {'BIN': 'BIN', 'SEED': 'SEED', 'CV2_PY': 'not executable', 'LAMARIA_EVAL': 'evaluator'}
         for name, message in cases.items():
             r = self.run_sh(**{name: os.path.join(self.tmp.name, 'absent')})
             self.assertEqual(r.returncode, 2, name)
@@ -139,6 +142,38 @@ class ReproduceTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn('stage pgo failed', r.stderr)
         self.assertFalse(any(c.startswith('bin') for c in self.calls()))
+
+
+    def test_relative_paths_are_made_absolute(self):
+        r = subprocess.run(['bash', SCRIPT, 'seq_a'], env=self.env(LAMARIA_DATA='data', SEED='seed.txt', OUT='out'),
+                           capture_output=True, text=True, cwd=self.tmp.name)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with open(os.path.join(self.out, 'seq_a', 'run.ron')) as f:
+            self.assertIn(f'data: "{self.data}/seq_a/asl/seq_a"', f.read())
+        o = os.path.join(self.out, 'seq_a')
+        self.assertIn(f'traj={o}/traj.txt', self.calls()[-1])
+        self.assertIn(f'--frames {self.seed}', next(c for c in self.calls() if ' densify ' in c))
+
+    def test_a_data_root_that_breaks_the_template_is_refused(self):
+        bad = os.path.join(self.tmp.name, 'a&b')
+        os.makedirs(os.path.join(bad, 'seq_a'))
+        r = self.run_sh(LAMARIA_DATA=bad)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('must not contain', r.stderr)
+
+    def test_an_interrupted_front_end_is_rerun(self):
+        o = os.path.join(self.out, 'seq_a')
+        os.makedirs(o)
+        with open(os.path.join(o, 'front.part.tracks.npz'), 'w') as f:
+            f.write('partial')
+        self.assertEqual(self.run_sh().returncode, 0)
+        self.assertTrue(self.calls()[0].startswith('frontend.py'))
+        self.assertTrue(os.path.exists(os.path.join(o, 'front.desc.npz')))
+
+    def test_a_missing_score_fails(self):
+        r = self.run_sh(STUB_SCORE='FAIL')
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('no CP score', r.stderr)
 
 
 if __name__ == '__main__':
