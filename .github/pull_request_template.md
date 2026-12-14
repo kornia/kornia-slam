@@ -26,5 +26,4 @@ each with its effort. On `risk:high` work, follow the model rule in AI_POLICY.md
 - **Effort level:**
 - **Human vs AI part:** (e.g. "human diagnosed the bug and reviewed the diff, agent wrote the fix and tests")
 
-- [ ] I am the human submitter. I read every changed line, ran the checks above, and can explain this change without help from a tool.
 - [ ] This pull request does not solve a `good first issue` with AI tools.
