@@ -33,6 +33,7 @@ jobs:
               - "crates/**"
               - "apps/**"
               - "tests/**"
+              - "configs/**"
               - "Cargo.toml"
               - "Cargo.lock"
               - ".github/workflows/rust_test.yml"
