@@ -261,14 +261,17 @@ jobs:
           AA: ${{ steps.base.outputs.aa }}
         run: |
           base=base; [ "$AA" = true ] && base=head
+          # A package's `bench` feature gates its bench fixtures (required-features).
+          feats() { cargo metadata --no-deps --format-version 1 --manifest-path "$1/Cargo.toml" \
+            | jq -r --arg p "$2" '.packages[] | select(.name == $p) | if .features.bench then "--features=bench" else "" end'; }
           for tree in $base head; do
-            for p in $PKGS; do (cd "$tree" && cargo bench --locked -p "$p" --bench '*' --no-run); done
+            for p in $PKGS; do (cd "$tree" && cargo bench --locked -p "$p" $(feats . "$p") --bench '*' --no-run); done
           done
           for k in 1 2 3; do
             for side in b h; do
               tree=head; [ "$side" = b ] && tree=$base
               for p in $PKGS; do
-                (cd "$tree" && taskset -c 0,1 cargo bench --locked -p "$p" --bench '*' -- --save-baseline "$side$k" --noplot)
+                (cd "$tree" && taskset -c 0,1 cargo bench --locked -p "$p" $(feats . "$p") --bench '*' -- --save-baseline "$side$k" --noplot)
               done
             done
           done
