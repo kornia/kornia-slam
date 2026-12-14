@@ -18,9 +18,12 @@ with the command and the machine, or a changed bench. Otherwise delete this sect
 
 ## AI usage disclosure
 
-<!-- See AI_POLICY.md. No AI used: write `none` for Agent + version and leave Model empty. -->
+<!-- See AI_POLICY.md. No AI used: write `none` for Agent + version and leave Model and Effort level
+empty. Effort level is `default` when the tool has no setting. When several models wrote code, list
+each with its effort. On `risk:high` work, follow the model rule in AI_POLICY.md section 2. -->
 - **Agent + version:**
 - **Model:**
+- **Effort level:**
 - **Human vs AI part:** (e.g. "human diagnosed the bug and reviewed the diff, agent wrote the fix and tests")
 
 - [ ] I am the human submitter. I read every changed line, ran the checks above, and can explain this change without help from a tool.
