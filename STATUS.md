@@ -137,6 +137,13 @@ The reference is the LaMAria baseline bundle adjustment (`ba.py`) on the same in
 
 Every row of the VI-BA column is arm FE: the four steps above, with revisit edges.
 
+Reproduce: `scripts/lamaria/reproduce.sh <seq>` with `SEED`, `LAMARIA_DATA`, `LAMARIA_EVAL`,
+`LAMARIA_PY` and `CV2_PY` set (its header lists them). It runs the Python front end, revisits and pose
+graph, then the four steps, with the run file `scripts/lamaria/offline-ba.ron.in`. The seeds are not
+made by main yet: they come with the pose-graph inputs in the
+[`lamaria-seeds-2026-12-14`](https://github.com/kornia/kornia-slam/releases/tag/lamaria-seeds-2026-12-14)
+release (sequence_1_19 has none).
+
 | sequence | VI-BA (main, arm FE) | reference `ba.py` |
 |---|---:|---:|
 | R_11_5cp | 88.84 | 88.9 |
@@ -160,8 +167,8 @@ only), Medium not measured. Board best per challenge on 2026-12-08: Short 91.5, 
 
 **Not on-device yet.** The seed poses and the tracks still come from the Python reference
 rebuild ([#290](https://github.com/kornia/kornia-slam/issues/290),
-[#291](https://github.com/kornia/kornia-slam/issues/291)). One-command reproduction from raw data
-is open ([#286](https://github.com/kornia/kornia-slam/issues/286)).
+[#291](https://github.com/kornia/kornia-slam/issues/291)). Reproduction from raw data alone, without
+a seed file, is stage 2 of [#286](https://github.com/kornia/kornia-slam/issues/286).
 
 ## What we have learned
 
