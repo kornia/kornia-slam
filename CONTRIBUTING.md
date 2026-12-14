@@ -32,7 +32,8 @@ gh issue list --repo kornia/kornia-slam --search 'is:blocked'
   API, `unsafe`). On an issue: not open to ask for; a core maintainer assigns it by hand, as a
   rule to someone whose PRs already landed here. It never goes with `help wanted` or
   `good first issue`, which mark what newcomers can take: docs, tests, examples, tooling and
-  small isolated fixes. On a PR: set from the changed paths, for a closer review.
+  small isolated fixes. On a PR: set from the changed paths, for a closer review. AI-written
+  code for `risk:high` work follows the model rule in [AI_POLICY.md](AI_POLICY.md) section 2.
 - `triage`: new; a maintainer sorts it. Not open for work yet.
 - `status:ready`: sorted and unblocked; on its own it does not open the issue to contributors.
   `status:blocked`: wait for the issues it is blocked by.
@@ -150,7 +151,7 @@ default output says why, with numbers; a core maintainer then adds the `changes-
 A PR merges after green CI and one maintainer approval, given in person or by a core
 maintainer's agent (see [After you open a PR](#after-you-open-a-pr)); other AI review is
 advisory. A maintainer who ran an agent may approve and admin-merge that PR alone, with the
-disclosure filled in ([AI_POLICY.md](AI_POLICY.md) §3). Reviewers check:
+disclosure filled in and, on `risk:high`, the model rule met ([AI_POLICY.md](AI_POLICY.md) §2, §3). Reviewers check:
 
 - the issue's acceptance criteria, each one met or explained;
 - defaults bit-identical, or the change and its numbers stated;

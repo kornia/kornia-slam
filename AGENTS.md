@@ -40,7 +40,8 @@ they win.
 - For changes that can affect accuracy or runtime, run the issue's dataset A/B
   (`scripts/eval/README.md`) against the base branch and paste the numbers.
 - Fill in `.github/pull_request_template.md`, including the AI disclosure. Say honestly what the
-  human did; if they only asked for the task, say so.
+  human did; if they only asked for the task, say so. On `risk:high` work, follow the model rule in
+  `AI_POLICY.md` section 2.
 - Commits: Conventional Commits with a scope, plus `Assisted-by: <agent>:<model>` (a tool-added
   `Co-Authored-By:` AI trailer also counts).
 - End any pull request body, issue, comment or review you post with
