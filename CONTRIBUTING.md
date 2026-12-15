@@ -107,6 +107,10 @@ New roadmap work uses the **Roadmap item** issue form.
     solver, loop closing, factors; tests, comments and blank lines excluded) changes a bench of
     each crate with changed code, or puts base-vs-head numbers with units under `## Benchmarks`
     in the PR body. A maintainer can waive it with `no-bench-needed`.
+  - **dataset**: when `scripts/eval/plan.py --base origin/main` plans dataset runs for the diff
+    (tier other than none), the PR body has the `## Dataset A/B` section that
+    `scripts/eval/verdict.py` prints, with a part for each planned pipeline and `Result: pass`
+    (see `scripts/eval/README.md`). A maintainer can waive it with `no-dataset-needed`.
   - The gates run as `pull_request_target`: the workflow file comes from the PR's base branch,
     the script and config from the default branch, so no PR can change its own gate; no code
     from the PR runs.

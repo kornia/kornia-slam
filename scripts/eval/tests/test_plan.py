@@ -121,6 +121,16 @@ class PlanCliTest(unittest.TestCase):
         p = self.run_plan()
         self.assertEqual((p['tier'], list(p['pipelines'])), ('bit-identity', ['vio']))
 
+    def test_rust_file_with_a_quoted_path_counts_as_code(self):
+        # git quotes this header path, so its lines are never read as comments.
+        path = os.path.join(os.path.dirname(self.src), 'a"b.rs')
+        with open(path, 'w') as f:
+            f.write('// only a comment\n')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'x')
+        p = self.run_plan()
+        self.assertEqual((p['tier'], list(p['pipelines'])), ('bit-identity', ['vio']))
+
 
 if __name__ == '__main__':
     unittest.main()
