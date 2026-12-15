@@ -135,7 +135,8 @@ python3 .github/scripts/check_doc_links.py --offline
 
 CI also builds the app with `--features uvc` (needs `libv4l-dev`) and checks the MSRV.
 For changes that can affect accuracy or runtime, also run the issue's dataset A/B
-(`scripts/eval/README.md`) and paste the numbers in the PR.
+(`scripts/eval/README.md`) and paste the numbers in the PR. `scripts/eval/plan.py --base origin/main`
+prints which runs the diff needs, and `scripts/eval/verdict.py` judges them against measured noise.
 
 ### Golden gate
 
