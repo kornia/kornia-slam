@@ -17,6 +17,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import pr_shape as ps  # noqa: E402
 
+EVAL = Path(__file__).resolve().parents[2] / "scripts" / "eval"
+sys.path.insert(0, str(EVAL))
+import verdict  # noqa: E402
+
 CONFIG = {
     "size": {"max_changed_lines": 20, "override_label": "large-pr-ok",
              "exclude": ["Cargo.lock", "**/tests/**", "**/*.md"]},
@@ -24,7 +28,11 @@ CONFIG = {
     "bench": {"override_label": "no-bench-needed", "hot_paths": ["crates/*/src/hot/**"],
               "bench_paths": ["**/benches/**"], "exclude": ["**/tests.rs"],
               "body_heading": "Benchmarks"},
+    # The repository's own impact map, so these tests also pin its preset rules.
+    "dataset": {"override_label": "no-dataset-needed", "plan": str(EVAL / "plan.py"),
+                "impact": str(EVAL / "impact.toml"), "body_heading": "Dataset A/B"},
 }
+VIO_PRESET, SLAM_PRESET = "configs/euroc-stereo-imu-vio.ron", "configs/euroc-stereo-imu-loop.ron"
 
 MANIFEST = """[package]
 name = "core"
@@ -513,6 +521,78 @@ class PrShapeTest(unittest.TestCase):
         self.repo.write("crates/core/src/cold.rs", "fn f() {}\n")
         rc, out = self.run_gate("bench")
         self.assertEqual(rc, 0, out)
+
+    def verdict_section(self, pipeline, worse=0.0):
+        """The `## Dataset A/B` section verdict.py prints for PIPELINE, head worse by WORSE."""
+        seqs = verdict.load_impact()["pipelines"][pipeline]["sequences"]
+        files = []
+        for arm, delta in (("base", 0.0), ("head", worse)):
+            path = Path(self.aux.name, f"{pipeline}-{arm}.jsonl")
+            path.write_text("".join(json.dumps({"status": "ok", "seq": s, "traj.txt": {"ate_se3_rmse": 0.1 + delta}})
+                                    + "\n" for s in seqs))
+            files.append(str(path))
+        out = io.StringIO()
+        with redirect_stdout(out):
+            verdict.main(["--ab", pipeline, *files])
+        return out.getvalue()
+
+    def test_docs_only_change_needs_no_dataset_section(self):
+        self.repo.write("README.md", "x\n")
+        rc, out = self.run_gate("dataset")
+        self.assertEqual(rc, 0, out)
+
+    def test_comment_only_code_edit_needs_no_dataset_section(self):
+        self.repo.write("crates/core/src/lib.rs", "// why\npub fn a() {}\n")
+        rc, out = self.run_gate("dataset")
+        self.assertEqual(rc, 0, out)
+
+    def test_preset_change_without_section_fails_with_the_plan(self):
+        self.repo.write(VIO_PRESET, "()\n")
+        rc, out = self.run_gate("dataset")
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"`vio` (full-ab, from `{VIO_PRESET}`)", out)
+        self.assertIn(f"python3 {EVAL / 'plan.py'} --base origin/main", out)
+        self.assertIn("`no-dataset-needed`", out)
+
+    def test_passing_verdict_section_passes(self):
+        self.repo.write(VIO_PRESET, "()\n")
+        rc, out = self.run_gate("dataset", body="## Summary\nx\n\n" + self.verdict_section("vio"))
+        self.assertEqual(rc, 0, out)
+
+    def test_failing_verdict_section_fails(self):
+        self.repo.write(VIO_PRESET, "()\n")
+        rc, out = self.run_gate("dataset", body=self.verdict_section("vio", worse=1.0))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("not `Result: pass`", out)
+
+    def test_section_missing_a_planned_pipeline_fails(self):
+        self.repo.write(VIO_PRESET, "()\n")
+        self.repo.write(SLAM_PRESET, "()\n")
+        rc, out = self.run_gate("dataset", body=self.verdict_section("vio"))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("`slam`", out.split("Not covered")[1])
+        # Two pasted verdicts, one per pipeline, cover both.
+        self.repo.write(SLAM_PRESET, "(a)\n")
+        rc, out = self.run_gate("dataset", body=self.verdict_section("vio") + self.verdict_section("slam"))
+        self.assertEqual(rc, 0, out)
+
+    def test_bit_identity_part_does_not_cover_a_full_ab_plan(self):
+        self.repo.write(VIO_PRESET, "()\n")
+        rc, out = self.run_gate("dataset", body="## Dataset A/B\n\n### vio (bit-identity)\n\nResult: pass\n")
+        self.assertEqual(rc, 1, out)
+
+    def test_hand_written_bit_identity_section_passes(self):
+        self.repo.write("crates/core/src/lib.rs", "pub fn b() {}\n")
+        body = ("## Dataset A/B\n\n### vio (bit-identity)\n\ngolden: identical\n\n"
+                "### slam (bit-identity)\n\ngolden: identical\n\nResult: pass\n")
+        rc, out = self.run_gate("dataset", body=body)
+        self.assertEqual(rc, 0, out)
+
+    def test_waiver_label_passes_the_dataset_gate(self):
+        self.repo.write(VIO_PRESET, "()\n")
+        rc, out = self.run_gate("dataset", labels="no-dataset-needed")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Passed by the `no-dataset-needed` label.", out)
 
 
 if __name__ == "__main__":

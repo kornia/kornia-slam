@@ -39,5 +39,11 @@
       "**/tests.rs",
       "**/*_tests.rs"
     ]
+  },
+  "dataset": {
+    "override_label": "no-dataset-needed",
+    "plan": "scripts/eval/plan.py",
+    "impact": "scripts/eval/impact.toml",
+    "body_heading": "Dataset A/B"
   }
 }

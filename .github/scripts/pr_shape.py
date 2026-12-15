@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Pull-request shape gates: size, new dependencies, benchmarks for hot paths.
+"""Pull-request shape gates: size, new dependencies, benchmarks for hot paths, dataset A/B.
 
 usage: pr_shape.py --config .github/pr-shape.json --base SHA --head SHA
-                   [--labels a,b] [--body-file PATH] [--check size|deps|bench|all]
+                   [--labels a,b] [--body-file PATH] [--check size|deps|bench|dataset|all]
 
 - size:  changed lines (added + deleted) outside the excluded paths must stay under
          `size.max_changed_lines`. Above it, the report groups the changes by module so the
@@ -13,6 +13,10 @@ usage: pr_shape.py --config .github/pr-shape.json --base SHA --head SHA
          `.cargo/config*`. Version and rev bumps pass.
 - bench: a change to a hot path (outside `bench.exclude`) must change a bench in the same crate, or
          carry numbers with units under the section headed `bench.body_heading` in the body.
+- dataset: the plan script (`dataset.plan`, with `dataset.impact`) maps the changed files to
+         dataset pipelines. Unless its tier is none, the body needs sections headed
+         `dataset.body_heading` with a `### <pipeline> (<tier>)` part per planned pipeline (full-ab
+         also covers bit-identity) and only `Result: pass` lines, as the verdict script prints them.
 
 Each gate passes when the pull request carries its override label (a maintainer decision).
 Prints a Markdown report; exits 1 if any gate fails. Repository-agnostic: all paths and limits
@@ -20,6 +24,7 @@ come from the config.
 """
 
 import argparse
+import importlib.util
 import json
 import os
 import posixpath
@@ -274,8 +279,11 @@ def crate_of(path):
     return re.sub(r"/device\Z", "", m.group(1)) if m else None
 
 
-def section(body, heading):
-    """Text under `## <heading>` up to the next heading outside a code fence, without HTML comments."""
+def section(body, heading, every=False):
+    """Text under `## <heading>` up to the next heading outside a code fence, without HTML comments.
+
+    every: the text of all sections with this heading, joined.
+    """
     body = re.sub(r"<!--.*?-->", "", body, flags=re.S)
     out, level, fence = [], 0, None
     for line in body.splitlines():
@@ -284,7 +292,9 @@ def section(body, heading):
             fence = marker.group(1) if fence is None else None
         elif fence is None and (m := re.match(r"(#{1,6})\s+\S", line)):
             if level and len(m.group(1)) <= level:
-                break
+                if not every:
+                    break
+                level = 0
             if not level:
                 if re.match(rf"#{{1,6}}\s+{re.escape(heading)}\s*\Z", line, re.I):
                     level = len(m.group(1))
@@ -376,6 +386,55 @@ def check_bench(cfg, rows, labels, body, base=None, head=None):
     return ok, lines
 
 
+def load_plan(path):
+    """The plan module from the gate's own checkout (never the pull request's tree)."""
+    spec = importlib.util.spec_from_file_location("dataset_plan", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def check_dataset(cfg, base, head, labels, body):
+    label, heading = cfg["override_label"], cfg["body_heading"]
+    planner = load_plan(cfg["plan"])
+    _, files, with_code = planner.changed(base, head)
+    p = planner.plan(files, planner.load_impact(cfg["impact"]), with_code)
+    if p["tier"] == "none":
+        return True, ["### Dataset A/B: pass", "No changed file maps to a dataset pipeline."]
+    text = section(body, heading, every=True)
+    # [ \t], not \s: a body of blank lines must not make the line-start match quadratic.
+    results = re.findall(r"^[ \t]*Result:[ \t]*(\S+?)[,.]?(?:\s|$)", text, re.M)
+    passed = bool(results) and all(r == "pass" for r in results)
+    missing = []
+    for name, q in p["pipelines"].items():
+        tiers = "full-ab" if q["tier"] == "full-ab" else "full-ab|bit-identity"
+        if not re.search(rf"^[ \t]*###[ \t]+{re.escape(name)}[ \t]+\((?:{tiers})\)", text, re.M):
+            missing.append(name)
+    ok = (passed and not missing) or label in labels
+    lines = [f"### Dataset A/B: {'pass' if ok else 'FAIL'}",
+             f"Dataset plan: tier {p['tier']}. Pipelines: "
+             + ", ".join(f"{code(n)} ({q['tier']}, from {', '.join(code(f) for f in q['files'][:5])}"
+                         + (f" and {len(q['files']) - 5} more" if len(q["files"]) > 5 else "") + ")"
+                         for n, q in p["pipelines"].items()) + "."]
+    if passed and not missing:
+        lines.append(f"The pull-request body has a passing `## {heading}` section for every planned pipeline.")
+        return ok, lines
+    if missing:
+        lines.append(f"Not covered by a `### <pipeline> (<tier>)` part of `## {heading}`: "
+                     f"{', '.join(code(n) for n in missing)}.")
+    if not results:
+        lines.append(f"No `Result:` line under `## {heading}`.")
+    elif not passed:
+        lines.append(f"A `Result:` line under `## {heading}` is not `Result: pass`.")
+    if label in labels:
+        lines.append(f"Passed by the `{label}` label.")
+    else:
+        lines.append(f"Run `python3 {cfg['plan']} --base origin/main` for the commands, run them, and paste "
+                     f"the `## {heading}` section that the verdict prints into the pull-request body. A "
+                     f"maintainer can waive it with the `{label}` label.")
+    return ok, lines
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--config", required=True)
@@ -383,7 +442,7 @@ def main(argv=None):
     ap.add_argument("--head", required=True)
     ap.add_argument("--labels", default="")
     ap.add_argument("--body-file")
-    ap.add_argument("--check", default="all", choices=("all", "size", "deps", "bench"))
+    ap.add_argument("--check", default="all", choices=("all", "size", "deps", "bench", "dataset"))
     args = ap.parse_args(argv)
     with open(args.config) as fh:
         cfg = json.load(fh)
@@ -401,6 +460,8 @@ def main(argv=None):
                                   cfg["size"]["exclude"]))
     if args.check in ("all", "bench"):
         results.append(check_bench(cfg["bench"], rows, labels, body, args.base, args.head))
+    if args.check in ("all", "dataset"):
+        results.append(check_dataset(cfg["dataset"], args.base, args.head, labels, body))
     print("\n\n".join("\n".join(lines) for _, lines in results))
     return 0 if all(ok for ok, _ in results) else 1
 

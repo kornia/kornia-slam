@@ -63,6 +63,10 @@ the perturbation. Treat gains inside that spread as inconclusive, even on repeat
 Which sequences a change needs, and how much each row moves by noise alone, live in
 `impact.toml`: `plan.py --base origin/main` prints the plan for a diff, and `verdict.py` turns the
 base and head score files into a `## Dataset A/B` section for the pull request.
+The PR shape gate (`pr_shape.py --check dataset`) wants a `### <pipeline> (<tier>)` part for each
+planned pipeline and only `Result: pass` lines; paste one verdict per pipeline. The golden
+fingerprint covers an EuRoC pipeline at bit-identity, so write that part by hand from the
+`golden_verdict.py` output (`### vio (bit-identity)`, the verdict line, then `Result: pass`).
 
 ## Output keys
 

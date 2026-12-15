@@ -10,6 +10,7 @@ base, built like the head), $EUROC (EuRoC root), and reproduce.sh's env for LaMA
 import argparse
 import json
 import os
+import re
 import sys
 import tomllib
 
@@ -19,11 +20,37 @@ from pr_shape import code_paths, git, matches  # noqa: E402
 
 IMPACT = os.path.join(HERE, 'impact.toml')
 TIERS = ('none', 'bit-identity', 'full-ab')
+QUOTED = re.compile(r'[\x00-\x1f"\\\x7f]')
 
 
 def load_impact(path=IMPACT):
     with open(path, 'rb') as f:
         return tomllib.load(f)
+
+
+def changed(base, head):
+    """(merge base, changed files with both sides of a rename, paths with a changed code line).
+
+    Reads git objects only, so the pull-request gate calls it on an unchecked-out head too.
+    """
+    code, seen = code_paths(base, head)
+    merge_base = git('merge-base', base, head).strip()
+    files = [f for f in git('diff', '--name-only', '-z', '--no-renames', f'{merge_base}..{head}').split('\0') if f]
+    # git quotes a patch header path with a quote, backslash or control byte, so its lines were
+    # not read: count it as code.
+    code |= {f for f in files if f not in seen and QUOTED.search(f)}
+    # A file git reads as binary has no patch lines either: fail closed and count it as code.
+    code |= {f for f in binary_paths(merge_base, head) if f not in seen}
+    return merge_base, files, code
+
+
+def binary_paths(merge_base, head):
+    """Changed paths git reports as binary; attributes from the merge base, no textconv."""
+    env = {**os.environ, 'GIT_ATTR_SOURCE': merge_base}
+    out = git('diff', '--numstat', '-z', '--no-renames', '--no-ext-diff', '--no-textconv',
+              f'{merge_base}..{head}', env=env)
+    rows = (r.split('\t', 2) for r in out.split('\0') if r)
+    return {path for added, deleted, path in rows if added == '-' or deleted == '-'}
 
 
 def classify(path, impact, code=None):
@@ -138,9 +165,7 @@ def main(argv=None):
     ap.add_argument('--json', action='store_true')
     ap.add_argument('--impact', default=IMPACT)
     a = ap.parse_args(argv)
-    code, _ = code_paths(a.base, a.head)
-    merge_base = git('merge-base', a.base, a.head).strip()
-    files = [f for f in git('diff', '--name-only', '-z', '--no-renames', f'{merge_base}..{a.head}').split('\0') if f]
+    merge_base, files, code = changed(a.base, a.head)
     p = plan(files, load_impact(a.impact), code, a.defaults_change)
     p['merge_base'] = merge_base
     print(json.dumps(p, indent=1) if a.json else text(p))
