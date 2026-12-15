@@ -14,7 +14,6 @@ use device::UvcSource;
 /// A live UVC camera (webcam, USB camera, CSI-to-UVC adapter). The intrinsics
 /// must match the resolution the device actually streams at.
 #[derive(Debug, Clone, Deserialize)]
-#[cfg_attr(not(feature = "uvc"), expect(dead_code))]
 #[serde(deny_unknown_fields)]
 pub struct UvcConfig {
     #[serde(default)]

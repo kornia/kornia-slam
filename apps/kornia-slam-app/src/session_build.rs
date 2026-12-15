@@ -37,27 +37,27 @@ pub struct SessionBuildArgs {
     /// keyframe poses, `timestamp_ns tx ty tz qx qy qz qw` per line (world
     /// from body); each stamp must name a cam0 image within 1 ms
     #[argh(option)]
-    poses: String,
+    pub poses: String,
 
     /// tracks matched outside the epipolar gate (such as SIFT at long
     /// keyframe lags), `track timestamp_ns camera u v octave` per line; each
     /// stamp must name a keyframe of `--poses`. They join the ORB tracks and
     /// are triangulated at `--poses` the same way
     #[argh(option)]
-    extra_tracks: Option<String>,
+    pub extra_tracks: Option<String>,
 
     /// skip the ORB matching, so only `--extra-tracks` become landmarks
     #[argh(switch)]
-    no_orb: bool,
+    pub no_orb: bool,
 
     /// revisit edges, an `.npz` of `a_ns`, `b_ns` and `b_from_a` (body
     /// `T_b⁻¹ T_a`); each stamp must name a keyframe of `--poses`
     #[argh(option)]
-    revisit: Option<String>,
+    pub revisit: Option<String>,
 
     /// write the session here (CBOR)
     #[argh(option)]
-    out: String,
+    pub out: String,
 }
 
 /// Keyframe lags matched within each camera.
@@ -382,7 +382,11 @@ impl StageTimer {
 }
 
 /// `(timestamp_ns, world_from_body)` per line of `path`.
-pub(crate) fn read_poses(path: &Path) -> Result<Vec<(i64, Pose3d)>, Error> {
+///
+/// # Errors
+///
+/// The file cannot be read or a line is not a pose.
+pub fn read_poses(path: &Path) -> Result<Vec<(i64, Pose3d)>, Error> {
     let text = std::fs::read_to_string(path)?;
     let mut poses = Vec::new();
     for line in text.lines().filter(|l| !l.trim().is_empty()) {

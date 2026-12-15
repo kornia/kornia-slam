@@ -5,10 +5,8 @@ use std::time::{Duration, Instant};
 
 use kornia_sensors::SensorRig;
 use kornia_slam::odometry::{OdometryOutput, VioError, VioSystem};
-use kornia_slam::system::PipelineDefinition;
 use kornia_slam::{ProcessError, SystemConfig};
 
-use crate::Args;
 use crate::pace::TimestampPacer;
 use crate::source::{FrameItem, FrameSource};
 use crate::summary;
@@ -46,12 +44,23 @@ struct VioReport {
 
 /// Runs the Vio pipeline over `source` and prints its `[summary]` lines.
 /// Status lines go to stderr; the flags that read OrbSlam state were refused
-/// by [`refuse_pipeline_flags`] before any output was opened.
+/// by the binary before any output was opened.
+///
+/// `trajectory_out` takes the body pose of every estimated frame and
+/// `vio_states` the same rows with the state appended; `pace_timestamps`
+/// processes each frame no earlier than its source timestamp.
+///
+/// # Errors
+///
+/// The system cannot be built, an output cannot be written, or the source or
+/// the estimator fails mid-run.
 pub fn run(
-    args: &Args,
     system: SystemConfig,
     rig: SensorRig,
     source: &mut dyn FrameSource,
+    trajectory_out: Option<&str>,
+    vio_states: Option<&str>,
+    pace_timestamps: bool,
 ) -> Result<(), Error> {
     let mut system = VioSystem::build(system, rig).map_err(|e| e.to_string())?;
     let camera_to_body = system.rig().camera_to_body();
@@ -60,18 +69,14 @@ pub fn run(
             .map_err(|error| format!("{flag} {path}: {error}"))
     };
     let mut outputs = VioOutputs {
-        trajectory: args
-            .trajectory_out
-            .as_deref()
+        trajectory: trajectory_out
             .map(|path| open("--trajectory-out", path))
             .transpose()?,
-        states: args
-            .vio_states
-            .as_deref()
+        states: vio_states
             .map(|path| open("--vio-states", path))
             .transpose()?,
     };
-    let mut report = run_loop(source, &mut system, &mut outputs, args.pace_timestamps);
+    let mut report = run_loop(source, &mut system, &mut outputs, pace_timestamps);
     let finished = finish(&system, outputs, &report);
     match report.error.take() {
         Some(error) => Err(error),
@@ -284,39 +289,6 @@ fn state_columns(vio: &OdometryOutput) -> String {
     )
 }
 
-/// The flags `pipeline` does not read are refused rather than ignored:
-/// `--vio-states` under OrbSlam, the flags that read OrbSlam state under Vio.
-pub fn refuse_pipeline_flags(args: &Args, pipeline: &PipelineDefinition) -> Result<(), String> {
-    if pipeline.orb().is_some() {
-        return match args.vio_states {
-            Some(_) => Err("--vio-states needs pipeline: Vio(..)".into()),
-            None => Ok(()),
-        };
-    }
-    #[cfg(feature = "viz")]
-    let rerun = args.rerun_stream;
-    #[cfg(not(feature = "viz"))]
-    let rerun = false;
-    let given = [
-        ("--trajectory-smoothed", args.trajectory_smoothed.is_some()),
-        (
-            "--trajectory-exclude-coasted",
-            args.trajectory_exclude_coasted,
-        ),
-        ("--session-out", args.session_out.is_some()),
-        ("--trace-out", args.trace_out.is_some()),
-        ("--trace-frames", args.trace_frames.is_some()),
-        ("--rerun-stream", rerun),
-        ("--debug", args.debug),
-    ];
-    match given.iter().find(|(_, set)| *set) {
-        Some((flag, _)) => Err(format!(
-            "pipeline Vio does not take {flag}; score --trajectory-out instead"
-        )),
-        None => Ok(()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
@@ -327,6 +299,7 @@ mod tests {
     use kornia_image::{Image, ImageSize};
     use kornia_sensors::imu::{ImuBias, ImuMeasurement};
     use kornia_slam::odometry::VioPipeline;
+    use kornia_slam::system::PipelineDefinition;
     use kornia_slam::{CameraSelection, SensorSelection};
 
     use super::*;

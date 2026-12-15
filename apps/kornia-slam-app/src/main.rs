@@ -6,27 +6,16 @@
 //! ```
 //!
 //! A run file names the source (EuRoC, Hilti, MCAP, or a live OAK-D or UVC
-//! camera) and the system to run on it; see `configs/` and [`config`].
+//! camera) and the system to run on it; see `configs/` and [`kornia_slam_app::config`].
 
-mod config;
-mod datasets;
-mod densify;
-mod npz;
-mod pace;
-mod run;
-mod session;
-mod session_build;
-mod source;
-mod summary;
-mod trace;
-mod trajectory;
-mod tui;
-mod utils;
-mod vio;
-use config::RunConfig;
 use kornia_sensors::rig_calibration::RigCalibration;
 use kornia_slam::SlamSystem;
-use source::OpenedSource;
+use kornia_slam::system::PipelineDefinition;
+use kornia_slam_app::config::RunConfig;
+use kornia_slam_app::source::OpenedSource;
+use kornia_slam_app::{
+    densify, run, session, session_build, source, summary, trace, trajectory, tui, vio,
+};
 
 #[derive(argh::FromArgs)]
 #[argh(description = "Visual and visual-inertial ORB-SLAM over the source a run file describes")]
@@ -208,7 +197,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("{summary}");
     }
     if run.system.pipeline.orb().is_none() {
-        return vio::run(&args, run.system, rig, source.as_mut());
+        return vio::run(
+            run.system,
+            rig,
+            source.as_mut(),
+            args.trajectory_out.as_deref(),
+            args.vio_states.as_deref(),
+            args.pace_timestamps,
+        );
     }
     let n_frames_hint = source.n_frames_hint();
     let recording = session_recorder.is_some();
@@ -239,7 +235,7 @@ fn open_session(
     args: &Args,
     run: &RunConfig,
 ) -> Result<Option<session::SessionRecorder>, Box<dyn std::error::Error>> {
-    vio::refuse_pipeline_flags(args, &run.system.pipeline)?;
+    refuse_pipeline_flags(args, &run.system.pipeline)?;
     Ok(args
         .session_out
         .as_deref()
@@ -490,6 +486,39 @@ fn refuse_online_flags(args: &Args) -> Result<(), String> {
     }
 }
 
+/// The flags `pipeline` does not read are refused rather than ignored:
+/// `--vio-states` under OrbSlam, the flags that read OrbSlam state under Vio.
+fn refuse_pipeline_flags(args: &Args, pipeline: &PipelineDefinition) -> Result<(), String> {
+    if pipeline.orb().is_some() {
+        return match args.vio_states {
+            Some(_) => Err("--vio-states needs pipeline: Vio(..)".into()),
+            None => Ok(()),
+        };
+    }
+    #[cfg(feature = "viz")]
+    let rerun = args.rerun_stream;
+    #[cfg(not(feature = "viz"))]
+    let rerun = false;
+    let given = [
+        ("--trajectory-smoothed", args.trajectory_smoothed.is_some()),
+        (
+            "--trajectory-exclude-coasted",
+            args.trajectory_exclude_coasted,
+        ),
+        ("--session-out", args.session_out.is_some()),
+        ("--trace-out", args.trace_out.is_some()),
+        ("--trace-frames", args.trace_frames.is_some()),
+        ("--rerun-stream", rerun),
+        ("--debug", args.debug),
+    ];
+    match given.iter().find(|(_, set)| *set) {
+        Some((flag, _)) => Err(format!(
+            "pipeline Vio does not take {flag}; score --trajectory-out instead"
+        )),
+        None => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod cli_tests {
     use argh::FromArgs;
@@ -663,7 +692,7 @@ mod cli_tests {
         for flags in [&["--trace-out", "t.txt"][..], &["--trace-frames", "1..2"]] {
             let mut all = vec!["--config", "r.ron"];
             all.extend_from_slice(flags);
-            let error = vio::refuse_pipeline_flags(&parse(&all).unwrap(), &vio).unwrap_err();
+            let error = refuse_pipeline_flags(&parse(&all).unwrap(), &vio).unwrap_err();
             assert!(error.contains(flags[0]), "{error}");
             all.extend_from_slice(&offline);
             let error = refuse_online_flags(&parse(&all).unwrap()).unwrap_err();
