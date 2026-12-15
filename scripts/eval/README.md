@@ -43,6 +43,23 @@ compare and keeps its `rc` in `done`.
 The protocol is causal paced replay: each frame is processed once, in order, with only the data
 before it, at the pace `PACE` selects (`app`: the app's own pacing, the default).
 
+## Check a VIO change
+
+With the release binary and eval dependencies above, run the four-sequence EuRoC screen on two
+available cores. Set `EUROC_ROOT` if the sequences live outside `data/euroc`.
+
+```bash
+CPUS=0,1 scripts/eval/check-euroc.sh main configs/euroc-stereo-imu-vio.ron
+```
+
+The script runs MH_02_easy, MH_03_medium, MH_04_difficult and V1_02_medium once each, then
+repeats them with only the accelerometer noise density multiplied by 1.01. Use a Vio preset
+that omits both `imu_noise` and `rig_calibration`. A calibration file can replace the rig's
+default IMU noise. The script processes two sequences at a time with every frame included.
+Each invocation uses a fresh temporary directory.
+Compare the sums of SE(3) ATE RMSE in metres. The absolute difference estimates sensitivity to
+the perturbation. Treat gains inside that spread as inconclusive, even on repeatable runs.
+
 ## Output keys
 
 `score.py` writes `status`, `rc`, `wall`, `meta`, `s` (counters from `err.log`: the per-frame time
