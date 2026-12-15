@@ -25,7 +25,10 @@ Answer each question from the diff. Write each answer in one line, for the PR bo
 1. **Does default output move?** Look for changes to `Default` impls, `#[serde(default = ...)]`
    functions, constants that a default reads, the shipped presets in `configs/`, and the order of
    floating-point work (a parallel reduction, a new iteration order over a `HashMap`, a reordered
-   sum). Each one moves default output, even in a refactor. If yes:
+   sum). Ask whether output under the shipped presets can move, not only whether such a line
+   changed: a new field whose default keeps today's behaviour moves nothing (item 2). A changed
+   value or a changed order of floating-point work moves output, even in a refactor. If output
+   can move:
    - rerun `plan.py` with `--defaults-change`;
    - the PR needs the `changes-defaults` label;
    - AGENTS.md asks you to comment on the issue and wait for a maintainer first.
@@ -40,12 +43,14 @@ Answer each question from the diff. Write each answer in one line, for the PR bo
    tier, from its commands in `plan.py --defaults-change` output, or by hand from `impact.toml`.
 4. **Did the Python front stages change?** A change under `scripts/lamaria/sd_ref/` means base and
    head cannot share the front outputs (the `note` in `impact.toml`). Run the front stages in each
-   arm.
+   arm, and run the base arm with the base worktree's `$BASE/scripts/lamaria/reproduce.sh`, which
+   resolves `sd_ref` next to itself.
 5. **Did a dependency move?** A `Cargo.lock` change, the kornia-rs pin above all, moves every
    pipeline. Compare each band's `measured_on` with the new pin. After the change merges, the
    bands need re-measuring; say so in the PR body.
-6. **Are there unmapped files?** For each one, say which pipeline it can affect, or why none.
-   Propose an `impact.toml` rule in the PR if the file is a new module.
+6. **Are there unmapped files?** `plan.py` plans nothing for them. For each one that a pipeline
+   can reach, add an `impact.toml` rule in the same PR and rerun `plan.py`, so the plan lists that
+   pipeline's commands. For a file no pipeline reaches, state the reason in the PR body.
 7. **Is the change for speed only?** Defaults must stay bit-identical, so bit-identity is the
    tier. The timing evidence goes under `## Benchmarks` (the bench gate), not in the A/B.
 
@@ -54,8 +59,15 @@ maintainer for the `no-dataset-needed` label instead, and never add a waiver lab
 
 ## 3. Run the plan
 
-- Build the base from the merge base, the same way as the head:
-  `git worktree add $BASE $(git merge-base origin/main HEAD)`, then a release build in both trees.
+- Build the base from the merge base, the same way as the head. Set `BASE` to a new path outside
+  the checkout first, because the printed commands use it:
+
+  ```bash
+  BASE=$(mktemp -d)/base
+  git worktree add --detach "$BASE" "$(git merge-base origin/main HEAD)"
+  ```
+
+  Then run a release build in both trees.
   Never compare with STATUS.md rows: they can be stale.
 - Run the commands that `plan.py` prints. Respect the machine: at most 4 SLAM runs at a time,
   `-j2` builds, 2 cores per run.
@@ -69,8 +81,10 @@ maintainer for the `no-dataset-needed` label instead, and never add a waiver lab
 python3 scripts/eval/verdict.py --tier <tier> --ab <pipeline> <pipeline>-base.* <pipeline>-head.*
 ```
 
-- **Fail at bit-identity:** the defaults moved. Either find the cause and fix it, or rerun the
-  pipeline at full-ab with `--defaults-change` and follow item 1 of step 2.
+- **Fail at bit-identity:** read the verdict column first. `missing` or `no score` means a run is
+  absent or crashed: fix the run, the defaults are not shown to have moved. `differs` means the
+  defaults moved: either find the cause and fix it, or rerun the pipeline at full-ab with
+  `--defaults-change` and follow item 1 of step 2.
 - **Fail at full-ab:** a row moved outside its band. Do not widen the band and do not rerun until
   the row passes. Find the mechanism: which stage first differs between the arms, and why.
 - **Pass, but every row moves the same way:** say so in the PR body. A shared shift inside the
