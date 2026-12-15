@@ -39,7 +39,18 @@ def changed(base, head):
     # git quotes a patch header path with a quote, backslash or control byte, so its lines were
     # not read: count it as code.
     code |= {f for f in files if f not in seen and QUOTED.search(f)}
+    # A file git reads as binary has no patch lines either: fail closed and count it as code.
+    code |= {f for f in binary_paths(merge_base, head) if f not in seen}
     return merge_base, files, code
+
+
+def binary_paths(merge_base, head):
+    """Changed paths git reports as binary; attributes from the merge base, no textconv."""
+    env = {**os.environ, 'GIT_ATTR_SOURCE': merge_base}
+    out = git('diff', '--numstat', '-z', '--no-renames', '--no-ext-diff', '--no-textconv',
+              f'{merge_base}..{head}', env=env)
+    rows = (r.split('\t', 2) for r in out.split('\0') if r)
+    return {path for added, deleted, path in rows if added == '-' or deleted == '-'}
 
 
 def classify(path, impact, code=None):
