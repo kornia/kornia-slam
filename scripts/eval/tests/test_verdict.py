@@ -115,6 +115,15 @@ class VerdictTest(unittest.TestCase):
         seqs = tomllib.loads(p.stdout[p.stdout.index('[pipelines.slam]'):])['pipelines']['slam']['sequences']
         self.assertEqual(seqs['MH_01_easy']['band'], 0.0071)
 
+    def test_measure_keeps_a_failed_run_from_a_pooled_series(self):
+        good = {'MH_01_easy': [0.05, 0.06, 0.055], 'MH_04_difficult': [0.2, 0.21, 0.2],
+                'V1_03_difficult': [0.1, 0.11, 0.1], 'V2_03_difficult': [0.7, 0.8, 0.6]}
+        p = self.measure('slam', jsonl(good), jsonl({'MH_01_easy': [0.05, 0.06]})
+                         + jsonl({'MH_01_easy': [0.01]}, 'failed'))
+        self.assertEqual(p.returncode, 1)
+        self.assertIn('MH_01_easy: 6 run(s), spread -', p.stdout)
+        self.assertIn('a run failed', p.stdout)
+
     def test_measure_refuses_a_diverged_run(self):
         runs = {'MH_01_easy': [0.05, 0.06, 0.055], 'MH_04_difficult': [0.2, 0.21, 0.2],
                 'V1_03_difficult': [0.1, 0.1, 75.8], 'V2_03_difficult': [0.7, 0.8, 0.6]}

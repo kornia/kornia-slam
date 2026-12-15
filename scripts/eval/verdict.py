@@ -32,8 +32,9 @@ from plan import IMPACT, load_impact  # noqa: E402
 CP_LINE = re.compile(r'^(\S+) \S+ cp_score=(\d[\d.]*)?')
 
 
-def read_runs(path, key, metric):
-    """{sequence: [value, ...]}; a CP line without a number (FAIL, CRASH) adds None."""
+def read_runs(path, key, metric, keep_failed=False):
+    """{sequence: [value, ...]}; a CP line without a number (FAIL, CRASH) adds None, and so does a
+    score.py run that is not ok when keep_failed is set."""
     runs = {}
     with open(path) as f:
         for line in f:
@@ -42,6 +43,8 @@ def read_runs(path, key, metric):
                 r = json.loads(line)
                 if r.get('status') == 'ok':
                     runs.setdefault(r['seq'], []).append((r.get(key) or {}).get(metric))
+                elif keep_failed and r.get('seq'):
+                    runs.setdefault(r['seq'], []).append(None)
             elif m := CP_LINE.match(line):
                 runs.setdefault(m.group(1), []).append(float(m.group(2)) if m.group(2) else None)
     return runs
@@ -73,7 +76,8 @@ def measure(p, runs, walls):
     for seq, old in p['sequences'].items():
         values = runs.get(seq, [])
         if len(values) < p['runs'] or None in values:
-            rows.append((seq, old, None, None, len(values), f"needs {p['runs']} scored runs"))
+            note = 'a run failed or has no score' if None in values else f"needs {p['runs']} scored runs"
+            rows.append((seq, old, None, None, len(values), note))
             continue
         spread = max(values) - min(values)
         new = {k: v for k, v in old.items() if k != 'measured_on'}
@@ -186,7 +190,7 @@ def measure_main(impact, a):
         sys.exit('--measure needs PIPELINE and at least one score file')
     p, runs, walls = impact[name], {}, {}
     for path in files:
-        for seq, values in read_runs(path, p['key'], p['metric']).items():
+        for seq, values in read_runs(path, p['key'], p['metric'], keep_failed=True).items():
             runs.setdefault(seq, []).extend(values)
         for seq, values in read_walls(path).items():
             walls.setdefault(seq, []).extend(values)
