@@ -5,7 +5,7 @@
 #                 LaMAria through reproduce.sh on one control (offline-ba cost line and CP score)
 #   full-ab       plan.py --defaults-change or a shipped preset: every sequence, base vs head binary
 # A band is the largest spread across repeated runs of one binary, at least `floor`; re-measure it
-# after a dependency bump. Wall times: seconds per run of one arm on 2 cores.
+# after a dependency bump (verdict.py --measure). Wall times: seconds per run of one arm on 2 cores.
 
 [pipelines.vio]
 check = "euroc"
