@@ -41,7 +41,9 @@ they win.
   (`scripts/eval/README.md`) against the base branch and paste the numbers.
 - Run `python3 scripts/eval/plan.py --base origin/main` (add `--defaults-change` when default
   output may move), run the plan it prints, and paste `scripts/eval/verdict.py`'s `## Dataset A/B`
-  section into the pull-request body.
+  section into the pull-request body. The self-review in
+  [`.claude/skills/dataset-self-review/SKILL.md`](.claude/skills/dataset-self-review/SKILL.md)
+  covers what the plan cannot see from paths, such as a changed default or an uncovered caller.
 - Fill in `.github/pull_request_template.md`, including the AI disclosure. Say honestly what the
   human did; if they only asked for the task, say so. On `risk:high` work, follow the model rule in
   `AI_POLICY.md` section 2.
