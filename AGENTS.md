@@ -39,6 +39,9 @@ they win.
   passed, what failed and what you did not run.
 - For changes that can affect accuracy or runtime, run the issue's dataset A/B
   (`scripts/eval/README.md`) against the base branch and paste the numbers.
+- Run `python3 scripts/eval/plan.py --base origin/main` (add `--defaults-change` when default
+  output may move), run the plan it prints, and paste `scripts/eval/verdict.py`'s `## Dataset A/B`
+  section into the pull-request body.
 - Fill in `.github/pull_request_template.md`, including the AI disclosure. Say honestly what the
   human did; if they only asked for the task, say so. On `risk:high` work, follow the model rule in
   `AI_POLICY.md` section 2.

@@ -60,6 +60,10 @@ Each invocation uses a fresh temporary directory.
 Compare the sums of SE(3) ATE RMSE in metres. The absolute difference estimates sensitivity to
 the perturbation. Treat gains inside that spread as inconclusive, even on repeatable runs.
 
+Which sequences a change needs, and how much each row moves by noise alone, live in
+`impact.toml`: `plan.py --base origin/main` prints the plan for a diff, and `verdict.py` turns the
+base and head score files into a `## Dataset A/B` section for the pull request.
+
 ## Output keys
 
 `score.py` writes `status`, `rc`, `wall`, `meta`, `s` (counters from `err.log`: the per-frame time
