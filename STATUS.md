@@ -42,7 +42,13 @@ SE(3) ATE RMSE in metres, median of 3 runs on 2 cores, scored with `scripts/eval
 "VIO, every frame" and SLAM feed every frame (`PACE=app`).
 
 - VIO is `configs/euroc-stereo-imu-vio.ron` (`pipeline: Vio`, no loop closing).
-- SLAM is `configs/euroc-stereo-imu-loop.ron` (`pipeline: OrbSlam` with loop closing).
+- SLAM is `configs/euroc-stereo-imu-loop.ron` (`pipeline: OrbSlam` with loop closing, asynchronous mapping
+  with the PnP-inlier keyframe observations and chi-square local-BA outlier erase, and fixed-point
+  rectification). The SLAM column was measured on 2026-12-05 at main `31c9e6f` with these settings.
+  Until [#370](https://github.com/kornia/kornia-slam/pull/370) the shipped file lacked the `mapping`
+  block and `rectification: FixedPoint`, and it diverges on the Vicon rooms (V1_02 4.6 m against
+  0.043 m). SLAM numbers from before #370 are comparable with this column only if their run file
+  carries both.
 - Stock Basalt is its EuRoC configuration (IMU noise tuned to EuRoC), listed for reference.
 - Fair Basalt is Basalt with the datasheet IMU noise we use, zero start biases and paced replay
   (median of 3). It is the goal's reference (maintainer decision, 2026-12-06): both systems get the
