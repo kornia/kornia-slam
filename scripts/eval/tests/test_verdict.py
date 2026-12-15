@@ -80,7 +80,11 @@ class VerdictTest(unittest.TestCase):
     def test_bit_identity_fails_on_any_difference(self):
         base = 'R_11_5cp 0-ends cp_score=88.8405 exit=0\n'
         p = self.ab('lamaria-offline', base, base, '--tier', 'bit-identity')
+        self.assertEqual(p.returncode, 0, p.stdout)
         self.assertIn('| R_11_5cp | 88.84 (1) | 88.84 (1) | +0 | 0 | inside band |', p.stdout)
+        self.assertNotIn('sequence_3_17', p.stdout)
+        p = self.ab('lamaria-offline', base, '', '--tier', 'bit-identity')
+        self.assertIn('**FAIL** missing', self.row(p.stdout, 'R_11_5cp'))
         p = self.ab('lamaria-offline', base, 'R_11_5cp 0-ends cp_score=88.9 exit=0\n', '--tier', 'bit-identity')
         self.assertIn('**FAIL** differs', self.row(p.stdout, 'R_11_5cp'))
 

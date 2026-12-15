@@ -6,8 +6,8 @@ verdict.py --measure PIPELINE FILE [FILE ...] [--measured-on TEXT]: re-derive th
 BASE and HEAD are score files of one pipeline: score.py JSONL (EuRoC; ok runs only) or the
 result lines reproduce.sh and check.sh print (`<seq> <window> cp_score=...`). Per sequence it
 compares the median of the runs. At full-ab a row fails when head is worse than base by more
-than its band in impact.toml; at bit-identity any difference fails. A sequence of the pipeline
-missing from either file fails too. Prints a `## Dataset A/B` section for a pull-request body;
+than its band in impact.toml; at bit-identity any difference fails. A planned sequence (every
+sequence at full-ab, the bit-identity sequence at bit-identity) missing from either file fails too. Prints a `## Dataset A/B` section for a pull-request body;
 exits 1 on any failure.
 
 --measure reads repeated runs of one binary (several files are pooled, e.g. two series) and prints
@@ -115,7 +115,9 @@ def median(values):
 def judge(p, tier, base, head):
     """[(sequence, base median, n, head median, n, band, verdict, failed)]."""
     rows = []
-    for seq in sorted(set(p['sequences']) | (set(base) & set(head))):
+    # bit-identity runs only the pipeline's bit-identity sequence; EuRoC has none (golden fingerprint).
+    planned = p['sequences'] if tier == 'full-ab' else [p['bit_identity_sequence']] if 'bit_identity_sequence' in p else []
+    for seq in sorted(set(planned) | (set(base) & set(head))):
         b, h = base.get(seq, []), head.get(seq, [])
         mb, mh = median(b), median(h)
         band = 0 if tier == 'bit-identity' else p['sequences'].get(seq, {}).get('band')

@@ -70,6 +70,10 @@ class PlanTest(unittest.TestCase):
                       p['pipelines']['lamaria-offline']['files'])
         full = self.plan(OFFLINE_EDGES, defaults_change=True)['pipelines']['lamaria-offline']
         self.assertEqual((full['tier'], len(full['sequences']), full['runs']), ('full-ab', 4, 1))
+        base_cmd, head_cmd = full['commands'][:2]
+        self.assertIn('$BASE/scripts/lamaria/reproduce.sh', base_cmd)
+        self.assertIn('BIN=$BASE/target/release/kornia-slam', base_cmd)
+        self.assertNotIn('$BASE', head_cmd)
 
     def test_docs_only_needs_no_run(self):
         p = self.plan(DOCS_ONLY)
