@@ -6,17 +6,52 @@ use kornia_3d::pose::Pose3d;
 use kornia_algebra::{Mat15F64, SE3F64, SMatF64, Vec3F64, Vec15F64};
 use kornia_factors::inertial::preintegration::residual_and_jacobians;
 use kornia_factors::reprojection::{
-    AnchoredLandmark, AnchoredRow, anchored_residual, anchored_residual_and_jacobians,
-    anchored_residual_and_jacobians_split,
+    AnchoredLandmark, AnchoredProjection, AnchoredRow, UndistortedPinhole, anchored_residual,
+    anchored_residual_and_jacobians, anchored_residual_and_jacobians_split,
 };
 
 use super::config::VisualJacobians;
 use super::landmarks::{Landmark, LandmarkId, ObservationKey};
 use super::marginalize::MissingVariable;
 use super::state::{FrameId, POSE_DOF, STATE_DOF};
-use super::window::{ImuEdge, Window};
+use super::window::{ImuEdge, PinholeView, Window, WindowCamera};
 use crate::solver::dense_system::DenseSystem;
 use crate::solver::landmark_schur::{LandmarkBlock, huber};
+
+trait CameraView {
+    type Lens: AnchoredProjection;
+
+    fn lens(&self) -> &Self::Lens;
+    fn camera_from_primary(&self) -> &Pose3d;
+}
+
+impl CameraView for WindowCamera {
+    type Lens = Camera;
+
+    #[inline]
+    fn lens(&self) -> &Camera {
+        &self.model
+    }
+
+    #[inline]
+    fn camera_from_primary(&self) -> &Pose3d {
+        &self.camera_from_primary
+    }
+}
+
+impl CameraView for PinholeView {
+    type Lens = UndistortedPinhole;
+
+    #[inline]
+    fn lens(&self) -> &UndistortedPinhole {
+        &self.camera
+    }
+
+    #[inline]
+    fn camera_from_primary(&self) -> &Pose3d {
+        &self.camera_from_primary
+    }
+}
 
 /// Rows of points closer than this to the target camera are skipped, m.
 const MIN_DEPTH_M: f64 = 1e-3;
@@ -129,6 +164,11 @@ pub(crate) fn landmark_rows(
     landmark_rows_keyed(window, lm, order, rows, block, cost, None)
 }
 
+struct WindowViews<'a, V> {
+    window: &'a Window,
+    views: &'a [V],
+}
+
 /// [`landmark_rows`], appending the key of every row that entered to `keys`.
 pub(crate) fn landmark_rows_keyed(
     window: &Window,
@@ -137,8 +177,43 @@ pub(crate) fn landmark_rows_keyed(
     rows: Rows<'_>,
     block: &mut LandmarkBlock,
     cost: &mut Cost,
+    keys: Option<&mut Vec<ObservationKey>>,
+) -> Option<()> {
+    match window.pinhole_views() {
+        Some(views) => landmark_rows_with(
+            WindowViews { window, views },
+            lm,
+            order,
+            rows,
+            block,
+            cost,
+            keys,
+        ),
+        None => landmark_rows_with(
+            WindowViews {
+                window,
+                views: &window.cameras,
+            },
+            lm,
+            order,
+            rows,
+            block,
+            cost,
+            keys,
+        ),
+    }
+}
+
+fn landmark_rows_with<V: CameraView>(
+    ctx: WindowViews<'_, V>,
+    lm: &Landmark,
+    order: &Order,
+    rows: Rows<'_>,
+    block: &mut LandmarkBlock,
+    cost: &mut Cost,
     mut keys: Option<&mut Vec<ObservationKey>>,
 ) -> Option<()> {
+    let WindowViews { window, views } = ctx;
     let host_offset = order.pose_offset(lm.host)?;
     let host = window.frame_pose(lm.host)?;
     let arm = window.tuning.visual_jacobians;
@@ -159,7 +234,7 @@ pub(crate) fn landmark_rows_keyed(
         if !allowed(frame) {
             continue;
         }
-        let Some(view) = window.cameras.get(usize::from(camera)) else {
+        let Some(view) = views.get(usize::from(camera)) else {
             continue;
         };
         let (Some(target), Some(target_lin)) =
@@ -167,13 +242,13 @@ pub(crate) fn landmark_rows_keyed(
         else {
             continue;
         };
-        let to_camera = |pose: &Pose3d| view.camera_from_primary.compose(pose);
+        let to_camera = |pose: &Pose3d| view.camera_from_primary().compose(pose);
         let residual = anchored_residual(
             &host,
-            &view.camera_from_primary.compose(&target),
+            &view.camera_from_primary().compose(&target),
             &lm.value,
             pixel,
-            &view.model,
+            view.lens(),
             MIN_DEPTH_M,
         );
         let (target_cam, target_cam_lin) = (to_camera(&target), to_camera(&target_lin));
@@ -183,7 +258,7 @@ pub(crate) fn landmark_rows_keyed(
             (&host_lin, &target_cam_lin),
             &lm.value,
             pixel,
-            &view.model,
+            view.lens(),
         );
         let (Some(residual), Some(row)) = (residual, jacobians) else {
             cost.skipped += 1;
@@ -220,13 +295,13 @@ pub(crate) fn landmark_rows_keyed(
 
 /// One row's Jacobians under `arm`, from the current and first-estimate
 /// `(host, target camera)` poses.
-fn jacobians_of(
+fn jacobians_of<C: AnchoredProjection>(
     arm: VisualJacobians,
     current: (&Pose3d, &Pose3d),
     first: (&Pose3d, &Pose3d),
     lm: &AnchoredLandmark,
     pixel: [f64; 2],
-    camera: &Camera,
+    camera: &C,
 ) -> Option<AnchoredRow> {
     match arm {
         VisualJacobians::FirstEstimate => {
@@ -360,6 +435,15 @@ pub(crate) fn linearize(window: &Window, lin: &mut Linearization) -> Result<(), 
         lin.base
             .add_pair(Some((oi, &j_i)), Some((oj, &j_j)), &edge.omega, &residual);
     }
+    match window.pinhole_views() {
+        Some(views) => linearize_landmarks(window, views, lin),
+        None => linearize_landmarks(window, &window.cameras, lin),
+    }
+    reduce(lin, 0.0, 0.0);
+    Ok(())
+}
+
+fn linearize_landmarks<V: CameraView>(window: &Window, views: &[V], lin: &mut Linearization) {
     for (&id, lm) in window.landmarks.iter() {
         if lin.used_blocks == lin.blocks.len() {
             lin.blocks.push((id, LandmarkBlock::default()));
@@ -370,8 +454,8 @@ pub(crate) fn linearize(window: &Window, lin: &mut Linearization) -> Result<(), 
         let keys = &mut lin.row_keys[lin.used_blocks];
         keys.clear();
         let rows = Rows::All;
-        if landmark_rows_keyed(
-            window,
+        if landmark_rows_with(
+            WindowViews { window, views },
             lm,
             &lin.order,
             rows,
@@ -388,8 +472,6 @@ pub(crate) fn linearize(window: &Window, lin: &mut Linearization) -> Result<(), 
         }
         lin.used_blocks += 1;
     }
-    reduce(lin, 0.0, 0.0);
-    Ok(())
 }
 
 /// `lin.system`: `lin.base` with every landmark eliminated, `H_ll` damped
@@ -423,6 +505,19 @@ pub(crate) fn trial_cost(window: &Window, lin: &Linearization, delta: &mut Vec<f
             cost.imu += c;
         }
     }
+    match window.pinhole_views() {
+        Some(views) => trial_vision_cost(window, views, lin, &mut cost),
+        None => trial_vision_cost(window, &window.cameras, lin, &mut cost),
+    }
+    cost
+}
+
+fn trial_vision_cost<V: CameraView>(
+    window: &Window,
+    views: &[V],
+    lin: &Linearization,
+    cost: &mut Cost,
+) {
     let tuning = &window.tuning;
     for ((id, _), keys) in lin.blocks[..lin.used_blocks].iter().zip(&lin.row_keys) {
         let (Some(lm), true) = (window.landmarks.get(*id), !keys.is_empty()) else {
@@ -433,14 +528,14 @@ pub(crate) fn trial_cost(window: &Window, lin: &Linearization, delta: &mut Vec<f
         };
         for &(frame, camera) in keys {
             let (Some(view), Some(target), Some(pixel)) = (
-                window.cameras.get(usize::from(camera)),
+                views.get(usize::from(camera)),
                 window.frame_pose(frame),
                 lm.observations.get(&(frame, camera)),
             ) else {
                 continue;
             };
-            let target = view.camera_from_primary.compose(&target);
-            match anchored_residual(&host, &target, &lm.value, *pixel, &view.model, MIN_DEPTH_M) {
+            let target = view.camera_from_primary().compose(&target);
+            match anchored_residual(&host, &target, &lm.value, *pixel, view.lens(), MIN_DEPTH_M) {
                 Some(residual) => {
                     cost.vision += huber(&residual, tuning.pixel_sigma, tuning.huber_px).1;
                     cost.rows[usize::from(camera).min(1)] += 1;
@@ -452,7 +547,6 @@ pub(crate) fn trial_cost(window: &Window, lin: &Linearization, delta: &mut Vec<f
             }
         }
     }
-    cost
 }
 
 /// [`cost`] with `delta` as scratch for the prior's deltas.

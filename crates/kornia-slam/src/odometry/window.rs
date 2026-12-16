@@ -8,6 +8,7 @@ use kornia_3d::camera::Camera;
 use kornia_3d::pose::Pose3d;
 use kornia_algebra::{Mat15F64, SVecF64, Vec3F64};
 use kornia_factors::inertial::preintegration::information;
+use kornia_factors::reprojection::UndistortedPinhole;
 use kornia_sensors::imu::PreintegratedImu;
 
 use super::OdometryError;
@@ -30,6 +31,13 @@ use crate::solver::triangulation::triangulate_from_host;
 #[derive(Debug, Clone)]
 pub(crate) struct WindowCamera {
     pub model: Camera,
+    pub camera_from_primary: Pose3d,
+}
+
+/// An undistorted pinhole camera with its `T_c,c0`, resolved once for hot loops.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PinholeView {
+    pub camera: UndistortedPinhole,
     pub camera_from_primary: Pose3d,
 }
 
@@ -87,6 +95,7 @@ pub(crate) struct ImuEdge {
 pub(crate) struct Window {
     pub(super) tuning: VioTuning,
     pub(super) cameras: [WindowCamera; 2],
+    pinholes: Option<[PinholeView; 2]>,
     pub(super) t_bc: Pose3d,
     pub(super) gravity: Vec3F64,
     pub(super) states: BTreeMap<FrameId, StateWithLin>,
@@ -119,9 +128,19 @@ impl Window {
         t_bc: Pose3d,
         gravity: Vec3F64,
     ) -> Self {
+        let pinholes = match cameras.each_ref().map(|c| {
+            Some(PinholeView {
+                camera: UndistortedPinhole::from_camera(&c.model)?,
+                camera_from_primary: c.camera_from_primary,
+            })
+        }) {
+            [Some(c0), Some(c1)] => Some([c0, c1]),
+            _ => None,
+        };
         Self {
             tuning: *tuning,
             cameras,
+            pinholes,
             t_bc,
             gravity,
             states: BTreeMap::new(),
@@ -376,6 +395,11 @@ impl Window {
         }
         self.counts.created.insert(id, created);
         created
+    }
+
+    /// Resolved pinhole views when every window camera is an undistorted pinhole.
+    pub(super) fn pinhole_views(&self) -> Option<&[PinholeView]> {
+        self.pinholes.as_ref().map(|v| v.as_slice())
     }
 
     /// Camera 0's current world-to-camera pose of window frame `id`.
