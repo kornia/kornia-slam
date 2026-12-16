@@ -259,8 +259,9 @@ than the test set. We cannot tell before a first submission.
    - Deciding the dropped observations again gives 55–75 % of that gain on 3_18, 4_11 and 3_17. It
      costs sequence_1_20 6 points. Landmarks, velocities and biases from the re-seed change nothing.
 3. **The yaw rate is almost free** ([#288](https://github.com/kornia/kornia-slam/issues/288)). Small changes to the tracks move the yaw drift by
-   degrees, and the score with it. No control point on these recordings is seen twice more than 60 s
-   apart, so loop closure cannot fix it there.
+   degrees, and the score with it. The pose graph and the solve already use edges from image
+   revisits more than 30 s apart (26 on 3_17, 21 on 3_18, 17 on 4_11). They add 0.76 points to the
+   mean of 10, and the drift remains: the revisits we find today do not fix it alone.
 4. **The calibrated gyro bias walk is too loose, but a tighter one is not enough** ([#324](https://github.com/kornia/kornia-slam/issues/324)).
    - Against ground truth, the real bias drift over 300 s is 5–20x smaller than the calibration allows.
    - A walk of calibration / 10 lifts Long from 41.90 to 60.21 and the mean of 10 from 65.23 to about
@@ -377,8 +378,11 @@ Short 86.15 (1_19, 1_20), Long 41.90 (3_17, 3_18), Low light 42.16 (4_10, 4_11),
 1. Reach L1 with a correct gyro model ([#324](https://github.com/kornia/kornia-slam/issues/324)): bias walk at calibration / 10 plus the per-recording
    gyro scale. Run on 4_11, 3_17, R_11_5cp and sequence_1_20, 3 twins each.
 
-   Exit: 4_11 ≥ 39.66, both controls inside the twin spread, projected local mean ≥ 68.5. Then the
-   full local set confirms L1.
+   Exit, on means of 3 twins: 4_11 ≥ 39.66; R_11_5cp and sequence_1_20 each within 2 points of today
+   (as in ROADMAP.md) and not below it by more than the twin spread; projected local mean ≥ 68.5. The projection takes
+   the twin means for these four and fixed scores for the other six, which sum to 415.88: single
+   runs at calibration / 10, with sequence_1_19 at its score of today. So the four twin means must
+   sum to at least 269.12. Then the full local set confirms L1.
 
    Two cheap checks follow, and they choose the next line of work:
    - start 4_11 from ground truth, for diagnosis only ([#289](https://github.com/kornia/kornia-slam/issues/289)). If the score stays high, the seed is
