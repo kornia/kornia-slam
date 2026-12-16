@@ -36,6 +36,16 @@ class Frontend(unittest.TestCase):
         np.testing.assert_allclose(b[0], [0, 0, 1])
         np.testing.assert_allclose(241.6 * b[:, :2] / b[:, 2:] + [382.4, 286.5], px)
 
+    def test_fisheye624_projects_and_unprojects_wide_rays(self):
+        import numpy as np
+        import frontend
+        m = frontend.Fisheye624([241.6, 241.6, 322.9, 240.4, -0.025, 0.096, -0.063, 0.006, 0.003, -0.0007,
+                                 0.0005, -0.0003, 0.0004, -0.0001, 0.0002, -0.0001])
+        angle = np.deg2rad([0.0, 30.0, 60.0, 80.0])
+        b = np.c_[np.sin(angle) * 0.6, np.sin(angle) * 0.8, np.cos(angle)]
+        np.testing.assert_allclose(m.project(b)[0], [322.9, 240.4])
+        np.testing.assert_allclose(m.unproject(m.project(b)), b, atol=1e-9)
+
     def test_triangulate_two_rays(self):
         import numpy as np
         import frontend

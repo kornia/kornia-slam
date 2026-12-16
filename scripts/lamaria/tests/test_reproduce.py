@@ -125,9 +125,32 @@ class ReproduceTest(unittest.TestCase):
         with open(os.path.join(self.out, 'seq_a', 'run.ron')) as f:
             ron = f.read()
         self.assertNotIn('@', ron)
+        self.assertIn('raw_fisheye_noise: false', ron)
         self.assertIn(f'data: "{self.data}/seq_a/asl/seq_a"', ron)
         with open(TEMPLATE) as f:
             self.assertIn('revisit_edges: Some(', f.read())
+
+    def test_raw_solves_on_the_raw_tracks_with_the_fisheye_noise(self):
+        r = self.run_sh(RAW='1')
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('raw keyframe images', r.stderr)
+        cam = os.path.join(self.data, 'seq_a', 'asl_raw', 'seq_a', 'aria', 'cam1')
+        os.makedirs(cam)
+        with open(os.path.join(cam, 'data.csv'), 'w') as f:
+            f.write('0,0.png\n')
+        r = self.run_sh(RAW='1')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        o = os.path.join(self.out, 'seq_a')
+        fronts = [c for c in self.calls() if c.startswith('frontend.py')]
+        self.assertEqual([c.endswith('--raw') for c in fronts], [False, True])
+        tracks = next(c for c in self.calls() if c.startswith('npz_extra_tracks.py'))
+        self.assertIn(f'{o}/raw {o}/tracks.txt', tracks)
+        self.assertIn(f'{o}/front ', next(c for c in self.calls() if c.startswith('revisit.py')))
+        with open(os.path.join(o, 'run.ron')) as f:
+            self.assertIn('raw_fisheye_noise: true', f.read())
+        r = self.run_sh()
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('other RAW setting', r.stderr)
 
     def test_a_second_run_resumes_from_the_existing_outputs(self):
         self.assertEqual(self.run_sh().returncode, 0)

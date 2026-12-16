@@ -86,6 +86,11 @@ pub struct OfflineBaConfig {
     /// online Huber; `None` keeps the Huber. A Cauchy loss, as in COLMAP-style
     /// bundle adjusters, bounds the pull of a mismatch where the Huber does not.
     pub reprojection_cauchy_px: Option<f64>,
+    /// The pixels were measured on an equidistant fisheye image of the same
+    /// focal and then written as pinhole pixels: sigmas and outlier
+    /// thresholds are raw image pixels, scaled per observation to the pinhole
+    /// pixels they cover at its angle from the axis.
+    pub raw_fisheye_noise: bool,
     /// IMU edge model in place of the preintegrated information and the
     /// session's gravity; `None` keeps them.
     pub imu_edge: Option<ImuEdgeModel>,
@@ -219,6 +224,7 @@ impl Default for OfflineBaConfig {
             calibration: OfflineCalibrationConfig::default(),
             imu_noise: None,
             reprojection_cauchy_px: None,
+            raw_fisheye_noise: false,
             imu_edge: None,
             min_parallax_deg: 0.0,
             min_landmark_depth_m: 0.0,
@@ -456,6 +462,9 @@ pub fn offline_visual_inertial_ba(
     }
     if let Some(scale_px) = config.reprojection_cauchy_px {
         problem.use_reprojection_cauchy(scale_px);
+    }
+    if config.raw_fisheye_noise {
+        problem.use_raw_fisheye_noise();
     }
     if let Some(magnitude) = config.imu_edge.and_then(|m| m.gravity_magnitude) {
         problem.gravity = problem.gravity * (magnitude / problem.gravity.length());
