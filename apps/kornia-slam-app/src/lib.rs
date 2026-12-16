@@ -9,6 +9,7 @@ pub mod pace;
 pub mod session;
 pub mod session_build;
 pub mod source;
+mod tracks;
 pub mod trajectory;
 mod utils;
 pub mod vio;

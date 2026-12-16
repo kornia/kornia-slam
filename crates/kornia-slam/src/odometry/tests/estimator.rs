@@ -19,7 +19,7 @@ use crate::odometry::synthetic::{
 use crate::odometry::window::{FrameInput, Window};
 use crate::solver::dense_system::DenseSystem;
 
-fn estimator(tuning: &VioTuning) -> SlidingWindowOdometry {
+pub(super) fn estimator(tuning: &VioTuning) -> SlidingWindowOdometry {
     let size = kornia_image::ImageSize {
         width: WIDTH as usize,
         height: HEIGHT as usize,
@@ -30,7 +30,7 @@ fn estimator(tuning: &VioTuning) -> SlidingWindowOdometry {
         stereo_views(),
         camera_to_body(),
         datasheet(),
-        corners,
+        Some(corners),
     )
     .unwrap()
 }

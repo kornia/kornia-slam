@@ -104,7 +104,10 @@ pub(crate) fn validate_stereo_pair(
 
 /// A frame's stamp must be finite and later than the previous frame's: the
 /// IMU window between them is integrated over their difference.
-fn validate_timestamp(timestamp_sec: f64, previous_sec: Option<f64>) -> Result<(), ProcessError> {
+pub(crate) fn validate_timestamp(
+    timestamp_sec: f64,
+    previous_sec: Option<f64>,
+) -> Result<(), ProcessError> {
     if !timestamp_sec.is_finite() {
         return Err(ProcessError::NonFiniteTimestamp { timestamp_sec });
     }

@@ -1,5 +1,6 @@
 //! The `pipeline: Vio(..)` run: the source's stereo pairs and IMU through
-//! [`VioSystem`], its poses to `--trajectory-out` and `--vio-states`.
+//! [`VioSystem`], its poses and tracks to the output files; under
+//! `frontend: Inject` the tracks come from `--tracks-in`.
 
 use std::time::{Duration, Instant};
 
@@ -10,16 +11,22 @@ use kornia_slam::{ProcessError, SystemConfig};
 use crate::pace::TimestampPacer;
 use crate::source::{FrameItem, FrameSource};
 use crate::summary;
+use crate::tracks::{FrameTracks, TrackWriter, read_tracks};
 use crate::trajectory::TrajectoryWriter;
 
 type Error = Box<dyn std::error::Error>;
 
-/// Where a Vio run's estimates go.
+/// Where a Vio run's estimates go, and the tracks it replays.
+#[derive(Default)]
 struct VioOutputs {
     /// `--trajectory-out`: the body pose of every estimated frame.
     trajectory: Option<TrajectoryWriter>,
     /// `--vio-states`: the same rows, each followed by [`state_columns`].
     states: Option<TrajectoryWriter>,
+    /// `--tracks-out`: the tracks of every pair the estimator saw.
+    tracks: Option<TrackWriter>,
+    /// `--tracks-in`: the tracks `frontend: Inject` replays.
+    injected: Option<FrameTracks>,
 }
 
 #[derive(Default)]
@@ -36,32 +43,49 @@ struct VioReport {
     /// arrival time, ms (output instant minus scheduled arrival). Pairs that
     /// give no pose add no sample.
     latency_ms: Vec<f64>,
+    /// Pairs the injected track file has no frame for.
+    untracked: usize,
     /// Segments with an estimate: one more than the last segment number.
     segments: u32,
     /// An error that ended the loop; returned after the summary and flush.
     error: Option<Error>,
 }
 
+/// The files of a Vio run; `None` leaves that output or input out.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VioFiles<'a> {
+    /// The body pose of every estimated frame.
+    pub trajectory_out: Option<&'a str>,
+    /// The same rows with the state appended.
+    pub vio_states: Option<&'a str>,
+    /// The tracks each pair gave the window.
+    pub tracks_out: Option<&'a str>,
+    /// Tracks to feed the window under `frontend: Inject`.
+    pub tracks_in: Option<&'a str>,
+}
+
 /// Runs the Vio pipeline over `source` and prints its `[summary]` lines.
 /// Status lines go to stderr; the flags that read OrbSlam state were refused
 /// by the binary before any output was opened.
 ///
-/// `trajectory_out` takes the body pose of every estimated frame and
-/// `vio_states` the same rows with the state appended; `pace_timestamps`
-/// processes each frame no earlier than its source timestamp.
+/// `pace_timestamps` processes each frame no earlier than its source
+/// timestamp.
 ///
 /// # Errors
 ///
-/// The system cannot be built, an output cannot be written, or the source or
-/// the estimator fails mid-run.
+/// The system cannot be built, a file cannot be read or written, or the
+/// source or the estimator fails mid-run.
 pub fn run(
     system: SystemConfig,
     rig: SensorRig,
     source: &mut dyn FrameSource,
-    trajectory_out: Option<&str>,
-    vio_states: Option<&str>,
+    files: &VioFiles<'_>,
     pace_timestamps: bool,
 ) -> Result<(), Error> {
+    let injected = files
+        .tracks_in
+        .map(|path| read_tracks(std::path::Path::new(path)))
+        .transpose()?;
     let mut system = VioSystem::build(system, rig).map_err(|e| e.to_string())?;
     let camera_to_body = system.rig().camera_to_body();
     let open = |flag: &str, path: &str| {
@@ -69,12 +93,22 @@ pub fn run(
             .map_err(|error| format!("{flag} {path}: {error}"))
     };
     let mut outputs = VioOutputs {
-        trajectory: trajectory_out
+        trajectory: files
+            .trajectory_out
             .map(|path| open("--trajectory-out", path))
             .transpose()?,
-        states: vio_states
+        states: files
+            .vio_states
             .map(|path| open("--vio-states", path))
             .transpose()?,
+        tracks: files
+            .tracks_out
+            .map(|path| {
+                TrackWriter::create(std::path::Path::new(path))
+                    .map_err(|error| format!("--tracks-out {path}: {error}"))
+            })
+            .transpose()?,
+        injected,
     };
     let mut report = run_loop(source, &mut system, &mut outputs, pace_timestamps);
     let finished = finish(&system, outputs, &report);
@@ -186,7 +220,26 @@ fn step(
     let Some(right) = right_image else {
         return Err("pipeline Vio needs a rectified stereo pair from the source".into());
     };
-    let output = match system.process_stereo(timestamp_sec, &image, &right) {
+    let timestamp_ns = timestamp_ns.unwrap_or_else(|| (timestamp_sec * 1e9).round() as i64);
+    let result = match outputs.injected.as_ref() {
+        None => system.process_stereo(timestamp_sec, &image, &right),
+        Some(frames) => match frames.get(&timestamp_ns) {
+            Some(tracks) => system.process_tracks(timestamp_sec, tracks),
+            None => {
+                report.untracked += 1;
+                eprintln!("[{idx:>5}] Vio untracked");
+                return Ok(());
+            }
+        },
+    };
+    // A pair refused as input never reached the estimator, whose tracks are
+    // still the frame before's.
+    if !matches!(result, Err(VioError::Input(_)))
+        && let (Some(writer), Some(tracks)) = (outputs.tracks.as_mut(), system.tracks())
+    {
+        writer.write(timestamp_ns, tracks)?;
+    }
+    let output = match result {
         Ok(output) => output,
         Err(VioError::Input(ProcessError::NonMonotonicTimestamp { .. })) => {
             report.repeated_stamps += 1;
@@ -209,7 +262,6 @@ fn step(
         output.rows[1],
         u8::from(output.keyframe)
     );
-    let timestamp_ns = timestamp_ns.unwrap_or_else(|| (timestamp_sec * 1e9).round() as i64);
     if let Some(writer) = outputs.trajectory.as_mut() {
         writer.segment(output.segment)?;
         writer.write(timestamp_ns, &output.pose_world_to_cam)?;
@@ -252,6 +304,13 @@ fn finish(system: &VioSystem, outputs: VioOutputs, report: &VioReport) -> Result
     }
     eprintln!("{}", summary::format_vio(system.counters(), report.errors));
     eprintln!("[summary] vio segments={}", report.segments);
+    if outputs.injected.is_some() {
+        eprintln!("[summary] vio_tracks untracked={}", report.untracked);
+    }
+    if let Some(writer) = outputs.tracks {
+        eprintln!("[summary] vio_tracks frames_written={}", writer.frames());
+        writer.finish()?;
+    }
     for writer in [outputs.trajectory, outputs.states].into_iter().flatten() {
         eprintln!(
             "[summary] trajectory poses_written={} poses_non_finite={}",
@@ -304,6 +363,8 @@ mod tests {
 
     use super::*;
     use crate::source::SourceError;
+
+    mod tracks_tests;
 
     const SIZE: ImageSize = ImageSize {
         width: 376,
@@ -404,7 +465,7 @@ mod tests {
         let mut system = system();
         let mut outputs = VioOutputs {
             trajectory: Some(TrajectoryWriter::create(&path, None).unwrap()),
-            states: None,
+            ..VioOutputs::default()
         };
         let report = run_loop(&mut stream, &mut system, &mut outputs, false);
         outputs.trajectory.take().unwrap().finish().unwrap();
@@ -431,10 +492,7 @@ mod tests {
             Err(SourceError::other("disk gone")),
             Ok(pair(1, 1.05, 1.0..1.05)),
         ]));
-        let mut outputs = VioOutputs {
-            trajectory: None,
-            states: None,
-        };
+        let mut outputs = VioOutputs::default();
         let report = run_loop(&mut stream, &mut system(), &mut outputs, false);
         assert_eq!(report.processed, 1);
         assert!(report.error.unwrap().to_string().contains("disk gone"));

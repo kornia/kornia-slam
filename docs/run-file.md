@@ -146,6 +146,7 @@ The sliding-window visual-inertial odometry (`VioPipeline`). There is no map and
 | --- | --- | --- | --- | --- | --- |
 | `imu_noise` | `Rig` or `Explicit(..)` | `Rig` | The IMU noise densities the estimator preintegrates with. `Rig` uses the rig's datasheet values. `Explicit((gyro_noise: .., accel_noise: .., gyro_bias_noise: .., accel_bias_noise: ..))` sets them (rad/s/√Hz, m/s²/√Hz, rad/s²/√Hz, m/s³/√Hz). All four values are required and must be positive. | Vio | - (`Vio(())`) |
 | `visual_jacobians` | `FirstEstimate`, `Current` or `BasaltHybrid` | `FirstEstimate` | Where the visual rows' Jacobians are evaluated. `FirstEstimate`: each pose at its first estimate once it is in the prior. `Current`: at its current value. `BasaltHybrid`: Basalt's split, the projection at the current state and the absolute-pose chain at the first estimate. | Vio | - (`Vio(())`) |
+| `frontend` | `Flow` or `Inject` | `Flow` | Where each frame's tracks come from. Opt-in. `Flow`: the two-camera KLT over the rectified pair. `Inject`: the tracks of the `--tracks-in` file (the layout `--tracks-out` writes, see [the app README](../apps/kornia-slam-app/README.md)), matched to each pair by its stamp; the images are not tracked, and a pair the file has no frame for gets no estimate. The header adds `frontend: injected tracks`. | Vio | - (`Vio(())`) |
 
 ### `pipeline: OrbSlam(..)`
 
@@ -331,6 +332,7 @@ These tests in [`crates/kornia-slam/src/system/config/tests.rs`](../crates/korni
 | Group | Test |
 | --- | --- |
 | `frontend`, `flow.kernel`, `flow.prediction`, `flow.first` | `frontend_defaults_reproduce_main` |
+| `Vio` `frontend` | `a_vio_pipeline_names_itself_in_the_header`, `injected_tracks_name_themselves_in_the_header`, `vio_frontend_parses_and_round_trips` |
 | every other `flow` key | `flow_defaults_reproduce_the_flat_fields`, `the_window_only_flow_knobs_default_off` |
 | `tracking.local_map` | `local_map_defaults_to_kornia_and_prints_nothing` |
 | `mapping.keyframe_observations` | `keyframe_observations_default_to_all_matches_and_print_nothing` |

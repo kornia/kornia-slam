@@ -33,12 +33,30 @@ pub(crate) struct StereoView {
     pub camera_from_primary: Pose3d,
 }
 
-/// A rectified pixel of landmark (track) `landmark` in camera `camera`.
+/// A track's pixel in one camera of the rectified pair. The window makes
+/// one landmark per track id.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct Observation {
-    pub landmark: LandmarkId,
+pub struct Observation {
+    /// The track's id: its left track's for both cameras. An id names one
+    /// track for the whole run: the window joins every observation of it.
+    pub landmark: u64,
+    /// 0 for the left camera, 1 for the right.
     pub camera: u8,
+    /// `[x, y]` in the rectified image, px: x right, y down.
     pub pixel: [f64; 2],
+}
+
+impl Observation {
+    /// Whether the window takes it: camera 0 or 1 at a finite pixel.
+    pub fn is_valid(&self) -> bool {
+        self.camera < 2 && self.pixel.iter().all(|v| v.is_finite())
+    }
+
+    /// Whether `next` may follow it in a frame's tracks: they are sorted by
+    /// (camera, track) without repeats.
+    pub fn sorts_before(&self, next: &Self) -> bool {
+        (self.camera, self.landmark) < (next.camera, next.landmark)
+    }
 }
 
 /// One frame for the window: its id, the IMU preintegrated from the

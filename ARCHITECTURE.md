@@ -80,6 +80,9 @@ flowchart LR
     rect -->|"rectified pair"| vsys["VioSystem::process_stereo"]
     vsys --> fe["Flow frontend: two-camera KLT, round trip, row gate"]
     fe -->|"observations"| win["Window: predict, add observations"]
+    tin["--tracks-in (frontend: Inject)"] -->|"observations"| vtr["VioSystem::process_tracks"]
+    vtr --> win
+    win -->|"each frame's tracks"| tout["--tracks-out"]
     imuq --> pre["IMU preintegration"]
     pre --> win
     win --> kf["Keyframes and landmarks"]
@@ -98,7 +101,7 @@ flowchart LR
 | pacing | [apps/kornia-slam-app/src/pace.rs](apps/kornia-slam-app/src/pace.rs) | wall-clock start; drops frames that arrive late | main |
 | Vio run loop | [apps/kornia-slam-app/src/vio.rs](apps/kornia-slam-app/src/vio.rs) | output files, `[summary] vio` lines | main |
 | `VioSystem` | [crates/kornia-slam/src/odometry/system.rs](crates/kornia-slam/src/odometry/system.rs) | the rig, last pair stamp, last output; validates input | main |
-| `SlidingWindowOdometry` | [crates/kornia-slam/src/odometry/mod.rs](crates/kornia-slam/src/odometry/mod.rs) | IMU queue, segment count, counters; restarts the window | main |
+| `SlidingWindowOdometry` | [crates/kornia-slam/src/odometry/mod.rs](crates/kornia-slam/src/odometry/mod.rs) | IMU queue, segment count, counters, the last frame's tracks; restarts the window | main |
 | flow frontend | [crates/kornia-slam/src/odometry/frontend.rs](crates/kornia-slam/src/odometry/frontend.rs), on [tracking/flow_tracker.rs](crates/kornia-slam/src/tracking/flow_tracker.rs) and [tracking/optical_flow.rs](crates/kornia-slam/src/tracking/optical_flow.rs) | track set, left-right partners, per-track templates | main (flow on 1 thread) |
 | window | [crates/kornia-slam/src/odometry/window.rs](crates/kornia-slam/src/odometry/window.rs) | states, poses, IMU edges, keyframe set, observations | main |
 | first state | [crates/kornia-slam/src/odometry/init.rs](crates/kornia-slam/src/odometry/init.rs) | attitude from the first accelerometer sample, at rest | main |
@@ -107,7 +110,8 @@ flowchart LR
 | LM solve | [crates/kornia-slam/src/odometry/solve.rs](crates/kornia-slam/src/odometry/solve.rs) | damping; reduced system | main |
 | marginalization | [crates/kornia-slam/src/odometry/marginalize.rs](crates/kornia-slam/src/odometry/marginalize.rs) | dense marginal prior at first-estimate Jacobians | main |
 | IMU preintegration | [crates/kornia-sensors/src/imu.rs](crates/kornia-sensors/src/imu.rs) (`PreintegratedImu`), residuals in [crates/kornia-factors/src/inertial/preintegration.rs](crates/kornia-factors/src/inertial/preintegration.rs) | delta and covariance per edge | main |
-| settings | [crates/kornia-slam/src/odometry/config.rs](crates/kornia-slam/src/odometry/config.rs) (`VioPipeline`, `VioTuning`) | IMU noise source, visual Jacobian mode; tuning is Rust-only | none |
+| settings | [crates/kornia-slam/src/odometry/config.rs](crates/kornia-slam/src/odometry/config.rs) (`VioPipeline`, `VioTuning`) | IMU noise source, visual Jacobian mode, track source (`frontend`); tuning is Rust-only | none |
+| track files | [apps/kornia-slam-app/src/tracks.rs](apps/kornia-slam-app/src/tracks.rs) | `--tracks-out` writer and `--tracks-in` reader; refuses a malformed file at load | main |
 | trajectory file | [apps/kornia-slam-app/src/trajectory.rs](apps/kornia-slam-app/src/trajectory.rs) | `# segment N` line at each restart | main |
 
 - The window needs a rectified stereo pair and an IMU. Raw fisheye rigs and lens-model window

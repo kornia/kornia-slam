@@ -44,7 +44,8 @@ class RunTest(unittest.TestCase):
 
     def run_sh(self, seqs=None, preset=None, **env):
         e = dict(os.environ, BIN=self.bin, STUB_CALLS=self.calls_path)
-        for k in ('VOCAB', 'KNOBS', 'PACE', 'RUNS', 'JOBS', 'STUB_HELP', 'STUB_DIE', 'STUB_HEADER', 'STUB_RC'):
+        for k in ('VOCAB', 'KNOBS', 'PACE', 'RUNS', 'JOBS', 'TRACKS_OUT', 'TRACKS_IN', 'STUB_HELP', 'STUB_DIE',
+                  'STUB_HEADER', 'STUB_RC'):
             e.pop(k, None)
         e.update(env)
         return subprocess.run(['bash', RUN, 'main', preset or self.preset, self.out, *(seqs or self.seqs[:1])],
@@ -100,6 +101,25 @@ class RunTest(unittest.TestCase):
         first, second = self.calls()
         self.assertNotIn('--trajectory-out', first)
         self.assertIn(f'--trajectory-out {self.run_dir("V1_02")}/traj.txt', second)
+
+    def test_tracks_out_writes_into_each_run_dir_when_listed(self):
+        self.assertEqual(self.run_sh(TRACKS_OUT='1').returncode, 2)
+        self.assertEqual(self.run_sh(TRACKS_OUT='yes', STUB_HELP='--tracks-out').returncode, 2)
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.run_sh(self.seqs, TRACKS_OUT='1', STUB_HELP='--tracks-out').returncode, 0)
+        calls = sorted(self.calls())
+        self.assertEqual(len(calls), 2)
+        for call, seq in zip(calls, ('MH_01', 'V1_02')):
+            self.assertIn(f'--tracks-out {self.run_dir(seq)}/tracks.txt', call)
+
+    def test_tracks_in_names_each_sequence_file_when_listed(self):
+        self.assertEqual(self.run_sh(TRACKS_IN='t_{seq}.txt').returncode, 2)
+        self.assertEqual(self.calls(), [])
+        r = self.run_sh(self.seqs, TRACKS_IN='/d/{seq}/t_{seq}.txt', STUB_HELP='--tracks-in')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        calls = sorted(self.calls())
+        for call, seq in zip(calls, ('MH_01', 'V1_02')):
+            self.assertIn(f'--tracks-in /d/{seq}/t_{seq}.txt', call)
 
     def test_pace_flag_must_be_listed(self):
         self.assertEqual(self.run_sh(PACE='none').returncode, 2)

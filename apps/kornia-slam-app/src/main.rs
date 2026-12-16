@@ -10,6 +10,7 @@
 
 use kornia_sensors::rig_calibration::RigCalibration;
 use kornia_slam::SlamSystem;
+use kornia_slam::odometry::VioFrontend;
 use kornia_slam::system::PipelineDefinition;
 use kornia_slam_app::config::RunConfig;
 use kornia_slam_app::source::OpenedSource;
@@ -49,6 +50,16 @@ struct Args {
     /// `pipeline: Vio(..)`
     #[argh(option)]
     vio_states: Option<String>,
+
+    /// write each frame's window tracks to this file (`frame <ns>`, then
+    /// `<camera> <track> <x_px> <y_px>` lines); needs `pipeline: Vio(..)`
+    #[argh(option)]
+    tracks_out: Option<String>,
+
+    /// replay the tracks of a `--tracks-out` file; needs
+    /// `pipeline: Vio((frontend: Inject))`
+    #[argh(option)]
+    tracks_in: Option<String>,
 
     /// spawn a Rerun viewer and stream to it (requires `--features viz`)
     #[argh(switch)]
@@ -197,12 +208,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("{summary}");
     }
     if run.system.pipeline.orb().is_none() {
+        let files = vio::VioFiles {
+            trajectory_out: args.trajectory_out.as_deref(),
+            vio_states: args.vio_states.as_deref(),
+            tracks_out: args.tracks_out.as_deref(),
+            tracks_in: args.tracks_in.as_deref(),
+        };
         return vio::run(
             run.system,
             rig,
             source.as_mut(),
-            args.trajectory_out.as_deref(),
-            args.vio_states.as_deref(),
+            &files,
             args.pace_timestamps,
         );
     }
@@ -472,6 +488,8 @@ fn refuse_online_flags(args: &Args) -> Result<(), String> {
         ),
         ("--trajectory-smoothed", args.trajectory_smoothed.is_some()),
         ("--vio-states", args.vio_states.is_some()),
+        ("--tracks-out", args.tracks_out.is_some()),
+        ("--tracks-in", args.tracks_in.is_some()),
         ("--pace-timestamps", args.pace_timestamps),
         ("--trace-out", args.trace_out.is_some()),
         ("--trace-frames", args.trace_frames.is_some()),
@@ -489,11 +507,23 @@ fn refuse_online_flags(args: &Args) -> Result<(), String> {
 /// The flags `pipeline` does not read are refused rather than ignored:
 /// `--vio-states` under OrbSlam, the flags that read OrbSlam state under Vio.
 fn refuse_pipeline_flags(args: &Args, pipeline: &PipelineDefinition) -> Result<(), String> {
-    if pipeline.orb().is_some() {
-        return match args.vio_states {
-            Some(_) => Err("--vio-states needs pipeline: Vio(..)".into()),
+    let vio_flags = [
+        ("--vio-states", args.vio_states.is_some()),
+        ("--tracks-out", args.tracks_out.is_some()),
+        ("--tracks-in", args.tracks_in.is_some()),
+    ];
+    let PipelineDefinition::Vio(vio) = pipeline else {
+        return match vio_flags.iter().find(|(_, set)| *set) {
+            Some((flag, _)) => Err(format!("{flag} needs pipeline: Vio(..)")),
             None => Ok(()),
         };
+    };
+    match (vio.frontend, args.tracks_in.is_some()) {
+        (VioFrontend::Inject, false) => {
+            return Err("frontend: Inject needs --tracks-in FILE".into());
+        }
+        (VioFrontend::Flow, true) => return Err("--tracks-in needs frontend: Inject".into()),
+        _ => {}
     }
     #[cfg(feature = "viz")]
     let rerun = args.rerun_stream;
@@ -723,9 +753,14 @@ mod cli_tests {
             &["--trajectory-exclude-coasted"],
             &["--trajectory-smoothed", "s.txt"],
             &["--pace-timestamps"],
+            &["--tracks-out", "t.txt"],
+            &["--tracks-in", "t.txt"],
         ] {
             let error = with(flags).unwrap_err();
             assert!(error.contains(flags[0]), "{error}");
         }
     }
 }
+
+#[cfg(test)]
+mod track_flags_tests;

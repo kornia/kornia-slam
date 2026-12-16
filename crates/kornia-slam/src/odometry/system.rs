@@ -4,8 +4,8 @@ use kornia_image::Image;
 use kornia_sensors::SensorRig;
 use kornia_sensors::imu::ImuMeasurement;
 
-use super::{OdometryCounters, OdometryError, OdometryOutput, SlidingWindowOdometry};
-use crate::system::input::validate_stereo_pair;
+use super::{Observation, OdometryCounters, OdometryError, OdometryOutput, SlidingWindowOdometry};
+use crate::system::input::{validate_stereo_pair, validate_timestamp};
 use crate::system::{BuildError, ConfigError, PipelineDefinition, ProcessError, SystemConfig};
 
 /// Why a stereo pair got no estimate.
@@ -91,6 +91,31 @@ impl VioSystem {
         let output = self.odometry.process_pair(timestamp_sec, left, right);
         self.output = output.as_ref().ok().copied();
         Ok(output?)
+    }
+
+    /// One frame's tracks at `timestamp_sec` under `frontend: Inject`, in
+    /// place of its pair: see [`SlidingWindowOdometry::process_tracks`].
+    ///
+    /// # Errors
+    ///
+    /// [`VioError::Input`] for a stamp not later than the previous frame's;
+    /// [`VioError::Odometry`] for refused tracks or no estimate.
+    pub fn process_tracks(
+        &mut self,
+        timestamp_sec: f64,
+        tracks: &[Observation],
+    ) -> Result<OdometryOutput, VioError> {
+        validate_timestamp(timestamp_sec, self.last_pair_sec)?;
+        self.last_pair_sec = Some(timestamp_sec);
+        let output = self.odometry.process_tracks(timestamp_sec, tracks);
+        self.output = output.as_ref().ok().copied();
+        Ok(output?)
+    }
+
+    /// The tracks of the last frame the estimator saw, to dump: see
+    /// [`SlidingWindowOdometry::tracks`].
+    pub fn tracks(&self) -> Option<&[Observation]> {
+        self.odometry.tracks()
     }
 
     /// The estimate of the last pair, `None` when it got none.

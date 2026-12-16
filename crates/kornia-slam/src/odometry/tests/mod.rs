@@ -2,6 +2,7 @@
 
 mod estimator;
 mod frontend;
+mod inject;
 mod linearize;
 mod marginalize;
 mod system;

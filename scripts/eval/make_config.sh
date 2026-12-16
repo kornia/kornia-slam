@@ -1,8 +1,9 @@
 #!/bin/bash
 # Derive a run file from a shipped preset, with optional knob lines.
-#   make_config.sh PRESET.ron SEQ_DIR OUT.ron ['knob line inside OrbSlam((...))' ...]
+#   make_config.sh PRESET.ron SEQ_DIR OUT.ron ['knob line inside OrbSlam((...)) or Vio((...))' ...]
 # The preset's one data: path becomes SEQ_DIR (absolute), followed by start_frame and max_frames;
-# a vocabulary: path becomes $VOCAB. Knob lines go right after `pipeline: OrbSlam((`.
+# a vocabulary: path becomes $VOCAB. Knob lines go right after `pipeline: OrbSlam((` or
+# `pipeline: Vio((`.
 # Env: VOCAB (ORBvoc path, required when the preset has a vocabulary), START_FRAME (0), MAX_FRAMES (0).
 # Exit 2 on a usage error, 3 unless exactly one data: path was replaced.
 set -euo pipefail
@@ -44,15 +45,22 @@ MC_DATA=$seq MC_VOCAB=$vocab MC_START=${START_FRAME:-0} MC_MAXF=${MAX_FRAMES:-0}
       if (vocab == "") { missing_vocab = 1 }
       code = put(code, "vocabulary:[[:space:]]*\"[^\"]*\"", "vocabulary: \"" vocab "\"")
     }
+    # An empty Vio(()) opens up so the knob lines fit inside it.
+    close_line = ""
+    if (knobs != "" && match(code, /pipeline: Vio\(\(\)\)/)) {
+      close_line = "        ))" substr(code, RSTART + RLENGTH) note; note = ""
+      code = substr(code, 1, RSTART + RLENGTH - 3)
+    }
     print code note
-    if (code ~ /pipeline: OrbSlam\(\(/ && knobs != "") {
+    if (code ~ /pipeline: (OrbSlam|Vio)\(\(/ && knobs != "") {
       n = split(knobs, k, "\n"); for (i = 1; i <= n; i++) if (k[i] != "") print "            " k[i]
       placed = 1
     }
+    if (close_line != "") print close_line
   }
   END {
     if (missing_vocab) { print "make_config.sh: the preset names a vocabulary; set VOCAB" > "/dev/stderr"; exit 2 }
-    if (knobs != "" && !placed) { print "make_config.sh: knob lines given but the preset has no `pipeline: OrbSlam((` line" > "/dev/stderr"; exit 2 }
+    if (knobs != "" && !placed) { print "make_config.sh: knob lines given but the preset has no `pipeline: OrbSlam((` or `pipeline: Vio((` line" > "/dev/stderr"; exit 2 }
     if (n_data != 1) { print "make_config.sh: replaced " n_data + 0 " data: paths, expected 1" > "/dev/stderr"; exit 3 }
   }
 ' "$preset" > "$out" || rc=$?

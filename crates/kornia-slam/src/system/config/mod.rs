@@ -15,7 +15,7 @@ use crate::mapping::ba::visual_information::VisualInformation;
 use crate::mapping::ba::{LargeWindow, LocalBaParams};
 use crate::mapping::map::LocalBaMerge;
 use crate::mapping::{GrowthNeighbours, KeyframeGrowth, LocalMappingMode};
-use crate::odometry::{OdometryImuNoise, VioPipeline};
+use crate::odometry::{OdometryImuNoise, VioFrontend, VioPipeline};
 pub use crate::tracking::flow_config::{ForwardBackward, GyroGuess, KltRetry, TrackRefill};
 use crate::tracking::optical_flow::LkKernel;
 use crate::tracking::pose_estimation::map_projection::{KeyframeObservations, MapProjectionConfig};
@@ -971,12 +971,16 @@ fn write_vio(f: &mut fmt::Formatter<'_>, version: u32, vio: &VioPipeline) -> fmt
         vio.visual_jacobians
     )?;
     match vio.imu_noise {
-        OdometryImuNoise::Rig => writeln!(f, "from the rig"),
+        OdometryImuNoise::Rig => writeln!(f, "from the rig")?,
         OdometryImuNoise::Explicit(n) => writeln!(
             f,
             "gyro {} accel {} gyro walk {} accel walk {}",
             n.gyro_noise, n.accel_noise, n.gyro_bias_noise, n.accel_bias_noise
-        ),
+        )?,
+    }
+    match vio.frontend {
+        VioFrontend::Flow => Ok(()),
+        VioFrontend::Inject => writeln!(f, "  frontend: injected tracks"),
     }
 }
 

@@ -11,8 +11,21 @@ pub struct VioPipeline {
     pub imu_noise: OdometryImuNoise,
     /// Where the visual rows' Jacobians are evaluated.
     pub visual_jacobians: VisualJacobians,
+    /// Where each frame's tracks come from.
+    pub frontend: VioFrontend,
     #[cfg_attr(feature = "serde", serde(skip))]
     pub tuning: VioTuning,
+}
+
+/// The source of the tracks the window estimates from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum VioFrontend {
+    /// The two-camera KLT over the rectified pair.
+    #[default]
+    Flow,
+    /// The caller's tracks, through [`super::VioSystem::process_tracks`].
+    Inject,
 }
 
 /// The linearization point of the visual rows' Jacobians. A pose that is in

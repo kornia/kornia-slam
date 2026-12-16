@@ -10,6 +10,21 @@ written for users of the `kornia-slam` and `kornia-sensors` crates and the
 
 ## [Unreleased]
 
+**Track dump and inject for the `Vio` pipeline.** `--tracks-out FILE` writes the tracks each stereo pair
+gave the window. The opt-in knob `pipeline: Vio(( frontend: Inject ))` with `--tracks-in FILE` replays
+such a file in place of the flow frontend: the same tracks give the same trajectory bits. Track swaps
+between frontends, or with another system's tracks, now need no code change;
+`scripts/eval/track_metrics.py` summarizes a track file, `run.sh` takes `TRACKS_OUT=1` and `TRACKS_IN`,
+and `make_config.sh` places knob lines in a `Vio` preset. The default (`frontend: Flow`) is unchanged.
+Library: `VioSystem::process_tracks` and `VioSystem::tracks` (also on `SlidingWindowOdometry`) take and
+give one frame's tracks as `odometry::Observation`, now public, so a frontend outside the crate can
+feed the window. A track id names one track for the whole run: the window joins every observation
+of an id, so a tracker that reuses ids must renumber its tracks first. `OdometryError` (`#[non_exhaustive]`)
+gains `TracksExpected`, `ImagesExpected` and `InvalidTracks`, and `SystemConfig::to_ron_string()` of a
+`Vio` config now writes `frontend: Flow`. Library users: an exhaustive `VioPipeline` struct literal
+needs the new pub field `frontend` (`VioFrontend::Flow` keeps the old behaviour) or
+`..Default::default()`.
+
 **Offline global VI-BA for whole recordings.** `offline-ba` refines a session written by the new
 `session-build` subcommand (tracks plus seed poses), and `densify` puts a pose on every tracker frame from
 the refined keyframes. New opt-in `offline_ba` knobs: gain-ratio damping, a conditioning gate, `fix_poses`,
