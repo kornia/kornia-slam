@@ -41,7 +41,7 @@ use crate::tracking::flow_pool::FlowPoolError;
 use crate::tracking::optical_flow::TrackSetError;
 use frontend::FlowFrontend;
 use state::FrameId;
-use window::{FrameInput, FrameReport, Observation, StereoView, Window};
+use window::{FrameInput, FrameReport, Observation, Window, WindowCamera};
 
 /// IMU samples kept behind the latest frame, s.
 const IMU_KEEP_SEC: f64 = 1.0;
@@ -67,6 +67,8 @@ pub enum OdometryError {
     PriorOutsideWindow,
     #[error("the marginal prior is not finite or not a marginal")]
     Marginalization,
+    #[error("the two-camera flow frontend needs a rectified pinhole pair")]
+    NotRectified,
     #[error(transparent)]
     Flow(#[from] FlowPoolError),
     #[error(transparent)]
@@ -229,8 +231,8 @@ impl SlidingWindowOdometry {
         let [left, right] = rig.cameras() else {
             return Ok(None);
         };
-        let view = |c: &kornia_sensors::RigCamera| StereoView {
-            camera: c.pinhole(),
+        let view = |c: &kornia_sensors::RigCamera| WindowCamera {
+            model: c.model.clone(),
             camera_from_primary: c.primary_from_camera.inverse(),
         };
         let noise = match config.imu_noise {
@@ -247,7 +249,7 @@ impl SlidingWindowOdometry {
 
     fn from_views(
         tuning: &VioTuning,
-        cameras: [StereoView; 2],
+        cameras: [WindowCamera; 2],
         t_bc: Pose3d,
         noise: ImuNoise,
         corners: usize,

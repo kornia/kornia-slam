@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use kornia_3d::camera::PinholeCamera;
+use kornia_3d::camera::Camera;
 use kornia_3d::pose::Pose3d;
 use kornia_algebra::{Mat15F64, SVecF64, Vec3F64};
 use kornia_factors::inertial::preintegration::information;
@@ -26,14 +26,14 @@ use crate::solver::dense_system::DenseSystem;
 use crate::solver::landmark_schur::LandmarkBlock;
 use crate::solver::triangulation::triangulate_from_host;
 
-/// One camera of the rectified pair: intrinsics and `T_c,c0`.
+/// One camera of the window: its lens model and `T_c,c0`.
 #[derive(Debug, Clone)]
-pub(crate) struct StereoView {
-    pub camera: PinholeCamera,
+pub(crate) struct WindowCamera {
+    pub model: Camera,
     pub camera_from_primary: Pose3d,
 }
 
-/// A rectified pixel of landmark (track) `landmark` in camera `camera`.
+/// A pixel of landmark (track) `landmark` in camera `camera`'s raw image.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Observation {
     pub landmark: LandmarkId,
@@ -86,7 +86,7 @@ pub(crate) struct ImuEdge {
 
 pub(crate) struct Window {
     pub(super) tuning: VioTuning,
-    pub(super) cameras: [StereoView; 2],
+    pub(super) cameras: [WindowCamera; 2],
     pub(super) t_bc: Pose3d,
     pub(super) gravity: Vec3F64,
     pub(super) states: BTreeMap<FrameId, StateWithLin>,
@@ -115,7 +115,7 @@ pub(crate) struct Window {
 impl Window {
     pub(crate) fn new(
         tuning: &VioTuning,
-        cameras: [StereoView; 2],
+        cameras: [WindowCamera; 2],
         t_bc: Pose3d,
         gravity: Vec3F64,
     ) -> Self {
@@ -352,13 +352,13 @@ impl Window {
                 .iter()
                 .filter_map(|(&(frame, camera), &pixel)| {
                     let pose = self.camera_pose(frame, camera)?;
-                    Some((pose, pixel))
+                    Some((pose, pixel, &self.cameras.get(usize::from(camera))?.model))
                 });
             let Some(value) = triangulate_from_host(
                 &host_cw,
                 o.pixel,
+                &self.cameras[0].model,
                 candidates,
-                &self.cameras[0].camera,
                 self.tuning.min_triangulation_m,
                 self.tuning.max_inverse_distance,
             ) else {

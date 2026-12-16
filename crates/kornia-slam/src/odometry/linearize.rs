@@ -1,7 +1,7 @@
 //! The window's linear system: the variable order, the IMU edges and the
 //! landmark rows, each landmark eliminated by its 3×3 Schur block.
 
-use kornia_3d::camera::PinholeCamera;
+use kornia_3d::camera::Camera;
 use kornia_3d::pose::Pose3d;
 use kornia_algebra::{Mat15F64, SE3F64, SMatF64, Vec3F64, Vec15F64};
 use kornia_factors::inertial::preintegration::residual_and_jacobians;
@@ -173,7 +173,7 @@ pub(crate) fn landmark_rows_keyed(
             &view.camera_from_primary.compose(&target),
             &lm.value,
             pixel,
-            &view.camera,
+            &view.model,
             MIN_DEPTH_M,
         );
         let (target_cam, target_cam_lin) = (to_camera(&target), to_camera(&target_lin));
@@ -183,7 +183,7 @@ pub(crate) fn landmark_rows_keyed(
             (&host_lin, &target_cam_lin),
             &lm.value,
             pixel,
-            &view.camera,
+            &view.model,
         );
         let (Some(residual), Some(row)) = (residual, jacobians) else {
             cost.skipped += 1;
@@ -226,7 +226,7 @@ fn jacobians_of(
     first: (&Pose3d, &Pose3d),
     lm: &AnchoredLandmark,
     pixel: [f64; 2],
-    camera: &PinholeCamera,
+    camera: &Camera,
 ) -> Option<AnchoredRow> {
     match arm {
         VisualJacobians::FirstEstimate => {
@@ -274,7 +274,7 @@ fn landmark_cost(window: &Window, lm: &Landmark, cost: &mut Cost) {
             continue;
         };
         let target = view.camera_from_primary.compose(&target);
-        match anchored_residual(&host, &target, &lm.value, pixel, &view.camera, MIN_DEPTH_M) {
+        match anchored_residual(&host, &target, &lm.value, pixel, &view.model, MIN_DEPTH_M) {
             Some(residual) => {
                 cost.vision += huber(&residual, tuning.pixel_sigma, tuning.huber_px).1;
                 cost.rows[usize::from(camera).min(1)] += 1;
@@ -440,7 +440,7 @@ pub(crate) fn trial_cost(window: &Window, lin: &Linearization, delta: &mut Vec<f
                 continue;
             };
             let target = view.camera_from_primary.compose(&target);
-            match anchored_residual(&host, &target, &lm.value, *pixel, &view.camera, MIN_DEPTH_M) {
+            match anchored_residual(&host, &target, &lm.value, *pixel, &view.model, MIN_DEPTH_M) {
                 Some(residual) => {
                     cost.vision += huber(&residual, tuning.pixel_sigma, tuning.huber_px).1;
                     cost.rows[usize::from(camera).min(1)] += 1;

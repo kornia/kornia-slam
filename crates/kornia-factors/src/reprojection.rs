@@ -1,8 +1,9 @@
-//! Pinhole reprojection into a camera pose `T_cw` perturbed on the right,
-//! `T_cw ← T_cw · Exp([ρ; ω])`: of a fixed world point, or of a landmark
-//! anchored in a host camera by bearing and inverse distance.
+//! Reprojection into a camera pose `T_cw` perturbed on the right,
+//! `T_cw ← T_cw · Exp([ρ; ω])`: of a fixed world point into a pinhole, or of
+//! a landmark anchored in a host camera by bearing and inverse distance into
+//! any lens model.
 
-use kornia_3d::camera::PinholeCamera;
+use kornia_3d::camera::{Camera, CameraModel, PinholeCamera};
 use kornia_3d::pose::Pose3d;
 use kornia_algebra::{SMatF64, SO3F64, SVecF64, Vec3F64};
 
@@ -20,19 +21,8 @@ pub fn residual_and_pose_jacobian(
     if p_c.z <= min_depth {
         return None;
     }
-    let inv_z = 1.0 / p_c.z;
-    let residual = SVecF64::<2>::new(
-        camera.fx * p_c.x * inv_z + camera.cx - pixel[0],
-        camera.fy * p_c.y * inv_z + camera.cy - pixel[1],
-    );
-    let d_pixel_d_cam = SMatF64::<2, 3>::new(
-        camera.fx * inv_z,
-        0.0,
-        -camera.fx * p_c.x * inv_z * inv_z,
-        0.0,
-        camera.fy * inv_z,
-        -camera.fy * p_c.y * inv_z * inv_z,
-    );
+    let residual = pixel_residual(&p_c, pixel, camera);
+    let d_pixel_d_cam = pinhole_jacobian(&p_c, camera);
     // Exp([ρ; ω])·p ≈ p + ρ + ω×p, so ∂p_c/∂ρ = R and ∂p_c/∂ω = −R·[p_w]×.
     let rotation: SMatF64<3, 3> = pose_cw.rotation.into();
     let rotation_hat: SMatF64<3, 3> = (pose_cw.rotation * SO3F64::hat(*point_w) * -1.0).into();
@@ -134,6 +124,15 @@ fn scaled_camera_point(
     (s.z > min_depth * rho).then_some(s)
 }
 
+/// `camera` when it is a pinhole without distortion, the camera of
+/// rectified images, which takes the closed-form projection.
+pub fn undistorted_pinhole(camera: &Camera) -> Option<&PinholeCamera> {
+    match camera {
+        Camera::Pinhole(c) if [c.k1, c.k2, c.p1, c.p2] == [0.0; 4] => Some(c),
+        _ => None,
+    }
+}
+
 fn pixel_residual(s: &Vec3F64, pixel: [f64; 2], camera: &PinholeCamera) -> SVecF64<2> {
     let inv_z = 1.0 / s.z;
     SVecF64::<2>::new(
@@ -142,20 +141,58 @@ fn pixel_residual(s: &Vec3F64, pixel: [f64; 2], camera: &PinholeCamera) -> SVecF
     )
 }
 
+fn pinhole_jacobian(s: &Vec3F64, camera: &PinholeCamera) -> SMatF64<2, 3> {
+    let inv_z = 1.0 / s.z;
+    SMatF64::<2, 3>::new(
+        camera.fx * inv_z,
+        0.0,
+        -camera.fx * s.x * inv_z * inv_z,
+        0.0,
+        camera.fy * inv_z,
+        -camera.fy * s.y * inv_z * inv_z,
+    )
+}
+
+/// `π(s) − pixel` and `∂π/∂s`; `None` where the lens cannot image `s`.
+fn residual_and_projection_jacobian(
+    s: &Vec3F64,
+    pixel: [f64; 2],
+    camera: &Camera,
+) -> Option<(SVecF64<2>, SMatF64<2, 3>)> {
+    if let Some(pinhole) = undistorted_pinhole(camera) {
+        return Some((
+            pixel_residual(s, pixel, pinhole),
+            pinhole_jacobian(s, pinhole),
+        ));
+    }
+    let (uv, [du, dv]) = camera.project_with_jacobian(s)?;
+    Some((
+        SVecF64::<2>::new(uv.x - pixel[0], uv.y - pixel[1]),
+        SMatF64::<2, 3>::new(du.x, du.y, du.z, dv.x, dv.y, dv.z),
+    ))
+}
+
 /// The residual `π(T_cw(target) · p_w) − pixel` of a landmark anchored in
 /// `host_cw` (the host camera's world-to-camera pose); `target_cw` is the
-/// observing camera's. `None` for a negative inverse distance or a point
-/// not more than `min_depth` in front of the target camera.
+/// observing camera's and `pixel` is in its raw image. `None` for a negative
+/// inverse distance, a point not more than `min_depth` in front of the
+/// target camera or one its lens cannot image.
 pub fn anchored_residual(
     host_cw: &Pose3d,
     target_cw: &Pose3d,
     lm: &AnchoredLandmark,
     pixel: [f64; 2],
-    camera: &PinholeCamera,
+    camera: &Camera,
     min_depth: f64,
 ) -> Option<SVecF64<2>> {
     let s = scaled_camera_point(host_cw, target_cw, lm, min_depth)?;
-    Some(pixel_residual(&s, pixel, camera))
+    match undistorted_pinhole(camera) {
+        Some(pinhole) => Some(pixel_residual(&s, pixel, pinhole)),
+        None => {
+            let uv = camera.project(&s)?;
+            Some(SVecF64::<2>::new(uv.x - pixel[0], uv.y - pixel[1]))
+        }
+    }
 }
 
 /// [`anchored_residual`] and its Jacobians, all at one pair of poses.
@@ -164,7 +201,7 @@ pub fn anchored_residual_and_jacobians(
     target_cw: &Pose3d,
     lm: &AnchoredLandmark,
     pixel: [f64; 2],
-    camera: &PinholeCamera,
+    camera: &Camera,
     min_depth: f64,
 ) -> Option<AnchoredRow> {
     anchored_residual_and_jacobians_split(
@@ -191,20 +228,11 @@ pub fn anchored_residual_and_jacobians_split(
     chain_at: (&Pose3d, &Pose3d),
     lm: &AnchoredLandmark,
     pixel: [f64; 2],
-    camera: &PinholeCamera,
+    camera: &Camera,
     min_depth: f64,
 ) -> Option<AnchoredRow> {
     let s = scaled_camera_point(projection_at.0, projection_at.1, lm, min_depth)?;
-    let residual = pixel_residual(&s, pixel, camera);
-    let inv_z = 1.0 / s.z;
-    let d_pi = SMatF64::<2, 3>::new(
-        camera.fx * inv_z,
-        0.0,
-        -camera.fx * s.x * inv_z * inv_z,
-        0.0,
-        camera.fy * inv_z,
-        -camera.fy * s.y * inv_z * inv_z,
-    );
+    let (residual, d_pi) = residual_and_projection_jacobian(&s, pixel, camera)?;
 
     let (host_cw, target_cw) = chain_at;
     let rho = lm.inverse_distance;
@@ -242,6 +270,7 @@ pub fn anchored_residual_and_jacobians_split(
 mod tests {
     use super::*;
     use crate::testing::{Lcg, perturbed};
+    use kornia_3d::camera::Fisheye624Camera;
 
     fn camera() -> PinholeCamera {
         PinholeCamera {
@@ -254,6 +283,19 @@ mod tests {
             p1: 0.0,
             p2: 0.0,
         }
+    }
+
+    /// A fisheye of the same image, with every distortion term set.
+    fn fisheye() -> Camera {
+        Fisheye624Camera {
+            f: 300.0,
+            cx: 320.0,
+            cy: 240.0,
+            k: [0.03, -0.01, 2e-3, -3e-4, 1e-5, -1e-6],
+            p: [1e-4, -2e-4],
+            s: [1e-4, -1e-4, 2e-4, -2e-4],
+        }
+        .into()
     }
 
     #[test]
@@ -302,18 +344,17 @@ mod tests {
     }
 
     /// Every anchored Jacobian against central differences, on several
-    /// random geometries.
+    /// random geometries, through the pinhole and the fisheye.
     #[test]
     fn anchored_jacobians_match_central_differences() {
         let mut rng = Lcg(11);
-        let camera = camera();
         let eps = 1e-6;
-        for _ in 0..8 {
+        for lens in [Camera::from(camera()), fisheye()].iter().cycle().take(16) {
             let (host, target, lm, pixel) = anchored_case(&mut rng);
             let row =
-                anchored_residual_and_jacobians(&host, &target, &lm, pixel, &camera, 1e-3).unwrap();
+                anchored_residual_and_jacobians(&host, &target, &lm, pixel, lens, 1e-3).unwrap();
             let at = |h: &Pose3d, t: &Pose3d, l: &AnchoredLandmark| {
-                anchored_residual(h, t, l, pixel, &camera, 1e-3).unwrap()
+                anchored_residual(h, t, l, pixel, lens, 1e-3).unwrap()
             };
             let mut d_target = SMatF64::<2, 6>::zeros();
             let mut d_host = SMatF64::<2, 6>::zeros();
@@ -349,6 +390,7 @@ mod tests {
     fn the_host_row_is_pose_free() {
         let mut rng = Lcg(5);
         let camera = camera();
+        let lens = Camera::from(camera.clone());
         let (host, _, lm, _) = anchored_case(&mut rng);
         let b = lm.bearing_vector();
         let pixel = [
@@ -360,7 +402,7 @@ mod tests {
                 inverse_distance: rho,
                 ..lm
             };
-            let r = anchored_residual(&host, &host, &lm, pixel, &camera, 1e-3).unwrap();
+            let r = anchored_residual(&host, &host, &lm, pixel, &lens, 1e-3).unwrap();
             assert!(r.abs().max() < 1e-9, "rho {rho}: {r:?}");
         }
     }
@@ -371,13 +413,13 @@ mod tests {
     fn a_landmark_at_infinity_projects() {
         let mut rng = Lcg(9);
         let camera = camera();
+        let lens = Camera::from(camera.clone());
         let (host, target, lm, pixel) = anchored_case(&mut rng);
         let lm = AnchoredLandmark {
             inverse_distance: 0.0,
             ..lm
         };
-        let row =
-            anchored_residual_and_jacobians(&host, &target, &lm, pixel, &camera, 1e-3).unwrap();
+        let row = anchored_residual_and_jacobians(&host, &target, &lm, pixel, &lens, 1e-3).unwrap();
         let ray = target.rotation * (host.inverse().rotation * lm.bearing_vector());
         let want = [
             camera.fx * ray.x / ray.z + camera.cx - pixel[0],
@@ -390,7 +432,7 @@ mod tests {
             inverse_distance: -0.1,
             ..lm
         };
-        assert!(anchored_residual(&host, &target, &negative, pixel, &camera, 1e-3).is_none());
+        assert!(anchored_residual(&host, &target, &negative, pixel, &lens, 1e-3).is_none());
     }
 
     /// The stereographic chart and its inverse round trip, and the
@@ -418,23 +460,24 @@ mod tests {
     fn the_split_jacobians_at_one_pair_are_the_joint_ones() {
         let mut rng = Lcg(13);
         let camera = camera();
+        let lens = Camera::from(camera.clone());
         for _ in 0..8 {
             let (host, target, lm, pixel) = anchored_case(&mut rng);
             let joint =
-                anchored_residual_and_jacobians(&host, &target, &lm, pixel, &camera, 1e-3).unwrap();
+                anchored_residual_and_jacobians(&host, &target, &lm, pixel, &lens, 1e-3).unwrap();
             let split = anchored_residual_and_jacobians_split(
                 (&host, &target),
                 (&host, &target),
                 &lm,
                 pixel,
-                &camera,
+                &lens,
                 1e-3,
             )
             .unwrap();
             assert_eq!(joint.residual, split.residual);
             assert_eq!(joint.d_target, split.d_target);
             assert_eq!(joint.d_landmark, split.d_landmark);
-            let residual = anchored_residual(&host, &target, &lm, pixel, &camera, 1e-3).unwrap();
+            let residual = anchored_residual(&host, &target, &lm, pixel, &lens, 1e-3).unwrap();
             assert_eq!(residual, joint.residual);
         }
     }
@@ -447,6 +490,7 @@ mod tests {
     fn the_split_jacobians_match_central_differences() {
         let mut rng = Lcg(17);
         let camera = camera();
+        let lens = Camera::from(camera.clone());
         let eps = 1e-6;
         for _ in 0..8 {
             let (host, target, lm, pixel) = anchored_case(&mut rng);
@@ -457,7 +501,7 @@ mod tests {
                 (&host_fe, &target_fe),
                 &lm,
                 pixel,
-                &camera,
+                &lens,
                 1e-3,
             )
             .unwrap();
@@ -501,7 +545,7 @@ mod tests {
                 "landmark"
             );
             let joint =
-                anchored_residual_and_jacobians(&host, &target, &lm, pixel, &camera, 1e-3).unwrap();
+                anchored_residual_and_jacobians(&host, &target, &lm, pixel, &lens, 1e-3).unwrap();
             assert_eq!(row.residual, joint.residual);
             assert!(row.d_target != joint.d_target);
         }

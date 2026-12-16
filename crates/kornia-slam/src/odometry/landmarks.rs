@@ -18,7 +18,7 @@ pub(crate) type ObservationKey = (FrameId, u8);
 pub(crate) struct Landmark {
     pub host: FrameId,
     pub value: AnchoredLandmark,
-    /// Rectified pixels by (frame, camera), the host's own included.
+    /// Pixels by (frame, camera), the host's own included.
     pub observations: BTreeMap<ObservationKey, [f64; 2]>,
 }
 

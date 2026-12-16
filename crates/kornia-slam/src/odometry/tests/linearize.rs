@@ -17,7 +17,7 @@ use crate::odometry::linearize::{
 };
 use crate::odometry::solve::{SolveScratch, apply_landmark_step, optimize};
 use crate::odometry::state::{STATE_DOF, StateWithLin};
-use crate::odometry::window::{ImuEdge, StereoView, Window};
+use crate::odometry::window::{ImuEdge, Window, WindowCamera};
 use crate::solver::landmark_schur::{LandmarkBlock, huber};
 use crate::solver::lm::{lambda_after_accept, lambda_after_reject};
 use crate::solver::triangulation::triangulate_from_host;
@@ -37,25 +37,25 @@ fn camera() -> kornia_3d::camera::PinholeCamera {
     }
 }
 
-fn views() -> [StereoView; 2] {
+fn views() -> [WindowCamera; 2] {
     [
-        StereoView {
-            camera: camera(),
+        WindowCamera {
+            model: camera().into(),
             camera_from_primary: Pose3d::IDENTITY,
         },
-        StereoView {
-            camera: camera(),
+        WindowCamera {
+            model: camera().into(),
             camera_from_primary: Pose3d::new(Mat3F64::IDENTITY, Vec3F64::new(-BASELINE, 0.0, 0.0)),
         },
     ]
 }
 
-fn project(view: &StereoView, pose_cw: &Pose3d, point: &Vec3F64) -> [f64; 2] {
+fn project(view: &WindowCamera, pose_cw: &Pose3d, point: &Vec3F64) -> [f64; 2] {
     let p = view
         .camera_from_primary
         .compose(pose_cw)
         .transform_point(point);
-    let c = &view.camera;
+    let c = camera();
     [c.fx * p.x / p.z + c.cx, c.fy * p.y / p.z + c.cy]
 }
 
@@ -211,8 +211,8 @@ fn a_stereo_pair_triangulates_its_point() {
     let lm = triangulate_from_host(
         &pose,
         project(&views[0], &pose, &point),
-        [(right, project(&views[1], &pose, &point))],
-        &camera(),
+        &views[0].model,
+        [(right, project(&views[1], &pose, &point), &views[1].model)],
         0.05,
         3.0,
     )
@@ -227,8 +227,8 @@ fn a_stereo_pair_triangulates_its_point() {
         triangulate_from_host(
             &pose,
             [376.0, 240.0],
-            [(pose, [380.0, 240.0])],
-            &camera(),
+            &views[0].model,
+            [(pose, [380.0, 240.0], &views[0].model)],
             0.05,
             3.0
         )

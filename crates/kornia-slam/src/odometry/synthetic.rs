@@ -2,13 +2,13 @@
 //! `HeadWalk` turned into the window's z-up world, a stereo pair
 //! looking along the body's +Z, and points 2-8 m around the path.
 
-use kornia_3d::camera::PinholeCamera;
+use kornia_3d::camera::{CameraModel, PinholeCamera};
 use kornia_3d::pose::Pose3d;
 use kornia_algebra::{Mat3F64, SO3F64, Vec3F64};
 use kornia_sensors::imu::{GRAVITY_MAGNITUDE, ImuBias, ImuMeasurement, ImuNoise};
 
 use super::state::FrameId;
-use super::window::{Observation, StereoView};
+use super::window::{Observation, WindowCamera};
 use crate::inertial::nav_state::FrameNavState;
 
 pub(crate) const FRAME_DT: f64 = 0.05;
@@ -34,14 +34,14 @@ pub(crate) fn camera() -> PinholeCamera {
 }
 
 /// The left and right views of the rectified pair.
-pub(crate) fn stereo_views() -> [StereoView; 2] {
+pub(crate) fn stereo_views() -> [WindowCamera; 2] {
     [
-        StereoView {
-            camera: camera(),
+        WindowCamera {
+            model: camera().into(),
             camera_from_primary: Pose3d::IDENTITY,
         },
-        StereoView {
-            camera: camera(),
+        WindowCamera {
+            model: camera().into(),
             camera_from_primary: Pose3d::new(
                 Mat3F64::IDENTITY,
                 Vec3F64::new(-BASELINE_M, 0.0, 0.0),
@@ -156,15 +156,24 @@ impl StereoWalk {
         self.readings[k.min(self.readings.len() - 1)].accel
     }
 
-    /// Every point the left camera sees inside the border, and its right
-    /// pixel when the right camera sees it too; sorted by (camera, id).
+    /// [`Self::observations_in`] the rectified pair.
     pub(crate) fn observations(
         &self,
         frame: usize,
         noise: Option<(&mut Gauss, f64)>,
     ) -> Vec<Observation> {
+        self.observations_in(&stereo_views(), frame, noise)
+    }
+
+    /// Every point camera 0 sees inside the border, and its camera-1 pixel
+    /// when camera 1 sees it too; sorted by (camera, id).
+    pub(crate) fn observations_in(
+        &self,
+        views: &[WindowCamera; 2],
+        frame: usize,
+        noise: Option<(&mut Gauss, f64)>,
+    ) -> Vec<Observation> {
         let truth = self.truth(frame);
-        let views = stereo_views();
         let mut noise = noise;
         let mut out: Vec<Observation> = Vec::new();
         let mut right: Vec<Observation> = Vec::new();
@@ -194,7 +203,7 @@ impl StereoWalk {
     }
 }
 
-fn project(view: &StereoView, pose_cw: &Pose3d, point: &Vec3F64) -> Option<[f64; 2]> {
+fn project(view: &WindowCamera, pose_cw: &Pose3d, point: &Vec3F64) -> Option<[f64; 2]> {
     let p = view
         .camera_from_primary
         .compose(pose_cw)
@@ -202,8 +211,7 @@ fn project(view: &StereoView, pose_cw: &Pose3d, point: &Vec3F64) -> Option<[f64;
     if p.z < 0.5 {
         return None;
     }
-    let c = &view.camera;
-    let (u, v) = (c.fx * p.x / p.z + c.cx, c.fy * p.y / p.z + c.cy);
+    let [u, v] = view.model.project(&p)?.to_array();
     (u >= BORDER_PX && v >= BORDER_PX && u <= WIDTH - BORDER_PX && v <= HEIGHT - BORDER_PX)
         .then_some([u, v])
 }

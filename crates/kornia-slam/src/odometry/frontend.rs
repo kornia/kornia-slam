@@ -6,14 +6,14 @@
 use std::collections::BTreeMap;
 
 use kornia_algebra::Mat3F64;
+use kornia_factors::reprojection::undistorted_pinhole;
 use kornia_image::Image;
 
 use super::OdometryError;
 use super::config::VioTuning;
-use super::window::{Observation, StereoView};
+use super::window::{Observation, WindowCamera};
 use crate::tracking::TrackingTimings;
 use crate::tracking::flow_config::{ForwardBackward, GyroGuess, KltRetry, TrackRefill};
-use crate::tracking::flow_pool::FlowPoolError;
 use crate::tracking::flow_tracker::{
     FlowStepInput, RefillCameras, RigFlow, RigFlowCamera, RigFlowSettings,
 };
@@ -73,20 +73,25 @@ fn settings(tuning: &VioTuning, corners: usize) -> RigFlowSettings {
 }
 
 impl FlowFrontend {
+    /// The frontend of a rectified pair: both cameras undistorted pinholes.
     pub(crate) fn new(
         tuning: &VioTuning,
-        cameras: &[StereoView; 2],
+        cameras: &[WindowCamera; 2],
         corners: usize,
-    ) -> Result<Self, FlowPoolError> {
+    ) -> Result<Self, OdometryError> {
+        let [Some(left), Some(right)] = cameras.each_ref().map(|c| undistorted_pinhole(&c.model))
+        else {
+            return Err(OdometryError::NotRectified);
+        };
         let flow = RigFlow::new(
             settings(tuning, corners),
             vec![
                 RigFlowCamera {
-                    camera: cameras[0].camera.clone(),
+                    camera: left.clone(),
                     camera_from_primary: None,
                 },
                 RigFlowCamera {
-                    camera: cameras[1].camera.clone(),
+                    camera: right.clone(),
                     camera_from_primary: Some(cameras[1].camera_from_primary),
                 },
             ],
@@ -95,8 +100,8 @@ impl FlowFrontend {
             flow,
             tracks: TrackSet::with_flow_threads(1, 2).with_monotonic_ids(),
             partner: BTreeMap::new(),
-            row_gate_px: tuning.row_gate_fy_fraction * cameras[0].camera.fy,
-            max_disparity_px: (cameras[0].camera.fx
+            row_gate_px: tuning.row_gate_fy_fraction * left.fy,
+            max_disparity_px: (left.fx
                 * cameras[1].camera_from_primary.translation.length()
                 * tuning.max_inverse_distance) as f32,
             frame_idx: 0,
