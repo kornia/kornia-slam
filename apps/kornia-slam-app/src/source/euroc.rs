@@ -95,7 +95,7 @@ impl EurocSource {
         cameras: CameraSelection,
         rectification: Rectification,
     ) -> Result<Self, SourceError> {
-        let dataset = EurocDataset::open(root).map_err(SourceError::other)?;
+        let dataset = EurocDataset::open_sensors(root).map_err(SourceError::other)?;
         // Rig, like Stereo, skips left frames without a right partner, so both
         // images belong to one instant.
         let paired = cameras != CameraSelection::Mono;
