@@ -366,7 +366,7 @@ Short 86.15 (1_19, 1_20), Long 41.90 (3_17, 3_18), Low light 42.16 (4_10, 4_11),
 
 | milestone | exit line | today |
 |---|---|---|
-| L1 | hard sequences out of the wrong basin, offline chain: local mean ≥ 68.5 | 65.23 |
+| L1 | hard sequences out of the wrong basin, offline chain: local mean ≥ 68.5 | 65.23 on main; 69.66 with #400, provisional |
 | L2 | the same scores from one process, no Python: each challenge within 3 of L1 | not on-device |
 | L3 | first test-set submission, Short challenge, accepted by the evaluator | none |
 | L4 | finalisation within 10 % of the recording on 2 cores, 10 of 10 | 0 of 10 |
@@ -375,14 +375,14 @@ Short 86.15 (1_19, 1_20), Long 41.90 (3_17, 3_18), Low light 42.16 (4_10, 4_11),
 
 **LaMAria**
 
-1. Reach L1 with a correct gyro model ([#324](https://github.com/kornia/kornia-slam/issues/324)): bias walk at calibration / 10 plus the per-recording
-   gyro scale. Run on 4_11, 3_17, R_11_5cp and sequence_1_20, 3 twins each.
+1. Reach L1 with a correct gyro model ([#324](https://github.com/kornia/kornia-slam/issues/324)). [#400](https://github.com/kornia/kornia-slam/pull/400) sets the gyro bias walk
+   to calibration / 10 and moves the local mean from 65.23 to 69.66, above 68.5. It costs R_11_5cp 1.5 points and
+   R_12_10cp 2.7; the maintainer accepts that loss as a known cost. The per-recording gyro scale is closed as a score
+   lever: it matches the ground-truth fit but costs 6.5 points on sequence_1_20 and about 10 on 3_17 (one twin) ([#324](https://github.com/kornia/kornia-slam/issues/324)).
 
-   Exit, on means of 3 twins: 4_11 ≥ 39.66; R_11_5cp and sequence_1_20 each within 2 points of today
-   (as in ROADMAP.md) and not below it by more than the twin spread; projected local mean ≥ 68.5. The projection takes
-   the twin means for these four and fixed scores for the other six, which sum to 415.88: single
-   runs at calibration / 10, with sequence_1_19 at its score of today. So the four twin means must
-   sum to at least 269.12. Then the full local set confirms L1.
+   The L1 result is provisional for one sequence: sequence_1_19 has no seed in the release, and
+   `scripts/lamaria/reproduce.sh` needs one, so the mean of 10 keeps its old score of 83.78. The full local set
+   confirms L1 once a seed for sequence_1_19 exists.
 
    Two cheap checks follow, and they choose the next line of work:
    - start 4_11 from ground truth, for diagnosis only ([#289](https://github.com/kornia/kornia-slam/issues/289)). If the score stays high, the seed is
