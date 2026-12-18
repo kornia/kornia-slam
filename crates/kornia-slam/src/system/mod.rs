@@ -1652,7 +1652,7 @@ impl SlamSystem {
         images: &[&Image<u8, 1>],
         timestamp_sec: f64,
     ) -> Result<TrackingResult, ProcessError> {
-        let result =
+        let mut result =
             self.tracking_step(source, previous_image, current_image, images, timestamp_sec)?;
 
         if result.status == TrackingStatus::KeyframeAccepted
@@ -1724,7 +1724,11 @@ impl SlamSystem {
                 Some(init) => {
                     let applied = self.apply_inertial_initialization(init, start_idx);
                     match applied {
-                        Ok(applied) => self.resume_tracking_after_viba0(timestamp_sec, applied),
+                        Ok(applied) => {
+                            self.resume_tracking_after_viba0(timestamp_sec, applied);
+                            // Tracking reported this keyframe before alignment and local mapping.
+                            result.pose_world_to_cam = self.state.pose_world_to_cam;
+                        }
                         // Staying in ImuInit lets the retry throttle re-solve later.
                         Err(error) => {
                             debug_line!(self, "[imu_init] VIBA0 alignment refused: {error}");

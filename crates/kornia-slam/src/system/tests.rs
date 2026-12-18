@@ -243,6 +243,39 @@ fn wheel_input_is_ignored_without_wheels() {
 }
 
 #[test]
+fn the_initializing_frame_is_reported_in_the_aligned_world() {
+    let settings = config(CameraSelection::Stereo, true, LoopClosingMode::Disabled);
+    let mut system = SlamSystem::build(settings, stereo_imu_rig()).unwrap();
+    // Solve on the third stereo keyframe. The image drifts at constant speed
+    // while gravity along the optical axis forces a change of world frame.
+    system.keyframe_policy.min_frames_between = 1;
+    system.keyframe_policy.max_frames_between = 1;
+    let init = &mut system.inertial.initializer.config;
+    init.min_keyframes = 3;
+    init.min_time_sec = 0.08;
+    for i in 0..3 {
+        if i > 0 {
+            let mut samples = imu_samples();
+            for sample in &mut samples {
+                sample.timestamp += stamp(i - 1);
+            }
+            system.process_imu(&samples);
+        }
+        let (left, right) = (textured(4 * i), textured(4 * i + 8));
+        let frame = system.process_stereo(stamp(i), &left, &right).unwrap();
+        assert_eq!(frame.status, TrackingStatus::KeyframeAccepted);
+        assert!(frame.skip.is_none());
+        assert_eq!(system.state.imu_initialized, i == 2);
+        if system.state.imu_initialized {
+            let pose = system.keyframe_poses_of(&[i]).get(i).unwrap();
+            let delta = (pose.rotation - frame.pose_world_to_cam.rotation).to_cols_array();
+            assert!(delta.iter().all(|v| v.abs() < 1e-9));
+            assert!((pose.translation - frame.pose_world_to_cam.translation).length() < 1e-9);
+        }
+    }
+}
+
+#[test]
 fn a_trajectory_anchor_keeps_the_reference_from_tracking() {
     let mut config = config(CameraSelection::Stereo, false, LoopClosingMode::Disabled);
     let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline else {
