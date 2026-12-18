@@ -30,7 +30,7 @@ fn value(x: f64, y: f64) -> f64 {
 
 /// The texture seen shifted by `(dx, dy)`, with an optional square patch
 /// `(x0, y0, side)` replaced by another texture.
-fn image(dx: f64, dy: f64, occluded: Option<(usize, usize, usize)>) -> Image<u8, 1> {
+pub(super) fn image(dx: f64, dy: f64, occluded: Option<(usize, usize, usize)>) -> Image<u8, 1> {
     let data = (0..W * H)
         .map(|k| {
             let (x, y) = ((k % W) as f64, (k / W) as f64);
