@@ -122,15 +122,12 @@ fn landmark_block(
 ) {
     block.begin(lm.rows.iter().filter_map(|r| order.pose_offset(r.0 as i64)));
     for (state, a, b, z) in &lm.rows {
+        let Some(offset) = order.pose_offset(*state as i64) else {
+            continue;
+        };
         let pose = x[*state].fixed_rows::<6>(0).into_owned();
         let r = a * pose + b * l - z;
-        block.add_row(
-            order.pose_offset(*state as i64).map(|o| (o, a)),
-            None,
-            b,
-            &r,
-            1.0,
-        );
+        block.add_row(Some((offset, a)), None, b, &r, 1.0);
     }
 }
 
@@ -217,8 +214,17 @@ fn sequential_marginalization_is_the_batch_solve() {
             .collect();
         let mut blocks = Vec::new();
         for &i in &active {
-            landmark_block(&mut block, &order, &p.landmarks[i], &x, &l[i]);
-            block.prepare();
+            let lm = &p.landmarks[i];
+            landmark_block(&mut block, &order, lm, &x[..=k], &l[i]);
+            assert_eq!(
+                block.rows(),
+                lm.rows.iter().filter(|row| row.0 <= k).count()
+            );
+            // One 2D observation cannot constrain a 3D landmark.
+            if block.rows() < 2 {
+                continue;
+            }
+            assert!(block.prepare());
             block.eliminate_into(&mut system, 0.0, 0.0);
             blocks.push((i, block.clone()));
         }
