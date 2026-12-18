@@ -128,7 +128,8 @@ impl HiltiSource {
         if imu && rotate_180 {
             return Err(SourceError::other(ROTATED_WITH_IMU));
         }
-        let dataset = HiltiDataset::open(data_root, calibration).map_err(SourceError::other)?;
+        let dataset =
+            HiltiDataset::open_sensors(data_root, calibration).map_err(SourceError::other)?;
         let n = dataset.samples().len();
         let start = window.start_frame.min(n);
         let end = if window.max_frames > 0 {
