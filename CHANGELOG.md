@@ -16,6 +16,8 @@ the refined keyframes. New opt-in `offline_ba` knobs: gain-ratio damping, a cond
 landmark work on N `threads`, and `lambda_min`, the floor of the LM damping (default `1e-9`, unchanged
 results; must lie in (0, 1e-3]). A floor near `1e-16`, Ceres' bound, lets the solver keep moving along
 low-curvature modes. Aria recordings now apply the factory IMU clock offsets with the rectification.
+`session-build --sift-tracks` (off by default) matches SIFT between the cameras and across the keyframe lags,
+with the settings of `scripts/lamaria/sd_ref/frontend.py`, so the tracks no longer need Python and OpenCV.
 
 **Run counters in `[summary]`, and a per-frame trace.** Six counter groups now print one `[summary]` line
 each, only when the run file turns their stage on: `coast` (any non-default `tracking_loss` field), `reseed`
