@@ -9,7 +9,7 @@ from pathlib import Path
 REVIEW_ID = re.compile(r"\b(R[0-9]{1,3}|T[0-9][a-c]?|A[0-9]|G[0-9]{1,3}|card [A-Z0-9]|lane [A-Z]|pr180)\b")
 # Skip literals so that, for example, a URL or a quoted '/*' cannot start a comment.
 TOKEN = re.compile(
-    r'r(?P<hashes>#{0,255})".*?"(?P=hashes)'
+    r'''(?<![\w'])[bc]?r(?P<hashes>#{0,255})".*?"(?P=hashes)'''
     r'|"(?:[^"\\]|\\.)*"'
     r"|'(?:[^'\\\n]|\\.)'"
     r"|//[^\n]*|/\*",
@@ -43,10 +43,9 @@ def main():
     failed = False
     for name in paths.split(b"\0")[:-1]:
         path = Path(os.fsdecode(name))
-        data = path.read_bytes()
-        if b"\0" in data:
+        if path.suffix not in (".rs", ".ron"):
             continue
-        for line, review_id in review_ids(data.decode("utf-8", errors="replace")):
+        for line, review_id in review_ids(path.read_text(encoding="utf-8", errors="replace")):
             print(f"{path}:{line}: remove review ID {review_id} and keep the reason")
             failed = True
     return int(failed)

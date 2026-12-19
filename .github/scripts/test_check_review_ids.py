@@ -35,6 +35,12 @@ pr180"##; // R3
 '''
         self.assertEqual(list(review_ids(text)), [(6, "R3"), (7, "A4")])
 
+    def test_r_before_a_quote_is_not_always_a_raw_string(self):
+        # A lifetime or an identifier ending in r, then an ordinary string with an escaped quote.
+        for prefix in ("'r", "color"):
+            text = f'm!({prefix}"\\""); // R42\nlet s = "x";'
+            self.assertEqual(list(review_ids(text)), [(1, "R42")], text)
+
     def test_delimiters_inside_comments(self):
         text = '// /* R1\n/* " // T2 */ G3 /* R4 */'
         self.assertEqual(list(review_ids(text)), [(1, "R1"), (2, "T2"), (2, "R4")])
@@ -43,11 +49,13 @@ pr180"##; // R3
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             subprocess.run(["git", "init", "-q"], cwd=root, check=True)
-            for name in ("apps/code.rs", "configs/rig.ron", "other/file.rs"):
+            for name in ("apps/code.rs", "configs/rig.ron", "crates/notes.md", "other/file.rs"):
                 path = root / name
                 path.parent.mkdir()
                 path.write_text("/*\n R42\n*/", encoding="utf-8")
-            subprocess.run(["git", "add", "configs", "other"], cwd=root, check=True)
+            # Markdown has no such comments: a glob or a URL in it opens nothing.
+            (root / "crates/notes.md").write_text("crates/* has R1, see https://example.org/T1")
+            subprocess.run(["git", "add", "configs", "crates", "other"], cwd=root, check=True)
             run = subprocess.run([sys.executable, check_review_ids.__file__], cwd=root,
                                  text=True, capture_output=True)
             self.assertEqual(run.returncode, 1)
