@@ -37,7 +37,8 @@ pr180"##; // R3
 
     def test_r_before_a_quote_is_not_always_a_raw_string(self):
         # A lifetime or a plain or raw identifier ending in r, then an ordinary string with an escaped quote.
-        for prefix in ("'r", "color", "r#r"):
+        # Rust names may hold combining marks, which \w does not match.
+        for prefix in ("'r", "color", "r#r", "'a\u0301r"):
             text = f'm!({prefix}"\\""); // R42\nlet s = "x";'
             self.assertEqual(list(review_ids(text)), [(1, "R42")], text)
 
