@@ -8,6 +8,7 @@ pub mod marginalization;
 pub mod online_calibration;
 pub mod outlier_erase;
 pub mod schur;
+pub mod stereo_depth_sigma;
 pub mod visual_information;
 
 use crate::features::ScalePyramid;
@@ -21,6 +22,7 @@ use crate::mapping::ba::outlier_erase::{
     EraseCandidate, OutlierErase, OutlierLink, OutlierSelection, select_outliers,
 };
 use crate::mapping::ba::schur::{RigObservationCamera, ViBaKeyframe, ViBaParams, ViBaResult};
+use crate::mapping::ba::stereo_depth_sigma::StereoDepthSigma;
 use crate::mapping::ba::visual_information::VisualInformation;
 use crate::mapping::map::{
     BaSnapshot, BaUpdate, BaUpdateError, BaWindow, Keyframe, LocalBaMerge, LocalBaStats, Map,
@@ -66,6 +68,12 @@ pub struct LocalBaParams {
     /// Reprojection weighting by keypoint octave. Only VI-BA honours it:
     /// kornia-3d's visual-only solver has no per-observation weight.
     pub visual_information: VisualInformation,
+    /// Stereo depth residual weight; it also sets the sigma the outlier
+    /// erase tests a depth row against.
+    pub stereo_depth_sigma: StereoDepthSigma,
+    /// Baseline (m) of the rectified stereo pair, for
+    /// [`StereoDepthSigma::Disparity`]; `None` without one.
+    pub stereo_baseline_m: Option<f64>,
     /// Unlink the observations the solution rejects; VI-BA only. The solve
     /// lists them in its update, and the local-mapping worker erases them
     /// after an accepted merge: `Map::apply_ba_update` alone does not.
@@ -118,6 +126,8 @@ impl Default for LocalBaParams {
             initial_lambda: 1.0,
             newest_marginal: false,
             visual_information: VisualInformation::Unit,
+            stereo_depth_sigma: StereoDepthSigma::Fixed,
+            stereo_baseline_m: None,
             outlier_erase: OutlierErase::Off,
             boundary: BoundaryPrior::ScaledEdge,
             large_window: LargeWindow::Off,
@@ -687,6 +697,10 @@ fn run_local_inertial_ba_inner(
         camera,
         true,
         (params.visual_information, snapshot.scale_pyramid()),
+        (
+            params.stereo_depth_sigma,
+            params.stereo_baseline_m.map(|b| (b * camera.fx) as f32),
+        ),
         params.outlier_erase.is_enabled(),
     );
     let rig_views = rig_observation_cameras(snapshot.keyframes());
@@ -1449,7 +1463,8 @@ impl WindowPoints {
         camera: &PinholeCamera,
     ) -> Vec<BaObservation> {
         let unit = (VisualInformation::Unit, ScalePyramid::ORB);
-        self.observations_with_views(poses, camera, false, unit, false)
+        let fixed = (StereoDepthSigma::Fixed, None);
+        self.observations_with_views(poses, camera, false, unit, fixed, false)
             .observations
     }
 
@@ -1463,6 +1478,7 @@ impl WindowPoints {
         camera: &PinholeCamera,
         all_cameras: bool,
         (information, pyramid): (VisualInformation, ScalePyramid),
+        stereo_depth: (StereoDepthSigma, Option<f32>),
         with_links: bool,
     ) -> WindowObservations {
         let mut observations = Vec::new();
@@ -1488,7 +1504,7 @@ impl WindowPoints {
                         fixed_pose,
                         ..Default::default()
                     };
-                    observations.push(with_stereo_depth(observation, kf, desc_idx));
+                    observations.push(with_stereo_depth(observation, kf, desc_idx, stereo_depth));
                     views.push(view as u8);
                     let octave = kf.frame.features.octaves.get(desc_idx).copied();
                     if !information.is_unit() {
@@ -1541,13 +1557,16 @@ impl WindowPoints {
 }
 
 /// `observation` with the stereo depth of `kf`'s keypoint `desc_idx` attached when
-/// it has one, anchoring the BA's metric scale; otherwise a pure reprojection
-/// observation.
-fn with_stereo_depth(observation: BaObservation, kf: &Keyframe, desc_idx: usize) -> BaObservation {
+/// it has one, weighted by `model` (`bf` = focal × baseline, px·m), anchoring the
+/// BA's metric scale; otherwise a pure reprojection observation.
+fn with_stereo_depth(
+    observation: BaObservation,
+    kf: &Keyframe,
+    desc_idx: usize,
+    (model, bf): (StereoDepthSigma, Option<f32>),
+) -> BaObservation {
     match kf.frame.stereo_depth(desc_idx) {
-        Some(z) => {
-            observation.with_depth(z, (STEREO_DEPTH_REL_SIGMA * z).max(STEREO_DEPTH_MIN_SIGMA))
-        }
+        Some(z) => observation.with_depth(z, model.sigma_m(z, bf)),
         None => observation,
     }
 }

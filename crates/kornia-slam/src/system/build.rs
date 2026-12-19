@@ -143,6 +143,8 @@ impl LocalBaConfig {
             initial_lambda: self.initial_lambda,
             newest_marginal: false,
             visual_information: self.visual_information,
+            stereo_depth_sigma: self.stereo_depth_sigma,
+            stereo_baseline_m: None,
             outlier_erase: self.outlier_erase,
             boundary: self.boundary,
             large_window: self.large_window,
@@ -203,7 +205,10 @@ impl OrbConfig<'_> {
             tracking: orb.tracking,
             pose_gate: orb.tracking_loss.pose_gate,
             local_mapping: orb.mapping.execution,
-            local_ba: orb.mapping.local_ba.params(),
+            local_ba: LocalBaParams {
+                stereo_baseline_m,
+                ..orb.mapping.local_ba.params()
+            },
             growth_neighbours: orb.mapping.growth_neighbours,
             keyframe_growth: orb.mapping.keyframe_growth,
             growth_min_baseline_ratio: orb.mapping.growth_min_baseline_ratio,

@@ -384,7 +384,13 @@ fn an_oversized_session_is_refused() {
 fn the_yaw_gauge_row_is_its_residual_derivative() {
     let session = synthetic_session(0.0);
     let layout = Layout::offline(&OfflineCalibrationConfig::default(), 1);
-    let (problem, start) = Problem::new(&session, VisualInformation::Unit, &layout).unwrap();
+    let (problem, start) = Problem::new(
+        &session,
+        VisualInformation::Unit,
+        StereoDepthSigma::Fixed,
+        &layout,
+    )
+    .unwrap();
     let observers = problem.observers();
     let pairs: Vec<(usize, usize)> = super::imu_edges::build_edges(&problem)
         .iter()
@@ -599,6 +605,23 @@ fn offline_settings_are_checked_by_field() {
             ..OfflineBaConfig::default()
         },
         "offline_ba.tight_outlier_px",
+    );
+    for sigma_px in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        refused(
+            OfflineBaConfig {
+                stereo_depth_sigma: StereoDepthSigma::Disparity { sigma_px },
+                ..OfflineBaConfig::default()
+            },
+            "offline_ba.stereo_depth_sigma",
+        );
+    }
+    assert!(
+        OfflineBaConfig {
+            stereo_depth_sigma: StereoDepthSigma::Disparity { sigma_px: 0.25 },
+            ..OfflineBaConfig::default()
+        }
+        .validate()
+        .is_ok()
     );
     refused(
         OfflineBaConfig {
@@ -820,7 +843,13 @@ fn an_empty_imu_edge_model_keeps_the_bits() {
 fn bias_chunks_and_whitening_set_the_edge_information() {
     let session = synthetic_session(0.0);
     let layout = Layout::offline(&OfflineCalibrationConfig::default(), 1);
-    let (problem, start) = Problem::new(&session, VisualInformation::Unit, &layout).unwrap();
+    let (problem, start) = Problem::new(
+        &session,
+        VisualInformation::Unit,
+        StereoDepthSigma::Fixed,
+        &layout,
+    )
+    .unwrap();
     let edges = build_edges(&problem);
     let model = ImuEdgeModel {
         bias_chunk_sec: Some(1.0),
@@ -969,6 +998,40 @@ fn session_with_depths() -> SessionDump {
     session
 }
 
+/// `Disparity` weights each depth row by `z²·σ_d/(f·b)`, with `f·b` from the
+/// session's cameras 0 and 1; `Fixed` keeps `max(0.05·z, 0.02 m)`.
+#[test]
+fn the_depth_rows_follow_the_stereo_depth_sigma() {
+    let mut session = session_with_depths();
+    let mut second = session.rig.cameras[0].clone();
+    second.primary_from_camera.translation = [0.1, 0.0, 0.0];
+    session.rig.cameras.push(second);
+    let layout = Layout::offline(&OfflineCalibrationConfig::default(), 2);
+    let bf = (FX * 0.1) as f32;
+    for (model, sigma) in [
+        (
+            StereoDepthSigma::Fixed,
+            (|z: f32, _bf: f32| (0.05 * z).max(0.02)) as fn(f32, f32) -> f32,
+        ),
+        (
+            StereoDepthSigma::Disparity { sigma_px: 1.0 },
+            |z: f32, bf: f32| (z * z / bf).max(0.02),
+        ),
+    ] {
+        let (problem, _) = Problem::new(&session, VisualInformation::Unit, model, &layout).unwrap();
+        let mut rows = 0;
+        for (z, inv_sigma) in problem.observations.iter().filter_map(|o| o.depth) {
+            let want = 1.0 / f64::from(sigma(z as f32, bf));
+            assert!(
+                (inv_sigma - want).abs() <= 1e-5 * want,
+                "{model:?} z {z}: {inv_sigma} vs {want}"
+            );
+            rows += 1;
+        }
+        assert!(rows > 0, "{model:?}: no depth rows");
+    }
+}
+
 /// A rotation state keeps the depth rows (the depth along the turned axis is
 /// what they measure); only a focal state, which biases `f·B/d`, drops them.
 #[test]
@@ -976,7 +1039,13 @@ fn only_a_focal_state_drops_the_depth_rows() {
     let session = session_with_depths();
     let depth_rows = |calibration: OfflineCalibrationConfig| {
         let layout = Layout::offline(&calibration, 1);
-        let (problem, _) = Problem::new(&session, VisualInformation::Unit, &layout).unwrap();
+        let (problem, _) = Problem::new(
+            &session,
+            VisualInformation::Unit,
+            StereoDepthSigma::Fixed,
+            &layout,
+        )
+        .unwrap();
         let kept = problem.observations.iter().filter(|o| o.depth.is_some());
         (kept.count(), problem.observations.len())
     };
@@ -1011,7 +1080,13 @@ fn a_segment_without_imu_initialisation_gets_no_imu_edge() {
         kf.imu_initialized = k < 5;
     }
     let layout = Layout::offline(&OfflineCalibrationConfig::default(), 1);
-    let (problem, _) = Problem::new(&session, VisualInformation::Unit, &layout).unwrap();
+    let (problem, _) = Problem::new(
+        &session,
+        VisualInformation::Unit,
+        StereoDepthSigma::Fixed,
+        &layout,
+    )
+    .unwrap();
     let edges = super::imu_edges::build_edges(&problem);
     assert_eq!(edges.len(), 4);
     assert!(edges.iter().all(|e| e.to < 5));
@@ -1029,7 +1104,13 @@ fn a_keyframe_at_rest_keeps_its_velocity_and_bias() {
     session.keyframes[5].bias_gyro = [0.01, -0.02, 0.005];
     session.keyframes[5].bias_accel = [0.1, 0.0, -0.05];
     let layout = Layout::offline(&OfflineCalibrationConfig::default(), 1);
-    let (_, start) = Problem::new(&session, VisualInformation::Unit, &layout).unwrap();
+    let (_, start) = Problem::new(
+        &session,
+        VisualInformation::Unit,
+        StereoDepthSigma::Fixed,
+        &layout,
+    )
+    .unwrap();
     let kf = &start.keyframes[5];
     assert_eq!(kf.velocity, Vec3F64::ZERO);
     assert_eq!(kf.bias.gyro.to_array(), [0.01, -0.02, 0.005]);
@@ -1051,7 +1132,13 @@ fn gauge_row_count(problem: &Problem, anchor: &super::gauge::GaugeAnchor, state:
 fn a_component_without_imu_holds_rotation_and_scale() {
     let layout = Layout::offline(&OfflineCalibrationConfig::default(), 1);
     let rows = |session: &SessionDump, inertial: bool| {
-        let (problem, start) = Problem::new(session, VisualInformation::Unit, &layout).unwrap();
+        let (problem, start) = Problem::new(
+            session,
+            VisualInformation::Unit,
+            StereoDepthSigma::Fixed,
+            &layout,
+        )
+        .unwrap();
         let pairs: Vec<(usize, usize)> = super::imu_edges::build_edges(&problem)
             .iter()
             .map(|e| (e.from, e.to))
@@ -1072,7 +1159,13 @@ fn a_component_without_imu_holds_rotation_and_scale() {
 fn the_visual_gauge_rows_are_their_residual_derivatives() {
     let session = synthetic_session(0.03);
     let layout = Layout::offline(&OfflineCalibrationConfig::default(), 1);
-    let (problem, start) = Problem::new(&session, VisualInformation::Unit, &layout).unwrap();
+    let (problem, start) = Problem::new(
+        &session,
+        VisualInformation::Unit,
+        StereoDepthSigma::Fixed,
+        &layout,
+    )
+    .unwrap();
     let anchors = problem.gauge_anchors(&[], &problem.observers(), &start);
     let anchor = &anchors[0];
     assert!(anchor.holds_full_rotation() && anchor.holds_scale());
@@ -1295,7 +1388,13 @@ fn rotation_and_focal(time_slices: usize) -> OfflineCalibrationConfig {
 fn the_visual_rows_are_their_residual_derivatives() {
     let session = session_with_depths();
     let layout = Layout::offline(&rotation_and_focal(1), 1);
-    let (problem, start) = Problem::new(&session, VisualInformation::Unit, &layout).unwrap();
+    let (problem, start) = Problem::new(
+        &session,
+        VisualInformation::Unit,
+        StereoDepthSigma::Fixed,
+        &layout,
+    )
+    .unwrap();
     let problem = problem.without_kernels();
     let mut calibration = vec![0.0; layout.len];
     let theta = layout.rotation_at(0, 0).unwrap();
@@ -1321,7 +1420,13 @@ fn a_clamped_projection_has_no_depth_derivative() {
     let mut session = session_with_depths();
     session.landmarks[0].position_world = [0.0002, 0.0001, 0.0005];
     let layout = Layout::offline(&OfflineCalibrationConfig::default(), 1);
-    let (problem, start) = Problem::new(&session, VisualInformation::Unit, &layout).unwrap();
+    let (problem, start) = Problem::new(
+        &session,
+        VisualInformation::Unit,
+        StereoDepthSigma::Fixed,
+        &layout,
+    )
+    .unwrap();
     let problem = problem.without_kernels();
     let o = problem.by_landmark[0][0];
     assert_eq!(problem.observations[o].keyframe, 0);
@@ -1488,7 +1593,13 @@ fn no_imu_edge_joins_a_chain_restart() {
     let mut session = synthetic_session(0.0);
     session.keyframes[6].imu_chain_start = true;
     let layout = Layout::offline(&OfflineCalibrationConfig::default(), 1);
-    let (problem, _) = Problem::new(&session, VisualInformation::Unit, &layout).unwrap();
+    let (problem, _) = Problem::new(
+        &session,
+        VisualInformation::Unit,
+        StereoDepthSigma::Fixed,
+        &layout,
+    )
+    .unwrap();
     let edges = super::imu_edges::build_edges(&problem);
     assert_eq!(edges.len(), 7);
     assert!(edges.iter().all(|e| e.to != 6));
@@ -1581,7 +1692,13 @@ fn the_factor_nonzeros_are_counted_before_the_symbolic_factorization() {
         synthetic_session(0.03),
         sampled_session(0.03, Sampling::Rotating),
     ] {
-        let (problem, _) = Problem::new(&session, VisualInformation::Unit, &layout).unwrap();
+        let (problem, _) = Problem::new(
+            &session,
+            VisualInformation::Unit,
+            StereoDepthSigma::Fixed,
+            &layout,
+        )
+        .unwrap();
         let pairs: Vec<(usize, usize)> = super::imu_edges::build_edges(&problem)
             .iter()
             .map(|e| (e.from, e.to))
@@ -1605,7 +1722,13 @@ fn a_clamped_projection_turns_the_actual_point() {
     let mut session = session_with_depths();
     session.landmarks[0].position_world = [0.0002, 0.0001, 0.0005];
     let layout = Layout::offline(&rotation_and_focal(1), 1);
-    let (problem, start) = Problem::new(&session, VisualInformation::Unit, &layout).unwrap();
+    let (problem, start) = Problem::new(
+        &session,
+        VisualInformation::Unit,
+        StereoDepthSigma::Fixed,
+        &layout,
+    )
+    .unwrap();
     let problem = problem.without_kernels();
     let o = problem.by_landmark[0][0];
     check_observation_rows(&problem, &start, &layout, o);
@@ -1646,7 +1769,13 @@ fn only_anchor(problem: &Problem, start: &State) -> super::gauge::GaugeAnchor {
 fn a_component_seen_across_a_baseline_holds_no_scale() {
     let session = two_camera_session();
     let layout = Layout::offline(&OfflineCalibrationConfig::default(), 2);
-    let (problem, start) = Problem::new(&session, VisualInformation::Unit, &layout).unwrap();
+    let (problem, start) = Problem::new(
+        &session,
+        VisualInformation::Unit,
+        StereoDepthSigma::Fixed,
+        &layout,
+    )
+    .unwrap();
     let anchor = only_anchor(&problem, &start);
     assert!(!anchor.holds_scale());
     assert_eq!(gauge_row_count(&problem, &anchor, &start), 6);
@@ -1662,7 +1791,13 @@ fn a_component_seen_by_one_secondary_camera_holds_its_scale() {
         kf.observations.retain(|o| o.camera == 1);
     }
     let layout = Layout::offline(&OfflineCalibrationConfig::default(), 2);
-    let (problem, start) = Problem::new(&session, VisualInformation::Unit, &layout).unwrap();
+    let (problem, start) = Problem::new(
+        &session,
+        VisualInformation::Unit,
+        StereoDepthSigma::Fixed,
+        &layout,
+    )
+    .unwrap();
     let anchor = only_anchor(&problem, &start);
     assert!(anchor.holds_scale());
     assert_eq!(gauge_row_count(&problem, &anchor, &start), 7);
@@ -1678,7 +1813,13 @@ fn a_component_seen_by_one_secondary_camera_holds_its_scale() {
             o.u += 50.0;
         }
     }
-    let (problem, start) = Problem::new(&session, VisualInformation::Unit, &layout).unwrap();
+    let (problem, start) = Problem::new(
+        &session,
+        VisualInformation::Unit,
+        StereoDepthSigma::Fixed,
+        &layout,
+    )
+    .unwrap();
     assert!(!only_anchor(&problem, &start).holds_scale());
     problem.drop_outliers(&start, &layout, 10.0);
     assert!(only_anchor(&problem, &start).holds_scale());
@@ -1723,7 +1864,13 @@ fn centres_apart_only_across_keyframes_keep_the_scale_row() {
         kf.observations.retain(|o| o.camera == camera);
     }
     let layout = Layout::offline(&OfflineCalibrationConfig::default(), 2);
-    let (problem, start) = Problem::new(&session, VisualInformation::Unit, &layout).unwrap();
+    let (problem, start) = Problem::new(
+        &session,
+        VisualInformation::Unit,
+        StereoDepthSigma::Fixed,
+        &layout,
+    )
+    .unwrap();
     let anchor = only_anchor(&problem, &start);
     assert!(anchor.holds_scale());
     assert_eq!(gauge_row_count(&problem, &anchor, &start), 7);
@@ -1786,7 +1933,13 @@ fn the_conditioning_gate_drops_a_far_and_a_near_landmark() {
     add_landmark(&mut session, Vec3F64::new(0.0, 0.0, 500.0), 0..9);
     add_landmark(&mut session, Vec3F64::new(0.0, 0.0, 0.05), 0..2);
     let layout = Layout::offline(&OfflineCalibrationConfig::default(), 1);
-    let (problem, start) = Problem::new(&session, VisualInformation::Unit, &layout).unwrap();
+    let (problem, start) = Problem::new(
+        &session,
+        VisualInformation::Unit,
+        StereoDepthSigma::Fixed,
+        &layout,
+    )
+    .unwrap();
     let far = problem.drop_ill_conditioned(&start, &layout, 1.0, 0.0);
     assert_eq!(
         far,
@@ -1818,7 +1971,13 @@ fn a_landmark_with_depth_is_not_dropped_for_parallax() {
     let first = &mut session.keyframes[0];
     first.observations.last_mut().unwrap().depth = Some(500.0);
     let layout = Layout::offline(&OfflineCalibrationConfig::default(), 1);
-    let (problem, start) = Problem::new(&session, VisualInformation::Unit, &layout).unwrap();
+    let (problem, start) = Problem::new(
+        &session,
+        VisualInformation::Unit,
+        StereoDepthSigma::Fixed,
+        &layout,
+    )
+    .unwrap();
     let dropped = problem.drop_ill_conditioned(&start, &layout, 1.0, 0.0);
     assert_eq!(dropped, super::conditioning::Dropped::default());
 }

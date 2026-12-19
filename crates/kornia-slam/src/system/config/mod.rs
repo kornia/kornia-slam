@@ -11,6 +11,7 @@ use crate::loop_closure::{LoopClosingConfig, LoopGraphInformation, LoopGraphSett
 use crate::mapping::ba::marginalization::BoundaryPrior;
 use crate::mapping::ba::online_calibration::OnlineCalibrationConfig;
 use crate::mapping::ba::outlier_erase::OutlierErase;
+use crate::mapping::ba::stereo_depth_sigma::StereoDepthSigma;
 use crate::mapping::ba::visual_information::VisualInformation;
 use crate::mapping::ba::{LargeWindow, LocalBaParams};
 use crate::mapping::map::LocalBaMerge;
@@ -588,6 +589,10 @@ pub struct LocalBaConfig {
     pub initial_lambda: f64,
     /// Reprojection weight by keypoint octave; VI-BA only.
     pub visual_information: VisualInformation,
+    /// Stereo depth weight in VI-BA and its outlier erase: `Fixed`
+    /// `max(0.05·z, 0.02 m)`, or `Disparity { sigma_px }` for
+    /// `z²·σ_d/(f·b)`; needs a rectified stereo pair, else it acts as `Fixed`.
+    pub stereo_depth_sigma: StereoDepthSigma,
     /// After an accepted VI-BA merge, unlink the window observations whose
     /// residual at the solution fails ORB-SLAM3's 95 % χ² test, whitened by
     /// the keypoint's octave sigma under either `visual_information`. Needs
@@ -623,6 +628,7 @@ impl Default for LocalBaConfig {
             max_iterations: params.max_iterations,
             initial_lambda: params.initial_lambda,
             visual_information: params.visual_information,
+            stereo_depth_sigma: params.stereo_depth_sigma,
             outlier_erase: params.outlier_erase,
             boundary: params.boundary,
             large_window: params.large_window,
@@ -913,6 +919,13 @@ impl fmt::Display for SystemConfig {
                 f,
                 "  local BA: {} active keyframes, {} iterations from lambda {}, visual information {:?}",
                 ba.active_keyframes, ba.max_iterations, ba.initial_lambda, ba.visual_information,
+            )?;
+        }
+        if ba.stereo_depth_sigma != StereoDepthSigma::default() {
+            writeln!(
+                f,
+                "  local BA stereo depth sigma: {:?}",
+                ba.stereo_depth_sigma
             )?;
         }
         if ba.outlier_erase != OutlierErase::default() {

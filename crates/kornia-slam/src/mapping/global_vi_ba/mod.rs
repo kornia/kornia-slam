@@ -28,6 +28,7 @@ use kornia_sensors::imu::{ImuNoise, PreintegratedImu};
 
 use super::ba::calibration_states::{Layout, PriorRow, offline_prior_rows};
 use super::ba::online_calibration::{FocalSlicePrior, GyroIntrinsicsPrior, RotationSlicePrior};
+use super::ba::stereo_depth_sigma::StereoDepthSigma;
 use super::ba::visual_information::VisualInformation;
 use super::session::SessionDump;
 use crate::system::ConfigError;
@@ -117,6 +118,10 @@ pub struct OfflineBaConfig {
     pub trace: bool,
     /// Weights of the session's revisit edges; `None` leaves them out.
     pub revisit_edges: Option<RevisitEdgeConfig>,
+    /// Stereo depth weight, as the local VI-BA's. `Disparity` takes f·b from
+    /// the session's cameras 0 and 1. Only sessions dumped online carry
+    /// depth: a `session-build` session has none, so this does not change it.
+    pub stereo_depth_sigma: StereoDepthSigma,
 }
 
 /// A revisit edge's weights: a diagonal covariance on `[rotation;
@@ -228,6 +233,7 @@ impl Default for OfflineBaConfig {
             threads: 1,
             trace: false,
             revisit_edges: None,
+            stereo_depth_sigma: StereoDepthSigma::Fixed,
         }
     }
 }
@@ -450,7 +456,7 @@ pub fn offline_visual_inertial_ba(
     check_session(session)?;
     let layout = Layout::offline(&config.calibration, session.rig.cameras.len());
     check_dimensions(session.keyframes.len(), &layout)?;
-    let (mut problem, start) = Problem::new(session, visual, &layout)?;
+    let (mut problem, start) = Problem::new(session, visual, config.stereo_depth_sigma, &layout)?;
     if let Some(noise) = config.imu_noise {
         problem.noise = noise;
     }
