@@ -43,8 +43,8 @@ gh issue list --repo kornia/kornia-slam --search 'is:blocked'
   workflow keeps it: assigning replaces `triage`, `assignment:requested` and `status:ready`
   with it, and removing the last assignee turns it into `status:ready`. `status:blocked` and
   `status:needs-data` stay on an assigned issue and take its place.
-- `assignment:requested`: someone asked to be assigned; a core maintainer decides. No answer
-  after 14 days means not now.
+- `assignment:requested`: someone asked to be assigned and their plan fell short of the
+  rubric; it waits for a revised plan. Removed after 14 days if no one was assigned.
 - Dependencies are native GitHub "blocked by" relationships (issue sidebar, Relationships);
   they work across repositories, e.g. on a kornia-rs issue. `is:blocked` lists blocked issues.
 - `status:needs-data`: the decision needs dataset runs; a maintainer runs or schedules them.
@@ -69,11 +69,14 @@ New roadmap work uses the **Roadmap item** issue form.
 ### Ask to be assigned
 
 1. Check assignees, comments and linked PRs. Do not ask for an issue that is already assigned.
-2. Ask on the issue to be assigned, with a one-line plan. Wait until a core maintainer assigns
-   it to you; only human core maintainers assign. Asking gives no right to the issue; no answer
-   after 14 days means not now. A maintainer's agent may mark your request with
-   `assignment:requested`. It does not mark a request from someone who already holds 2 open
-   assignments, or a `good first issue` request from someone with a merged PR. A core maintainer's own PR assigns its unassigned
+2. Ask on the issue to be assigned, with a short plan that meets the
+   [plan rubric](https://github.com/kornia/.github/blob/main/CONTRIBUTING.md#ask-to-be-assigned): the files or functions it touches and the helpers it reuses, the
+   test (and for a speed claim the benchmark and machine), the part of the issue you take,
+   and any hardware the issue requires. Wait until a core maintainer or their agent assigns
+   it to you; the first request that passes wins. You need fewer than 2 open assignments and
+   fewer than 3 open PRs, and for a `good first issue` no merged PR here. Asking gives no
+   right to the issue; no answer after 14 days means not now. A plan that falls short gets
+   one line naming what is missing and the `assignment:requested` label. A core maintainer's own PR assigns its unassigned
    linked issues to them automatically.
 3. An issue assigned only to core maintainers is reserved: its description starts with
    `**Reserved for maintainer**`, and it is not open for requests or outside PRs.
