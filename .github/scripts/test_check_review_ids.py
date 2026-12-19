@@ -36,8 +36,8 @@ pr180"##; // R3
         self.assertEqual(list(review_ids(text)), [(6, "R3"), (7, "A4")])
 
     def test_r_before_a_quote_is_not_always_a_raw_string(self):
-        # A lifetime or an identifier ending in r, then an ordinary string with an escaped quote.
-        for prefix in ("'r", "color"):
+        # A lifetime or a plain or raw identifier ending in r, then an ordinary string with an escaped quote.
+        for prefix in ("'r", "color", "r#r"):
             text = f'm!({prefix}"\\""); // R42\nlet s = "x";'
             self.assertEqual(list(review_ids(text)), [(1, "R42")], text)
 

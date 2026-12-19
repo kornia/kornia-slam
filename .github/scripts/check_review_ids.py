@@ -9,7 +9,7 @@ from pathlib import Path
 REVIEW_ID = re.compile(r"\b(R[0-9]{1,3}|T[0-9][a-c]?|A[0-9]|G[0-9]{1,3}|card [A-Z0-9]|lane [A-Z]|pr180)\b")
 # Skip literals so that, for example, a URL or a quoted '/*' cannot start a comment.
 TOKEN = re.compile(
-    r'''(?<![\w'])[bc]?r(?P<hashes>#{0,255})".*?"(?P=hashes)'''
+    r'''(?<![\w'#])[bc]?r(?P<hashes>#{0,255})".*?"(?P=hashes)'''
     r'|"(?:[^"\\]|\\.)*"'
     r"|'(?:[^'\\\n]|\\.)'"
     r"|//[^\n]*|/\*",
