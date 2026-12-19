@@ -15,7 +15,9 @@ written for users of the `kornia-slam` and `kornia-sensors` crates and the
 the refined keyframes. New opt-in `offline_ba` knobs: gain-ratio damping, a conditioning gate, `fix_poses`,
 landmark work on N `threads`, and `lambda_min`, the floor of the LM damping (default `1e-9`, unchanged
 results; must lie in (0, 1e-3]). A floor near `1e-16`, Ceres' bound, lets the solver keep moving along
-low-curvature modes. Aria recordings now apply the factory IMU clock offsets with the rectification.
+low-curvature modes. `raw_fisheye_noise` (default `false`) reads sigmas and outlier thresholds in raw image
+pixels, for tracks measured on an equidistant fisheye image. Aria recordings now apply the factory IMU
+clock offsets with the rectification.
 
 **Run counters in `[summary]`, and a per-frame trace.** Six counter groups now print one `[summary]` line
 each, only when the run file turns their stage on: `coast` (any non-default `tracking_loss` field), `reseed`

@@ -1,10 +1,11 @@
-"""SLAM Dunk rebuild: RootSIFT descriptor tracks on the pinhole crops (paper Table 5).
+"""SLAM Dunk rebuild: RootSIFT descriptor tracks on the pinhole crops or the raw images (paper Table 5).
 
-usage: frontend.py DATA SEQ SEED OUT [--start S] [--end E]
+usage: frontend.py DATA SEQ SEED OUT [--start S] [--end E] [--raw]
 
 Keyframes are SEED stamps every max(0.6 s, T / 1500) inside [S, E] (s from the first cam0 image).
 Per keyframe and camera: OpenCV SIFT (900, contrast 0.006, edge 12) on the pinhole crop (`asl`,
-758x572), RootSIFT, bearings through the pinhole_calibrations K.
+758x572), RootSIFT, bearings through the pinhole_calibrations K. With --raw: on the 640x480 fisheye
+image (`asl_raw`, raw_keyframes.py), bearings through the aria_calibrations Fisheye624 model.
 Matches: same camera at keyframe lags 1, 2, 4, 8, 16, 32 and cam0-cam1 at each keyframe; mutual
 nearest neighbours, ratio 0.78, RootSIFT L2 <= 0.7; essential-matrix RANSAC at 0.004 on
 normalised rays (x/z, y/z). Union-find tracks (a track with two keypoints in one image is
@@ -22,7 +23,7 @@ sys.path.insert(0, os.path.dirname(HERE))
 import cv2
 import numpy as np
 from scipy.spatial.transform import Rotation
-from sift_tracks import body_from_cam, find, image_paths, root
+from sift_tracks import Fisheye624, body_from_cam, find, image_paths, root
 
 LAGS = (1, 2, 4, 8, 16, 32)
 RATIO, MAX_L2, RANSAC = 0.78, 0.7, 0.004
@@ -121,11 +122,16 @@ def main():
         ap.add_argument(name)
     ap.add_argument("--start", type=float, default=0.0)
     ap.add_argument("--end", type=float, default=1e9)
+    ap.add_argument("--raw", action="store_true")
     args = ap.parse_args()
     cv2.setNumThreads(2)
     data, seq = args.data, args.seq
     cal = json.load(open(f"{data}/{seq}/pinhole_calibrations/{seq}.json"))  # the crops keep the raw T_b_s
     model = [Pinhole(cal[f"cam{c}"]["params"]) for c in range(2)]
+    folder = "asl"
+    if args.raw:
+        aria = json.load(open(f"{data}/{seq}/aria_calibrations/{seq}.json"))
+        model, folder = [Fisheye624(aria[f"cam{c}"]["params"]) for c in range(2)], "asl_raw"
     cams = [body_from_cam(cal, c) for c in range(2)]
     poses = seed_poses(args.seed)
     t0 = min(int(r.split(",")[0]) for r in open(f"{data}/{seq}/asl/{seq}/aria/cam0/data.csv") if r[0].isdigit())
@@ -136,7 +142,7 @@ def main():
     kp = {"kf": [], "cam": [], "px": [], "bear": [], "size": [], "desc": []}
     span, near_plane = {}, 0  # span[(k, c)] = (first, last) global keypoint index
     for c in range(2):
-        for k, path in enumerate(image_paths(data, seq, ns, c)):
+        for k, path in enumerate(image_paths(data, seq, ns, c, folder)):
             pts, ds = sift.detectAndCompute(cv2.imread(path, cv2.IMREAD_GRAYSCALE), None)
             px = np.array([p.pt for p in pts], float).reshape(-1, 2)
             b = model[c].unproject(px) if len(px) else np.zeros((0, 3))

@@ -2,7 +2,8 @@
 
 A rebuild of the SLAM Dunk pipeline for LaMAria, used as the reference that the offline refiner
 (`kornia-slam offline-ba`) is judged against. It was written from the SLAM Dunk paper (its §3 and
-Table 5) only. No SLAM Dunk code was read: that code is AGPL. It runs on the pinhole crops only.
+Table 5) only. No SLAM Dunk code was read: that code is AGPL. It runs on the pinhole crops; the
+front end also reads the raw fisheye images (`--raw`), for our refiner only.
 
 | step | script | what it does |
 |---|---|---|
@@ -14,6 +15,10 @@ Table 5) only. No SLAM Dunk code was read: that code is AGPL. It runs on the pin
 
 `npz_extra_tracks.py` writes a front end's tracks in the `session-build --extra-tracks` format,
 so our refiner can be fed the same observations.
+
+Raw fisheye tracks (`RAW=1 ../reproduce.sh <seq>`) need the raw images at the keyframes. Download the
+recording's `.vrs`, then `raw_keyframes.py DATA SEQ VRS STAMPS` with the stamps of a crop run's
+`pgo.kf.txt`; it needs projectaria_tools. The recording can be deleted afterwards.
 
 Environment variables (`batch.sh` and `../check.sh` stop with a message when a required one is
 missing):

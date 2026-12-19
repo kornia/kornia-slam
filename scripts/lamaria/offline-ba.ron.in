@@ -1,5 +1,5 @@
 // reproduce.sh template: the offline chain's run file. `session-build` reads the source, `offline-ba`
-// the offline_ba block. @SEQ@ and @DATA@ are filled in.
+// the offline_ba block. @SEQ@, @DATA@ and @RAW@ are filled in.
 // 1000 iterations, gain-ratio damping down to lambda_min 1e-16 (Ceres' bound), no camera-state
 // reintegration, 2 threads, revisit edges at the reference BA's weights, camera rotation and focal states.
 (
@@ -23,6 +23,7 @@
         lambda_min: 1e-16,
         reintegrate_for_camera_states: false,
         threads: 2,
+        raw_fisheye_noise: @RAW@,
         revisit_edges: Some((sigma_rot_deg: 0.2864788975654116, sigma_trans_m: 0.15, cauchy_scale: 1.0)),
         calibration: (
             camera_rotation: Some((step_sigma_deg: 0.05, value_sigma_deg: 1.0)),

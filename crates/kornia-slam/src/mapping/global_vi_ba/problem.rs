@@ -202,6 +202,19 @@ pub(super) struct Camera {
     pub(super) centre: Vec3F64,
 }
 
+impl Camera {
+    /// Pixels of an equidistant fisheye image per pinhole pixel at `pixel`,
+    /// both of this focal: the geometric mean of the radial `cos²θ` and the
+    /// tangential `θ / tan θ`, at `θ` from the axis.
+    pub(super) fn fisheye_pixels_per_pinhole_pixel(&self, pixel: [f64; 2]) -> f64 {
+        let tan = ((pixel[0] - self.cx) / self.fx).hypot((pixel[1] - self.cy) / self.fy);
+        if tan < 1e-6 {
+            return 1.0;
+        }
+        (tan.atan() / (tan * (1.0 + tan * tan))).sqrt()
+    }
+}
+
 /// A keyframe's 15-DoF state: `T_bw`, world velocity (m/s) and IMU bias.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct KeyframeState {
@@ -268,6 +281,8 @@ pub(super) struct Observation {
     pub(super) pixel: [f64; 2],
     /// `1 / σ_px` of its octave.
     pub(super) inv_sigma: f64,
+    /// Image pixels per pixel of `pixel`; 1 unless the image was a fisheye.
+    pub(super) image_scale: f64,
     /// Primary-camera stereo depth (m) and its `1 / σ`.
     pub(super) depth: Option<(f64, f64)>,
     /// Cleared once an outlier stage drops it; it never comes back.
@@ -599,15 +614,24 @@ impl<'a> Problem<'a> {
         poses
     }
 
-    /// Reprojection error (px) at `state`; infinite behind the camera.
-    fn pixel_error(&self, o: usize, state: &State, layout: &Layout) -> f64 {
+    /// Read the sigmas and outlier thresholds in raw fisheye pixels.
+    pub(super) fn use_raw_fisheye_noise(&mut self) {
+        for obs in &mut self.observations {
+            let scale = self.cameras[obs.camera].fisheye_pixels_per_pinhole_pixel(obs.pixel);
+            obs.image_scale = scale;
+            obs.inv_sigma *= scale;
+        }
+    }
+
+    /// Reprojection error (image px) at `state`; infinite behind the camera.
+    pub(super) fn pixel_error(&self, o: usize, state: &State, layout: &Layout) -> f64 {
         let obs = &self.observations[o];
         let projection = self.project(obs, state, layout);
         if projection.point_cam.z < 0.0 {
             return f64::INFINITY;
         }
         let ([du, dv], _) = Self::residuals(obs, &projection);
-        du.hypot(dv)
+        du.hypot(dv) * obs.image_scale
     }
 
     pub(super) fn observation_cost(&self, o: usize, state: &State, layout: &Layout) -> f64 {
@@ -835,6 +859,7 @@ fn observations(
                 camera,
                 pixel: [f64::from(obs.u), f64::from(obs.v)],
                 inv_sigma: 1.0 / pixel_sigma,
+                image_scale: 1.0,
                 depth,
                 active: Active::new(true),
             });

@@ -683,6 +683,53 @@ fn a_cauchy_loss_caps_a_mismatch_and_landmark_costs_sum_to_the_visual_cost() {
     assert!(cauchy.report.final_terms.visual_outlier > 0.0);
 }
 
+/// The scale against finite differences of the equidistant map `r = f θ` on
+/// the pinhole plane `ρ = f tan θ`.
+#[test]
+fn the_fisheye_scale_is_the_equidistant_maps_area_scale() {
+    let session = synthetic_session(0.0);
+    let layout = Layout::offline(&OfflineCalibrationConfig::default(), 1);
+    let (problem, _) = Problem::new(&session, VisualInformation::default(), &layout).unwrap();
+    let camera = &problem.cameras[0];
+    let raw = |u: f64, v: f64| {
+        let (x, y) = ((u - CX) / FX, (v - CY) / FX);
+        let tan = x.hypot(y);
+        let k = FX * tan.atan() / tan;
+        (k * x, k * y)
+    };
+    assert_eq!(camera.fisheye_pixels_per_pinhole_pixel([CX, CY]), 1.0);
+    for (u, v) in [(CX + 90.0, CY), (CX + 400.0, CY - 200.0), (CX, CY + 1500.0)] {
+        let h = 1e-3;
+        let (a, b) = (raw(u + h, v), raw(u - h, v));
+        let (c, d) = (raw(u, v + h), raw(u, v - h));
+        let det = ((a.0 - b.0) * (c.1 - d.1) - (a.1 - b.1) * (c.0 - d.0)) / (4.0 * h * h);
+        let scale = camera.fisheye_pixels_per_pinhole_pixel([u, v]);
+        assert!((scale - det.sqrt()).abs() < 1e-6, "{scale} {}", det.sqrt());
+    }
+}
+
+/// A wide observation weighs less and passes a larger pinhole error; one on
+/// the axis keeps its weight.
+#[test]
+fn raw_fisheye_noise_scales_the_weight_and_the_error_alike() {
+    let session = synthetic_session(0.01);
+    let layout = Layout::offline(&OfflineCalibrationConfig::default(), 1);
+    let build = || Problem::new(&session, VisualInformation::default(), &layout).unwrap();
+    let (plain, state) = build();
+    let (mut raw, _) = build();
+    raw.use_raw_fisheye_noise();
+    for (o, (a, b)) in plain.observations.iter().zip(&raw.observations).enumerate() {
+        let scale = plain.cameras[a.camera].fisheye_pixels_per_pinhole_pixel(a.pixel);
+        assert!(scale <= 1.0);
+        assert_eq!(b.inv_sigma, a.inv_sigma * scale);
+        assert_eq!(
+            raw.pixel_error(o, &state, &layout),
+            plain.pixel_error(o, &state, &layout) * scale
+        );
+    }
+    assert!(raw.observations.iter().any(|obs| obs.image_scale < 0.95));
+}
+
 /// `imu_noise` replaces the session's: the session's own values give the
 /// bits of `None`, and a much tighter accel walk keeps the biases closer
 /// together on a stream whose accel bias steps half way.
