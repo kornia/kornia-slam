@@ -44,7 +44,8 @@ gh issue list --repo kornia/kornia-slam --search 'is:blocked'
   with it, and removing the last assignee turns it into `status:ready`. `status:blocked` and
   `status:needs-data` stay on an assigned issue and take its place.
 - `assignment:requested`: someone asked to be assigned and their plan fell short of the
-  rubric; it waits for a revised plan. Removed after 14 days if no one was assigned.
+  rubric; it waits for a revised plan. A maintainer removes it 14 days after it was added if
+  no one was assigned; no workflow removes it.
 - Dependencies are native GitHub "blocked by" relationships (issue sidebar, Relationships);
   they work across repositories, e.g. on a kornia-rs issue. `is:blocked` lists blocked issues.
 - `status:needs-data`: the decision needs dataset runs; a maintainer runs or schedules them.
