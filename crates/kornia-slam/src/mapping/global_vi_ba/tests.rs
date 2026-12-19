@@ -999,7 +999,7 @@ fn session_with_depths() -> SessionDump {
 }
 
 /// `Disparity` weights each depth row by `z²·σ_d/(f·b)`, with `f·b` from the
-/// session's cameras 0 and 1; `Fixed` keeps `max(0.05·z, 0.02 m)`.
+/// session's rectified pair; `Fixed` keeps `max(0.05·z, 0.02 m)`.
 #[test]
 fn the_depth_rows_follow_the_stereo_depth_sigma() {
     let mut session = session_with_depths();
@@ -1029,6 +1029,69 @@ fn the_depth_rows_follow_the_stereo_depth_sigma() {
             rows += 1;
         }
         assert!(rows > 0, "{model:?}: no depth rows");
+    }
+}
+
+/// `f·b` exists only for a rectified pair: on any other rig `Disparity`
+/// keeps the `Fixed` weights, as the local path does.
+#[test]
+fn a_rig_that_is_not_a_rectified_pair_keeps_the_fixed_depth_sigma() {
+    let base = session_with_depths();
+    let pair = |edit: fn(&mut SessionCamera)| {
+        let mut session = base.clone();
+        let mut second = session.rig.cameras[0].clone();
+        second.primary_from_camera.translation = [0.1, 0.0, 0.0];
+        edit(&mut second);
+        session.rig.cameras.push(second);
+        session
+    };
+    let mut three = pair(|_| {});
+    three.rig.cameras.push(three.rig.cameras[1].clone());
+    let rigs = [
+        ("one camera", base.clone()),
+        (
+            "vertical baseline",
+            pair(|c| c.primary_from_camera.translation = [0.0, 0.1, 0.0]),
+        ),
+        (
+            "baseline along -x",
+            pair(|c| c.primary_from_camera.translation = [-0.1, 0.0, 0.0]),
+        ),
+        (
+            "forward offset",
+            pair(|c| c.primary_from_camera.translation[2] = 0.01),
+        ),
+        (
+            "rotated",
+            pair(|c| c.primary_from_camera.rotation_xyzw = [0.0, 0.01, 0.0, 1.0]),
+        ),
+        ("other focal", pair(|c| c.fx += 1.0)),
+        ("three cameras", three),
+    ];
+    for (name, session) in rigs {
+        assert_eq!(session.rig.stereo_bf(), None, "{name}");
+        let layout = Layout::offline(
+            &OfflineCalibrationConfig::default(),
+            session.rig.cameras.len(),
+        );
+        let depth_rows = |model| {
+            let (problem, _) =
+                Problem::new(&session, VisualInformation::Unit, model, &layout).unwrap();
+            let rows: Vec<f64> = problem
+                .observations
+                .iter()
+                .filter_map(|o| o.depth)
+                .map(|d| d.1)
+                .collect();
+            rows
+        };
+        let fixed = depth_rows(StereoDepthSigma::Fixed);
+        assert!(!fixed.is_empty(), "{name}: no depth rows");
+        assert_eq!(
+            depth_rows(StereoDepthSigma::Disparity { sigma_px: 1.0 }),
+            fixed,
+            "{name}"
+        );
     }
 }
 

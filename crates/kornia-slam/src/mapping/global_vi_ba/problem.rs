@@ -796,13 +796,9 @@ fn observations(
     (visual, stereo_depth): (VisualInformation, StereoDepthSigma),
     layout: &Layout,
 ) -> Result<(Vec<Observation>, Vec<Vec<usize>>), OfflineBaError> {
-    // Focal × baseline (px·m) of the stereo pair, cameras 0 and 1.
-    let bf = session
-        .rig
-        .cameras
-        .first()
-        .zip(session.rig.cameras.get(1))
-        .map(|(c0, c1)| (c0.fx * c1.primary_from_camera.to_pose().translation.length()) as f32);
+    // Focal × baseline (px·m), only for a rectified pair: `Disparity` falls
+    // back to `Fixed` on any other rig, as on the local path.
+    let bf = session.rig.stereo_bf().map(|bf| bf as f32);
     let landmark_slot = landmark_slots(session)?;
     let pyramid = ScalePyramid {
         factor: session.scale_factor,

@@ -119,8 +119,10 @@ pub struct OfflineBaConfig {
     /// Weights of the session's revisit edges; `None` leaves them out.
     pub revisit_edges: Option<RevisitEdgeConfig>,
     /// Stereo depth weight, as the local VI-BA's. `Disparity` takes f·b from
-    /// the session's cameras 0 and 1. Only sessions dumped online carry
-    /// depth: a `session-build` session has none, so this does not change it.
+    /// [`SessionRig::stereo_bf`](crate::mapping::session::SessionRig::stereo_bf)
+    /// and acts as `Fixed` when the session's rig is not a rectified pair. Only
+    /// sessions dumped online carry depth: a `session-build` session has none,
+    /// so this does not change it.
     pub stereo_depth_sigma: StereoDepthSigma,
 }
 
