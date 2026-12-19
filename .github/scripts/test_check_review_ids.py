@@ -41,6 +41,16 @@ pr180"##; // R3
             text = f'm!({prefix}"\\""); // R42\nlet s = "x";'
             self.assertEqual(list(review_ids(text)), [(1, "R42")], text)
 
+    def test_raw_string_after_a_hash(self):
+        # In a macro a raw string may follow '#' directly. Its text is no comment, and it ends at its own quote.
+        text = 'm!(#r#"inside " // R42\nend"#); // T2'
+        self.assertEqual(list(review_ids(text)), [(2, "T2")])
+
+    def test_escaped_char_literals(self):
+        for char in (r"'\''", r"'\\'", r"'\x22'", r"'\u{22}'"):
+            text = f"[{char},'\"']; // R42\nlet s = \"x\";"
+            self.assertEqual(list(review_ids(text)), [(1, "R42")], text)
+
     def test_delimiters_inside_comments(self):
         text = '// /* R1\n/* " // T2 */ G3 /* R4 */'
         self.assertEqual(list(review_ids(text)), [(1, "R1"), (2, "T2"), (2, "R4")])
