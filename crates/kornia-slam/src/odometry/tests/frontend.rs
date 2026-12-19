@@ -6,7 +6,7 @@ use kornia_image::{Image, ImageSize};
 
 use crate::odometry::config::VioTuning;
 use crate::odometry::frontend::FlowFrontend;
-use crate::odometry::window::{Observation, StereoView};
+use crate::odometry::window::{Observation, WindowCamera};
 
 const W: usize = 752;
 const H: usize = 480;
@@ -55,15 +55,15 @@ pub(super) fn image(dx: f64, dy: f64, occluded: Option<(usize, usize, usize)>) -
     .unwrap()
 }
 
-fn views() -> [StereoView; 2] {
-    let camera = crate::odometry::synthetic::camera();
+fn views() -> [WindowCamera; 2] {
+    let camera = kornia_3d::camera::Camera::from(crate::odometry::synthetic::camera());
     [
-        StereoView {
-            camera: camera.clone(),
+        WindowCamera {
+            model: camera.clone(),
             camera_from_primary: Pose3d::IDENTITY,
         },
-        StereoView {
-            camera,
+        WindowCamera {
+            model: camera,
             camera_from_primary: Pose3d::new(Mat3F64::IDENTITY, Vec3F64::new(-0.11, 0.0, 0.0)),
         },
     ]
@@ -248,4 +248,18 @@ fn a_failed_preparation_starts_fresh_tracks() {
     let newest = before.iter().map(|o| o.landmark).max().unwrap();
     assert!(!after.is_empty());
     assert!(after.iter().all(|o| o.landmark > newest));
+}
+
+/// The flow frontend tracks along the rows of a rectified pair: a lens
+/// with distortion is an error at build, not a wrong track.
+#[test]
+fn the_frontend_refuses_a_lens_with_distortion() {
+    let mut distorted = crate::odometry::synthetic::camera();
+    distorted.k1 = -0.1;
+    let [left, mut right] = views();
+    right.model = distorted.into();
+    assert!(matches!(
+        FlowFrontend::new(&VioTuning::default(), &[left, right], 100),
+        Err(crate::odometry::OdometryError::NotRectified)
+    ));
 }

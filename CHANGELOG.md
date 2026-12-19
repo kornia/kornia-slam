@@ -10,6 +10,12 @@ written for users of the `kornia-slam` and `kornia-sensors` crates and the
 
 ## [Unreleased]
 
+**The `Vio` window holds lens-model cameras.** The window's cameras are `kornia_3d::camera::Camera`
+values, not rectified pinholes; a rectified pair gives the same bits as before. Breaking for
+`kornia-factors` users: `reprojection::anchored_residual`, `anchored_residual_and_jacobians` and
+`anchored_residual_and_jacobians_split` take `&Camera` (pass `&Camera::from(pinhole)`). `OdometryError`
+(`#[non_exhaustive]`) gains `NotRectified`.
+
 **Offline global VI-BA for whole recordings.** `offline-ba` refines a session written by the new
 `session-build` subcommand (tracks plus seed poses), and `densify` puts a pose on every tracker frame from
 the refined keyframes. New opt-in `offline_ba` knobs: gain-ratio damping, a conditioning gate, `fix_poses`,

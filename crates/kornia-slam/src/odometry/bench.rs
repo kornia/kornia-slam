@@ -133,8 +133,7 @@ impl FlowBench {
                 ])
             })
             .collect::<Result<_, ImageError>>()?;
-        let frontend = FlowFrontend::new(&VioTuning::default(), &stereo_views(), corners)
-            .map_err(OdometryError::from)?;
+        let frontend = FlowFrontend::new(&VioTuning::default(), &stereo_views(), corners)?;
         let mut bench = Self { frontend, pairs };
         bench.cycle()?;
         Ok(bench)

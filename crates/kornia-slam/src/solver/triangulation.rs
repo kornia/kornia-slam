@@ -1,10 +1,22 @@
 //! The pinhole projection matrix `K[R|t]` and Basalt's gated two-view
 //! triangulation of a host-anchored landmark.
 
-use kornia_3d::camera::PinholeCamera;
+use kornia_3d::camera::{Camera, CameraModel, PinholeCamera};
 use kornia_3d::pose::{Pose3d, triangulate_n_view_linear};
 use kornia_algebra::Vec2F64;
-use kornia_factors::reprojection::AnchoredLandmark;
+use kornia_factors::reprojection::{AnchoredLandmark, undistorted_pinhole};
+
+/// `K = I`: the DLT of a lens model's rays, at their normalized image points.
+const NORMALIZED: PinholeCamera = PinholeCamera {
+    fx: 1.0,
+    fy: 1.0,
+    cx: 0.0,
+    cy: 0.0,
+    k1: 0.0,
+    k2: 0.0,
+    p1: 0.0,
+    p2: 0.0,
+};
 
 /// `K[R|t]` of `camera` at the world-to-camera `pose_cw`, row-major 3×4.
 pub(crate) fn projection_matrix(camera: &PinholeCamera, pose_cw: &Pose3d) -> [f64; 12] {
@@ -22,32 +34,46 @@ pub(crate) fn projection_matrix(camera: &PinholeCamera, pose_cw: &Pose3d) -> [f6
     })
 }
 
+/// The `K` and image point the DLT takes for `pixel` of `camera`: an
+/// undistorted pinhole's own, else [`NORMALIZED`] and the pixel's ray
+/// divided by its depth; `None` for a ray not in front of the camera.
+fn dlt_view(camera: &Camera, pixel: [f64; 2]) -> Option<(&PinholeCamera, Vec2F64)> {
+    let pixel = Vec2F64::new(pixel[0], pixel[1]);
+    if let Some(pinhole) = undistorted_pinhole(camera) {
+        return Some((pinhole, pixel));
+    }
+    let ray = camera.unproject(&pixel)?;
+    (ray.z > 0.0).then(|| (&NORMALIZED, Vec2F64::new(ray.x / ray.z, ray.y / ray.z)))
+}
+
 /// The landmark seen at `host_pixel` by the host camera `host_cw`, from
 /// the first `other` observation whose camera centre is at least
 /// `min_baseline_m` from the host's (`sqrt_keypoint_vio.cpp:412-445`):
 /// two-view DLT, accepted when finite with `0 < ρ < max_inverse_distance`
 /// and in front of both cameras.
-/// `other` gives each candidate's world-to-camera pose and pixel, in order.
-pub(crate) fn triangulate_from_host(
+/// `other` gives each candidate's world-to-camera pose, pixel and lens, in
+/// order.
+pub(crate) fn triangulate_from_host<'a>(
     host_cw: &Pose3d,
     host_pixel: [f64; 2],
-    other: impl IntoIterator<Item = (Pose3d, [f64; 2])>,
-    camera: &PinholeCamera,
+    host_camera: &Camera,
+    other: impl IntoIterator<Item = (Pose3d, [f64; 2], &'a Camera)>,
     min_baseline_m: f64,
     max_inverse_distance: f64,
 ) -> Option<AnchoredLandmark> {
-    let host_projection = projection_matrix(camera, &Pose3d::IDENTITY);
-    for (pose_cw, pixel) in other {
+    let (host_k, host_point) = dlt_view(host_camera, host_pixel)?;
+    let host_projection = projection_matrix(host_k, &Pose3d::IDENTITY);
+    for (pose_cw, pixel, camera) in other {
         // The other camera in the host camera's frame: X_other = T · X_host.
         let other_from_host = pose_cw.compose(&host_cw.inverse());
         if other_from_host.inverse().translation.length() < min_baseline_m {
             continue;
         }
-        let pixels = [
-            Vec2F64::new(host_pixel[0], host_pixel[1]),
-            Vec2F64::new(pixel[0], pixel[1]),
-        ];
-        let projections = [host_projection, projection_matrix(camera, &other_from_host)];
+        let Some((k, point)) = dlt_view(camera, pixel) else {
+            continue;
+        };
+        let pixels = [host_point, point];
+        let projections = [host_projection, projection_matrix(k, &other_from_host)];
         let Some(point_h) = triangulate_n_view_linear(&pixels, &projections) else {
             continue;
         };
@@ -111,11 +137,15 @@ mod tests {
         };
         let right = Pose3d::new(Mat3F64::IDENTITY, Vec3F64::new(-0.11, 0.0, 0.0));
         let near = Pose3d::new(Mat3F64::IDENTITY, Vec3F64::new(-0.01, 0.0, 0.0));
+        let lens = Camera::from(cam.clone());
         let lm = triangulate_from_host(
             &Pose3d::IDENTITY,
             project(&Pose3d::IDENTITY),
-            [(near, project(&near)), (right, project(&right))],
-            &cam,
+            &lens,
+            [
+                (near, project(&near), &lens),
+                (right, project(&right), &lens),
+            ],
             0.05,
             3.0,
         )
@@ -125,8 +155,8 @@ mod tests {
             triangulate_from_host(
                 &Pose3d::IDENTITY,
                 project(&Pose3d::IDENTITY),
-                [(near, project(&near))],
-                &cam,
+                &lens,
+                [(near, project(&near), &lens)],
                 0.05,
                 3.0,
             )
@@ -142,11 +172,12 @@ mod tests {
         let cam = camera();
         let behind = Pose3d::new(Mat3F64::IDENTITY, Vec3F64::new(0.1, 0.0, -5.0));
         let pixel = [cam.cx - 0.1 * cam.fx, cam.cy];
+        let lens = Camera::from(cam.clone());
         let seed = triangulate_from_host(
             &Pose3d::IDENTITY,
             [cam.cx, cam.cy],
-            [(behind, pixel)],
-            &cam,
+            &lens,
+            [(behind, pixel, &lens)],
             0.05,
             3.0,
         );

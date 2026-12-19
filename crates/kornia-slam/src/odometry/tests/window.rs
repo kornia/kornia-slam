@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
+use kornia_3d::camera::Fisheye624Camera;
 use kornia_3d::pose::Pose3d;
 use kornia_algebra::{Mat3F64, SO3F64, Vec3F64};
 use kornia_sensors::imu::{ImuBias, ImuNoise, PreintegratedImu};
@@ -16,7 +17,7 @@ use crate::odometry::keyframes::{KeyframeCounts, MargPlan, is_keyframe, plan_mar
 use crate::odometry::linearize::{VarKind, cost};
 use crate::odometry::state::{FrameId, PoseWithLin, StateWithLin};
 use crate::odometry::synthetic::{StereoWalk, camera_to_body, gravity, stereo_views};
-use crate::odometry::window::{FrameInput, FrameReport, Observation, Window};
+use crate::odometry::window::{FrameInput, FrameReport, Observation, Window, WindowCamera};
 
 fn biased() -> ImuBias {
     ImuBias {
@@ -43,16 +44,41 @@ fn drive(
     frames: usize,
     pixel_noise: Option<f64>,
     ledger: bool,
+    each: impl FnMut(usize, &Window, &FrameReport),
+) -> Window {
+    let views = stereo_views();
+    drive_in(
+        &views,
+        walk,
+        tuning,
+        start,
+        frames,
+        pixel_noise,
+        ledger,
+        each,
+    )
+}
+
+/// [`drive`] with the walk seen by `views`.
+#[allow(clippy::too_many_arguments)]
+fn drive_in(
+    views: &[WindowCamera; 2],
+    walk: &StereoWalk,
+    tuning: &VioTuning,
+    start: usize,
+    frames: usize,
+    pixel_noise: Option<f64>,
+    ledger: bool,
     mut each: impl FnMut(usize, &Window, &FrameReport),
 ) -> Window {
-    let mut window = Window::new(tuning, stereo_views(), camera_to_body(), gravity());
+    let mut window = Window::new(tuning, views.clone(), camera_to_body(), gravity());
     if ledger {
         window.ledger = Some(Ledger::default());
     }
     let mut gauss = Gauss(0x5eed);
     for k in start..start + frames {
         let t = StereoWalk::time(k);
-        let observations = walk.observations(k, pixel_noise.map(|s| (&mut gauss, s)));
+        let observations = walk.observations_in(views, k, pixel_noise.map(|s| (&mut gauss, s)));
         let id = StereoWalk::id(k);
         let imu = if k == start {
             window.initialize(id, walk.accel_at(t)).unwrap();
@@ -753,4 +779,77 @@ fn a_stereo_landmark_counts_once_for_its_host() {
     ];
     window.add_observations(StereoWalk::id(2), &observations);
     assert_eq!(window.counts.connected.get(&lm), Some(&1));
+}
+
+/// A raw fisheye pair: Aria-like distortion, the second camera 0.11 m to
+/// the right and turned 10° about its y axis, so its rows do not align.
+fn fisheye_views() -> [WindowCamera; 2] {
+    let lens = Fisheye624Camera {
+        f: 300.0,
+        cx: 376.0,
+        cy: 240.0,
+        k: [0.4, -0.5, 0.3, -0.1, 0.02, -1e-3],
+        p: [1e-4, -2e-4],
+        s: [1e-4, -1e-4, 2e-4, -2e-4],
+    };
+    let turn = SO3F64::exp(Vec3F64::new(0.0, 10f64.to_radians(), 0.0)).matrix();
+    [
+        WindowCamera {
+            model: lens.into(),
+            camera_from_primary: Pose3d::IDENTITY,
+        },
+        WindowCamera {
+            model: lens.into(),
+            camera_from_primary: Pose3d::new(turn, turn * Vec3F64::new(-0.11, 0.0, 0.0)),
+        },
+    ]
+}
+
+/// The walk of [`the_synthetic_walk_recovers_bias_gravity_and_path`] seen
+/// through a non-rectified fisheye pair: the window finds the biases and
+/// gravity and holds the path as it does on the rectified pair, with
+/// landmarks triangulated and residuals taken through the lens model.
+#[test]
+fn a_non_rectified_fisheye_pair_converges() {
+    let walk = StereoWalk::new(20.0, biased(), None);
+    let (mut est, mut truth) = (Vec::new(), Vec::new());
+    let (mut failed, mut right_rows) = (0, 0);
+    let mut at_10s = None;
+    drive_in(
+        &fisheye_views(),
+        &walk,
+        &VioTuning::default(),
+        0,
+        walk.frames(),
+        Some(0.3),
+        false,
+        |k, window, report| {
+            let state = window.newest().unwrap().1.value();
+            est.push(body_position(&state));
+            truth.push(body_position(&walk.truth(k)));
+            if let Some(solve) = report.solve {
+                failed += usize::from(solve.failed);
+                right_rows += solve.rows[1];
+            }
+            if k == 200 {
+                at_10s = Some((
+                    (state.bias.accel - walk.bias.accel).length(),
+                    (state.bias.gyro - walk.bias.gyro).length(),
+                    tilt_deg(&state, &walk.truth(k)),
+                ));
+            }
+        },
+    );
+    let (accel, gyro, tilt) = at_10s.unwrap();
+    let position = aligned_last_error(&est, &truth);
+    eprintln!(
+        "fisheye: accel bias error {accel:.5} m/s², gyro {gyro:.2e} rad/s, tilt {tilt:.4} deg \
+         at 10 s; position {position:.4} m at 20 s; failed solves {failed}; right rows {right_rows}"
+    );
+    assert!(accel <= 0.01, "accel bias {accel}");
+    assert!(gyro <= 2e-4, "gyro bias {gyro}");
+    assert!(tilt <= 0.1, "tilt {tilt}");
+    assert!(position <= 0.03, "position {position}");
+    assert_eq!(failed, 0);
+    assert!(right_rows > 0);
 }
