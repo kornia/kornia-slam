@@ -8,7 +8,8 @@
 # Env: BIN (kornia-slam binary, required), RUNS (1), JOBS (1), START_FRAME (0), MAX_FRAMES (0), VOCAB,
 #      KNOBS (newline-separated knob lines), PACE=app (no flag: the app default) | none (--no-pace) |
 #      timestamps (--pace-timestamps), CPUS (taskset CPU list), TIMEOUT (900 s), DEBUG (0 | 1: --debug
-#      and KORNIA_SLAM_DEBUG=1), RUN_FLAGS (extra app flags).
+#      and KORNIA_SLAM_DEBUG=1), TRACKS_OUT (0 | 1: --tracks-out <run dir>/tracks.txt, Vio only),
+#      TRACKS_IN (--tracks-in FILE, {seq} replaced by the sequence's name), RUN_FLAGS (extra app flags).
 set -u
 if [ $# -lt 4 ]; then
   echo "usage: run.sh ARM PRESET.ron OUTDIR SEQ_DIR [SEQ_DIR ...]" >&2; exit 2
@@ -36,6 +37,14 @@ case ${DEBUG:-0} in
   *) echo "run.sh: DEBUG must be 0 or 1, got '${DEBUG}'" >&2; exit 2 ;;
 esac
 traj_out=0; has_flag --trajectory-out && traj_out=1
+case ${TRACKS_OUT:-0} in
+  0) ;;
+  1) has_flag --tracks-out || { echo "run.sh: TRACKS_OUT=1 needs --tracks-out, which $BIN does not list" >&2; exit 2; } ;;
+  *) echo "run.sh: TRACKS_OUT must be 0 or 1, got '${TRACKS_OUT}'" >&2; exit 2 ;;
+esac
+if [ -n "${TRACKS_IN:-}" ] && ! has_flag --tracks-in; then
+  echo "run.sh: TRACKS_IN needs --tracks-in, which $BIN does not list" >&2; exit 2
+fi
 taskset_cmd=(); [ -n "${CPUS:-}" ] && taskset_cmd=(taskset -c "$CPUS")
 knobs=(); [ -n "${KNOBS:-}" ] && mapfile -t knobs <<< "$KNOBS"
 md5=$(md5sum "$BIN" | cut -d' ' -f1)
@@ -60,6 +69,8 @@ one() {
   [ -n "$pace_flag" ] && flags+=("$pace_flag")
   [ -n "$debug_flag" ] && flags+=("$debug_flag")
   [ "$traj_out" = 1 ] && flags+=(--trajectory-out "$d/traj.txt")
+  [ "${TRACKS_OUT:-0}" = 1 ] && flags+=(--tracks-out "$d/tracks.txt")
+  [ -n "${TRACKS_IN:-}" ] && flags+=(--tracks-in "${TRACKS_IN//\{seq\}/$seq}")
   s0=$(date +%s)
   # shellcheck disable=SC2086
   timeout "${TIMEOUT:-900}" "${taskset_cmd[@]}" "$BIN" "${flags[@]}" ${RUN_FLAGS:-} > "$d/out.log" 2> "$d/err.log"

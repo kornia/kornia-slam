@@ -112,6 +112,30 @@ no entry for the key or no value for the metric, which are in no median.
 python scripts/eval/evaluate.py data/euroc/MH_01_easy traj.txt --rpe 1,10
 ```
 
+## Track dump and inject
+
+`TRACKS_OUT=1` makes `run.sh` pass `--tracks-out <run dir>/tracks.txt` to a `Vio` run: the tracks
+each pair gave the window. The knob `frontend: Inject` with `TRACKS_IN=FILE` (`--tracks-in`;
+`{seq}` in `FILE` becomes the sequence's directory name) replays such a file in place of the flow
+frontend. Replayed tracks give the same trajectory bits as the run that wrote them, so a track swap
+between two frontends, or with another system's tracks written in the same layout, isolates the
+tracks from the backend. A track id must name one track for the whole run: a tracker that reuses ids
+must renumber its tracks first, or the window joins two points into one landmark.
+
+```bash
+TRACKS_OUT=1 BIN=target/release/kornia-slam \
+  scripts/eval/run.sh flow configs/euroc-stereo-imu-vio.ron runs data/euroc/MH_01_easy
+KNOBS='frontend: Inject,' TRACKS_IN='runs/flow_{seq}_s0_r1/tracks.txt' BIN=target/release/kornia-slam \
+  scripts/eval/run.sh replay configs/euroc-stereo-imu-vio.ron runs data/euroc/MH_01_easy
+python scripts/eval/track_metrics.py runs/flow_*/tracks.txt
+```
+
+`track_metrics.py` writes one JSON line per file with the keys `file`, `frames`, `empty_frames`
+(frames with no track), `left` and `right` (mean tracks per frame in camera 0 and 1),
+`stereo_share` (share of camera-0 tracks that camera 1 also has), `new_left` (camera-0 tracks the
+frame before did not have), `track_frames_mean`, `_median`, `_p90` (frames a camera-0 track lives)
+and `row_px_median`, `row_px_p90` (`|y_left - y_right|` of a matched pair).
+
 ## TUM-VI
 
 The 512×512 16-bit exports in the EuRoC layout are at

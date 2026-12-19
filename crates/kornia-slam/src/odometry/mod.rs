@@ -25,7 +25,9 @@ mod system;
 mod tests;
 mod window;
 
-pub use config::{OdometryImuNoise, VioPipeline, VioTuning, VisualJacobians, corners_per_frame};
+pub use config::{
+    OdometryImuNoise, VioFrontend, VioPipeline, VioTuning, VisualJacobians, corners_per_frame,
+};
 pub use system::{VioError, VioSystem};
 
 use std::collections::VecDeque;
@@ -41,7 +43,8 @@ use crate::tracking::flow_pool::FlowPoolError;
 use crate::tracking::optical_flow::TrackSetError;
 use frontend::FlowFrontend;
 use state::FrameId;
-use window::{FrameInput, FrameReport, Observation, StereoView, Window};
+pub use window::Observation;
+use window::{FrameInput, FrameReport, StereoView, Window};
 
 /// IMU samples kept behind the latest frame, s.
 const IMU_KEEP_SEC: f64 = 1.0;
@@ -71,6 +74,14 @@ pub enum OdometryError {
     Flow(#[from] FlowPoolError),
     #[error(transparent)]
     Tracks(#[from] TrackSetError),
+    #[error("frontend: Inject takes tracks, not images")]
+    TracksExpected,
+    #[error("tracks are taken only under frontend: Inject")]
+    ImagesExpected,
+    #[error(
+        "tracks must be sorted by (camera, track) without repeats, in camera 0 or 1, at finite pixels"
+    )]
+    InvalidTracks,
 }
 
 /// The estimate after one frame: the newest state of the window.
@@ -206,7 +217,8 @@ pub struct SlidingWindowOdometry {
     imu: VecDeque<ImuMeasurement>,
     /// Timestamp (s) of the newest sample pruned from `imu`.
     imu_pruned_to: f64,
-    frontend: FlowFrontend,
+    /// `None` under `frontend: Inject`.
+    frontend: Option<FlowFrontend>,
     window: Window,
     /// Timestamp (s) of the newest frame in the window.
     last: Option<f64>,
@@ -214,6 +226,8 @@ pub struct SlidingWindowOdometry {
     segment: u32,
     started: bool,
     observations: Vec<Observation>,
+    /// Whether `observations` hold the last frame's tracks.
+    tracked: bool,
     counters: OdometryCounters,
 }
 
@@ -241,29 +255,37 @@ impl SlidingWindowOdometry {
             visual_jacobians: config.visual_jacobians,
             ..config.tuning
         };
-        let corners = corners_per_frame(left.size, tuning.detection_grid_px);
+        let corners = match config.frontend {
+            VioFrontend::Flow => Some(corners_per_frame(left.size, tuning.detection_grid_px)),
+            VioFrontend::Inject => None,
+        };
         Self::from_views(&tuning, [view(left), view(right)], t_bc, noise, corners).map(Some)
     }
 
+    /// The flow frontend refills to `corners`; `None` (injected tracks) builds none.
     fn from_views(
         tuning: &VioTuning,
         cameras: [StereoView; 2],
         t_bc: Pose3d,
         noise: ImuNoise,
-        corners: usize,
+        corners: Option<usize>,
     ) -> Result<Self, OdometryError> {
         let gravity = Vec3F64::new(0.0, 0.0, -GRAVITY_MAGNITUDE);
+        let frontend = corners
+            .map(|corners| FlowFrontend::new(tuning, &cameras, corners))
+            .transpose()?;
         Ok(Self {
             noise,
             t_bc,
             imu: VecDeque::new(),
             imu_pruned_to: f64::NEG_INFINITY,
-            frontend: FlowFrontend::new(tuning, &cameras, corners)?,
+            frontend,
             window: Window::new(tuning, cameras, t_bc, gravity),
             last: None,
             segment: 0,
             started: false,
             observations: Vec::new(),
+            tracked: false,
             counters: OdometryCounters::default(),
         })
     }
@@ -288,6 +310,12 @@ impl SlidingWindowOdometry {
         &self.counters
     }
 
+    /// The last frame's tracks, sorted by (camera, track). `None` before the
+    /// first frame, after a failed frontend and after refused tracks.
+    pub fn tracks(&self) -> Option<&[Observation]> {
+        self.tracked.then_some(self.observations.as_slice())
+    }
+
     /// The first accelerometer reading at or after `t`, else the latest.
     fn accel_at(&mut self, t: f64) -> Option<Vec3F64> {
         let samples = self.imu.make_contiguous();
@@ -310,20 +338,64 @@ impl SlidingWindowOdometry {
             return Err(OdometryError::NonFiniteTimestamp);
         }
         let started = Instant::now();
-        self.counters.frames += 1;
         let pim = self.preintegrate(timestamp_sec);
+        let Some(frontend) = self.frontend.as_mut() else {
+            return Err(OdometryError::TracksExpected);
+        };
+        self.counters.frames += 1;
         // R_cur_prev of the left camera: R_cb ΔRᵀ R_bc.
         let r_bc = self.t_bc.rotation;
         let rotation = pim
             .as_ref()
             .map(|p| r_bc.transpose() * p.delta_rotation.transpose() * r_bc);
         self.observations.clear();
+        self.tracked = false;
         self.observations
-            .extend_from_slice(self.frontend.process(left, right, rotation)?);
+            .extend_from_slice(frontend.process(left, right, rotation)?);
+        self.tracked = true;
         let flow_done = Instant::now();
         self.counters.flow.add(flow_done - started);
         self.update_frontend_counts();
+        self.estimate(timestamp_sec, pim, started, flow_done)
+    }
 
+    /// Adds one frame's tracks under `frontend: Inject`, sorted as [`Self::tracks`]
+    /// gives them; refused tracks leave the window as it was.
+    pub fn process_tracks(
+        &mut self,
+        timestamp_sec: f64,
+        tracks: &[Observation],
+    ) -> Result<OdometryOutput, OdometryError> {
+        if !timestamp_sec.is_finite() {
+            return Err(OdometryError::NonFiniteTimestamp);
+        }
+        if self.frontend.is_some() {
+            return Err(OdometryError::ImagesExpected);
+        }
+        let sorted = tracks.windows(2).all(|w| w[0].sorts_before(&w[1]));
+        if !(sorted && tracks.iter().all(Observation::is_valid)) {
+            self.tracked = false;
+            return Err(OdometryError::InvalidTracks);
+        }
+        let started = Instant::now();
+        self.counters.frames += 1;
+        let pim = self.preintegrate(timestamp_sec);
+        self.observations.clear();
+        self.observations.extend_from_slice(tracks);
+        self.tracked = true;
+        let flow_done = Instant::now();
+        self.counters.flow.add(flow_done - started);
+        self.estimate(timestamp_sec, pim, started, flow_done)
+    }
+
+    /// The window step of a frame tracked between `started` and `flow_done`.
+    fn estimate(
+        &mut self,
+        timestamp_sec: f64,
+        pim: Option<PreintegratedImu>,
+        started: Instant,
+        flow_done: Instant,
+    ) -> Result<OdometryOutput, OdometryError> {
         let observations = std::mem::take(&mut self.observations);
         let result = self.add_frame(timestamp_sec, pim, &observations);
         self.observations = observations;
@@ -432,7 +504,9 @@ impl SlidingWindowOdometry {
     }
 
     fn update_frontend_counts(&mut self) {
-        let counts = self.frontend.counts();
+        let Some(counts) = self.frontend.as_ref().map(FlowFrontend::counts) else {
+            return;
+        };
         self.counters.stereo_links = counts.stereo_links;
         self.counters.fb_rejects = counts.fb_rejects;
         self.counters.row_gate_rejects = counts.row_gate_rejects;

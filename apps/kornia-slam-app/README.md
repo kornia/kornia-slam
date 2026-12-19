@@ -75,6 +75,8 @@ kornia-slam [--config FILE] [options] [SUBCOMMAND ...]
 | `--trajectory-exclude-coasted` | Leave the inertial coasts and re-seed frames out of `--trajectory-out` and `--trajectory-smoothed`. | yes | refused |
 | `--trajectory-smoothed FILE` | Like `--trajectory-out`, written at shutdown with each frame re-anchored to its reference keyframe's final pose (ORB-SLAM3's `SaveTrajectoryEuRoC`). | yes | refused |
 | `--vio-states FILE` | Like `--trajectory-out`, each line followed by `vx vy vz bgx bgy bgz bax bay baz landmarks obs_left obs_right rows_left rows_right keyframe segment`. | refused | yes |
+| `--tracks-out FILE` | The tracks each pair gave the window: a line `frame <timestamp_ns>`, then `<camera> <track> <x_px> <y_px>` per track, in the rectified images (camera 0 left; a track has its left track's id in both cameras). A pair whose frontend failed has no `frame` line. `[summary] vio_tracks frames_written=N` counts the `frame` lines. `scripts/eval/track_metrics.py` summarizes it. | refused | yes |
+| `--tracks-in FILE` | Feeds each pair the tracks of its frame in a file of the `--tracks-out` layout (lines sorted by camera, then track; a track id names one track for the whole run and is never reused, because the window joins every observation of an id), in place of the flow frontend; a pair the file has no frame for gets no estimate (`[summary] vio_tracks untracked=N`). Needs, and is needed by, `frontend: Inject`. | refused | yes |
 | `--session-out FILE` | Records the session (keyframes, landmarks, IMU samples) for `offline-ba`; see below. | yes | refused |
 | `--trace-out FILE` | One `key=value` line per processed frame; see below. | yes | refused |
 | `--trace-frames RANGE` | Trace only some source frames; needs `--trace-out`. | yes | refused |
@@ -82,7 +84,7 @@ kornia-slam [--config FILE] [options] [SUBCOMMAND ...]
 | `--write-rig-calibration FILE` | Write the opened source's rig as a rig calibration RON, then exit. Feed it back with the run file's `rig_calibration`. | yes | yes |
 | `--no-tui`, `--debug`, `--rerun-stream` | Display; see [Visualizers](#visualizers). | yes | `--no-tui` only |
 
-On `Vio`, `--trajectory-out` and `--vio-states` write one row for every pair that gives an estimate. A refused option ends the run before any output file is opened. The messages are `pipeline Vio does not take --FLAG; score --trajectory-out instead` and `--vio-states needs pipeline: Vio(..)`.
+On `Vio`, `--trajectory-out` and `--vio-states` write one row for every pair that gives an estimate. A refused option ends the run before any output file is opened. The messages are `pipeline Vio does not take --FLAG; score --trajectory-out instead` and `--vio-states needs pipeline: Vio(..)` (likewise for `--tracks-out` and `--tracks-in`).
 
 `--trace-out FILE` writes one line per processed frame, as `key=value` fields: `frame timestamp_ns status skip kf pts frame_ms fe_ms x y z` (`x y z` in the frame of `--trajectory-out`), then the cumulative fields of the run's `[summary]` counter lines. `--trace-frames FROM..TO` keeps the source frames `FROM` to `TO - 1` (the index of the `[  idx]` status line that `--no-tui` prints); `FROM..`, `..TO` and a bare `N` also work. `--trace-frames` without `--trace-out` is an error.
 

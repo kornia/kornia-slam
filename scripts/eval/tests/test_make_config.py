@@ -105,6 +105,17 @@ class MakeConfigTest(unittest.TestCase):
         self.assertEqual(len(re.findall(r'(?<![A-Za-z0-9_])max_frames:', text)), 1)
         self.assertNotIn('start_frame: 2', text)
 
+    def test_vio_preset_opens_for_knob_lines(self):
+        r = self.make('euroc-stereo-imu-vio.ron', 'frontend: Inject,')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        code = [line.strip() for line in self.code()]
+        i = code.index('pipeline: Vio((')
+        self.assertEqual(code[i + 1:i + 3], ['frontend: Inject,', ')),'])
+
+    def test_vio_preset_without_knobs_keeps_its_pipeline_line(self):
+        self.assertEqual(self.make('euroc-stereo-imu-vio.ron').returncode, 0)
+        self.assertIn('        pipeline: Vio(()),\n', self.raw())
+
     def test_two_data_paths_exit_3(self):
         preset = os.path.join(self.tmp.name, 'two.ron')
         with open(preset, 'w') as f:

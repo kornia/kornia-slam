@@ -204,6 +204,24 @@ fn a_vio_pipeline_needs_the_imu_and_a_rectified_pair() {
     ));
 }
 
+/// `frontend: Inject` adds one header line; the default adds none (see
+/// `a_vio_pipeline_names_itself_in_the_header`).
+#[test]
+fn injected_tracks_name_themselves_in_the_header() {
+    let injected = VioPipeline {
+        frontend: VioFrontend::Inject,
+        ..VioPipeline::default()
+    };
+    let text = vio(sensors(CameraSelection::Stereo, true), injected).to_string();
+    assert_eq!(
+        text,
+        "Vio pipeline (config version 1)
+  sliding window: rectified stereo pair and IMU, visual Jacobians FirstEstimate, IMU noise from the rig
+  frontend: injected tracks
+"
+    );
+}
+
 #[test]
 fn a_vio_pipeline_names_itself_in_the_header() {
     let text = vio(
@@ -2969,6 +2987,38 @@ mod ron_files {
             orb(&absolute).loop_closing.vocabulary(),
             Some(Path::new("/weights/ORBvoc.bin"))
         );
+    }
+
+    /// `frontend` defaults to the flow frontend; `Inject` parses and
+    /// round-trips through RON.
+    #[test]
+    fn vio_frontend_parses_and_round_trips() {
+        let vio = |text: &str| {
+            let PipelineDefinition::Vio(vio) = parse(text).unwrap().pipeline else {
+                unreachable!()
+            };
+            vio
+        };
+        let pipeline = |knobs: &str| {
+            format!("(version: 1, sensors: (cameras: Stereo, imu: true), pipeline: Vio(({knobs})))")
+        };
+        assert_eq!(vio(&pipeline("")).frontend, VioFrontend::Flow);
+        assert_eq!(vio(&pipeline("frontend: Flow")), VioPipeline::default());
+        assert_eq!(
+            vio(&pipeline("frontend: Inject")).frontend,
+            VioFrontend::Inject
+        );
+        assert!(matches!(
+            parse_error(&pipeline("frontend: Replay")),
+            ron::Error::NoSuchEnumVariant { .. }
+        ));
+        let injected = VioPipeline {
+            frontend: VioFrontend::Inject,
+            ..VioPipeline::default()
+        };
+        let config = super::vio(super::sensors(CameraSelection::Stereo, true), injected);
+        assert_eq!(ron(&parse(&ron(&config)).unwrap()), ron(&config));
+        assert_eq!(vio(&ron(&config)).frontend, VioFrontend::Inject);
     }
 
     const FULL_DRIFT: &str = "Drift(odometry: (translation_m2_per_m: 0.0145, rotation_rad2_per_m: 2.7e-6, floor_m: 0.001, floor_rad: 1e-4), loop_sigma_m: 0.1, loop_sigma_rad: 0.0175, loop_cauchy_scale: 2.0)";

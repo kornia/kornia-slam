@@ -99,7 +99,7 @@ fn source_ns(frames: &[(f64, i64)], timestamp_sec: f64) -> Option<i64> {
 }
 
 /// `path` created for writing, with its parent directory.
-fn create_file(path: &Path) -> Result<BufWriter<File>, Error> {
+pub(crate) fn create_file(path: &Path) -> std::io::Result<BufWriter<File>> {
     if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
