@@ -9,11 +9,12 @@ from pathlib import Path
 REVIEW_ID = re.compile(r"\b(R[0-9]{1,3}|T[0-9][a-c]?|A[0-9]|G[0-9]{1,3}|card [A-Z0-9]|lane [A-Z]|pr180)\b")
 # Skip literals so that, for example, a URL or a quoted '/*' cannot start a comment.
 # Read names and lifetimes whole, so that a final r cannot start a raw string.
+# Outside ASCII, every character but Rust's white space (Pattern_White_Space) can be part of one.
 TOKEN = re.compile(
     r'''[bc]?r(?P<hashes>#{0,255})".*?"(?P=hashes)'''
     r'|"(?:[^"\\]|\\.)*"'
     r"|'(?:[^'\\\n]|\\.[^'\n]*)'"
-    r"|'?(?:r#)?[\w\u0080-\U0010ffff]+"
+    r"|'?(?:r#)?[\w\u0086-\u200d\u2010-\u2027\u202a-\U0010ffff]+"
     r"|//[^\n]*|/\*",
     re.DOTALL,
 )

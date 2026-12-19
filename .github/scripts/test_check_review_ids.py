@@ -42,6 +42,12 @@ pr180"##; // R3
             text = f'm!({prefix}"\\""); // R42\nlet s = "x";'
             self.assertEqual(list(review_ids(text)), [(1, "R42")], text)
 
+    def test_raw_string_after_unicode_white_space(self):
+        # Rust's white space outside ASCII ends a name, so the r after it starts a raw string.
+        for space in "\u0085\u200e\u200f\u2028\u2029":
+            text = f'm!(a{space}r#"inside " // R42\nend"#); // T2'
+            self.assertEqual(list(review_ids(text)), [(2, "T2")], ascii(space))
+
     def test_raw_string_after_a_hash(self):
         # In a macro a raw string may follow '#' directly. Its text is no comment, and it ends at its own quote.
         text = 'm!(#r#"inside " // R42\nend"#); // T2'
