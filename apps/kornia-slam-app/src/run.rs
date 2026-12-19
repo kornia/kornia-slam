@@ -4,8 +4,8 @@
 use std::time::{Duration, Instant};
 
 use kornia_3d::pose::Pose3d;
-use kornia_slam::system::SkipKind;
-use kornia_slam::trajectory::KeyframeAnchoredTrajectory;
+use kornia_slam::system::{Capture, SkipKind};
+use kornia_slam::trajectory::{KeyframeAnchoredTrajectory, TrajectoryAnchor};
 use kornia_slam::{LoopClosureEvent, ProcessError, SlamSystem, TrackingResult, TrackingStatus};
 
 use crate::pace::TimestampPacer;
@@ -54,24 +54,19 @@ impl RunOutputs {
     /// Feeds one scored frame to the trajectory writers.
     fn score(
         &mut self,
-        system: &SlamSystem,
         timestamp_ns: i64,
         pose_world_to_cam: &Pose3d,
+        anchor: Option<TrajectoryAnchor>,
     ) -> std::io::Result<()> {
         let scored = &mut self.scored;
         if let Some(writer) = scored.writer.as_mut() {
             writer.write(timestamp_ns, pose_world_to_cam)?;
         }
         if let Some((smoothed, _)) = scored.smoothed.as_mut()
+            && let Some(anchor) = anchor
             && is_finite_pose(pose_world_to_cam)
         {
-            let reference = system.current_keyframe_idx();
-            let ids: Vec<usize> = reference
-                .into_iter()
-                .chain(smoothed.last_reference())
-                .collect();
-            let poses = system.keyframe_poses_of(&ids);
-            smoothed.record(timestamp_ns, pose_world_to_cam, reference, &poses);
+            smoothed.record_anchor(timestamp_ns, anchor);
         }
         Ok(())
     }
@@ -257,16 +252,30 @@ fn step(
         recorder.record(&imu_samples);
         recorder.note_frame(timestamp_sec, timestamp_ns);
     }
-    let tracked = match right_image.as_ref() {
-        Some(right) => system.process_stereo(timestamp_sec, &image, right),
+    let images;
+    let capture = match right_image.as_ref() {
+        Some(right) => Capture::Stereo(&image, right),
         None if !rig_images.is_empty() => {
-            let images: Vec<&kornia_image::Image<u8, 1>> =
-                std::iter::once(&image).chain(&rig_images).collect();
-            system.process_rig(timestamp_sec, &images)
+            images = std::iter::once(&image)
+                .chain(&rig_images)
+                .collect::<Vec<_>>();
+            Capture::Rig(&images)
         }
-        None => system.process_image(timestamp_sec, &image),
+        None => Capture::Mono(&image),
     };
-    let result = match skip_repeated_stamp(tracked, idx, &mut report.repeated_stamps) {
+    let tracked = if let Some((trajectory, _)) = outputs.scored.smoothed.as_ref() {
+        system
+            .process_with_trajectory(timestamp_sec, capture, trajectory)
+            .map(|(result, anchor)| (result, Some(anchor)))
+    } else {
+        let tracked = match capture {
+            Capture::Mono(image) => system.process_image(timestamp_sec, image),
+            Capture::Stereo(left, right) => system.process_stereo(timestamp_sec, left, right),
+            Capture::Rig(images) => system.process_rig(timestamp_sec, images),
+        };
+        tracked.map(|result| (result, None))
+    };
+    let (result, anchor) = match skip_repeated_stamp(tracked, idx, &mut report.repeated_stamps) {
         Ok(Some(result)) => result,
         Ok(None) => return Ok(Next::Continue),
         Err(error) => {
@@ -329,9 +338,9 @@ fn step(
     outputs.trajectory.push(traj_pt);
 
     if let Next::Stop = score_frame(
-        system,
         outputs,
         &result,
+        anchor,
         timestamp_sec,
         timestamp_ns,
         report,
@@ -359,9 +368,9 @@ fn step(
 /// Feeds a scored frame to the outputs. A write error ends the loop into the
 /// report, so the session is still written and the terminal restored.
 fn score_frame(
-    system: &SlamSystem,
     outputs: &mut RunOutputs,
     result: &TrackingResult,
+    anchor: Option<TrajectoryAnchor>,
     timestamp_sec: f64,
     timestamp_ns: Option<i64>,
     report: &mut RunReport,
@@ -371,7 +380,7 @@ fn score_frame(
     }
     // Live sources have no integer stamp of their own.
     let timestamp_ns = timestamp_ns.unwrap_or_else(|| (timestamp_sec * 1e9).round() as i64);
-    let scored = outputs.score(system, timestamp_ns, &result.pose_world_to_cam);
+    let scored = outputs.score(timestamp_ns, &result.pose_world_to_cam, anchor);
     if let Err(error) = scored {
         report.error = Some(error.into());
         return Next::Stop;
@@ -764,7 +773,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_failed_trajectory_write_ends_the_loop_into_the_report() {
-        let system = mono_imu_system();
         let scored = ScoredOutputs {
             include_coasted: true,
             writer: Some(full_disk_writer()),
@@ -774,9 +782,9 @@ mod tests {
         let mut report = RunReport::default();
 
         let next = score_frame(
-            &system,
             &mut outputs,
             &tracked_at(1.0),
+            None,
             0.0,
             Some(0),
             &mut report,
