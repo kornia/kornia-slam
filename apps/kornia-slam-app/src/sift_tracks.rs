@@ -30,15 +30,13 @@ const RANSAC_THRESHOLD: f64 = 0.004;
 /// Scale step of the ORB pyramid, whose levels the session's octaves count.
 const ORB_SCALE: f64 = 1.2;
 const ORB_LEVELS: u8 = 8;
-/// Blur of SIFT octave 0, in pixels of the image.
-const SIFT_SIGMA: f64 = 1.6;
 
 fn sift_config() -> SiftConfig {
     SiftConfig {
         n_features: 900,
         contrast_threshold: 0.006,
         edge_threshold: 12.0,
-        sigma: SIFT_SIGMA,
+        sigma: 1.6,
         ..SiftConfig::default()
     }
 }
@@ -140,7 +138,8 @@ fn extract(
         .iter()
         .map(|k| Keypoint {
             pixel: Vec2F64::new(f64::from(k.x), f64::from(k.y)),
-            octave: orb_level(f64::from(k.size)),
+            // The octave is the low byte; kornia-rs packs the layer above it.
+            octave: orb_level(k.octave as i8),
         })
         .collect();
     let rays = keypoints
@@ -170,12 +169,10 @@ fn root_sift(descriptors: &mut [f32]) {
     }
 }
 
-/// The ORB pyramid level nearest the SIFT octave of a keypoint of `size`, a diameter:
-/// `2 · SIFT_SIGMA · 2^(octave + layer / 3)`.
-fn orb_level(size: f64) -> u8 {
-    let octave = (size / (2.0 * SIFT_SIGMA)).log2().floor().max(0.0);
-    let level = (octave * 2f64.ln() / ORB_SCALE.ln()).round();
-    level.min(f64::from(ORB_LEVELS - 1)) as u8
+/// The ORB pyramid level nearest a SIFT octave.
+fn orb_level(octave: i8) -> u8 {
+    let level = f64::from(octave.max(0)) * 2f64.ln() / ORB_SCALE.ln();
+    (level.round() as u8).min(ORB_LEVELS - 1)
 }
 
 /// The `(a, b)` keypoints that match and agree with one essential matrix.
@@ -271,7 +268,7 @@ mod tests {
     /// octave, with its ray and a descriptor of unit length.
     #[test]
     fn a_blob_gives_its_centre_level_and_ray() {
-        let (u, v, sigma) = (100.0, 80.0, 4.0);
+        let (u, v, sigma) = (100.0, 80.0, 8.0);
         let data = (0..WIDTH * HEIGHT)
             .map(|p| {
                 let (x, y) = ((p % WIDTH) as f64, (p / WIDTH) as f64);
@@ -286,7 +283,7 @@ mod tests {
         for (i, (keypoint, ray)) in keypoints.iter().zip(&described.rays).enumerate() {
             let Vec2F64 { x, y } = keypoint.pixel;
             assert!((x - u).hypot(y - v) < 0.1, "{keypoint:?}");
-            // 4 px is 2.5 times the blur of SIFT octave 0: octave 1, near ORB level 4.
+            // A blob of 8 px peaks in the last layer of SIFT octave 1, near ORB level 4.
             assert_eq!(keypoint.octave, 4);
             assert_eq!(*ray, Vec2F64::new((x - 160.0) / 200.0, (y - 120.0) / 210.0));
             let norm: f32 = described.descriptor(i).iter().map(|d| d * d).sum();
@@ -436,25 +433,21 @@ mod tests {
         assert_eq!(match_pair(&first, &moved), expected);
     }
 
-    /// Move one ray far enough that a different essential matrix cannot fit all 24 matches.
+    /// One ray is moved by three times the threshold of 0.004, and its match is dropped.
     #[test]
     fn a_match_off_the_epipolar_geometry_is_dropped() {
         let all: Vec<usize> = (0..24).collect();
         let mut moved = scene(&all, 0.1, 0.0);
-        moved.rays[5].y += 0.05;
+        moved.rays[9].y += 0.012;
         let pairs = match_pair(&scene(&all, 0.0, 0.0), &moved);
-        let expected: Vec<_> = same(0..24).into_iter().filter(|&(i, _)| i != 5).collect();
+        let expected: Vec<_> = same(0..24).into_iter().filter(|&(i, _)| i != 9).collect();
         assert_eq!(pairs, expected);
     }
 
     /// The levels `sift_tracks.py` gives SIFT octaves -1 to 5.
     #[test]
     fn sift_octaves_map_to_orb_levels() {
-        for part in [1.01, 1.99] {
-            let levels: Vec<u8> = (-1..6)
-                .map(|octave| orb_level(2.0 * SIFT_SIGMA * 2f64.powi(octave) * part))
-                .collect();
-            assert_eq!(levels, [0, 0, 4, 7, 7, 7, 7]);
-        }
+        let levels: Vec<u8> = (-1..6).map(orb_level).collect();
+        assert_eq!(levels, [0, 0, 4, 7, 7, 7, 7]);
     }
 }
