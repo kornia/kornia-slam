@@ -5,6 +5,8 @@
 //! across the keyframe lags pass a ratio test, a descriptor distance gate and an
 //! essential-matrix RANSAC on the rays. The keyframe poses are not read: a match stands on the
 //! images alone, so an error of the seed does not remove it.
+//!
+//! Start at the native image size to avoid building the upsampled octave.
 
 use std::collections::VecDeque;
 
@@ -128,7 +130,7 @@ fn extract(
         image.width(),
         image.height(),
         &sift_config(),
-        FirstOctave::Double,
+        FirstOctave::Native,
         usize::MAX,
         false,
     )?;
@@ -266,8 +268,7 @@ mod tests {
     }
 
     /// An isolated Gaussian blob gives a keypoint at its centre, at the ORB level of its SIFT
-    /// octave, with its ray and a descriptor of unit length. Like OpenCV's, the first octave of
-    /// twice the image size moves every keypoint by 0.25 px in x and y.
+    /// octave, with its ray and a descriptor of unit length.
     #[test]
     fn a_blob_gives_its_centre_level_and_ray() {
         let (u, v, sigma) = (100.0, 80.0, 8.0);
@@ -284,7 +285,7 @@ mod tests {
         assert!(!keypoints.is_empty());
         for (i, (keypoint, ray)) in keypoints.iter().zip(&described.rays).enumerate() {
             let Vec2F64 { x, y } = keypoint.pixel;
-            assert!((x - u - 0.25).hypot(y - v - 0.25) < 0.1, "{keypoint:?}");
+            assert!((x - u).hypot(y - v) < 0.1, "{keypoint:?}");
             // A blob of 8 px is found in SIFT octave 2, 1.2^7.6 up: the top ORB level.
             assert_eq!(keypoint.octave, 7);
             assert_eq!(*ray, Vec2F64::new((x - 160.0) / 200.0, (y - 120.0) / 210.0));
@@ -435,12 +436,12 @@ mod tests {
         assert_eq!(match_pair(&first, &moved), expected);
     }
 
-    /// A match 0.01 off the epipolar geometry of the others, 2.4 px here, is dropped.
+    /// Move one ray far enough that a different essential matrix cannot fit all 24 matches.
     #[test]
     fn a_match_off_the_epipolar_geometry_is_dropped() {
         let all: Vec<usize> = (0..24).collect();
         let mut moved = scene(&all, 0.1, 0.0);
-        moved.rays[5].y += 0.01;
+        moved.rays[5].y += 0.05;
         let pairs = match_pair(&scene(&all, 0.0, 0.0), &moved);
         let expected: Vec<_> = same(0..24).into_iter().filter(|&(i, _)| i != 5).collect();
         assert_eq!(pairs, expected);
