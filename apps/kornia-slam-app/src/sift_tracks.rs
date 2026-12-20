@@ -30,7 +30,7 @@ const RANSAC_THRESHOLD: f64 = 0.004;
 /// Scale step of the ORB pyramid, whose levels the session's octaves count.
 const ORB_SCALE: f64 = 1.2;
 const ORB_LEVELS: u8 = 8;
-/// Blur of SIFT octave 0, the unit of a keypoint's size.
+/// Blur of SIFT octave 0, in pixels of the image.
 const SIFT_SIGMA: f64 = 1.6;
 
 fn sift_config() -> SiftConfig {
@@ -170,10 +170,10 @@ fn root_sift(descriptors: &mut [f32]) {
     }
 }
 
-/// The ORB pyramid level nearest the SIFT octave of a keypoint of `size`, which is
-/// `SIFT_SIGMA · 2^(octave + layer / 3)`.
+/// The ORB pyramid level nearest the SIFT octave of a keypoint of `size`, a diameter:
+/// `2 · SIFT_SIGMA · 2^(octave + layer / 3)`.
 fn orb_level(size: f64) -> u8 {
-    let octave = (size / SIFT_SIGMA).log2().floor().max(0.0);
+    let octave = (size / (2.0 * SIFT_SIGMA)).log2().floor().max(0.0);
     let level = (octave * 2f64.ln() / ORB_SCALE.ln()).round();
     level.min(f64::from(ORB_LEVELS - 1)) as u8
 }
@@ -271,7 +271,7 @@ mod tests {
     /// octave, with its ray and a descriptor of unit length.
     #[test]
     fn a_blob_gives_its_centre_level_and_ray() {
-        let (u, v, sigma) = (100.0, 80.0, 8.0);
+        let (u, v, sigma) = (100.0, 80.0, 4.0);
         let data = (0..WIDTH * HEIGHT)
             .map(|p| {
                 let (x, y) = ((p % WIDTH) as f64, (p / WIDTH) as f64);
@@ -286,8 +286,8 @@ mod tests {
         for (i, (keypoint, ray)) in keypoints.iter().zip(&described.rays).enumerate() {
             let Vec2F64 { x, y } = keypoint.pixel;
             assert!((x - u).hypot(y - v) < 0.1, "{keypoint:?}");
-            // A blob of 8 px is found in SIFT octave 2, 1.2^7.6 up: the top ORB level.
-            assert_eq!(keypoint.octave, 7);
+            // 4 px is 2.5 times the blur of SIFT octave 0: octave 1, near ORB level 4.
+            assert_eq!(keypoint.octave, 4);
             assert_eq!(*ray, Vec2F64::new((x - 160.0) / 200.0, (y - 120.0) / 210.0));
             let norm: f32 = described.descriptor(i).iter().map(|d| d * d).sum();
             assert!((norm - 1.0).abs() < 1e-5, "{norm}");
@@ -452,7 +452,7 @@ mod tests {
     fn sift_octaves_map_to_orb_levels() {
         for part in [1.01, 1.99] {
             let levels: Vec<u8> = (-1..6)
-                .map(|octave| orb_level(SIFT_SIGMA * 2f64.powi(octave) * part))
+                .map(|octave| orb_level(2.0 * SIFT_SIGMA * 2f64.powi(octave) * part))
                 .collect();
             assert_eq!(levels, [0, 0, 4, 7, 7, 7, 7]);
         }
