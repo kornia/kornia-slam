@@ -158,6 +158,28 @@ class ReproduceTest(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
         self.assertIn('other RAW setting', r.stderr)
 
+    def test_a_config_whose_noise_does_not_fit_the_tracks_is_refused(self):
+        cam = os.path.join(self.data, 'seq_a', 'asl_raw', 'seq_a', 'aria', 'cam1')
+        os.makedirs(cam)
+        with open(os.path.join(cam, 'data.csv'), 'w') as f:
+            f.write('0,0.png\n')
+        config = os.path.join(self.tmp.name, 'custom.ron.in')
+        with open(TEMPLATE) as f:
+            template = f.read()
+        line = 'raw_fisheye_noise: @RAW@,'
+        self.assertEqual(template.count(line), 1)
+        for text, raw, code in ((f'// {line}', '1', 2), ('', '1', 2), ('raw_fisheye_noise: false,', '1', 2),
+                                ('raw_fisheye_noise: true,', '0', 2), (line, 'yes', 2),
+                                ('', '0', 0), (f'// {line}', '0', 0), (line, '1', 0)):
+            with open(config, 'w') as f:
+                f.write(template.replace(line, text))
+            out = tempfile.mkdtemp(dir=self.tmp.name)
+            r = self.run_sh(RAW=raw, CONFIG=config, OUT=out)
+            self.assertEqual(r.returncode, code, (text, raw, r.stderr))
+            if code:
+                self.assertIn('RAW must be 0 or 1', r.stderr)
+                self.assertEqual(os.listdir(out), [])
+
     def test_raw_refuses_a_folder_from_before_the_setting(self):
         cam = os.path.join(self.data, 'seq_a', 'asl_raw', 'seq_a', 'aria', 'cam1')
         os.makedirs(cam)

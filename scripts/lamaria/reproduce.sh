@@ -48,9 +48,12 @@ need_file "$BIN" "BIN (build with: cargo build --release -p kornia-slam-app)"
 need_file "$CONFIG" "CONFIG"
 if [ "$RAW" = 1 ]; then
   need_file "$LAMARIA_DATA/$seq/asl_raw/$seq/aria/cam1/data.csv" "raw keyframe images (sd_ref/raw_keyframes.py)"
-  grep -q "raw_fisheye_noise: @RAW@" "$CONFIG" || {
-    echo "reproduce.sh: RAW=1 needs raw_fisheye_noise: @RAW@ in $CONFIG" >&2; exit 2; }
 fi
+# The solver's pixel noise must fit the tracks. Only a line that starts with the setting counts, not a comment.
+noise=$(sed -n 's/^[[:space:]]*raw_fisheye_noise: *\([a-z@A-Z]*\).*/\1/p' "$CONFIG")
+case "$RAW:$noise" in 0:|0:false|0:@RAW@|1:@RAW@) ;; *)
+  echo "reproduce.sh: RAW must be 0 or 1 and fit $CONFIG: RAW=1 needs a line raw_fisheye_noise: @RAW@," \
+    "RAW=0 must not have it true (RAW=$RAW, setting '$noise')" >&2; exit 2 ;; esac
 for py in "$LAMARIA_PY" "$CV2_PY"; do
   command -v "$py" > /dev/null || { echo "reproduce.sh: not executable: $py" >&2; exit 2; }
 done
