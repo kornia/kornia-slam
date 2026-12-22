@@ -241,10 +241,10 @@ images, tracks and seeds. So we look at the inputs before the solver.
 4. **The gyro model** ([#324](https://github.com/kornia/kornia-slam/issues/324), [#288](https://github.com/kornia/kornia-slam/issues/288)). See below. Worth a few points, not the whole gap.
 5. **Learned matching**, outside our rules today. The top entry appears to use it: its family says so,
    the entry itself does not. Classical entries reach about 78 overall and 85–90 on Low light, so this
-   does not explain our 42 there.
+   does not explain our 47 there.
 
-If we matched the best mean entry's challenge scores, the five-challenge mean would gain about 9 from
-Low light, 8 from Long and 1 from Short. Part of the gap may be that the local sequences are harder
+If we matched the best mean entry's challenge scores, the five-challenge mean would gain about 8 from
+Low light, 4 from Long and 1 from Short. Part of the gap may be that the local sequences are harder
 than the test set. We cannot tell before a first submission.
 
 ### LaMAria: the four hard sequences ([#289](https://github.com/kornia/kornia-slam/issues/289))
@@ -264,11 +264,13 @@ than the test set. We cannot tell before a first submission.
    mean of 10, and the drift remains: the revisits we find today do not fix it alone.
 4. **The calibrated gyro bias walk is too loose, but a tighter one is not enough** ([#324](https://github.com/kornia/kornia-slam/issues/324)).
    - Against ground truth, the real bias drift over 300 s is 5–20x smaller than the calibration allows.
-   - A walk of calibration / 10 lifts Long from 41.90 to 60.21 and the mean of 10 from 65.23 to about
-     67.9 (sequence_1_19 held at its old score). It costs 4_11 9.1 points and R_13_15cp 3.1.
+   - A walk of calibration / 10 with `relative_cost_tolerance: 1e-9` ([#400](https://github.com/kornia/kornia-slam/pull/400)) lifts Long from 41.90 to
+     61.43 and the mean of 10 from 65.23 to 69.66 (sequence_1_19 held at its old score). It costs R_12_10cp 2.7
+     points, R_13_15cp 2.5 and R_11_5cp 1.5. At the old tolerance the solve of 4_11 stopped early, and the mean
+     was about 67.9.
    - The gyro has a real scale error of 0.1–0.3 %. Our solve finds it without ground truth, well on
-     three of four sequences and only partly on 3_17. Correcting it alone does not raise the score.
-     Both corrections together are not measured yet.
+     three of four sequences and only partly on 3_17. Correcting it does not raise the score, alone or
+     with the tighter walk.
 5. **Low light is not a sensor limit** ([#68](https://github.com/kornia/kornia-slam/issues/68)). Contrast, denoising, a higher keypoint cap and a
    shorter baseline do not close the gap for our SIFT front end, but other entries reach 85–90.
 6. **Score noise is large.** The offline solve is deterministic, but removing a random 1 % of the
@@ -377,7 +379,8 @@ Short 86.98 (1_19, 1_20), Long 61.43 (3_17, 3_18), Low light 47.38 (4_10, 4_11),
 
 1. Reach L1 with a correct gyro model ([#324](https://github.com/kornia/kornia-slam/issues/324)). [#400](https://github.com/kornia/kornia-slam/pull/400) sets the gyro bias walk
    to calibration / 10 and moves the local mean from 65.23 to 69.66, above 68.5. It costs R_11_5cp 1.5 points and
-   R_12_10cp 2.7; the maintainer accepts that loss as a known cost. The per-recording gyro scale is closed as a score
+   R_12_10cp 2.7; the maintainer accepts that loss as a known cost. R_13_15cp loses 2.5, mostly from its few control
+   points: its every-image score falls only 0.7. The per-recording gyro scale is closed as a score
    lever: it matches the ground-truth fit but costs 6.5 points on sequence_1_20 and about 10 on 3_17 (one twin) ([#324](https://github.com/kornia/kornia-slam/issues/324)).
 
    The L1 result is provisional for one sequence: sequence_1_19 has no seed in the release, and
