@@ -360,7 +360,7 @@ fn an_oversized_session_is_refused() {
                 step_sigma: 5e-4,
                 value_sigma: 0.01,
             }),
-            gyro_intrinsics: None,
+            ..OfflineCalibrationConfig::default()
         },
         ..OfflineBaConfig::default()
     };
@@ -467,6 +467,93 @@ fn a_second_outlier_round_readmits_what_a_poor_start_dropped() {
         let truth = kf.pose_cw.to_pose();
         assert!((pose.translation - truth.translation).length() < 1e-4);
     }
+}
+
+/// Adds Gaussian noise of `sigma` px to every pixel of `session` (xorshift
+/// and Box-Muller, so the test needs no crate and repeats exactly).
+fn add_pixel_noise(session: &mut SessionDump, sigma: f64) {
+    let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut uniform = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 11) as f64 / (1_u64 << 53) as f64
+    };
+    for obs in session
+        .keyframes
+        .iter_mut()
+        .flat_map(|kf| &mut kf.observations)
+    {
+        let radius = sigma * (-2.0 * (1.0 - uniform()).ln()).sqrt();
+        let angle = std::f64::consts::TAU * uniform();
+        obs.u += (radius * angle.cos()) as f32;
+        obs.v += (radius * angle.sin()) as f32;
+    }
+}
+
+/// The measured kernel is the pixels' noise at any track length, and the
+/// raw residuals' would not be: two views leave half of the noise.
+#[test]
+fn the_measured_kernel_follows_the_noise_not_the_track_length() {
+    for views in [2, 9] {
+        let mut session = synthetic_session(0.0);
+        // Each landmark keeps its first and last views, or all nine.
+        let last = session.keyframes.len() - 1;
+        for (k, kf) in session.keyframes.iter_mut().enumerate() {
+            if views == 2 && k != 0 && k != last {
+                kf.observations.clear();
+            }
+        }
+        add_pixel_noise(&mut session, 0.3);
+        let config = OfflineBaConfig {
+            outlier_rounds: 2,
+            measured_noise_last_round: true,
+            ..OfflineBaConfig::default()
+        };
+        let report = solve(&session, &config).report;
+        let sigma = report.later_rounds[0].noise_px.unwrap();
+        assert!((0.2..0.4).contains(&sigma), "{views} views: {sigma} px");
+    }
+}
+
+/// Observations 2 px off pull at full weight under the 1 px kernel; the
+/// measured noise leaves the poses nearer to the truth. The other pixels are
+/// exact: with noise on them the exact IMU stream would reward the 1 px
+/// weights, which lean on it. Without the setting nothing is measured.
+#[test]
+fn the_measured_kernel_keeps_small_mismatches_from_bending_the_poses() {
+    let mut session = synthetic_session(0.0);
+    for kf in &mut session.keyframes[5..] {
+        for obs in &mut kf.observations[..3] {
+            obs.u += 2.0;
+        }
+    }
+    let error = |measured: bool| {
+        let config = OfflineBaConfig {
+            outlier_rounds: 2,
+            measured_noise_last_round: measured,
+            ..OfflineBaConfig::default()
+        };
+        let result = solve(&session, &config);
+        assert_eq!(result.report.later_rounds[0].noise_px.is_some(), measured);
+        (result.body_poses.iter().zip(&session.keyframes))
+            .map(|(pose, kf)| (pose.translation - kf.pose_cw.to_pose().translation).length())
+            .fold(0.0, f64::max)
+    };
+    let (wide, measured) = (error(false), error(true));
+    assert!(measured < 0.5 * wide, "{measured} against {wide}");
+}
+
+#[test]
+fn the_measured_kernel_needs_a_second_round() {
+    let config = OfflineBaConfig {
+        measured_noise_last_round: true,
+        ..OfflineBaConfig::default()
+    };
+    assert!(matches!(
+        try_solve(&synthetic_session(0.0), &config),
+        Err(OfflineBaError::InvalidConfig(_))
+    ));
 }
 
 /// The report's cost terms sum to the cost, a 20 px mismatch sits past the
@@ -653,6 +740,16 @@ fn offline_settings_are_checked_by_field() {
             ..OfflineBaConfig::default()
         },
         "offline_ba.calibration.gyro_intrinsics.sigma",
+    );
+    refused(
+        OfflineBaConfig {
+            calibration: OfflineCalibrationConfig {
+                camera_lens: CameraLens::Equidistant,
+                ..OfflineCalibrationConfig::default()
+            },
+            ..OfflineBaConfig::default()
+        },
+        "offline_ba.calibration.camera_lens",
     );
     refused(
         OfflineBaConfig {
@@ -1324,13 +1421,20 @@ fn rotation_and_focal(time_slices: usize) -> OfflineCalibrationConfig {
 }
 
 /// The visual rows match central differences at a turned, rescaled camera
-/// off the truth: pose, point, rotation offset and focal.
+/// off the truth: pose, point, rotation offset and focal of either lens.
 #[test]
 fn the_visual_rows_are_their_residual_derivatives() {
+    for lens in [CameraLens::Pinhole, CameraLens::Equidistant] {
+        check_visual_rows(lens);
+    }
+}
+
+fn check_visual_rows(lens: CameraLens) {
     let session = session_with_depths();
     let layout = Layout::offline(&rotation_and_focal(1), 1);
     let (problem, start) = Problem::new(&session, VisualInformation::Unit, &layout).unwrap();
-    let problem = problem.without_kernels();
+    let mut problem = problem.without_kernels();
+    problem.use_lens(lens);
     let mut calibration = vec![0.0; layout.len];
     let theta = layout.rotation_at(0, 0).unwrap();
     calibration[theta..theta + 3].copy_from_slice(&[0.01, -0.02, 0.015]);
@@ -1345,6 +1449,40 @@ fn the_visual_rows_are_their_residual_derivatives() {
     let state = start.retracted(&dx, &landmarks, &calibration);
     for o in (0..problem.observations.len()).step_by(17) {
         check_observation_rows(&problem, &state, &layout, o);
+    }
+}
+
+/// Under the measured noise the rows are the gradient of the cost, and a small
+/// residual counts `1 / σ²` times as much as at 1 px.
+#[test]
+fn the_measured_noise_weights_the_cost_and_the_rows_alike() {
+    let session = synthetic_session(0.0);
+    let layout = Layout::offline(&OfflineCalibrationConfig::default(), 1);
+    let new = || Problem::new(&session, VisualInformation::Unit, &layout).unwrap();
+    let ((unit, start), (measured, _)) = (new(), new());
+    measured.use_measured_noise(0.25);
+    let still = vec![0.0; 15 * start.keyframes.len()];
+    let moved = |by: Vec3F64| start.retracted(&still, &vec![by; start.landmarks.len()], &[]);
+    let near = moved(Vec3F64::new(1e-5, 0.0, 0.0));
+    let ratio = measured.observation_cost_split(0, &near, &layout).0
+        / unit.observation_cost_split(0, &near, &layout).0;
+    assert!((ratio - 16.0).abs() < 1e-3, "{ratio}");
+
+    // About 1 px off: past the kernel's knee at 0.6 px.
+    let at = Vec3F64::new(0.01, -0.004, 0.0);
+    let rows = measured.linearize_observation(0, &moved(at), &layout);
+    let gradient = rows.j_point.transpose() * rows.residual;
+    for d in 0..3 {
+        let mut step = [0.0; 3];
+        step[d] = 1e-6;
+        let step = Vec3F64::from_array(step);
+        let cost = |by| measured.observation_cost_split(0, &moved(by), &layout).0;
+        let numeric = (cost(at + step) - cost(at - step)) / 2e-6;
+        assert!(
+            (numeric - gradient[d]).abs() < 1e-5 * numeric.abs().max(1.0),
+            "{d}: {numeric} against {}",
+            gradient[d]
+        );
     }
 }
 
@@ -1364,7 +1502,7 @@ fn a_clamped_projection_has_no_depth_derivative() {
 
 /// The rotating walk seen by a camera turned by `Exp(theta)` and with focal
 /// scale `1 + s`: what a drifted calibration measures.
-fn session_seen_through(theta: Vec3F64, s: f64) -> SessionDump {
+fn session_seen_through(theta: Vec3F64, s: f64, lens: CameraLens) -> SessionDump {
     let mut session = sampled_session(0.0, Sampling::Rotating);
     let landmarks = wall();
     let r_off = kornia_algebra::SO3F64::exp(theta).matrix();
@@ -1374,18 +1512,37 @@ fn session_seen_through(theta: Vec3F64, s: f64) -> SessionDump {
         let truth = Pose3d::new(r_bw, r_bw * -body_position(t));
         for obs in &mut kf.observations {
             let c = r_off * truth.transform_point(&landmarks[obs.landmark as usize]);
-            obs.u = ((1.0 + s) * FX * c.x / c.z + CX) as f32;
-            obs.v = ((1.0 + s) * FX * c.y / c.z + CY) as f32;
+            let (x, y) = (c.x / c.z, c.y / c.z);
+            let r = x.hypot(y);
+            let scale = match lens {
+                CameraLens::Equidistant if r > 0.0 => ((1.0 + s) * r.atan()).tan() / r,
+                _ => 1.0 + s,
+            };
+            obs.u = (scale * FX * x + CX) as f32;
+            obs.v = (scale * FX * y + CY) as f32;
         }
     }
     session
 }
 
-/// A 0.5° rotation offset and a +1 % focal are recovered from a zero start.
+/// A 0.5° rotation offset and a +1 % focal are recovered from a zero start,
+/// for either lens, also when a second round triangulates lost landmarks.
 #[test]
 fn a_known_rotation_offset_and_focal_are_recovered() {
+    for lens in [CameraLens::Pinhole, CameraLens::Equidistant] {
+        for outlier_rounds in [1, 2] {
+            check_rotation_and_focal_recovered(lens, outlier_rounds);
+        }
+    }
+}
+
+fn check_rotation_and_focal_recovered(lens: CameraLens, outlier_rounds: usize) {
     let theta = Vec3F64::new(1.0, 1.0, 0.0) * (0.5f64.to_radians() / 2f64.sqrt());
-    let session = session_seen_through(theta, 0.01);
+    let mut session = session_seen_through(theta, 0.01, lens);
+    if outlier_rounds > 1 {
+        // Far enough off that the first round drops every view of it.
+        session.landmarks[0].position_world[0] += 5.0;
+    }
     // Priors loose enough that the data, not the pull to zero, decide.
     let config = OfflineBaConfig {
         calibration: OfflineCalibrationConfig {
@@ -1397,11 +1554,18 @@ fn a_known_rotation_offset_and_focal_are_recovered() {
                 step_sigma: 1.0,
                 value_sigma: 1.0,
             }),
+            camera_lens: lens,
             ..rotation_and_focal(1)
         },
+        outlier_rounds,
         ..uncapped()
     };
     let report = solve(&session, &config).report;
+    assert!(
+        report.final_cost < 1e-3,
+        "{lens:?}: cost {}",
+        report.final_cost
+    );
     let (rotation, focal) = (
         report.camera_rotation_deg[0][0],
         report.camera_focal_pct[0][0],

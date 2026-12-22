@@ -436,6 +436,7 @@ mod tests {
             camera_rotation: all.camera_rotation,
             camera_focal: all.camera_focal,
             gyro_intrinsics: all.gyro_intrinsics,
+            ..OfflineCalibrationConfig::default()
         };
         let layout = Layout::offline(&offline, 2);
         assert_eq!(layout.len, 2 * 4 * 3 + 2 * 4 + 6);

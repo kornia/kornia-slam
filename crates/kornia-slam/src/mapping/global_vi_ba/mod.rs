@@ -8,12 +8,14 @@
 //! parallelism is never touched.
 
 mod conditioning;
+mod fisheye_focal;
 mod gauge;
 mod imu_edges;
 mod problem;
 mod readmission;
 mod reduced;
 mod report;
+mod reprojection_noise;
 mod revisit;
 #[cfg(test)]
 mod synthetic_walk;
@@ -76,6 +78,12 @@ pub struct OfflineBaConfig {
     /// solved states comes back, so a poor start does not decide for good
     /// which observations count. `max_iterations` bounds each round.
     pub outlier_rounds: usize,
+    /// Weight the last outlier round's reprojection residuals by the noise
+    /// measured on the round before, under a Cauchy kernel at 2.385 sigma,
+    /// instead of by 1 px. Needs `outlier_rounds` of 2 or more: a poor start
+    /// first needs the wide kernel, under which a good observation far off
+    /// still moves the poses.
+    pub measured_noise_last_round: bool,
     /// Landmark damping floor, a fraction of its largest Hessian diagonal entry.
     pub landmark_damping_floor: f64,
     /// Hold every keyframe pose at its start: only landmarks, velocities,
@@ -220,6 +228,7 @@ impl Default for OfflineBaConfig {
             tight_outlier_px: 3.0,
             tighten_from_iteration: 8,
             outlier_rounds: 1,
+            measured_noise_last_round: false,
             landmark_damping_floor: 0.01,
             fix_poses: false,
             export: OfflineExport::Solved,
@@ -239,6 +248,19 @@ impl Default for OfflineBaConfig {
     }
 }
 
+/// The lens a camera's focal state belongs to. Keypoints are measured on the
+/// rectified (pinhole) image in both cases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum CameraLens {
+    /// The focal scale zooms the rectified image.
+    #[default]
+    Pinhole,
+    /// A fisheye with the image radius `f·θ`: the focal scale zooms the raw
+    /// image, which bends the rectified one towards its edges. Heat does this.
+    Equidistant,
+}
+
 /// Calibration states the offline solve estimates; each is off when `None`.
 /// The camera states are per time slice: `value_*` priors each slice to the
 /// factory value, `step_*` the change between consecutive slices.
@@ -252,6 +274,8 @@ pub struct OfflineCalibrationConfig {
     pub camera_rotation: Option<RotationSlicePrior>,
     /// Per camera, the focal scale relative to the factory focal.
     pub camera_focal: Option<FocalSlicePrior>,
+    /// The lens whose image `camera_focal` scales.
+    pub camera_lens: CameraLens,
     /// The symmetric gyro correction `ω ← (I + S) ω`, one for the recording.
     pub gyro_intrinsics: Option<GyroIntrinsicsPrior>,
 }
@@ -262,6 +286,7 @@ impl Default for OfflineCalibrationConfig {
             time_slices: 8,
             camera_rotation: None,
             camera_focal: None,
+            camera_lens: CameraLens::Pinhole,
             gyro_intrinsics: None,
         }
     }
@@ -456,7 +481,10 @@ pub struct OutlierRound {
     /// Observations that came back, and those then past `outlier_px`.
     pub readmitted: usize,
     pub dropped_outlier: usize,
-    /// The cost before and after the observations changed.
+    /// The measured reprojection noise (px at octave 0), when the round
+    /// switched to it.
+    pub noise_px: Option<f64>,
+    /// The cost before and after the observations and the weights changed.
     pub cost_before: f64,
     pub cost_after: f64,
 }
@@ -474,6 +502,7 @@ pub fn offline_visual_inertial_ba(
     let layout = Layout::offline(&config.calibration, session.rig.cameras.len());
     check_dimensions(session.keyframes.len(), &layout)?;
     let (mut problem, start) = Problem::new(session, visual, &layout)?;
+    problem.use_lens(config.calibration.camera_lens);
     if let Some(noise) = config.imu_noise {
         problem.noise = noise;
     }
@@ -549,8 +578,9 @@ pub fn offline_visual_inertial_ba(
         report.nnz_factor = pattern.nnz_factor();
         report.covisible_median = pattern.covisible_median();
         let mut solved = solve.run(&pattern, start, pims, &mut report)?;
-        for _ in 1..config.outlier_rounds {
-            let observers = solve.readmit(&mut solved.0, &solved.1, &mut report);
+        for round in 2..=config.outlier_rounds {
+            let measure = config.measured_noise_last_round && round == config.outlier_rounds;
+            let observers = solve.readmit(&mut solved.0, &solved.1, measure, &mut report);
             let keyframes = solved.0.keyframes.len();
             let pattern = Pattern::new(keyframes, &imu_pairs, &revisit_pairs, &observers)?;
             solved = solve.run(&pattern, solved.0, solved.1, &mut report)?;
@@ -794,18 +824,27 @@ impl Solve<'_, '_> {
 
     /// Starts another outlier round at `state`: dropped observations within
     /// `outlier_px` come back, the start's gates run again, and the gauge and
-    /// `report.final_cost` follow. Returns the new observers, whose pattern
-    /// the round needs.
+    /// `report.final_cost` follow. With `measure`, the weights first change to
+    /// the noise of the observations that `state` was solved from. Returns the
+    /// new observers, whose pattern the round needs.
     fn readmit(
         &self,
         state: &mut State,
         pims: &[PreintegratedImu],
+        measure: bool,
         report: &mut OfflineBaReport,
     ) -> Vec<Vec<usize>> {
         let (problem, threshold) = (self.problem, self.config.outlier_px);
+        let noise_px = measure
+            .then(|| problem.measured_noise_px(state, self.layout))
+            .flatten();
+        if let Some(sigma_px) = noise_px {
+            problem.use_measured_noise(sigma_px);
+        }
         let mut round = OutlierRound {
             after_iteration: report.iteration_ms.len(),
             readmitted: problem.readmit(state, self.layout, threshold),
+            noise_px,
             cost_before: report.final_cost,
             ..OutlierRound::default()
         };

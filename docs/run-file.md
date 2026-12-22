@@ -305,6 +305,7 @@ What the system does while tracking is lost. `TrackingLossConfig`. Opt-in: the d
 | `tight_outlier_px` | f64 | `3.0` | The tighter threshold used from `tighten_from_iteration` on; above 0 and at most `outlier_px`. |
 | `tighten_from_iteration` | usize | `8` | First LM iteration (1-based) of the tight stage; at least 1. |
 | `outlier_rounds` | usize | `1` | Times the solve runs through its two outlier stages. Before each round after the first, every dropped observation within `outlier_px` of the solved states comes back. `max_iterations` bounds each round; at least 1. |
+| `measured_noise_last_round` | bool | `false` | Weight the last outlier round's reprojection residuals by the noise measured on the round before, under a Cauchy kernel at 2.385 sigma (95 % Gaussian efficiency), instead of by 1 px. Needs `outlier_rounds` of 2 or more. |
 | `landmark_damping_floor` | f64 | `0.01` | Landmark damping floor, a fraction of its largest Hessian diagonal entry; in `(0, 1]`. |
 | `fix_poses` | bool | `false` | Hold every keyframe pose at its start; only landmarks, velocities, biases and calibration states move. |
 | `export` | `Solved` or `FactoryRig` | `Solved` | Which body poses the solve returns. `FactoryRig`: body poses that give the primary camera's solved pose under the factory extrinsic, for an evaluator that composes body poses with the factory rig. |
@@ -312,6 +313,7 @@ What the system does while tracking is lost. `TrackingLossConfig`. Opt-in: the d
 | `calibration.time_slices` | usize | `8` | Equal time slices the recording is cut into for the camera states; in `1..=64`. |
 | `calibration.camera_rotation` | optional `(step_sigma_deg, value_sigma_deg)` | none | Per camera, the rotation of its extrinsic to the body, per slice. |
 | `calibration.camera_focal` | optional `(step_sigma, value_sigma)` | none | Per camera, the focal scale relative to the factory focal, per slice. |
+| `calibration.camera_lens` | `Pinhole` or `Equidistant` | `Pinhole` | The lens whose image `camera_focal` scales; `Equidistant` needs `camera_focal`. `Pinhole`: the rectified image. `Equidistant`: the raw image of a fisheye with radius `f·θ`, as heat does; on the rectified image the change grows towards the edges. |
 | `calibration.gyro_intrinsics` | optional `(sigma)` | none | The symmetric gyro correction `ω ← (I + S) ω`, one for the recording. |
 | `imu_noise` | optional struct of four noise densities | none | IMU noise of the solve in place of the session's. A loose bias walk absorbs a slow scale error, so a recording-level solve may want tighter walks than the datasheet's. Fields as in `Vio`'s `Explicit` noise. |
 | `reprojection_cauchy_px` | optional f64 | none | Cauchy scale (px at octave 0) on the reprojection term in place of the online Huber. Above 0. |

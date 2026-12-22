@@ -115,7 +115,7 @@ impl fmt::Display for OfflineBaReport {
             self.components, self.covisible_median, self.nnz_reduced, self.nnz_factor
         )?;
         for (k, r) in self.later_rounds.iter().enumerate() {
-            writeln!(
+            write!(
                 f,
                 "[offline_ba] round={} after_iteration={} readmitted={} dropped_outlier={} cost_before={:.6e} cost_after={:.6e}",
                 k + 2,
@@ -125,6 +125,10 @@ impl fmt::Display for OfflineBaReport {
                 r.cost_before,
                 r.cost_after
             )?;
+            if let Some(sigma) = r.noise_px {
+                write!(f, " noise_px={sigma:.4}")?;
+            }
+            writeln!(f)?;
         }
         if self.dropped_ill_conditioned > 0 {
             writeln!(
