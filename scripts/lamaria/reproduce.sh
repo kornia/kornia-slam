@@ -68,19 +68,21 @@ sed -e "s|@SEQ@|$seq|g" -e "s|@DATA@|$LAMARIA_DATA|g" -e "s|@RAW@|$raw_noise|g" 
 echo "seq=$seq sha=$(git -C "$repo" rev-parse --short HEAD) bin_md5=$(md5sum "$BIN" | cut -c1-8) cpus=$CPUS seed=$SEED"
 
 # stage <name> <output> cmd...: runs cmd pinned to CPUS unless <output> exists; logs to logs/<name>.log.
+# Sets ran to 1 if cmd ran.
 stage() {
   local name=$1 product=$2; shift 2
-  if [ -s "$product" ]; then echo "stage $name skipped (exists)"; return; fi
+  ran=0; if [ -s "$product" ]; then echo "stage $name skipped (exists)"; return; fi
   local t0; t0=$(date +%s)
   taskset -c "$CPUS" "$@" > "$out/logs/$name.log" 2>&1 || {
     echo "reproduce.sh: stage $name failed, see $out/logs/$name.log" >&2; tail -n 5 "$out/logs/$name.log" >&2; exit 1; }
-  echo "stage $name wall=$(( $(date +%s) - t0 ))s"
+  ran=1; echo "stage $name wall=$(( $(date +%s) - t0 ))s"
 }
 
 sd=$here/sd_ref
-# The front end and the tracks take their final names only once they are complete, so a killed stage runs again.
+# The front end and the tracks take their final names only once they are complete, so a killed stage runs again
+# and what it left never replaces a finished file.
 stage front "$out/front.tracks.npz" "$CV2_PY" -I "$sd/frontend.py" "$LAMARIA_DATA" "$seq" "$SEED" "$out/front.part"
-if [ -s "$out/front.part.tracks.npz" ]; then
+if [ "$ran" = 1 ]; then
   mv -f "$out/front.part.desc.npz" "$out/front.desc.npz"; mv -f "$out/front.part.tracks.npz" "$out/front.tracks.npz"
 fi
 stage revisit "$out/revisit.npz" "$CV2_PY" -I "$sd/revisit.py" "$SEED" "$out/front" "$out/revisit"
@@ -90,10 +92,10 @@ front=$out/front; tracks=$out/tracks.txt
 if [ "$RAW" = 1 ]; then
   front=$out/raw; tracks=$out/raw.tracks.txt
   stage raw-front "$out/raw.tracks.npz" "$CV2_PY" -I "$sd/frontend.py" "$LAMARIA_DATA" "$seq" "$SEED" "$out/raw.part" --raw
-  if [ -s "$out/raw.part.tracks.npz" ]; then rm -f "$out/raw.part.desc.npz"; mv -f "$out/raw.part.tracks.npz" "$out/raw.tracks.npz"; fi
+  if [ "$ran" = 1 ]; then rm -f "$out/raw.part.desc.npz"; mv -f "$out/raw.part.tracks.npz" "$out/raw.tracks.npz"; fi
 fi
 stage tracks "$tracks" "$CV2_PY" -I "$sd/npz_extra_tracks.py" "$LAMARIA_DATA" "$seq" "$front" "$tracks.part"
-if [ -s "$tracks.part" ]; then mv -f "$tracks.part" "$tracks"; fi
+if [ "$ran" = 1 ]; then mv -f "$tracks.part" "$tracks"; fi
 stage session "$out/session.cbor" "$BIN" --config "$out/run.ron" session-build --poses "$out/pgo.kf.txt" \
   --no-orb --extra-tracks "$tracks" --revisit "$out/revisit.npz" --out "$out/session.cbor"
 stage offline-ba "$out/kf.txt" "$BIN" --config "$out/run.ron" offline-ba --session "$out/session.cbor" \

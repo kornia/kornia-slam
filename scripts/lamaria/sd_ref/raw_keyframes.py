@@ -39,15 +39,19 @@ def main():
         ours = np.array(cal[f"cam{c}"]["params"], float)  # f f cu cv ...; the recording has one f
         theirs = np.array(device.get_camera_calib(label).get_projection_params())
         assert np.array_equal(ours, np.r_[theirs[0], theirs]), f"cam{c} calibration differs from the recording's"
-    for c, (stream, _) in enumerate(STREAMS):
-        out = f"{args.data}/{args.seq}/asl_raw/{args.seq}/aria/cam{c}"
+    outs = [f"{args.data}/{args.seq}/asl_raw/{args.seq}/aria/cam{c}" for c in range(len(STREAMS))]
+    for out in outs:  # an index exists only while the images of both cameras are complete
         os.makedirs(f"{out}/data", exist_ok=True)
+        if os.path.exists(f"{out}/data.csv"):
+            os.remove(f"{out}/data.csv")
+    for c, (out, (stream, _)) in enumerate(zip(outs, STREAMS)):
         for t in stamps:
             image, record = recording.get_image_data_by_time_ns(
                 StreamId(stream), t, TimeDomain.DEVICE_TIME, TimeQueryOptions.CLOSEST)
             dt = abs(record.capture_timestamp_ns - t)
             assert dt <= MAX_DT_NS, f"cam{c} has no image at {t}: nearest is {dt} ns away"
             Image.fromarray(image.to_numpy_array()).save(f"{out}/data/{t}.png", compress_level=3)
+    for out in outs:
         with open(f"{out}/data.csv", "w") as f:
             f.writelines(f"{t},{t}.png\n" for t in stamps)
     print(f"[raw_keyframes] {args.seq} keyframes={len(stamps)}")

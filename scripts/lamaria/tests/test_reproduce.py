@@ -221,6 +221,16 @@ class ReproduceTest(unittest.TestCase):
         with open(os.path.join(self.out, 'seq_a', 'tracks.txt')) as f:
             self.assertEqual(f.read(), 'tracks\n')
 
+    def test_leftovers_of_a_killed_stage_do_not_replace_finished_files(self):
+        self.assertEqual(self.run_sh().returncode, 0)
+        o = os.path.join(self.out, 'seq_a')
+        for final, part in (('tracks.txt', 'tracks.txt.part'), ('front.tracks.npz', 'front.part.tracks.npz')):
+            with open(os.path.join(o, part), 'w') as f:
+                f.write('partial')
+            self.assertEqual(self.run_sh().returncode, 0)
+            with open(os.path.join(o, final)) as f:
+                self.assertNotEqual(f.read(), 'partial')
+
     def test_a_missing_score_fails(self):
         r = self.run_sh(STUB_SCORE='FAIL')
         self.assertEqual(r.returncode, 1)
