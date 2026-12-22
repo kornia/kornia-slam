@@ -152,6 +152,22 @@ class ReproduceTest(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
         self.assertIn('other RAW setting', r.stderr)
 
+    def test_raw_refuses_a_folder_from_before_the_setting(self):
+        cam = os.path.join(self.data, 'seq_a', 'asl_raw', 'seq_a', 'aria', 'cam1')
+        os.makedirs(cam)
+        with open(os.path.join(cam, 'data.csv'), 'w') as f:
+            f.write('0,0.png\n')
+        self.assertEqual(self.run_sh().returncode, 0)
+        ron = os.path.join(self.out, 'seq_a', 'run.ron')
+        with open(ron) as f:
+            lines = [line for line in f if 'raw_fisheye_noise' not in line]
+        with open(ron, 'w') as f:
+            f.writelines(lines)
+        r = self.run_sh(RAW='1')
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('other RAW setting', r.stderr)
+        self.assertEqual(self.run_sh().returncode, 0)
+
     def test_a_second_run_resumes_from_the_existing_outputs(self):
         self.assertEqual(self.run_sh().returncode, 0)
         os.remove(self.calls_path)

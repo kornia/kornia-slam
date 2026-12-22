@@ -57,9 +57,11 @@ done
 export LAMARIA_REPO=${LAMARIA_REPO:-$LAMARIA_EVAL}
 
 out=${OUT:-$repo/target/lamaria-reproduce}/$seq; mkdir -p "$out/logs"; out=$(cd "$out" && pwd)
-raw_noise=false; other=true
-if [ "$RAW" = 1 ]; then raw_noise=true; other=false; fi
-if grep -qs "raw_fisheye_noise: $other" "$out/run.ron"; then
+raw_noise=false; held=false
+if [ "$RAW" = 1 ]; then raw_noise=true; fi
+# A run.ron without the line is from before the setting existed: a crop run.
+if grep -qs "raw_fisheye_noise: true" "$out/run.ron"; then held=true; fi
+if [ -e "$out/run.ron" ] && [ "$held" != "$raw_noise" ]; then
   echo "reproduce.sh: $out holds a run with the other RAW setting; use another OUT" >&2; exit 2
 fi
 sed -e "s|@SEQ@|$seq|g" -e "s|@DATA@|$LAMARIA_DATA|g" -e "s|@RAW@|$raw_noise|g" "$CONFIG" > "$out/run.ron"

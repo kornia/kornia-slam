@@ -196,7 +196,7 @@ def main():
     np.savez(f"{args.out}.tracks.npz", kf_ns=ns, kp_kf=kp["kf"], kp_cam=kp["cam"], kp_px=kp["px"],
              kp_bear=kp["bear"], kp_size=kp["size"], obs_track=np.array(obs_track, int), obs_kp=np.array(obs_kp, int),
              xyz=np.array(xyz).reshape(-1, 3), valid=np.array(valid, bool), cam_from=np.array(cams),
-             model="pinhole")
+             model="fisheye624" if args.raw else "pinhole")
     np.savez(f"{args.out}.desc.npz", desc=kp["desc"].astype(np.float16))
     print(f"[sd_frontend] {seq} {args.start:g}-{args.end:g}s keyframes={n} gap={gap:.3f}s "
           f"keypoints_per_image={len(kp['kf']) / (2 * n):.0f} near_plane_dropped={near_plane} "
