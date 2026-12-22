@@ -34,16 +34,16 @@ the test set. The two are not directly comparable.
 
 | challenge | local sequences | local CP (VI-BA, arm FE) | board best per challenge | board top entry by mean (Ariadne-S) | local minus board best |
 |---|---|---:|---:|---:|---:|
-| Short | sequence_1_19, sequence_1_20 | 86.15 | 94.0 (CalibNeuralSLAM) | 90.2 | −7.9 |
+| Short | sequence_1_19, sequence_1_20 | 86.98 | 94.0 (CalibNeuralSLAM) | 90.2 | −7.0 |
 | Medium | none yet ([#305](https://github.com/kornia/kornia-slam/issues/305)) | not measured | 84.9 (CalibNeuralSLAM) | 82.7 | — |
-| Long | sequence_3_17, sequence_3_18 | 41.90 | 83.3 (CalibNeuralSLAM) | 81.5 | −41.4 |
-| Low light | sequence_4_10, sequence_4_11 | 42.16 | 89.6 (Sinanju) | 89.1 | −47.4 |
-| Moving platform | sequence_5_11 only | 70.64 | 70.2 (slopvib+RGB+bridge) | 64.1 | +0.4 |
+| Long | sequence_3_17, sequence_3_18 | 61.43 | 83.3 (CalibNeuralSLAM) | 81.5 | −21.9 |
+| Low light | sequence_4_10, sequence_4_11 | 47.38 | 89.6 (Sinanju) | 89.1 | −42.2 |
+| Moving platform | sequence_5_11 only | 70.46 | 70.2 (slopvib+RGB+bridge) | 64.1 | +0.3 |
 | **mean** | | not complete | | **81.5** | |
 
-- Board numbers read on 2026-12-16; the plot below still uses 2026-12-08. The best per challenge comes from different entries.
-- Arm FE is the VI-BA on main with revisit edges (local mean 65.23 on 10 sequences, STATUS.md).
-  Without revisit edges (mean 64.47) the challenge means are Short 85.0, Long 42.4, Low light 38.9,
+- Board numbers read on 2026-12-16; the plot below still uses 2026-12-08 and our scores before #400. The best per challenge comes from different entries.
+- Arm FE is the VI-BA on main with revisit edges (local mean 69.66 on 10 sequences, STATUS.md).
+  Before #400 (mean 65.23), without revisit edges (64.47), the challenge means are Short 85.0, Long 42.4, Low light 38.9,
   Moving platform 70.7.
 - **Long and Low light are the gap.** Medium is not measured. The scored chain still uses Python
   seeds and tracks, so it is not on-device yet.
@@ -79,7 +79,7 @@ issue states its data tier, check command, numeric pass line, what blocks it, an
 
 | track | what | issues | exit line |
 |---|---|---|---|
-| **T0 Open the work** | reproduction, runners, eval scripts, setup guide | [#286](https://github.com/kornia/kornia-slam/issues/286), [#302](https://github.com/kornia/kornia-slam/issues/302), [#301](https://github.com/kornia/kornia-slam/issues/301), [#292](https://github.com/kornia/kornia-slam/issues/292), [#305](https://github.com/kornia/kornia-slam/issues/305), [#327](https://github.com/kornia/kornia-slam/issues/327), [#328](https://github.com/kornia/kornia-slam/issues/328), [PR #281](https://github.com/kornia/kornia-slam/pull/281), [PR #229](https://github.com/kornia/kornia-slam/pull/229) | a second checkout reproduces R_11_5cp at 88.99 ± 0.5 and the EuRoC VIO row |
+| **T0 Open the work** | reproduction, runners, eval scripts, setup guide | [#286](https://github.com/kornia/kornia-slam/issues/286), [#302](https://github.com/kornia/kornia-slam/issues/302), [#301](https://github.com/kornia/kornia-slam/issues/301), [#292](https://github.com/kornia/kornia-slam/issues/292), [#305](https://github.com/kornia/kornia-slam/issues/305), [#327](https://github.com/kornia/kornia-slam/issues/327), [#328](https://github.com/kornia/kornia-slam/issues/328), [PR #281](https://github.com/kornia/kornia-slam/pull/281), [PR #229](https://github.com/kornia/kornia-slam/pull/229) | a second checkout reproduces R_11_5cp at 87.34 ± 0.5 and the EuRoC VIO row |
 | **T1 Shared frontend** | the patch tracker and its speed | [#299](https://github.com/kornia/kornia-slam/issues/299), [#303](https://github.com/kornia/kornia-slam/issues/303), [#308](https://github.com/kornia/kornia-slam/issues/308), [#311](https://github.com/kornia/kornia-slam/issues/311), [#312](https://github.com/kornia/kornia-slam/issues/312), [#313](https://github.com/kornia/kornia-slam/issues/313), [#316](https://github.com/kornia/kornia-slam/issues/316), [#304](https://github.com/kornia/kornia-slam/issues/304) | EuRoC M1: sum under 1.198 timestamp-paced on 2 cores, no more late frames than Basalt |
 | **T2 Never-reset rig VIO** | raw fisheye, lens-model window cameras, rest start | [#290](https://github.com/kornia/kornia-slam/issues/290), [#325](https://github.com/kornia/kornia-slam/issues/325), [#300](https://github.com/kornia/kornia-slam/issues/300), [#214](https://github.com/kornia/kornia-slam/issues/214), [#248](https://github.com/kornia/kornia-slam/issues/248) | one segment on the 9 local sequences without a moving platform; seed CP on R_11_5cp ≥ 61; frontend ≤ 20 ms on one core |
 | **T3 Refiner accuracy** | Long and Low light: raw fisheye input, start basin, yaw-rate mode, gyro model, dark images | [#289](https://github.com/kornia/kornia-slam/issues/289), [#288](https://github.com/kornia/kornia-slam/issues/288), [#322](https://github.com/kornia/kornia-slam/issues/322), [#323](https://github.com/kornia/kornia-slam/issues/323), [#324](https://github.com/kornia/kornia-slam/issues/324), [#249](https://github.com/kornia/kornia-slam/issues/249), [#68](https://github.com/kornia/kornia-slam/issues/68), [#394](https://github.com/kornia/kornia-slam/issues/394) | L1: local mean ≥ 68.5 with sequence_1_20 and R_11_5cp within 2 of today; then Long ≥ 65 and Low light ≥ 60 |
