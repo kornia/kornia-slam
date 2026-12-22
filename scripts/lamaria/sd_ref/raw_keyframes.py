@@ -38,7 +38,7 @@ def main():
     for c, (stream, label) in enumerate(STREAMS):
         ours = np.array(cal[f"cam{c}"]["params"], float)  # f f cu cv ...; the recording has one f
         theirs = np.array(device.get_camera_calib(label).get_projection_params())
-        assert np.array_equal(np.r_[ours[0], ours[2:]], theirs), f"cam{c} calibration differs from the recording's"
+        assert np.array_equal(ours, np.r_[theirs[0], theirs]), f"cam{c} calibration differs from the recording's"
         out = f"{args.data}/{args.seq}/asl_raw/{args.seq}/aria/cam{c}"
         os.makedirs(f"{out}/data", exist_ok=True)
         for t in stamps:

@@ -85,15 +85,16 @@ if [ -s "$out/front.part.tracks.npz" ]; then
 fi
 stage revisit "$out/revisit.npz" "$CV2_PY" -I "$sd/revisit.py" "$SEED" "$out/front" "$out/revisit"
 stage pgo "$out/pgo.kf.txt" "$LAMARIA_PY" -I "$sd/pgo.py" "$SEED" "$out/front" "$out/revisit" "$out/pgo.kf.txt"
-front=$out/front
+# Raw tracks have their own name, so a tracks.txt copied from a crop run is never read as raw.
+front=$out/front; tracks=$out/tracks.txt
 if [ "$RAW" = 1 ]; then
-  front=$out/raw
+  front=$out/raw; tracks=$out/raw.tracks.txt
   stage raw-front "$out/raw.tracks.npz" "$CV2_PY" -I "$sd/frontend.py" "$LAMARIA_DATA" "$seq" "$SEED" "$out/raw.part" --raw
   if [ -s "$out/raw.part.tracks.npz" ]; then rm -f "$out/raw.part.desc.npz"; mv -f "$out/raw.part.tracks.npz" "$out/raw.tracks.npz"; fi
 fi
-stage tracks "$out/tracks.txt" "$CV2_PY" -I "$sd/npz_extra_tracks.py" "$LAMARIA_DATA" "$seq" "$front" "$out/tracks.txt"
+stage tracks "$tracks" "$CV2_PY" -I "$sd/npz_extra_tracks.py" "$LAMARIA_DATA" "$seq" "$front" "$tracks"
 stage session "$out/session.cbor" "$BIN" --config "$out/run.ron" session-build --poses "$out/pgo.kf.txt" \
-  --no-orb --extra-tracks "$out/tracks.txt" --revisit "$out/revisit.npz" --out "$out/session.cbor"
+  --no-orb --extra-tracks "$tracks" --revisit "$out/revisit.npz" --out "$out/session.cbor"
 stage offline-ba "$out/kf.txt" "$BIN" --config "$out/run.ron" offline-ba --session "$out/session.cbor" \
   --trajectory-out "$out/kf.txt" --report "$out/report.json"
 stage densify "$out/traj.txt" "$BIN" densify --keyframes "$out/kf.txt" --frames "$SEED" --out "$out/traj.txt"

@@ -71,6 +71,7 @@ class ReproduceTest(unittest.TestCase):
         e = dict(os.environ, SEED=self.seed, LAMARIA_DATA=self.data, LAMARIA_EVAL=self.tmp.name,
                  LAMARIA_PY=self.py, CV2_PY=self.py, BIN=self.bin, CHECK=self.check, OUT=self.out,
                  CPUS='0', STUB_CALLS=self.calls_path)
+        e.pop('RAW', None)
         e.pop('STUB_FAIL', None)
         e.pop('STUB_SCORE', None)
         e.update(over)
@@ -138,13 +139,17 @@ class ReproduceTest(unittest.TestCase):
         os.makedirs(cam)
         with open(os.path.join(cam, 'data.csv'), 'w') as f:
             f.write('0,0.png\n')
+        o = os.path.join(self.out, 'seq_a')
+        os.makedirs(o)
+        with open(os.path.join(o, 'tracks.txt'), 'w') as f:
+            f.write('copied from a crop run\n')
         r = self.run_sh(RAW='1')
         self.assertEqual(r.returncode, 0, r.stderr)
-        o = os.path.join(self.out, 'seq_a')
         fronts = [c for c in self.calls() if c.startswith('frontend.py')]
         self.assertEqual([c.endswith('--raw') for c in fronts], [False, True])
         tracks = next(c for c in self.calls() if c.startswith('npz_extra_tracks.py'))
-        self.assertIn(f'{o}/raw {o}/tracks.txt', tracks)
+        self.assertIn(f'{o}/raw {o}/raw.tracks.txt', tracks)
+        self.assertIn(f'--extra-tracks {o}/raw.tracks.txt', next(c for c in self.calls() if 'session-build' in c))
         self.assertIn(f'{o}/front ', next(c for c in self.calls() if c.startswith('revisit.py')))
         with open(os.path.join(o, 'run.ron')) as f:
             self.assertIn('raw_fisheye_noise: true', f.read())
