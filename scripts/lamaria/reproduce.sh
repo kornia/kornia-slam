@@ -78,7 +78,7 @@ stage() {
 }
 
 sd=$here/sd_ref
-# The front end writes two files; they take their final names only once both are complete.
+# The front end and the tracks take their final names only once they are complete, so a killed stage runs again.
 stage front "$out/front.tracks.npz" "$CV2_PY" -I "$sd/frontend.py" "$LAMARIA_DATA" "$seq" "$SEED" "$out/front.part"
 if [ -s "$out/front.part.tracks.npz" ]; then
   mv -f "$out/front.part.desc.npz" "$out/front.desc.npz"; mv -f "$out/front.part.tracks.npz" "$out/front.tracks.npz"
@@ -92,7 +92,8 @@ if [ "$RAW" = 1 ]; then
   stage raw-front "$out/raw.tracks.npz" "$CV2_PY" -I "$sd/frontend.py" "$LAMARIA_DATA" "$seq" "$SEED" "$out/raw.part" --raw
   if [ -s "$out/raw.part.tracks.npz" ]; then rm -f "$out/raw.part.desc.npz"; mv -f "$out/raw.part.tracks.npz" "$out/raw.tracks.npz"; fi
 fi
-stage tracks "$tracks" "$CV2_PY" -I "$sd/npz_extra_tracks.py" "$LAMARIA_DATA" "$seq" "$front" "$tracks"
+stage tracks "$tracks" "$CV2_PY" -I "$sd/npz_extra_tracks.py" "$LAMARIA_DATA" "$seq" "$front" "$tracks.part"
+if [ -s "$tracks.part" ]; then mv -f "$tracks.part" "$tracks"; fi
 stage session "$out/session.cbor" "$BIN" --config "$out/run.ron" session-build --poses "$out/pgo.kf.txt" \
   --no-orb --extra-tracks "$tracks" --revisit "$out/revisit.npz" --out "$out/session.cbor"
 stage offline-ba "$out/kf.txt" "$BIN" --config "$out/run.ron" offline-ba --session "$out/session.cbor" \

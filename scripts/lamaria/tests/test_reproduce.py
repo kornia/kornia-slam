@@ -14,6 +14,7 @@ PY_STUB = '''#!/bin/bash
 script=$(basename "$1"); shift
 echo "$script $*" >> "$STUB_CALLS"
 [ "${STUB_FAIL:-}" = "$script" ] && { echo "boom" >&2; exit 4; }
+[ "${STUB_PARTIAL:-}" = "$script" ] && { echo partial > "$4"; exit 4; }
 case $script in
   frontend.py) echo npz > "$4.tracks.npz"; echo npz > "$4.desc.npz" ;;
   revisit.py) echo npz > "$3.npz" ;;
@@ -148,7 +149,7 @@ class ReproduceTest(unittest.TestCase):
         fronts = [c for c in self.calls() if c.startswith('frontend.py')]
         self.assertEqual([c.endswith('--raw') for c in fronts], [False, True])
         tracks = next(c for c in self.calls() if c.startswith('npz_extra_tracks.py'))
-        self.assertIn(f'{o}/raw {o}/raw.tracks.txt', tracks)
+        self.assertIn(f'{o}/raw {o}/raw.tracks.txt.part', tracks)
         self.assertIn(f'--extra-tracks {o}/raw.tracks.txt', next(c for c in self.calls() if 'session-build' in c))
         self.assertIn(f'{o}/front ', next(c for c in self.calls() if c.startswith('revisit.py')))
         with open(os.path.join(o, 'run.ron')) as f:
@@ -213,6 +214,12 @@ class ReproduceTest(unittest.TestCase):
         self.assertEqual(self.run_sh().returncode, 0)
         self.assertTrue(self.calls()[0].startswith('frontend.py'))
         self.assertTrue(os.path.exists(os.path.join(o, 'front.desc.npz')))
+
+    def test_an_interrupted_track_conversion_is_rerun(self):
+        self.assertEqual(self.run_sh(STUB_PARTIAL='npz_extra_tracks.py').returncode, 1)
+        self.assertEqual(self.run_sh().returncode, 0)
+        with open(os.path.join(self.out, 'seq_a', 'tracks.txt')) as f:
+            self.assertEqual(f.read(), 'tracks\n')
 
     def test_a_missing_score_fails(self):
         r = self.run_sh(STUB_SCORE='FAIL')
