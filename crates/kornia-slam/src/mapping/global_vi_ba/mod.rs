@@ -11,6 +11,7 @@ mod conditioning;
 mod gauge;
 mod imu_edges;
 mod problem;
+mod readmission;
 mod reduced;
 mod report;
 mod revisit;
@@ -70,6 +71,11 @@ pub struct OfflineBaConfig {
     /// First LM iteration (1-based) of the tight stage; a smaller
     /// `max_iterations` runs it on the last iteration.
     pub tighten_from_iteration: usize,
+    /// Times the solve runs through its two outlier stages. Before each round
+    /// after the first, every dropped observation within `outlier_px` of the
+    /// solved states comes back, so a poor start does not decide for good
+    /// which observations count. `max_iterations` bounds each round.
+    pub outlier_rounds: usize,
     /// Landmark damping floor, a fraction of its largest Hessian diagonal entry.
     pub landmark_damping_floor: f64,
     /// Hold every keyframe pose at its start: only landmarks, velocities,
@@ -213,6 +219,7 @@ impl Default for OfflineBaConfig {
             outlier_px: 10.0,
             tight_outlier_px: 3.0,
             tighten_from_iteration: 8,
+            outlier_rounds: 1,
             landmark_damping_floor: 0.01,
             fix_poses: false,
             export: OfflineExport::Solved,
@@ -277,6 +284,8 @@ pub struct OfflineBaReport {
     /// Observations dropped at `outlier_px`, and at `tight_outlier_px`.
     pub dropped_outlier: usize,
     pub dropped_tight_outlier: usize,
+    /// What each outlier round after the first started from.
+    pub later_rounds: Vec<OutlierRound>,
     /// Landmarks the conditioning gate dropped (`min_parallax_deg`,
     /// `min_landmark_depth_m`).
     pub dropped_ill_conditioned: usize,
@@ -438,6 +447,20 @@ pub enum OfflineBaError {
     InvalidConfig(#[from] ConfigError),
 }
 
+/// The start of an outlier round after the first.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct OutlierRound {
+    /// LM iterations run before it.
+    pub after_iteration: usize,
+    /// Observations that came back, and those then past `outlier_px`.
+    pub readmitted: usize,
+    pub dropped_outlier: usize,
+    /// The cost before and after the observations changed.
+    pub cost_before: f64,
+    pub cost_after: f64,
+}
+
 /// Solves one global VI-BA over `session`, weighting each observation by its
 /// octave's pixel sigma (`visual`) and its stereo depth as the local VI-BA
 /// does. A keyframe the dump could not stamp is left out of the solve.
@@ -525,7 +548,13 @@ pub fn offline_visual_inertial_ba(
         report.nnz_reduced = pattern.nnz();
         report.nnz_factor = pattern.nnz_factor();
         report.covisible_median = pattern.covisible_median();
-        let solved = solve.run(&pattern, start, pims, &mut report)?;
+        let mut solved = solve.run(&pattern, start, pims, &mut report)?;
+        for _ in 1..config.outlier_rounds {
+            let observers = solve.readmit(&mut solved.0, &solved.1, &mut report);
+            let keyframes = solved.0.keyframes.len();
+            let pattern = Pattern::new(keyframes, &imu_pairs, &revisit_pairs, &observers)?;
+            solved = solve.run(&pattern, solved.0, solved.1, &mut report)?;
+        }
         report.phase_ms = solve.phases.get();
         report.probes = solve.probes.take();
         solved
@@ -763,8 +792,41 @@ impl Solve<'_, '_> {
         dropped
     }
 
-    /// Levenberg-Marquardt from `state`: observations past `outlier_px` were
-    /// dropped before, those past `tight_outlier_px` go from
+    /// Starts another outlier round at `state`: dropped observations within
+    /// `outlier_px` come back, the start's gates run again, and the gauge and
+    /// `report.final_cost` follow. Returns the new observers, whose pattern
+    /// the round needs.
+    fn readmit(
+        &self,
+        state: &mut State,
+        pims: &[PreintegratedImu],
+        report: &mut OfflineBaReport,
+    ) -> Vec<Vec<usize>> {
+        let (problem, threshold) = (self.problem, self.config.outlier_px);
+        let mut round = OutlierRound {
+            after_iteration: report.iteration_ms.len(),
+            readmitted: problem.readmit(state, self.layout, threshold),
+            cost_before: report.final_cost,
+            ..OutlierRound::default()
+        };
+        round.dropped_outlier = problem.drop_outliers(state, self.layout, threshold);
+        let gated = self
+            .config
+            .drop_ill_conditioned(problem, state, self.layout);
+        report.dropped_ill_conditioned += gated.landmarks;
+        let observers = problem.observers();
+        let gauge = problem.gauge_anchors(self.imu_pairs, &observers, state);
+        report.components = gauge.len();
+        *self.gauge.borrow_mut() = gauge;
+        report.final_cost = self.cost(state, pims);
+        round.cost_after = report.final_cost;
+        report.later_rounds.push(round);
+        observers
+    }
+
+    /// Levenberg-Marquardt from `state`, whose cost is `report.final_cost`:
+    /// observations past `outlier_px` were dropped before, those past
+    /// `tight_outlier_px` go from
     /// `tighten_from_iteration` on (visloc's two stages), or from the last
     /// iteration, or once the solve stops before then: the tight stage
     /// always runs.
@@ -776,7 +838,9 @@ impl Solve<'_, '_> {
         report: &mut OfflineBaReport,
     ) -> Result<(State, Vec<PreintegratedImu>), OfflineBaError> {
         let config = self.config;
-        let mut cost = report.initial_cost;
+        let mut cost = report.final_cost;
+        // Iterations of the rounds before.
+        let before = report.iteration_ms.len();
         let mut damping = Damping::start(config.lambda_update, config.lambda_min);
         let mut tightened = false;
         let mut stop = OfflineStop::IterationCap;
@@ -793,7 +857,7 @@ impl Solve<'_, '_> {
             report.dropped_per_iteration.push(dropped);
             let mut trials = 0;
             let probe = config.trace && iteration % trace::PROBE_EVERY == 0;
-            self.probe_at.set(probe.then_some(iteration));
+            self.probe_at.set(probe.then_some(before + iteration));
             let step = self.iterate(pattern, &state, &pims, cost, &mut damping, &mut trials);
             report.trials_per_iteration.push(trials);
             report
@@ -809,14 +873,14 @@ impl Solve<'_, '_> {
                     gain,
                     model,
                 ))) => {
-                    report.iterations = iteration;
+                    report.iterations = before + iteration;
                     report.accepted_steps += 1;
                     let decrease = (cost - candidate_cost) / cost.max(f64::MIN_POSITIVE);
                     if config.trace {
                         let (step, moves) = trace::step_size(&state, &candidate);
                         let (active, past, share) = self.knee_share(&candidate);
                         report.trace.push(IterationTrace {
-                            iteration,
+                            iteration: before + iteration,
                             lambda: accepted_at,
                             gain,
                             actual_decrease: cost - candidate_cost,

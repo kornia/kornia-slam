@@ -435,6 +435,40 @@ fn the_tight_stage_runs_even_after_an_early_convergence() {
     assert_eq!(report.dropped_tight_outlier, 1);
 }
 
+/// Good observations that a displaced landmark loses at the start stay out
+/// of one round; a second brings them back at the solved poses, leaves a real
+/// mismatch out and still reaches the truth.
+#[test]
+fn a_second_outlier_round_readmits_what_a_poor_start_dropped() {
+    let mut session = synthetic_session(0.0);
+    session.landmarks[3].position_world[0] += 1.0;
+    session.keyframes[4].observations[7].u += 40.0;
+    let views = session.keyframes.len();
+    let once = solve(&session, &OfflineBaConfig::default());
+    assert_eq!(once.report.dropped_outlier, views + 1);
+    assert_eq!(once.landmark_costs[3].1, 0);
+    assert!(once.report.later_rounds.is_empty());
+
+    let config = OfflineBaConfig {
+        outlier_rounds: 2,
+        ..OfflineBaConfig::default()
+    };
+    let twice = solve(&session, &config);
+    let round = twice.report.later_rounds[0];
+    assert_eq!((round.readmitted, round.dropped_outlier), (views, 0));
+    assert_eq!(twice.landmark_costs[3].1, views);
+    assert_eq!(twice.landmark_costs[7].1, views - 1);
+    assert_eq!(
+        twice.report.dropped_per_iteration.len(),
+        twice.report.iteration_ms.len()
+    );
+    assert!(twice.report.iterations >= once.report.iterations);
+    for (pose, kf) in twice.body_poses.iter().zip(&session.keyframes) {
+        let truth = kf.pose_cw.to_pose();
+        assert!((pose.translation - truth.translation).length() < 1e-4);
+    }
+}
+
 /// The report's cost terms sum to the cost, a 20 px mismatch sits past the
 /// Huber knee, and the per-iteration drops add up to the tight stage's.
 #[test]

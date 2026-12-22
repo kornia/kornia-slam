@@ -114,6 +114,18 @@ impl fmt::Display for OfflineBaReport {
             "[offline_ba] components={} covis_median={} nnz_m={} nnz_l={}",
             self.components, self.covisible_median, self.nnz_reduced, self.nnz_factor
         )?;
+        for (k, r) in self.later_rounds.iter().enumerate() {
+            writeln!(
+                f,
+                "[offline_ba] round={} after_iteration={} readmitted={} dropped_outlier={} cost_before={:.6e} cost_after={:.6e}",
+                k + 2,
+                r.after_iteration,
+                r.readmitted,
+                r.dropped_outlier,
+                r.cost_before,
+                r.cost_after
+            )?;
+        }
         if self.dropped_ill_conditioned > 0 {
             writeln!(
                 f,
