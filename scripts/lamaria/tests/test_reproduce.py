@@ -154,6 +154,14 @@ class ReproduceTest(unittest.TestCase):
         self.assertIn(f'{o}/front ', next(c for c in self.calls() if c.startswith('revisit.py')))
         with open(os.path.join(o, 'run.ron')) as f:
             self.assertIn('raw_fisheye_noise: true', f.read())
+        # With its tracks done, the run resumes without the raw images; without them it does not.
+        os.remove(os.path.join(cam, 'data.csv'))
+        os.remove(os.path.join(o, 'kf.txt'))
+        r = self.run_sh(RAW='1')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('stage offline-ba wall', r.stdout)
+        os.remove(os.path.join(o, 'raw.tracks.npz'))
+        self.assertIn('raw keyframe images', self.run_sh(RAW='1').stderr)
         r = self.run_sh()
         self.assertEqual(r.returncode, 2)
         self.assertIn('other RAW setting', r.stderr)

@@ -46,7 +46,8 @@ case $LAMARIA_DATA in *[\&\|\"\\]*)
   echo "reproduce.sh: LAMARIA_DATA must not contain & | \" or \\: $LAMARIA_DATA" >&2; exit 2 ;; esac
 need_file "$BIN" "BIN (build with: cargo build --release -p kornia-slam-app)"
 need_file "$CONFIG" "CONFIG"
-if [ "$RAW" = 1 ]; then
+# Only the raw front end reads the raw images, so a run that has its tracks resumes without them.
+if [ "$RAW" = 1 ] && [ ! -s "${OUT:-$repo/target/lamaria-reproduce}/$seq/raw.tracks.npz" ]; then
   need_file "$LAMARIA_DATA/$seq/asl_raw/$seq/aria/cam1/data.csv" "raw keyframe images (sd_ref/raw_keyframes.py)"
 fi
 case $RAW in 0|1) ;; *) echo "reproduce.sh: RAW must be 0 or 1, not $RAW" >&2; exit 2 ;; esac

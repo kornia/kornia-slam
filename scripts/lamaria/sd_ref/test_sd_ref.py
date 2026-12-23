@@ -60,6 +60,20 @@ class Frontend(unittest.TestCase):
         d = (x - o) / np.linalg.norm(x - o, axis=1)[:, None]
         np.testing.assert_allclose(frontend.triangulate(o, d), x, atol=1e-9)
 
+    def test_fisheye624_has_no_bearing_outside_its_field(self):
+        import numpy as np
+        import frontend
+        m = frontend.Fisheye624([241.6, 241.6, 322.9, 240.4, -0.025, 0.096, -0.063, 0.006, 0.003, -0.0007,
+                                 0.0005, -0.0003, 0.0004, -0.0001, 0.0002, -0.0001])
+        u, v = np.meshgrid(np.arange(0, 640, 8.0), np.arange(0, 480, 8.0))
+        px = np.c_[u.ravel(), v.ravel()]
+        b = m.unproject(px)
+        inside = np.isfinite(b).all(1)
+        self.assertTrue(inside[np.linalg.norm(px - m.c, axis=1) < 300].all())
+        self.assertFalse(inside[np.linalg.norm(px - m.c, axis=1) > 380].any())
+        kept = b[:, 2] > frontend.MIN_Z
+        np.testing.assert_allclose(m.project(b[kept]), px[kept], atol=1e-3)
+
     def test_raw_needs_the_focal_of_the_crops(self):
         import frontend
         cal = lambda f: {f"cam{c}": {"params": [f, f, 320.0, 240.0]} for c in range(2)}
@@ -86,7 +100,10 @@ class RawKeyframes(unittest.TestCase):
 
     def index(self, c):
         path = f"{self.data}/s/asl_raw/s/aria/cam{c}/data.csv"
-        return open(path).read() if os.path.exists(path) else None
+        if not os.path.exists(path):
+            return None
+        with open(path) as f:
+            return f.read()
 
     def extract(self, dt=0, cam1_params=None, fail_save=None):
         """Images `dt` ns late; saving the image number `fail_save` (from 0) fails."""

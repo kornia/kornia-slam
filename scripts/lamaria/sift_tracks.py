@@ -46,7 +46,8 @@ class Fisheye624:
         return self.f * self._tangential(ab * scale[:, None]) + self.c
 
     def unproject(self, px, iters=20):
-        """Unit bearings: Newton on the tangential / thin-prism part, then on the radial polynomial."""
+        """Unit bearings: Newton on the tangential / thin-prism part, then on the radial polynomial. NaN for a
+        pixel outside the image of the front hemisphere, where the polynomial has no solution or a wrong one."""
         uv = (px - self.c) / self.f
         xr = uv.copy()
         for _ in range(iters):
@@ -60,6 +61,8 @@ class Fisheye624:
         for _ in range(iters):
             h = 1e-7
             th -= (self._radial(th) - rd) / ((self._radial(th + h) - self._radial(th)) / h)
+        solved = (rd <= self._radial(np.pi / 2)) & (np.abs(self._radial(th) - rd) < 1e-6)
+        th = np.where(solved, th, np.nan)
         d = xr / np.maximum(rd, 1e-12)[:, None]
         return np.c_[d * np.sin(th)[:, None], np.cos(th)]
 

@@ -205,7 +205,9 @@ pub(super) struct Camera {
 impl Camera {
     /// Pixels of an equidistant fisheye image per pinhole pixel at `pixel`,
     /// both of this focal: the geometric mean of the radial `cos²θ` and the
-    /// tangential `θ / tan θ`, at `θ` from the axis.
+    /// tangential `θ / tan θ`, at `θ` from the axis. An approximation: at
+    /// 57° each direction is a factor of 1.5 from the mean, and the lens
+    /// distortion left out is 3 % up to 60° and 19 % at 84° on Aria's cameras.
     pub(super) fn fisheye_pixels_per_pinhole_pixel(&self, pixel: [f64; 2]) -> f64 {
         let tan = ((pixel[0] - self.cx) / self.fx).hypot((pixel[1] - self.cy) / self.fy);
         if tan < 1e-6 {
