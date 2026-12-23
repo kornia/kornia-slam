@@ -285,6 +285,7 @@ pub struct OfflineBaReport {
     pub dropped_outlier: usize,
     pub dropped_tight_outlier: usize,
     /// What each outlier round after the first started from.
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Vec::is_empty"))]
     pub later_rounds: Vec<OutlierRound>,
     /// Landmarks the conditioning gate dropped (`min_parallax_deg`,
     /// `min_landmark_depth_m`).
@@ -545,14 +546,17 @@ pub fn offline_visual_inertial_ba(
             &revisit_pairs,
             &observers,
         )?;
-        report.nnz_reduced = pattern.nnz();
-        report.nnz_factor = pattern.nnz_factor();
-        report.covisible_median = pattern.covisible_median();
+        report.record_pattern(&pattern);
         let mut solved = solve.run(&pattern, start, pims, &mut report)?;
         for _ in 1..config.outlier_rounds {
+            // Another round would overwrite the stop that says this one failed.
+            if report.stop == OfflineStop::FactorisationFailed {
+                break;
+            }
             let observers = solve.readmit(&mut solved.0, &solved.1, &mut report);
             let keyframes = solved.0.keyframes.len();
             let pattern = Pattern::new(keyframes, &imu_pairs, &revisit_pairs, &observers)?;
+            report.record_pattern(&pattern);
             solved = solve.run(&pattern, solved.0, solved.1, &mut report)?;
         }
         report.phase_ms = solve.phases.get();
