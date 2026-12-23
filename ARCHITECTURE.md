@@ -161,7 +161,7 @@ flowchart LR
 | loop closer | [crates/kornia-slam/src/loop_closure/closer.rs](crates/kornia-slam/src/loop_closure/closer.rs), [loop_closure/verification.rs](crates/kornia-slam/src/loop_closure/verification.rs), [loop_closure/episode.rs](crates/kornia-slam/src/loop_closure/episode.rs), [loop_closure/fusion.rs](crates/kornia-slam/src/loop_closure/fusion.rs) | bag-of-words database, acceptance history | main |
 | place recognition | [crates/kornia-slam/src/loop_closure/place_recognition.rs](crates/kornia-slam/src/loop_closure/place_recognition.rs) | keyframe database on the kornia-bow vocabulary | main |
 | pose graph | [crates/kornia-slam/src/graph/camera.rs](crates/kornia-slam/src/graph/camera.rs), [graph/sparse_pgo.rs](crates/kornia-slam/src/graph/sparse_pgo.rs) | graph built per solve | main, or `slam-loop-closing` |
-| range pose graph | [crates/kornia-slam/src/graph/mod.rs](crates/kornia-slam/src/graph/mod.rs) | body poses and [front-end](crates/kornia-slam/src/fusion/mod.rs) edges of any source, solved in f64; nothing in the app uses it yet | the caller's |
+| range pose graph | [crates/kornia-slam/src/graph/mod.rs](crates/kornia-slam/src/graph/mod.rs) | body poses and [front-end](crates/kornia-slam/src/fusion/mod.rs) edges of any source, solved in f64; used by the fusion runner | the caller's |
 | depth clouds | [crates/kornia-slam/src/range3d/mod.rs](crates/kornia-slam/src/range3d/mod.rs) | `DepthToCloud`: a mask buffer; `level_mount`: none. Nothing in the app uses them yet | the caller's; the filter uses the current rayon pool |
 | loop solve worker | [crates/kornia-slam/src/loop_closure/worker.rs](crates/kornia-slam/src/loop_closure/worker.rs) | one solve in flight, result channel | `slam-loop-closing` (opt-in; default `Synchronous`) |
 | shutdown trajectory | [crates/kornia-slam/src/trajectory.rs](crates/kornia-slam/src/trajectory.rs) | frames re-anchored to their keyframe's final pose | main |
@@ -226,15 +226,22 @@ flowchart LR
 - A refiner check on public data (`session-build` and `offline-ba` on EuRoC) is
   [#328](https://github.com/kornia/kornia-slam/issues/328).
 
-## 5. Range path: planar lidar
+## 5. Range path: planar lidar, the runner and its loops
 
-This path does not need a camera. It is a library path today: no run file or app uses it yet.
+This path does not need a camera. It is a library path today: no run file or app uses it yet. The
+example [carmen_slam.rs](crates/kornia-slam/examples/carmen_slam.rs) runs it on CARMEN logs and scores
+the relations.
 
 ```mermaid
 flowchart LR
     scan["2D scan, deskewed by the caller"] --> odo["PlanarOdometry"]
     prior["motion prior: wheels, or GyroHeading"] --> odo
-    odo -->|"FrontEndUpdate: keyframe, edge, health"| caller["caller, or a PoseGraph"]
+    other["another front end"] -->|"keyframe, edge"| runner
+    odo -->|"FrontEndUpdate: keyframe, edge, health"| runner["FusionRunner: one PoseGraph"]
+    wheels["wheel motion"] -->|"edge between nodes"| runner
+    runner -->|"pose, map from odom"| caller["caller"]
+    runner -->|"LoopTask"| closer["LoopCloser, then the solve"]
+    closer -->|"LoopResult"| runner
 ```
 
 | block | module path | state it owns | thread |
@@ -242,6 +249,8 @@ flowchart LR
 | front-end contract | [crates/kornia-slam/src/fusion/mod.rs](crates/kornia-slam/src/fusion/mod.rs) | none: types only. `Keyframe`, `Edge`, `Health`, `FrontEndUpdate` | caller's |
 | planar odometry | [crates/kornia-slam/src/planar/odometry.rs](crates/kornia-slam/src/planar/odometry.rs) | the map of the last scans, its likelihood grids, the stored keyframes | caller's; the matcher uses the current rayon pool |
 | recovery | [crates/kornia-slam/src/planar/recovery.rs](crates/kornia-slam/src/planar/recovery.rs) | none: how far to search, and when a match is not trusted | caller's |
+| loop closer | [crates/kornia-slam/src/planar/closer.rs](crates/kornia-slam/src/planar/closer.rs) | its grids | the task's |
+| runner | [crates/kornia-slam/src/fusion/runner.rs](crates/kornia-slam/src/fusion/runner.rs) | the lidar front end, the pose graph, the scans of all keyframes | caller's; `LoopTask::run` on any thread |
 | gyro heading | [crates/kornia-slam/src/planar/gyro.rs](crates/kornia-slam/src/planar/gyro.rs) | the gyro's bias and recent angles | caller's |
 
 - Contract: a front end reports keyframes, and edges whose information comes from its sensor data
@@ -249,10 +258,21 @@ flowchart LR
 - The covariance of a planar match is not information: the matcher penalises poses away from the
   motion prior and looks only inside its window. The information of an edge comes from a refinement
   of the match on the scan alone.
-- `GyroHeading` makes a prior. In a graph where anything else uses the same gyro it must not become an
-  edge, or the gyro would count twice.
+- Each sensor counts once. Two nodes that follow each other in time get one wheel edge, beside the
+  scan edge. Where the scan leaves a direction open, the lidar's pose rests on the wheels already;
+  the wheel edge then holds that pose. Wheels that disagree with the scan edge slipped, and their
+  covariance grows until it explains the difference.
+- `GyroHeading` makes a prior. It may be the runner's motion only while no other front end uses that
+  gyro, or the gyro would count twice.
+- A loop is looked for over the whole uncertainty of the pose, summed along the best chain of edges,
+  without a preference for the expected place. It is taken only if one place alone explains the last
+  scans, most returns lie on the old map, and the place agrees with the uncertainty. A pose more
+  uncertain than the widest search closes no loop. After each solve, a loop that the others
+  contradict is taken out.
+- The front end's own world never jumps. A correction moves the map from odom transform.
 - Keyframes hold the scan in the laser frame, for loop closing and for a map rebuilt after a
-  correction. They stay until the caller drops them with `forget_keyframes_before`.
+  correction. `PlanarOdometry` holds them until its caller drops them with `forget_keyframes_before`.
+  `FusionRunner` holds those of the whole drive, so its memory grows with it.
 - A scan that matches nowhere doubles the search window, up to 1 m and 45 degrees. If that finds
   nothing, the health is `Lost` and no scan is added until a scan matches in one place only, or
   until `reset`. All places along a corridor look alike, so a front end that is lost there stays lost

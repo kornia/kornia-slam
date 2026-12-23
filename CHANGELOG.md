@@ -10,6 +10,12 @@ written for users of the `kornia-slam` and `kornia-sensors` crates and the
 
 ## [Unreleased]
 
+**Lidar SLAM with loop closing.** `fusion::FusionRunner` runs the planar lidar front end, joins its keyframes
+and those of any other front end in one pose graph with an edge from the wheels, and closes loops with
+`planar::LoopCloser`. The search and the solve are a `LoopTask` for a background thread; each correction
+reports its size. The `carmen_slam` example runs all of it on CARMEN logs and scores the relations of Kümmerle
+et al. (2009).
+
 **Planar lidar odometry.** `planar::PlanarOdometry` matches a 2D scan against the recent ones, from a motion
 prior such as the wheels'. It refines every match below the grid cell,
 searches wider when the prior is uncertain or a scan matches nowhere, reports `Lost` when that fails, and

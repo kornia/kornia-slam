@@ -9,9 +9,17 @@
 //! vector `[ρ; ω]`, translation first, applied on the right, `T · Exp([ρ; ω])`,
 //! as in `kornia_factors::relative_pose`. Information matrices use the same
 //! order.
+//!
+//! [`FusionRunner`] runs the front ends and owns the graph.
+
+mod runner;
 
 use kornia_3d::pose::Pose3d;
 use kornia_algebra::Mat6F64;
+
+pub use runner::{
+    Correction, FusionConfig, FusionError, FusionRunner, FusionUpdate, LoopResult, LoopTask,
+};
 
 /// Tells the front ends of one graph apart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

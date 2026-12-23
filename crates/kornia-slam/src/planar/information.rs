@@ -114,6 +114,16 @@ pub(crate) fn se3([x, y, yaw]: [f64; 3]) -> SE3F64 {
     )
 }
 
+/// `(x, y, yaw)` of a pose; its height and tilt are dropped.
+pub(crate) fn planar_of(pose: &Pose3d) -> [f64; 3] {
+    let forward = pose.rotation.x_axis;
+    [
+        pose.translation.x,
+        pose.translation.y,
+        forward.y.atan2(forward.x),
+    ]
+}
+
 /// Information over a small motion of the base in its own frame, from that
 /// over the laser's position on the map axes and its yaw. `base_yaw`: of the
 /// base in the map.
@@ -161,4 +171,20 @@ pub(super) fn edge_between(
         }
     }
     Edge::new(from, to, relative, lifted, kind)
+}
+
+/// Squared error, in sigmas, of a measurement with `information` that is `error`
+/// away from an expectation with `covariance`. The information may be singular:
+/// a direction without any counts for nothing.
+pub(crate) fn squared_error(error: Vec3F64, information: &Mat3F64, covariance: &Mat3F64) -> f64 {
+    // `(I⁻¹ + C)⁻¹` without the inverse of `I`.
+    let both = (Mat3F64::IDENTITY + *information * *covariance).inverse() * *information;
+    error.dot(both * error)
+}
+
+/// The `(x, y, yaw)` part of a covariance or an information over `[ρ; ω]`.
+pub(crate) fn planar_part(matrix: &Mat6F64) -> Mat3F64 {
+    Mat3F64::from_cols_array(&std::array::from_fn(|i| {
+        matrix[(PLANAR_AXES[i % 3], PLANAR_AXES[i / 3])]
+    }))
 }

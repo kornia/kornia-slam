@@ -251,9 +251,22 @@ impl PoseGraph {
         let ends = (self.index(edge.from)?, self.index(edge.to)?);
         if let Some(link) = self.links.get_mut(&ends) {
             link.edges.retain(|&other| other != id);
+            if link.edges.is_empty() {
+                self.links.remove(&ends);
+            }
         }
         self.update_link(ends);
         Ok(edge)
+    }
+
+    /// Moves a keyframe to the pose another copy of this graph solved for it.
+    pub(crate) fn set_pose(&mut self, id: KeyframeId, pose: Pose3d) -> Result<(), GraphError> {
+        let index = self.index(id)?;
+        if !is_rigid(&pose) {
+            return Err(GraphError::InvalidPose(id));
+        }
+        self.keyframes[index].1 = pose;
+        Ok(())
     }
 
     fn update_link(&mut self, ends: (usize, usize)) {

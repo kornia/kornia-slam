@@ -388,6 +388,11 @@ impl PlanarOdometry {
         self.keyframes.iter()
     }
 
+    /// Scans in the map, of the newest keyframes.
+    pub(crate) fn map_scans(&self) -> usize {
+        self.map.len()
+    }
+
     /// The stored keyframe `id`; `None` if it was never made or is forgotten.
     pub fn keyframe(&self, id: KeyframeId) -> Option<&Keyframe<Arc<PlanarScan>>> {
         let first = self.keyframes.front()?.id;

@@ -9,11 +9,14 @@
 //!
 //! It reports keyframes, the edges between them and its health in the terms of
 //! [`crate::fusion`]. The edges come from the scans alone: the motion prior is
-//! not in them.
+//! not in them. [`LoopCloser`] finds the edges to keyframes of an earlier visit.
 //!
 //! [`GyroHeading`] makes a better prior: the distance of the wheels with the
 //! heading change of a gyro. Its output is a prior only, never a wheel factor.
 
+mod closer;
+#[cfg(test)]
+mod closer_tests;
 mod gyro;
 #[cfg(test)]
 mod gyro_tests;
@@ -29,6 +32,7 @@ mod tests;
 #[cfg(test)]
 pub(crate) mod world;
 
+pub use closer::{LoopCloser, LoopConfig, LoopMatch, LoopRefusal, LoopSearch, LoopView};
 pub use gyro::{FusedMotion, GyroHeading, GyroHeadingConfig, HeadingSource, WheelsReason};
 pub use odometry::{
     PlanarConfig, PlanarError, PlanarOdometry, PlanarScan, PlanarStatus, PlanarUpdate,
