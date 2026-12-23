@@ -15,7 +15,9 @@ written for users of the `kornia-slam` and `kornia-sensors` crates and the
 `max(0.05·z, 0.02 m)`. `Disparity(sigma_px: σ_d)` uses `z²·σ_d/(f·b)` from the stereo pair, floored at
 0.02 m: stereo depth noise grows with the square of the depth, so far points are trusted less, and the local
 BA outlier erase tests their depth rows against that sigma. Without a rectified stereo pair it acts as
-`Fixed`; sessions from `session-build` carry no depth, so their offline BA does not change.
+`Fixed`. Offline BA can test only the pinholes and the baseline that the session records, not the lens model
+or distortion, so a distorted pair can pass there and use `Disparity`. Sessions from `session-build` carry no
+depth, so their offline BA does not change.
 
 **Rust 1.95.** The crates and the app need Rust 1.95 or newer, set by kornia-rs.
 
