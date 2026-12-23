@@ -74,8 +74,8 @@ fi
 if [ "$(cat "$out/raw_mode" 2> /dev/null)" != "$RAW" ]; then
   echo "$RAW" > "$out/raw_mode.part"; mv -f "$out/raw_mode.part" "$out/raw_mode"
 fi
-# @DATA@ last: nothing in the path is replaced.
-sed -e "s|@RAW@|$raw_noise|g" -e "s|@SEQ@|$seq|g" -e "s|@DATA@|$LAMARIA_DATA|g" "$CONFIG" > "$out/run.ron"
+# @RAW@ only in its setting, and @DATA@ last: nothing in a path is replaced.
+sed -e "/^[[:space:]]*raw_fisheye_noise:/s|@RAW@|$raw_noise|" -e "s|@SEQ@|$seq|g" -e "s|@DATA@|$LAMARIA_DATA|g" "$CONFIG" > "$out/run.ron"
 echo "seq=$seq sha=$(git -C "$repo" rev-parse --short HEAD) bin_md5=$(md5sum "$BIN" | cut -c1-8) cpus=$CPUS seed=$SEED"
 
 # stage <name> <output> cmd...: runs cmd pinned to CPUS unless <output> exists; logs to logs/<name>.log.
@@ -88,30 +88,34 @@ stage() {
     echo "reproduce.sh: stage $name failed, see $out/logs/$name.log" >&2; tail -n 5 "$out/logs/$name.log" >&2; exit 1; }
   ran=1; echo "stage $name wall=$(( $(date +%s) - t0 ))s"
 }
+# finish <part> <output>: gives what the last stage wrote its final name. An output takes that name only once it is
+# complete, so a killed stage runs again and what it left never replaces a finished file.
+finish() { if [ "$ran" = 1 ]; then mv -f "$1" "$2"; fi; }
 
 sd=$here/sd_ref
-# The front end and the tracks take their final names only once they are complete, so a killed stage runs again
-# and what it left never replaces a finished file.
 stage front "$out/front.tracks.npz" "$CV2_PY" -I "$sd/frontend.py" "$LAMARIA_DATA" "$seq" "$SEED" "$out/front.part"
-if [ "$ran" = 1 ]; then
-  mv -f "$out/front.part.desc.npz" "$out/front.desc.npz"; mv -f "$out/front.part.tracks.npz" "$out/front.tracks.npz"
-fi
-stage revisit "$out/revisit.npz" "$CV2_PY" -I "$sd/revisit.py" "$SEED" "$out/front" "$out/revisit"
-stage pgo "$out/pgo.kf.txt" "$LAMARIA_PY" -I "$sd/pgo.py" "$SEED" "$out/front" "$out/revisit" "$out/pgo.kf.txt"
+finish "$out/front.part.desc.npz" "$out/front.desc.npz"; finish "$out/front.part.tracks.npz" "$out/front.tracks.npz"
+stage revisit "$out/revisit.npz" "$CV2_PY" -I "$sd/revisit.py" "$SEED" "$out/front" "$out/revisit.part"
+finish "$out/revisit.part.npz" "$out/revisit.npz"
+stage pgo "$out/pgo.kf.txt" "$LAMARIA_PY" -I "$sd/pgo.py" "$SEED" "$out/front" "$out/revisit" "$out/pgo.kf.txt.part"
+finish "$out/pgo.kf.txt.part" "$out/pgo.kf.txt"
 # Raw tracks have their own name, so a tracks.txt copied from a crop run is never read as raw.
 front=$out/front; tracks=$out/tracks.txt
 if [ "$RAW" = 1 ]; then
   front=$out/raw; tracks=$out/raw.tracks.txt
   stage raw-front "$out/raw.tracks.npz" "$CV2_PY" -I "$sd/frontend.py" "$LAMARIA_DATA" "$seq" "$SEED" "$out/raw.part" --raw
-  if [ "$ran" = 1 ]; then rm -f "$out/raw.part.desc.npz"; mv -f "$out/raw.part.tracks.npz" "$out/raw.tracks.npz"; fi
+  rm -f "$out/raw.part.desc.npz"; finish "$out/raw.part.tracks.npz" "$out/raw.tracks.npz"
 fi
 stage tracks "$tracks" "$CV2_PY" -I "$sd/npz_extra_tracks.py" "$LAMARIA_DATA" "$seq" "$front" "$tracks.part"
-if [ "$ran" = 1 ]; then mv -f "$tracks.part" "$tracks"; fi
+finish "$tracks.part" "$tracks"
 stage session "$out/session.cbor" "$BIN" --config "$out/run.ron" session-build --poses "$out/pgo.kf.txt" \
-  --no-orb --extra-tracks "$tracks" --revisit "$out/revisit.npz" --out "$out/session.cbor"
+  --no-orb --extra-tracks "$tracks" --revisit "$out/revisit.npz" --out "$out/session.cbor.part"
+finish "$out/session.cbor.part" "$out/session.cbor"
 stage offline-ba "$out/kf.txt" "$BIN" --config "$out/run.ron" offline-ba --session "$out/session.cbor" \
-  --trajectory-out "$out/kf.txt" --report "$out/report.json"
-stage densify "$out/traj.txt" "$BIN" densify --keyframes "$out/kf.txt" --frames "$SEED" --out "$out/traj.txt"
+  --trajectory-out "$out/kf.txt.part" --report "$out/report.json"
+finish "$out/kf.txt.part" "$out/kf.txt"
+stage densify "$out/traj.txt" "$BIN" densify --keyframes "$out/kf.txt" --frames "$SEED" --out "$out/traj.txt.part"
+finish "$out/traj.txt.part" "$out/traj.txt"
 result=$(TRAJ=$out/traj.txt OUT=$out/check CPUS=$CPUS BIN=$BIN "$CHECK" "$seq" 0 end reproduce | tail -n 1)
 echo "$result"
 # check.sh reports an evaluator failure as cp_score=FAIL and still exits 0.

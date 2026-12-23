@@ -14,22 +14,24 @@ PY_STUB = '''#!/bin/bash
 script=$(basename "$1"); shift
 echo "$script $*" >> "$STUB_CALLS"
 [ "${STUB_FAIL:-}" = "$script" ] && { echo "boom" >&2; exit 4; }
-[ "${STUB_PARTIAL:-}" = "$script" ] && { echo partial > "$4"; exit 4; }
+text=done; [ "${STUB_PARTIAL:-}" = "$script" ] && text=partial
 case $script in
-  frontend.py) echo npz > "$4.tracks.npz"; echo npz > "$4.desc.npz" ;;
-  revisit.py) echo npz > "$3.npz" ;;
-  pgo.py) echo kf > "$4" ;;
-  npz_extra_tracks.py) echo tracks > "$4" ;;
+  frontend.py) echo $text > "$4.tracks.npz"; echo $text > "$4.desc.npz" ;;
+  revisit.py) echo $text > "$3.npz" ;;
+  pgo.py|npz_extra_tracks.py) echo $text > "$4" ;;
 esac
+[ $text = done ] || exit 4
 '''
 
 # Stands in for the app: records its subcommand and writes the output path it is given.
 BIN_STUB = '''#!/bin/bash
 echo "bin $*" >> "$STUB_CALLS"
+text=done; [[ " $* " = *" ${STUB_PARTIAL:-none} "* ]] && text=partial
 while [ $# -gt 0 ]; do
-  case $1 in --out|--trajectory-out) echo out > "$2"; shift ;; esac
+  case $1 in --out|--trajectory-out) echo $text > "$2"; shift ;; esac
   shift
 done
+[ $text = done ] || exit 4
 '''
 
 CHECK_STUB = '''#!/bin/bash
@@ -126,7 +128,7 @@ class ReproduceTest(unittest.TestCase):
         self.assertEqual(self.run_sh().returncode, 0)
         with open(os.path.join(self.out, 'seq_a', 'run.ron')) as f:
             ron = f.read()
-        self.assertNotIn('@', ron)
+        self.assertNotIn('@', ''.join(line for line in ron.splitlines() if not line.startswith('//')))
         self.assertIn('raw_fisheye_noise: false', ron)
         self.assertIn(f'data: "{self.data}/seq_a/asl/seq_a"', ron)
         with open(TEMPLATE) as f:
@@ -261,11 +263,32 @@ class ReproduceTest(unittest.TestCase):
         self.assertTrue(self.calls()[0].startswith('frontend.py'))
         self.assertTrue(os.path.exists(os.path.join(o, 'front.desc.npz')))
 
-    def test_an_interrupted_track_conversion_is_rerun(self):
-        self.assertEqual(self.run_sh(STUB_PARTIAL='npz_extra_tracks.py').returncode, 1)
-        self.assertEqual(self.run_sh().returncode, 0)
-        with open(os.path.join(self.out, 'seq_a', 'tracks.txt')) as f:
-            self.assertEqual(f.read(), 'tracks\n')
+    def test_an_interrupted_stage_is_rerun(self):
+        products = {'frontend.py': 'front.tracks.npz', 'revisit.py': 'revisit.npz', 'pgo.py': 'pgo.kf.txt',
+                    'npz_extra_tracks.py': 'tracks.txt', 'session-build': 'session.cbor', 'offline-ba': 'kf.txt',
+                    'densify': 'traj.txt'}
+        for stage, product in products.items():
+            with self.subTest(stage):
+                out = tempfile.mkdtemp(dir=self.tmp.name)
+                product = os.path.join(out, 'seq_a', product)
+                self.assertEqual(self.run_sh(OUT=out, STUB_PARTIAL=stage).returncode, 1)
+                self.assertFalse(os.path.exists(product))
+                self.assertEqual(self.run_sh(OUT=out).returncode, 0)
+                with open(product) as f:
+                    self.assertEqual(f.read(), 'done\n')
+                self.assertEqual([n for n in os.listdir(os.path.join(out, 'seq_a')) if '.part' in n], [])
+
+    def test_only_the_noise_setting_takes_the_raw_placeholder(self):
+        config = os.path.join(self.tmp.name, 'custom.ron.in')
+        with open(TEMPLATE) as f:
+            template = f.read()
+        with open(config, 'w') as f:
+            f.write(template + '// "/data/@RAW@/x"\n')
+        self.assertEqual(self.run_sh(CONFIG=config).returncode, 0)
+        with open(os.path.join(self.out, 'seq_a', 'run.ron')) as f:
+            ron = f.read()
+        self.assertIn('raw_fisheye_noise: false,', ron)
+        self.assertTrue(ron.endswith('// "/data/@RAW@/x"\n'))
 
     def test_leftovers_of_a_killed_stage_do_not_replace_finished_files(self):
         self.assertEqual(self.run_sh().returncode, 0)
