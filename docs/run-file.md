@@ -315,6 +315,7 @@ What the system does while tracking is lost. `TrackingLossConfig`. Opt-in: the d
 | `calibration.gyro_intrinsics` | optional `(sigma)` | none | The symmetric gyro correction `ω ← (I + S) ω`, one for the recording. |
 | `imu_noise` | optional struct of four noise densities | none | IMU noise of the solve in place of the session's. A loose bias walk absorbs a slow scale error, so a recording-level solve may want tighter walks than the datasheet's. Fields as in `Vio`'s `Explicit` noise. |
 | `reprojection_cauchy_px` | optional f64 | none | Cauchy scale (px at octave 0) on the reprojection term in place of the online Huber. Above 0. |
+| `raw_fisheye_noise` | bool | `false` | The session's pixels come from an equidistant fisheye image of the same focal, written as pinhole pixels. Sigmas and outlier thresholds then count raw image pixels, so a wide-angle observation is not over-weighted. |
 | `imu_edge` | optional struct | none | An IMU edge model in place of the preintegrated information and the session's gravity. Parts, each off when `None`: `bias_chunk_sec`, `chunk_walk: (gyro, accel)`, `whitening: (rotation, velocity, position)` with each an `(a, b)` pair, and `gravity_magnitude`. |
 | `min_parallax_deg` | f64 | `0.0` | Landmarks whose active rays span less than this angle lose every observation; `0` is off; at least 0. |
 | `min_landmark_depth_m` | f64 | `0.0` | Landmarks nearer than this along the axis of any active view lose every observation; `0` is off; at least 0. |
