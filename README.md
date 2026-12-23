@@ -71,7 +71,7 @@ see [apps/kornia-slam-app](apps/kornia-slam-app/README.md#oak-d-camera).
 
 ### From source
 
-The app needs Rust 1.91+ (the libraries 1.89+). Build and run with Cargo as in
+The app and the libraries need Rust 1.95+. Build and run with Cargo as in
 [Quick start](#quick-start), or with [Pixi](https://pixi.sh), which provides the
 toolchain:
 
@@ -178,7 +178,7 @@ pixi run rust-test           # workspace tests
 pixi shell                   # drop into the environment
 ```
 
-Or with a Rust toolchain (1.91+; the library crates alone need 1.89) installed yourself:
+Or with a Rust toolchain (1.95+) installed yourself:
 
 ```bash
 cargo fmt --all -- --check
