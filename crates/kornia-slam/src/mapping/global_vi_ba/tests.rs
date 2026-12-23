@@ -1619,6 +1619,23 @@ fn check_visual_rows(lens: CameraLens) {
     }
 }
 
+/// Counting in raw image pixels halves both the error and the sigmas of an
+/// image at half the scale, and the noise measured in it is half as large.
+#[test]
+fn the_measured_noise_counts_the_image_scale_once() {
+    let session = synthetic_session(0.01);
+    let layout = Layout::offline(&OfflineCalibrationConfig::default(), 1);
+    let build = || Problem::new(&session, VisualInformation::default(), &layout).unwrap();
+    let (plain, state) = build();
+    let (mut raw, _) = build();
+    for obs in &mut raw.observations {
+        obs.image_scale = 0.5;
+        obs.inv_sigma *= 0.5;
+    }
+    let sigma = plain.measured_noise_px(&state, &layout).unwrap();
+    assert_eq!(raw.measured_noise_px(&state, &layout), Some(0.5 * sigma));
+}
+
 /// Under the measured noise the rows are the gradient of the cost, and a small
 /// residual counts `1 / σ²` times as much as at 1 px.
 #[test]

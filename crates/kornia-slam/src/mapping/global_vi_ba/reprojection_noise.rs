@@ -34,7 +34,9 @@ impl Problem<'_> {
             }
             let share = (1.0 - LANDMARK_DOF / (ROWS * views as f64)).sqrt();
             errors.extend(active().map(|o| {
-                self.pixel_error(o, state, layout) * self.observations[o].inv_sigma / share
+                let obs = &self.observations[o];
+                // `inv_sigma` holds the image scale too.
+                self.pixel_error(o, state, layout) / obs.image_scale * obs.inv_sigma / share
             }));
         }
         if errors.is_empty() {
