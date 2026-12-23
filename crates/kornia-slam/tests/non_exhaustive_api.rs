@@ -5,6 +5,7 @@
 
 use kornia_slam::mapping::culling::KeyframeCullingConfig;
 use kornia_slam::mapping::map::{StillNeighbour, StillSide};
+use kornia_slam::planar::{PlanarConfig, PlanarOdometry, PlanarScan, PlanarStatus};
 use kornia_slam::tracking::{KeyframeEvidence, KeyframePolicy};
 
 #[test]
@@ -32,6 +33,18 @@ fn keyframe_evidence_and_culling_config_from_outside() {
         (copy.min_keyframes, copy.max_removals, copy.protect_newest),
         (4, 1, 5)
     );
+}
+
+#[test]
+fn planar_odometry_from_outside() -> Result<(), kornia_slam::planar::PlanarError> {
+    let mut config = PlanarConfig::new([0.3, 0.0, 0.0]);
+    config.min_travel = 0.1;
+    let mut odometry = PlanarOdometry::new(config)?;
+    let scan = PlanarScan::new(0.0, vec![[1.0, 0.0], [0.0, 1.0]], 360);
+    let update = odometry.process(&scan, &kornia_sensors::wheel::PlanarMotion::IDENTITY)?;
+    assert_eq!(update.status, PlanarStatus::Tracked);
+    assert!(odometry.front_end_update(&update).keyframe.is_some());
+    Ok(())
 }
 
 #[test]

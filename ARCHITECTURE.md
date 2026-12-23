@@ -56,7 +56,7 @@ flowchart LR
 |---|---|---|---|
 | kornia-sensors | [crates/kornia-sensors/src/lib.rs](crates/kornia-sensors/src/lib.rs) | none: types only. `SensorRig` and `ImuCalibration` ([rig.rs](crates/kornia-sensors/src/rig.rs)), IMU samples, noise and `PreintegratedImu` ([imu.rs](crates/kornia-sensors/src/imu.rs)), the rig calibration file ([rig_calibration.rs](crates/kornia-sensors/src/rig_calibration.rs)), wheel types ([wheel.rs](crates/kornia-sensors/src/wheel.rs)) | caller's |
 | kornia-factors | [crates/kornia-factors/src/lib.rs](crates/kornia-factors/src/lib.rs) | none: residuals, Jacobians and information matrices. The caller owns states and solver. Preintegrated IMU factor ([inertial/preintegration.rs](crates/kornia-factors/src/inertial/preintegration.rs)), reprojection ([reprojection.rs](crates/kornia-factors/src/reprojection.rs)), relative pose ([relative_pose.rs](crates/kornia-factors/src/relative_pose.rs)), wheel odometry ([wheel_odometry.rs](crates/kornia-factors/src/wheel_odometry.rs)) | caller's |
-| kornia-slam | [crates/kornia-slam/src/lib.rs](crates/kornia-slam/src/lib.rs) | the runtime: `SlamSystem` (OrbSlam), `VioSystem` (Vio), the offline global VI-BA | see section 5 |
+| kornia-slam | [crates/kornia-slam/src/lib.rs](crates/kornia-slam/src/lib.rs) | the runtime: `SlamSystem` (OrbSlam), `VioSystem` (Vio), the offline global VI-BA | see section 6 |
 | kornia-slam-app | [apps/kornia-slam-app/src/main.rs](apps/kornia-slam-app/src/main.rs) | the CLI: run file, frame sources, pacing, output files, subcommands `offline-ba`, `session-build`, `session-slice`, `densify` | main thread |
 | eval scripts | [scripts/eval/README.md](scripts/eval/README.md) | EuRoC runs and scores (`run.sh`, `evaluate.py`, `score.py`) | separate processes |
 | LaMAria scripts | [scripts/lamaria/check.sh](scripts/lamaria/check.sh) | one-line CP score of a window or a trajectory; the Python reference rebuild in [scripts/lamaria/sd_ref](scripts/lamaria/sd_ref/README.md) | separate processes |
@@ -226,7 +226,39 @@ flowchart LR
 - A refiner check on public data (`session-build` and `offline-ba` on EuRoC) is
   [#328](https://github.com/kornia/kornia-slam/issues/328).
 
-## 5. Threads and time budgets
+## 5. Range path: planar lidar
+
+This path does not need a camera. It is a library path today: no run file or app uses it yet.
+
+```mermaid
+flowchart LR
+    scan["2D scan, deskewed by the caller"] --> odo["PlanarOdometry"]
+    prior["motion prior: wheels, or GyroHeading"] --> odo
+    odo -->|"FrontEndUpdate: keyframe, edge, health"| caller["caller, or a PoseGraph"]
+```
+
+| block | module path | state it owns | thread |
+|---|---|---|---|
+| front-end contract | [crates/kornia-slam/src/fusion/mod.rs](crates/kornia-slam/src/fusion/mod.rs) | none: types only. `Keyframe`, `Edge`, `Health`, `FrontEndUpdate` | caller's |
+| planar odometry | [crates/kornia-slam/src/planar/odometry.rs](crates/kornia-slam/src/planar/odometry.rs) | the map of the last scans, its likelihood grids, the stored keyframes | caller's; the matcher uses the current rayon pool |
+| recovery | [crates/kornia-slam/src/planar/recovery.rs](crates/kornia-slam/src/planar/recovery.rs) | none: how far to search, and when a match is not trusted | caller's |
+| gyro heading | [crates/kornia-slam/src/planar/gyro.rs](crates/kornia-slam/src/planar/gyro.rs) | the gyro's bias and recent angles | caller's |
+
+- Contract: a front end reports keyframes, and edges whose information comes from its sensor data
+  alone, zero where the data fixes nothing. The graph never reads sensor data.
+- The covariance of a planar match is not information: the matcher penalises poses away from the
+  motion prior and looks only inside its window. The information of an edge comes from a refinement
+  of the match on the scan alone.
+- `GyroHeading` makes a prior. In a graph where anything else uses the same gyro it must not become an
+  edge, or the gyro would count twice.
+- Keyframes hold the scan in the laser frame, for loop closing and for a map rebuilt after a
+  correction. They stay until the caller drops them with `forget_keyframes_before`.
+- A scan that matches nowhere doubles the search window, up to 1 m and 45 degrees. If that finds
+  nothing, the health is `Lost` and no scan is added until a scan matches in one place only, or
+  until `reset`. All places along a corridor look alike, so a front end that is lost there stays lost
+  until a `reset`.
+
+## 6. Threads and time budgets
 
 ```mermaid
 flowchart TB
@@ -274,7 +306,7 @@ Budgets. Each line is a goal or a milestone exit line from [ROADMAP.md](ROADMAP.
 | LaMAria while recording | at most 4 cores (project rule) | not on-device yet |
 | LaMAria finalisation | within 10 % of the recording length on 2 cores, 10 of 10 sequences (L4, [#287](https://github.com/kornia/kornia-slam/issues/287)) | 0 of 10 |
 
-## 6. Configuration: run file to pipeline
+## 7. Configuration: run file to pipeline
 
 ```mermaid
 flowchart LR

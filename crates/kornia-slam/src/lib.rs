@@ -55,6 +55,7 @@ pub mod loop_closure;
 pub mod mapping;
 pub mod odometry;
 pub(crate) mod overlap;
+pub mod planar;
 mod pose_conversion;
 pub mod range3d;
 pub mod rectify;

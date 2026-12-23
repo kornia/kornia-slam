@@ -10,6 +10,13 @@ written for users of the `kornia-slam` and `kornia-sensors` crates and the
 
 ## [Unreleased]
 
+**Planar lidar odometry.** `planar::PlanarOdometry` matches a 2D scan against the recent ones, from a motion
+prior such as the wheels'. It refines every match below the grid cell,
+searches wider when the prior is uncertain or a scan matches nowhere, reports `Lost` when that fails, and
+restarts with `reset`. Every added scan is a `fusion::Keyframe`; `front_end_update` gives the result in the terms
+of the pose graph, with the information of the scan alone. `planar::GyroHeading` takes the heading of the motion
+from a gyro.
+
 **Pose graph for any sensor.** `graph::PoseGraph` holds body poses of any front end and edges between them, in
 f64. An edge may leave directions open, as a 2D lidar does, and carries a robust kernel of its own. The graph
 refuses to solve while a keyframe is free to move, and names it; `PoseGraph::uncertainty_of` gives the

@@ -44,6 +44,10 @@ harness = false
 required-features = ["bench"]
 
 [[bench]]
+name = "planar"
+harness = false
+
+[[bench]]
 name = "posegraph"
 harness = false
 
