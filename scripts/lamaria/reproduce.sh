@@ -26,6 +26,11 @@ need_env() {
 need_file() {
   [ -e "$1" ] || { echo "reproduce.sh: $2 not found: $1" >&2; exit 2; }
 }
+# The value of raw_fisheye_noise in a run file, read without comments and white space; empty if it is not set.
+noise_of() {
+  sed 's|//.*||' "$1" | tr -d '[:space:]' | sed -E 's#/\*([^*]|\*+[^*/])*\*+/##g' \
+    | grep -o 'raw_fisheye_noise:[^,)]*' | cut -d: -f2 || true
+}
 need_env SEED "the seed trajectory (world_from_imu at every image)"
 need_env LAMARIA_DATA "the LaMAria data root"
 need_env LAMARIA_EVAL "a cvg/lamaria checkout"
@@ -49,10 +54,10 @@ need_file "$CONFIG" "CONFIG"
 if [ "$RAW" = 1 ]; then
   need_file "$LAMARIA_DATA/$seq/asl_raw/$seq/aria/cam1/data.csv" "raw keyframe images (sd_ref/raw_keyframes.py)"
 fi
-# The solver's pixel noise must fit the tracks. Only a line that starts with the setting counts, not a comment.
-noise=$(sed -n 's/^[[:space:]]*raw_fisheye_noise: *\([a-z@A-Z]*\).*/\1/p' "$CONFIG")
+# The solver's pixel noise must fit the tracks.
+noise=$(noise_of "$CONFIG")
 case "$RAW:$noise" in 0:|0:false|0:@RAW@|1:@RAW@) ;; *)
-  echo "reproduce.sh: RAW must be 0 or 1 and fit $CONFIG: RAW=1 needs a line raw_fisheye_noise: @RAW@," \
+  echo "reproduce.sh: RAW must be 0 or 1 and fit $CONFIG: RAW=1 needs raw_fisheye_noise: @RAW@," \
     "RAW=0 must not have it true (RAW=$RAW, setting '$noise')" >&2; exit 2 ;; esac
 for py in "$LAMARIA_PY" "$CV2_PY"; do
   command -v "$py" > /dev/null || { echo "reproduce.sh: not executable: $py" >&2; exit 2; }
@@ -62,8 +67,8 @@ export LAMARIA_REPO=${LAMARIA_REPO:-$LAMARIA_EVAL}
 out=${OUT:-$repo/target/lamaria-reproduce}/$seq; mkdir -p "$out/logs"; out=$(cd "$out" && pwd)
 raw_noise=false; held=false
 if [ "$RAW" = 1 ]; then raw_noise=true; fi
-# A run.ron without the line is from before the setting existed: a crop run.
-if grep -qs "raw_fisheye_noise: true" "$out/run.ron"; then held=true; fi
+# A run.ron without the setting is from before it existed: a crop run.
+if [ -e "$out/run.ron" ] && [ "$(noise_of "$out/run.ron")" = true ]; then held=true; fi
 if [ -e "$out/run.ron" ] && [ "$held" != "$raw_noise" ]; then
   echo "reproduce.sh: $out holds a run with the other RAW setting; use another OUT" >&2; exit 2
 fi

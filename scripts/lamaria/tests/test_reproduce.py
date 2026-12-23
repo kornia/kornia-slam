@@ -168,9 +168,11 @@ class ReproduceTest(unittest.TestCase):
             template = f.read()
         line = 'raw_fisheye_noise: @RAW@,'
         self.assertEqual(template.count(line), 1)
-        for text, raw, code in ((f'// {line}', '1', 2), ('', '1', 2), ('raw_fisheye_noise: false,', '1', 2),
-                                ('raw_fisheye_noise: true,', '0', 2), (line, 'yes', 2),
-                                ('', '0', 0), (f'// {line}', '0', 0), (line, '1', 0)):
+        for text, raw, code in ((f'// {line}', '1', 2), (f'/* {line} */', '1', 2), ('', '1', 2),
+                                ('raw_fisheye_noise: false,', '1', 2), ('raw_fisheye_noise: true,', '0', 2),
+                                ('raw_fisheye_noise:\ttrue,', '0', 2), ('raw_fisheye_noise :\n true,', '0', 2),
+                                (line, 'yes', 2), ('', '0', 0), (f'// {line}', '0', 0), (line, '1', 0),
+                                ('raw_fisheye_noise:\t@RAW@,', '1', 0), ('raw_fisheye_noise:  @RAW@,', '1', 0)):
             with open(config, 'w') as f:
                 f.write(template.replace(line, text))
             out = tempfile.mkdtemp(dir=self.tmp.name)
@@ -179,6 +181,8 @@ class ReproduceTest(unittest.TestCase):
             if code:
                 self.assertIn('RAW must be 0 or 1', r.stderr)
                 self.assertEqual(os.listdir(out), [])
+            else:
+                self.assertEqual(self.run_sh(RAW=raw, CONFIG=config, OUT=out).returncode, 0, (text, raw, 'resume'))
 
     def test_raw_refuses_a_folder_from_before_the_setting(self):
         cam = os.path.join(self.data, 'seq_a', 'asl_raw', 'seq_a', 'aria', 'cam1')
