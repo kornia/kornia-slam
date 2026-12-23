@@ -1,6 +1,7 @@
 use kornia_3d::camera::PinholeCamera;
 use kornia_3d::depth::DepthImage;
 use kornia_3d::pose::Pose3d;
+use kornia_3d::registration::DepthNoise;
 use kornia_algebra::{Mat3F64, SO3F64, Vec3F64};
 use kornia_image::{Image, ImageSize};
 
@@ -25,10 +26,12 @@ fn camera() -> PinholeCamera {
     }
 }
 
-fn noise() -> RangeNoise {
-    RangeNoise {
-        floor: 0.002,
-        quadratic: 0.005,
+/// 5 mm at 1 m.
+fn noise() -> DepthNoise {
+    DepthNoise::Stereo {
+        focal_px: 100.0,
+        baseline_m: 0.1,
+        sigma_disparity_px: 0.05,
     }
 }
 
@@ -87,7 +90,7 @@ impl World {
                 let scale = ray.length();
                 let range = self.range(sensor.t, r * ray * (1.0 / scale));
                 let sign = if (x + y) % 2 == 0 { 1.0 } else { -1.0 };
-                let range = range + sign * noise().along(range);
+                let range = range + sign * noise().depth_sigma(range);
                 data.push((range / scale) as f32);
             }
         }
@@ -122,31 +125,153 @@ fn the_depth_cloud_drops_flying_and_far_pixels() {
     assert!(matches!(r, Err(Range3dError::Depth(_))));
     let bad = DepthCloudConfig {
         max_depth: 0.1,
-        ..Default::default()
+        ..DepthCloudConfig::default()
     };
     assert!(DepthToCloud::new(bad, noise()).is_err());
+    let blind = DepthNoise::Constant { sigma_m: 0.0 };
+    assert!(DepthToCloud::new(DepthCloudConfig::default(), blind).is_err());
+}
+
+/// Points left of a surface at `depth` millimetres with one pixel at `spike`.
+fn kept(to_cloud: &mut DepthToCloud, depth: u16, spike: u16) -> usize {
+    let size = ImageSize {
+        width: 9,
+        height: 9,
+    };
+    let mut data = vec![depth; 81];
+    data[40] = spike;
+    let image = DepthImage::new(Image::new(size, data).unwrap(), 1000.0).unwrap();
+    let mut points = Vec::new();
+    to_cloud.convert(&image, &camera(), &mut points).unwrap();
+    points.len()
+}
+
+#[test]
+fn a_pixel_flies_by_the_noise_of_the_sensor() {
+    let config = DepthCloudConfig::default();
+    let mut constant = DepthToCloud::new(config, DepthNoise::Constant { sigma_m: 0.01 }).unwrap();
+    // The default is 3 sigmas.
+    assert_eq!(kept(&mut constant, 1000, 1025), 81);
+    assert_eq!(kept(&mut constant, 1000, 1035), 80);
+    assert_eq!(kept(&mut constant, 100, 100), 0, "too near");
+    assert_eq!(kept(&mut constant, 0, 1000), 0, "no neighbours");
+
+    // 80 mm at 4 m, where the limit holds.
+    let mut stereo = DepthToCloud::new(config, noise()).unwrap();
+    assert_eq!(kept(&mut stereo, 3900, 3690), 81);
+    assert_eq!(kept(&mut stereo, 3900, 3640), 80);
+
+    // The next image may have another size.
+    let small = ImageSize {
+        width: 5,
+        height: 4,
+    };
+    let image = DepthImage::<f32>::from_size_val(small, 1.0, 1.0).unwrap();
+    let mut points = Vec::new();
+    stereo.convert(&image, &camera(), &mut points).unwrap();
+    assert_eq!(points.len(), 20);
+}
+
+fn cloud(world: &World) -> Vec<[f64; 3]> {
+    let mut points = Vec::new();
+    DepthToCloud::new(DepthCloudConfig::default(), noise())
+        .unwrap()
+        .convert(&world.depth(), &camera(), &mut points)
+        .unwrap();
+    points
+}
+
+/// The true mount with the sensor turned and lifted.
+fn moved(turn: [f64; 3], lift: f64) -> Pose3d {
+    let (truth, turn) = (mount(), SO3F64::exp(Vec3F64::from_array(turn)).matrix());
+    let up = Vec3F64::new(0.0, 0.0, lift);
+    Pose3d::new(turn * truth.rotation, truth.translation + up)
+}
+
+/// Degrees between the up directions of `mount` and the true one.
+fn tilt_of(tilted: &Pose3d) -> f64 {
+    let up = |m: &Pose3d| m.rotation.transpose() * Vec3F64::new(0.0, 0.0, 1.0);
+    up(tilted).dot(up(&mount())).min(1.0).acos().to_degrees()
 }
 
 #[test]
 fn levels_a_tilted_mount_by_the_floor() {
-    let v = Vec3F64::new;
-    let mut to_cloud = DepthToCloud::new(DepthCloudConfig::default(), noise()).unwrap();
-    let mut points = Vec::new();
-    to_cloud
-        .convert(&World::room().depth(), &camera(), &mut points)
-        .unwrap();
-    let truth = mount();
-    let tilt = SO3F64::exp(v(0.02, 0.05, 0.0)).matrix();
-    let wrong = Pose3d::new(tilt * truth.rotation, truth.translation + v(0.0, 0.0, 0.03));
+    let points = cloud(&World::room());
+    let wrong = moved([0.02, 0.05, 0.0], 0.03);
     let level = level_mount(&wrong, &points, 3.0).unwrap().unwrap();
-    let up = |m: &Pose3d| m.rotation.transpose() * v(0.0, 0.0, 1.0);
-    let off = |m: &Pose3d| up(m).dot(up(&truth)).min(1.0).acos().to_degrees();
-    assert!(off(&wrong) > 3.0);
-    assert!(off(&level) < 0.3, "{}", off(&level));
-    assert!((level.translation.z - CAMERA_HEIGHT).abs() < 0.01);
-    // No floor in view, and hostile points.
-    let wall: Vec<[f64; 3]> = points.iter().filter(|p| p[1] < 0.2).copied().collect();
-    assert!(level_mount(&truth, &wall, 3.0).unwrap().is_none());
-    assert!(level_mount(&truth, &[], 3.0).unwrap().is_none());
-    assert!(level_mount(&truth, &[[f64::NAN; 3]], 3.0).is_err());
+    assert!(tilt_of(&wrong) > 3.0);
+    assert!(tilt_of(&level) < 0.3, "{}", tilt_of(&level));
+    let [x, y, height] = level.translation.to_array();
+    assert_eq!([x, y], [0.3, 0.0]);
+    assert!((height - CAMERA_HEIGHT).abs() < 0.01);
+
+    // Further off than the floor is looked for.
+    for far in [moved([0.0, 0.2, 0.0], 0.0), moved([0.0; 3], 0.15)] {
+        assert!(level_mount(&far, &points, 3.0).unwrap().is_none());
+    }
+    let mut skewed = mount();
+    skewed.rotation.x_axis *= 1.1;
+    let refused = level_mount(&skewed, &points, 3.0);
+    assert!(matches!(refused, Err(Range3dError::InvalidPose)));
+    let hostile = level_mount(&mount(), &[[f64::NAN; 3]], 3.0);
+    assert!(matches!(hostile, Err(Range3dError::NonFiniteCloud)));
+    let nowhere = level_mount(&mount(), &points, f64::NAN);
+    assert!(matches!(nowhere, Err(Range3dError::InvalidConfig(_))));
+}
+
+/// Close to a wall the camera sees no floor, or a strip of it. The fit must not
+/// climb the wall; its foot alone tilts it less than 3 degrees.
+#[test]
+fn a_wall_is_no_floor() {
+    let v = Vec3F64::new;
+    let level = |distance: f64| {
+        let world = World(vec![[v(-2.0, -2.5, 0.0), v(distance, 2.5, 2.5)]]);
+        level_mount(&mount(), &cloud(&world), 3.0).unwrap()
+    };
+    for step in 0..30 {
+        let distance = 0.8 + 0.02 * f64::from(step);
+        if let Some(level) = level(distance) {
+            assert!(tilt_of(&level) < 3.0, "{distance} m: {}", tilt_of(&level));
+        }
+    }
+    assert!(level(1.0).is_none());
+    assert!(level(2.0).is_some());
+}
+
+#[test]
+fn a_line_of_points_is_no_floor() {
+    // On the floor along the view, 2 cm wide.
+    let strip = |width: f64| -> Vec<[f64; 3]> {
+        let across = |i: u32| width * (f64::from(i % 7) / 6.0 - 0.5);
+        let ahead = |i: u32| 0.8 + 0.002 * f64::from(i);
+        (0..700)
+            .map(|i| [across(i), CAMERA_HEIGHT, ahead(i)])
+            .collect()
+    };
+    let level = |points: &[[f64; 3]]| level_mount(&mount(), points, 3.0).unwrap();
+    assert!(level(&strip(0.02)).is_none());
+    assert!(level(&strip(0.5)).is_some());
+    assert!(level(&strip(0.5)[..400]).is_none(), "too few");
+    let near = level_mount(&mount(), &strip(0.5), 1.0).unwrap();
+    assert!(near.is_none(), "few within the range");
+    assert!(level(&[]).is_none());
+}
+
+/// The top of a table, or the foot of a wall that the fit has begun to climb.
+#[test]
+fn a_surface_with_points_under_it_is_no_floor() {
+    let mut points: Vec<[f64; 3]> = (0..1000)
+        .map(|i| {
+            [
+                0.05 * f64::from(i % 20) - 0.5,
+                CAMERA_HEIGHT,
+                0.8 + 0.001 * f64::from(i),
+            ]
+        })
+        .collect();
+    let under = |n: usize| (0..n).map(|i| [0.0, CAMERA_HEIGHT + 0.4, 1.0 + 0.01 * i as f64]);
+    points.extend(under(40));
+    assert!(level_mount(&mount(), &points, 3.0).unwrap().is_some());
+    points.extend(under(40));
+    assert!(level_mount(&mount(), &points, 3.0).unwrap().is_none());
 }

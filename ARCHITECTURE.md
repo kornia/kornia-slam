@@ -162,6 +162,7 @@ flowchart LR
 | place recognition | [crates/kornia-slam/src/loop_closure/place_recognition.rs](crates/kornia-slam/src/loop_closure/place_recognition.rs) | keyframe database on the kornia-bow vocabulary | main |
 | pose graph | [crates/kornia-slam/src/graph/camera.rs](crates/kornia-slam/src/graph/camera.rs), [graph/sparse_pgo.rs](crates/kornia-slam/src/graph/sparse_pgo.rs) | graph built per solve | main, or `slam-loop-closing` |
 | range pose graph | [crates/kornia-slam/src/graph/mod.rs](crates/kornia-slam/src/graph/mod.rs) | body poses and [front-end](crates/kornia-slam/src/fusion/mod.rs) edges of any source, solved in f64; nothing in the app uses it yet | the caller's |
+| depth clouds | [crates/kornia-slam/src/range3d/mod.rs](crates/kornia-slam/src/range3d/mod.rs) | `DepthToCloud`: a mask buffer; `level_mount`: none. Nothing in the app uses them yet | the caller's; the filter uses the current rayon pool |
 | loop solve worker | [crates/kornia-slam/src/loop_closure/worker.rs](crates/kornia-slam/src/loop_closure/worker.rs) | one solve in flight, result channel | `slam-loop-closing` (opt-in; default `Synchronous`) |
 | shutdown trajectory | [crates/kornia-slam/src/trajectory.rs](crates/kornia-slam/src/trajectory.rs) | frames re-anchored to their keyframe's final pose | main |
 | session recording | [crates/kornia-slam/src/mapping/session.rs](crates/kornia-slam/src/mapping/session.rs), file in [apps/kornia-slam-app/src/session.rs](apps/kornia-slam-app/src/session.rs) | keyframes, landmarks and IMU of the run (`--session-out`) | main |
