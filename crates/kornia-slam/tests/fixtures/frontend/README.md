@@ -3,7 +3,7 @@
 FNV-1a 64-bit hashes of frontend outputs, first recorded from the app's
 frontend before it moved into `SlamSystem` (kornia-slam#149). `frontend.txt`
 and `orientations.txt` are recorded with rustc 1.98.0-nightly against kornia-rs
-`@@REV8@@`; `hilti.txt` holds since `c2bcce1` (rustc 1.100.0). The tests in
+`fbfc094`; `hilti.txt` holds since `c2bcce1` (rustc 1.100.0). The tests in
 `src/frontend/tests.rs` regenerate the same inputs and must reproduce these
 values exactly.
 
