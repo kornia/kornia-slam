@@ -56,6 +56,7 @@ pub mod mapping;
 pub mod odometry;
 pub(crate) mod overlap;
 mod pose_conversion;
+pub mod range3d;
 pub mod rectify;
 pub mod rig;
 pub(crate) mod solver;
