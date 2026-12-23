@@ -77,8 +77,8 @@ pub struct OfflineBaConfig {
     /// Times the solve runs through its two outlier stages. Before each round
     /// after the first, every dropped observation within `outlier_px` of the
     /// solved states comes back, so a poor start does not decide for good
-    /// which observations count. `max_iterations` bounds each round. A round
-    /// whose system exceeds the offline limits is an error, as in one round.
+    /// which observations count. `max_iterations` bounds each round. A later
+    /// round that fails ends the solve at the last accepted poses.
     pub outlier_rounds: usize,
     /// Weight the last outlier round's reprojection residuals by the noise
     /// measured on the round before, under a Cauchy kernel at 2.385 sigma,
@@ -429,7 +429,8 @@ pub enum OfflineStop {
     /// `max_iterations` ran out.
     IterationCap,
     /// The reduced system failed to factorise after the first iteration of
-    /// the solve, which ended at the last accepted poses.
+    /// the solve, or that of a later outlier round could not be set up. The
+    /// solve ended at the last accepted poses.
     FactorisationFailed,
 }
 
@@ -590,7 +591,17 @@ pub fn offline_visual_inertial_ba(
             let measure = config.measured_noise_last_round && round == config.outlier_rounds;
             let observers = solve.readmit(&mut solved.0, &solved.1, measure, &mut report);
             let keyframes = solved.0.keyframes.len();
-            let pattern = Pattern::new(keyframes, &imu_pairs, &revisit_pairs, &observers)?;
+            let pattern = Pattern::new(keyframes, &imu_pairs, &revisit_pairs, &observers);
+            #[cfg(test)]
+            let pattern = if FAIL_SETUP.get() {
+                Err(OfflineBaError::CholeskyFailed("injected".into()))
+            } else {
+                pattern
+            };
+            let Ok(pattern) = pattern else {
+                report.stop = OfflineStop::FactorisationFailed;
+                break;
+            };
             report.record_pattern(&pattern);
             solved = solve.run(&pattern, solved.0, solved.1, &mut report)?;
         }
@@ -637,6 +648,8 @@ impl OfflineBaConfig {
 thread_local! {
     /// The iteration of the whole solve from which every factorisation fails.
     static FAIL_FROM: Cell<usize> = const { Cell::new(usize::MAX) };
+    /// Whether the system of every later outlier round fails to set up.
+    static FAIL_SETUP: Cell<bool> = const { Cell::new(false) };
 }
 
 /// The session's revisit edges and their weights.

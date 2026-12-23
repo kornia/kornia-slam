@@ -622,6 +622,14 @@ fn a_failed_factorisation_keeps_the_poses_so_far() {
     assert_eq!(second_round.report.stop, OfflineStop::FactorisationFailed);
     assert_eq!(second_round.report.later_rounds.len(), 1);
     assert_poses(&second_round, &once);
+
+    FAIL_SETUP.set(true);
+    let no_setup = failing_from(usize::MAX);
+    FAIL_SETUP.set(false);
+    let no_setup = no_setup.unwrap();
+    assert_eq!(no_setup.report.stop, OfflineStop::FactorisationFailed);
+    assert_eq!(no_setup.report.later_rounds.len(), 1);
+    assert_poses(&no_setup, &once);
 }
 
 /// The report's cost terms sum to the cost, a 20 px mismatch sits past the
