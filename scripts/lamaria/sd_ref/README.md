@@ -16,9 +16,11 @@ front end also reads the raw fisheye images (`--raw`), for our refiner only.
 `npz_extra_tracks.py` writes a front end's tracks in the `session-build --extra-tracks` format,
 so our refiner can be fed the same observations.
 
-Raw fisheye tracks (`RAW=1 ../reproduce.sh <seq>`) need the raw images at the keyframes. Download the
-recording's `.vrs`, then `raw_keyframes.py DATA SEQ VRS STAMPS` with the stamps of a crop run's
-`pgo.kf.txt`; it needs projectaria_tools. The recording can be deleted afterwards.
+Raw fisheye tracks (`RAW=1 ../reproduce.sh <seq>`) need the raw images at the keyframes. Download
+the recording's `.vrs`, then `raw_keyframes.py DATA SEQ VRS STAMPS` with the stamps of a crop run's
+`pgo.kf.txt`; it needs projectaria_tools. The recording can be deleted afterwards. A sequence holds
+one extraction: extracting for the stamps of another seed replaces it, so first let the runs that
+need the old one finish their `raw-front` stage, or keep the recording.
 
 Environment variables (`batch.sh` and `../check.sh` stop with a message when a required one is
 missing):
