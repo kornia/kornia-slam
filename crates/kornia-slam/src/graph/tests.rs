@@ -569,7 +569,7 @@ fn unusable_inputs_are_named() {
             Err(GraphError::InvalidRelativePose { from, to })
         );
     }
-    for scale in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+    for scale in [0.0, -1.0, 1e-200, 1e200, f64::NAN, f64::INFINITY] {
         assert!(matches!(
             add(edge, EdgeKernel::new(RobustKernelKind::Huber, scale)),
             Err(GraphError::InvalidKernelScale(_))

@@ -71,7 +71,8 @@ pub struct EdgeId(u64);
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EdgeKernel {
     pub kind: RobustKernelKind,
-    /// Error in sigmas from which the kernel holds back; finite and positive.
+    /// Error in sigmas from which the kernel holds back. It and its square must
+    /// be finite and positive.
     pub scale: f64,
 }
 
@@ -137,7 +138,7 @@ pub enum GraphError {
         to: KeyframeId,
         reason: &'static str,
     },
-    #[error("a kernel scale must be finite and positive, got {0}")]
+    #[error("a kernel scale and its square must be finite and positive, got {0}")]
     InvalidKernelScale(f64),
     #[error("{0:?} is not in the graph")]
     UnknownEdge(EdgeId),
@@ -226,7 +227,7 @@ impl PoseGraph {
         if let Some(reason) = information::defect(&edge.information) {
             return Err(GraphError::InvalidInformation { from, to, reason });
         }
-        if !is_positive(kernel.scale) {
+        if !is_positive(kernel.scale) || !is_positive(kernel.scale.powi(2)) {
             return Err(GraphError::InvalidKernelScale(kernel.scale));
         }
         let id = EdgeId(self.next_edge);

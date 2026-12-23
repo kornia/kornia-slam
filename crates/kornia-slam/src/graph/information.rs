@@ -51,6 +51,9 @@ impl Whitening {
     /// must neither pull on the pose nor count against the edge in its robust
     /// kernel. Where the edge cannot tell the two apart, as a 2D lidar on a
     /// slope its height from the way ahead, the pose is taken to be right.
+    /// This holds to first order in the held errors. A held shift `h` and a held
+    /// tilt `θ` in one edge still act as a shift of `h tan(θ/2)` in a free
+    /// direction: 0.5 mm for 3 cm and 2 degrees.
     /// A pose keeps its tilt on the manifold, so the result holds for the whole
     /// solve.
     pub(super) fn new(information: &Mat6F64, basis: &Basis, rotation: &Mat3F64) -> Self {

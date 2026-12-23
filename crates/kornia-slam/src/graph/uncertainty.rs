@@ -81,7 +81,8 @@ impl PoseGraph {
     /// It is the sum of the edges' covariances along the best chain between
     /// the two. The true one is never larger, as more chains only add
     /// information; it is much cheaper than the marginals of the whole graph.
-    /// Kernels do not count.
+    /// Edges between the same two keyframes count as one if they point the same
+    /// way. Kernels do not count.
     pub fn uncertainty_of(&self, id: KeyframeId) -> Result<Vec<Option<Mat6F64>>, GraphError> {
         let start = self.index(id)?;
         let from_world = self.keyframes[start].1.inverse();
