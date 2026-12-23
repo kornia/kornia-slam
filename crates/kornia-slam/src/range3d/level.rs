@@ -15,20 +15,17 @@ const LAST_FITS: usize = 3;
 /// Fewest points of the floor, and their least spread in any direction, metres.
 const MIN_POINTS: usize = 500;
 const MIN_SPREAD: f64 = 0.05;
-/// Points under the floor, as a share of those on it, that noise explains.
-const MAX_BELOW: f64 = 0.05;
 
 /// Corrects the roll, the pitch and the height of a sensor on a ground robot,
 /// from a cloud that sees the floor: the floor becomes the plane `z = 0` of the
-/// body. The yaw and the horizontal position stay as given. Points further than
-/// `max_range` metres from the sensor are not used.
+/// body. The mount turns about a horizontal axis and moves up or down, no more.
+/// Points further than `max_range` metres from the sensor are not used.
 ///
 /// `None` if there is no floor within 6 cm and a slope of 0.1 of where `mount`
-/// puts it, or none that is sure: a small part of it, or points below it, as
-/// with a robot in front of a wall.
+/// puts it, or too small a part of one, as with a robot in front of a wall.
 ///
 /// The edge of a carpet, clutter or the foot of a wall can still tilt the result
-/// by about 3 degrees, and by the same amount while the robot stands. Take the
+/// by about 4 degrees, and by the same amount while the robot stands. Take the
 /// median over clouds from different places.
 ///
 /// # Errors
@@ -82,12 +79,11 @@ fn floor_of(points: &[Vec3F64]) -> Option<[f64; 3]> {
         let band = 0.5f64.powi(i.min(FITS - LAST_FITS) as i32);
         let mut h = SMatF64::<3, 3>::zeros();
         let mut g = SMatF64::<3, 1>::zeros();
-        let (mut on, mut below) = (0, 0);
+        let mut on = 0;
         for p in points {
             let off = p.z - (floor[0] * p.x + floor[1] * p.y + floor[2]);
             let squared = p.x * p.x + p.y * p.y;
             if off.abs() > band * (MAX_LIFT + MAX_SLOPE * squared.sqrt()) {
-                below += usize::from(off < 0.0);
                 continue;
             }
             let j = SMatF64::<3, 1>::new(p.x, p.y, 1.0);
@@ -97,9 +93,7 @@ fn floor_of(points: &[Vec3F64]) -> Option<[f64; 3]> {
             g += j * (w * p.z);
             on += 1;
         }
-        // The fits before the last may still cut through the floor.
-        let is_under = i + 1 == FITS && below as f64 > MAX_BELOW * on as f64;
-        if on < MIN_POINTS || spread(&h) < MIN_SPREAD || is_under {
+        if on < MIN_POINTS || spread(&h) < MIN_SPREAD {
             return None;
         }
         let fit = h.cholesky()?.solve(&g);

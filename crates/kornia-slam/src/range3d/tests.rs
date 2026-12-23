@@ -257,21 +257,19 @@ fn a_line_of_points_is_no_floor() {
     assert!(level(&[]).is_none());
 }
 
-/// The top of a table, or the foot of a wall that the fit has begun to climb.
+/// Stereo depth has long tails, and a shiny floor shows its mirror image: on a
+/// real floor half as many points lie under the plane as on it.
 #[test]
-fn a_surface_with_points_under_it_is_no_floor() {
-    let mut points: Vec<[f64; 3]> = (0..1000)
-        .map(|i| {
-            [
-                0.05 * f64::from(i % 20) - 0.5,
-                CAMERA_HEIGHT,
-                0.8 + 0.001 * f64::from(i),
-            ]
-        })
-        .collect();
-    let under = |n: usize| (0..n).map(|i| [0.0, CAMERA_HEIGHT + 0.4, 1.0 + 0.01 * i as f64]);
-    points.extend(under(40));
-    assert!(level_mount(&mount(), &points, 3.0).unwrap().is_some());
-    points.extend(under(40));
-    assert!(level_mount(&mount(), &points, 3.0).unwrap().is_none());
+fn points_under_the_floor_do_not_hide_it() {
+    let floor = (0..1500).map(|i| {
+        let across = 0.05 * f64::from(i % 20) - 0.5;
+        let under = 0.01 + 0.003 * f64::from(i * 7 % 50);
+        let below = if i % 3 == 0 { under } else { 0.0 };
+        [across, CAMERA_HEIGHT + below, 0.8 + 0.001 * f64::from(i)]
+    });
+    let points: Vec<_> = floor.collect();
+    let level = level_mount(&moved([0.0, 0.03, 0.0], 0.0), &points, 3.0);
+    let level = level.unwrap().unwrap();
+    assert!(tilt_of(&level) < 0.5, "{}", tilt_of(&level));
+    assert!((level.translation.z - CAMERA_HEIGHT).abs() < 0.01);
 }
