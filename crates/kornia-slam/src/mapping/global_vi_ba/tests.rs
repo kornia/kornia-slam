@@ -496,18 +496,28 @@ fn add_pixel_noise(session: &mut SessionDump, sigma: f64, draw: u64) {
 
 /// The measured kernel is the pixels' noise at any track length, and the
 /// raw residuals' would not be: two views leave half of the noise, all of it
-/// on one line, and more of the coarser view's. The mean of many draws, as
-/// one has only 30 tracks; the poses are held, as two views would spend 5 of
-/// these 30 errors on theirs.
+/// on one line, and more of the coarser view's. Tracks held by a stereo depth
+/// do not change it. The mean of many draws, as one has only 30 tracks; the
+/// poses are held, as two views would spend 5 of these 30 errors on theirs.
 #[test]
 fn the_measured_kernel_follows_the_noise_not_the_track_length() {
-    for (views, last_octave, draws) in [(2, 0, 40), (2, 6, 40), (9, 0, 4)] {
+    // Views, octave of the last one, tracks with a depth, draws. The depth
+    // holds the point where the views are close together.
+    let cases: [(&[usize], u8, u32, u64); 4] = [
+        (&[0, 8], 0, 0, 40),
+        (&[0, 8], 6, 0, 40),
+        (&[0, 1], 0, 15, 40),
+        (&[0, 1, 2, 3, 4, 5, 6, 7, 8], 0, 0, 4),
+    ];
+    for (views, last_octave, with_depth, draws) in cases {
         let measure = |draw| {
-            let mut session = synthetic_session(0.0);
-            // Each landmark keeps its first and last views, or all nine.
-            let last = session.keyframes.len() - 1;
+            let mut session = session_with_depths();
+            let last = views[views.len() - 1];
             for (k, kf) in session.keyframes.iter_mut().enumerate() {
-                if views == 2 && k != 0 && k != last {
+                for obs in &mut kf.observations {
+                    obs.depth = obs.depth.filter(|_| obs.landmark < with_depth);
+                }
+                if !views.contains(&k) {
                     kf.observations.clear();
                 }
                 if k == last {
@@ -529,7 +539,7 @@ fn the_measured_kernel_follows_the_noise_not_the_track_length() {
         let sigma = (0..draws).map(measure).sum::<f64>() / draws as f64;
         assert!(
             (sigma / 0.3 - 1.0).abs() < 0.1,
-            "{views} views, octave {last_octave}: {sigma} px"
+            "views {views:?}, octave {last_octave}, {with_depth} with a depth: {sigma} px"
         );
     }
 }
