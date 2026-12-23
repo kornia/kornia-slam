@@ -574,62 +574,96 @@ fn a_later_round_reports_its_own_system() {
     assert!(twice.nnz_factor > once.nnz_factor);
 }
 
-/// A failed factorisation ends the solve at the last accepted poses, starts
-/// no further round and brings nothing more back. Only a failure in the first
-/// iteration of the solve is an error.
+/// The solve of `session` when every factorisation from `iteration` on fails.
+fn solve_failing_from(
+    iteration: usize,
+    session: &SessionDump,
+    config: &OfflineBaConfig,
+) -> Result<OfflineBaResult, OfflineBaError> {
+    FAIL_FROM.set(iteration);
+    let result = try_solve(session, config);
+    FAIL_FROM.set(usize::MAX);
+    result
+}
+
+fn assert_same_poses(a: &OfflineBaResult, b: &OfflineBaResult) {
+    for (a, b) in a.body_poses.iter().zip(&b.body_poses) {
+        assert_eq!(a.translation, b.translation);
+        assert_eq!(a.rotation, b.rotation);
+    }
+}
+
+/// A factorisation that fails in the first round ends the solve at the last
+/// accepted poses, and no further round starts. In the first iteration it is
+/// an error.
 #[test]
 fn a_failed_factorisation_keeps_the_poses_so_far() {
     let session = synthetic_session(0.03);
-    // One threshold for both stages, so a solve cut short drops no more.
-    let one_round = OfflineBaConfig {
-        tight_outlier_px: OfflineBaConfig::default().outlier_px,
+    let config = OfflineBaConfig {
+        outlier_rounds: 3,
         ..OfflineBaConfig::default()
     };
-    let failing_from = |iteration: usize| {
-        FAIL_FROM.set(iteration);
-        let result = try_solve(
-            &session,
-            &OfflineBaConfig {
-                outlier_rounds: 3,
-                ..one_round
-            },
-        );
-        FAIL_FROM.set(usize::MAX);
-        result
-    };
-    let assert_poses = |kept: &OfflineBaResult, solved: &OfflineBaResult| {
-        for (a, b) in kept.body_poses.iter().zip(&solved.body_poses) {
-            assert_eq!(a.translation, b.translation);
-            assert_eq!(a.rotation, b.rotation);
-        }
-    };
     assert!(matches!(
-        failing_from(1),
+        solve_failing_from(1, &session, &config),
         Err(OfflineBaError::CholeskyFailed(_))
     ));
-
-    let first_round = failing_from(3).unwrap();
-    assert_eq!(first_round.report.stop, OfflineStop::FactorisationFailed);
-    assert!(first_round.report.later_rounds.is_empty());
+    let failed = solve_failing_from(3, &session, &config).unwrap();
+    assert_eq!(failed.report.stop, OfflineStop::FactorisationFailed);
+    assert!(failed.report.later_rounds.is_empty());
     let two_iterations = OfflineBaConfig {
         max_iterations: 2,
-        ..one_round
+        // The last iteration runs the tight stage, which the failed solve did not reach.
+        tight_outlier_px: config.outlier_px,
+        ..OfflineBaConfig::default()
     };
-    assert_poses(&first_round, &solve(&session, &two_iterations));
+    assert_same_poses(&failed, &solve(&session, &two_iterations));
+}
 
-    let once = solve(&session, &one_round);
-    let second_round = failing_from(once.report.iteration_ms.len() + 1).unwrap();
-    assert_eq!(second_round.report.stop, OfflineStop::FactorisationFailed);
-    assert_eq!(second_round.report.later_rounds.len(), 1);
-    assert_poses(&second_round, &once);
+/// A later round that fails in its setup, in its first iteration or after an
+/// accepted step leaves the result of the round before, although it had
+/// already brought observations back.
+#[test]
+fn a_failed_later_round_is_undone() {
+    for measured in [false, true] {
+        failed_later_round_is_undone(measured);
+    }
+}
+
+fn failed_later_round_is_undone(measured: bool) {
+    let mut session = synthetic_session(0.03);
+    session.landmarks[3].position_world[0] += 1.0;
+    let config = OfflineBaConfig {
+        outlier_rounds: 2,
+        measured_noise_last_round: measured,
+        ..OfflineBaConfig::default()
+    };
+    let twice = solve(&session, &config);
+    assert!(twice.report.later_rounds[0].readmitted > 0);
+    assert_eq!(twice.report.later_rounds[0].noise_px.is_some(), measured);
+    let once = solve(&session, &OfflineBaConfig::default());
+    let iterations = once.report.iteration_ms.len();
+    assert!(twice.report.iteration_ms.len() >= iterations + 2);
 
     FAIL_SETUP.set(true);
-    let no_setup = failing_from(usize::MAX);
+    let setup = try_solve(&session, &config);
     FAIL_SETUP.set(false);
-    let no_setup = no_setup.unwrap();
-    assert_eq!(no_setup.report.stop, OfflineStop::FactorisationFailed);
-    assert_eq!(no_setup.report.later_rounds.len(), 1);
-    assert_poses(&no_setup, &once);
+    for failed in [
+        setup,
+        solve_failing_from(iterations + 1, &session, &config),
+        solve_failing_from(iterations + 2, &session, &config),
+    ] {
+        let failed = failed.unwrap();
+        assert_eq!(failed.report.stop, OfflineStop::FactorisationFailed);
+        assert_same_poses(&failed, &once);
+        assert_eq!(failed.landmark_costs, once.landmark_costs);
+        let expected = OfflineBaReport {
+            stop: failed.report.stop,
+            iteration_ms: failed.report.iteration_ms.clone(),
+            phase_ms: failed.report.phase_ms,
+            ..once.report.clone()
+        };
+        assert_eq!(failed.report, expected);
+    }
 }
 
 /// The report's cost terms sum to the cost, a 20 px mismatch sits past the

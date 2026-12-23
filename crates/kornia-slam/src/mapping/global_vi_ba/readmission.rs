@@ -12,6 +12,11 @@ use crate::mapping::ba::calibration_states::Layout;
 /// Observations a landmark needs for its position to follow the solve.
 const MIN_VIEWS: usize = 2;
 
+/// Views the triangulation of one landmark uses at most, spread over its
+/// track: the memory of its SVD grows with the square of the views (32 MB
+/// here).
+const MAX_VIEWS: usize = 1000;
+
 impl Problem<'_> {
     /// Restores every dropped observation whose reprojection error at
     /// `state` is at most `threshold_px`, and returns how many. A landmark
@@ -49,8 +54,7 @@ impl Problem<'_> {
         }
         let first = self.observations.get(*list.first()?)?;
         let world_from_first = self.view_pose(first, state, layout).inverse();
-        let (pixels, projections): (Vec<Vec2F64>, Vec<[f64; 12]>) = list
-            .iter()
+        let (pixels, projections): (Vec<Vec2F64>, Vec<[f64; 12]>) = spread(list, MAX_VIEWS)
             .map(|&o| {
                 let obs = &self.observations[o];
                 let pose = self
@@ -119,5 +123,25 @@ impl Problem<'_> {
             p[8 + c] = z[c];
         }
         p
+    }
+}
+
+/// Every element of `list`, or at most `max` spread evenly from its first on.
+fn spread<T>(list: &[T], max: usize) -> impl Iterator<Item = &T> {
+    list.iter().step_by(list.len().div_ceil(max).max(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::spread;
+
+    #[test]
+    fn a_long_track_is_thinned_evenly_and_a_short_one_kept() {
+        let views: Vec<usize> = (0..2500).collect();
+        assert!(spread(&views[..1000], 1000).eq(&views[..1000]));
+        let thinned: Vec<usize> = spread(&views, 1000).copied().collect();
+        assert_eq!(thinned.len(), 834);
+        assert!(thinned.iter().enumerate().all(|(i, &v)| v == 3 * i));
+        assert_eq!(spread(&views[..0], 1000).count(), 0);
     }
 }
