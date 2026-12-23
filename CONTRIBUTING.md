@@ -43,8 +43,9 @@ gh issue list --repo kornia/kornia-slam --search 'is:blocked'
   workflow keeps it: assigning replaces `triage`, `assignment:requested` and `status:ready`
   with it, and removing the last assignee turns it into `status:ready`. `status:blocked` and
   `status:needs-data` stay on an assigned issue and take its place.
-- `assignment:requested`: someone asked to be assigned; a core maintainer decides. No answer
-  after 14 days means not now.
+- `assignment:requested`: someone asked to be assigned and their plan fell short of the
+  rubric; it waits for a revised plan. A maintainer removes it 14 days after it was added if
+  no one was assigned; no workflow removes it.
 - Dependencies are native GitHub "blocked by" relationships (issue sidebar, Relationships);
   they work across repositories, e.g. on a kornia-rs issue. `is:blocked` lists blocked issues.
 - `status:needs-data`: the decision needs dataset runs; a maintainer runs or schedules them.
@@ -69,11 +70,14 @@ New roadmap work uses the **Roadmap item** issue form.
 ### Ask to be assigned
 
 1. Check assignees, comments and linked PRs. Do not ask for an issue that is already assigned.
-2. Ask on the issue to be assigned, with a one-line plan. Wait until a core maintainer assigns
-   it to you; only human core maintainers assign. Asking gives no right to the issue; no answer
-   after 14 days means not now. A maintainer's agent may mark your request with
-   `assignment:requested`. It does not mark a request from someone who already holds 2 open
-   assignments, or a `good first issue` request from someone with a merged PR. A core maintainer's own PR assigns its unassigned
+2. Ask on the issue to be assigned, with a short plan that meets the
+   [plan rubric](https://github.com/kornia/.github/blob/main/CONTRIBUTING.md#ask-to-be-assigned): the files or functions it touches and the helpers it reuses, the
+   test (and for a speed claim the benchmark and machine), the part of the issue you take,
+   and any hardware the issue requires. Wait until a core maintainer or their agent assigns
+   it to you; the first request that passes wins. You need fewer than 2 open assignments and
+   fewer than 3 open PRs, and for a `good first issue` no merged PR here. Asking gives no
+   right to the issue; no answer after 14 days means not now. A plan that falls short gets
+   one line naming what is missing and the `assignment:requested` label. A core maintainer's own PR assigns its unassigned
    linked issues to them automatically.
 3. An issue assigned only to core maintainers is reserved: its description starts with
    `**Reserved for maintainer**`, and it is not open for requests or outside PRs.
@@ -107,6 +111,10 @@ New roadmap work uses the **Roadmap item** issue form.
     solver, loop closing, factors; tests, comments and blank lines excluded) changes a bench of
     each crate with changed code, or puts base-vs-head numbers with units under `## Benchmarks`
     in the PR body. A maintainer can waive it with `no-bench-needed`.
+  - **dataset**: when `scripts/eval/plan.py --base origin/main` plans dataset runs for the diff
+    (tier other than none), the PR body has the `## Dataset A/B` section that
+    `scripts/eval/verdict.py` prints, with a part for each planned pipeline and `Result: pass`
+    (see `scripts/eval/README.md`). A maintainer can waive it with `no-dataset-needed`.
   - The gates run as `pull_request_target`: the workflow file comes from the PR's base branch,
     the script and config from the default branch, so no PR can change its own gate; no code
     from the PR runs.
@@ -135,7 +143,8 @@ python3 .github/scripts/check_doc_links.py --offline
 
 CI also builds the app with `--features uvc` (needs `libv4l-dev`) and checks the MSRV.
 For changes that can affect accuracy or runtime, also run the issue's dataset A/B
-(`scripts/eval/README.md`) and paste the numbers in the PR.
+(`scripts/eval/README.md`) and paste the numbers in the PR. `scripts/eval/plan.py --base origin/main`
+prints which runs the diff needs, and `scripts/eval/verdict.py` judges them against measured noise.
 
 ### Golden gate
 

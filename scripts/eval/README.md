@@ -43,6 +43,36 @@ compare and keeps its `rc` in `done`.
 The protocol is causal paced replay: each frame is processed once, in order, with only the data
 before it, at the pace `PACE` selects (`app`: the app's own pacing, the default).
 
+## Check a VIO change
+
+With the release binary and eval dependencies above, run the four-sequence EuRoC screen on two
+available cores. Set `EUROC_ROOT` if the sequences live outside `data/euroc`.
+
+```bash
+CPUS=0,1 scripts/eval/check-euroc.sh main configs/euroc-stereo-imu-vio.ron
+```
+
+The script runs MH_02_easy, MH_03_medium, MH_04_difficult and V1_02_medium once each, then
+repeats them with only the accelerometer noise density multiplied by 1.01. Use a Vio preset
+that omits both `imu_noise` and `rig_calibration`. A calibration file can replace the rig's
+default IMU noise. The script processes two sequences at a time with every frame included.
+Each invocation uses a fresh temporary directory.
+Compare the sums of SE(3) ATE RMSE in metres. The absolute difference estimates sensitivity to
+the perturbation. Treat gains inside that spread as inconclusive, even on repeatable runs.
+
+Which sequences a change needs, and how much each row moves by noise alone, live in
+`impact.toml`: `plan.py --base origin/main` prints the plan for a diff, and `verdict.py` turns the
+base and head score files into a `## Dataset A/B` section for the pull request.
+The PR shape gate (`pr_shape.py --check dataset`) wants a `### <pipeline> (<tier>)` part for each
+planned pipeline and only `Result: pass` lines; paste one verdict per pipeline. The golden
+fingerprint covers an EuRoC pipeline at bit-identity, so write that part by hand from the
+`golden_verdict.py` output (`### vio (bit-identity)`, the verdict line, then `Result: pass`).
+After a dependency bump, run each EuRoC pipeline 3 times with one binary and re-derive its bands
+with `verdict.py --measure <pipeline> <score files>`. It prints the pipeline's sequence table for
+`impact.toml`. Several files pool into one spread, such as two series of the same binary. A row
+whose spread is above its median holds a diverged run, so it gets no band. LaMAria runs once per
+arm, so its bands stay hand-set, and `--measure` only reports any spread as non-determinism.
+
 ## Output keys
 
 `score.py` writes `status`, `rc`, `wall`, `meta`, `s` (counters from `err.log`: the per-frame time

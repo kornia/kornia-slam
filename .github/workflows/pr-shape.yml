@@ -1,12 +1,13 @@
 name: PR shape
 
-# Size, new dependencies and benchmarks for hot paths (.github/pr-shape.json,
-# .github/scripts/pr_shape.py). Each gate passes with its override label, so a body edit or a
-# label re-runs them.
+# Size, new dependencies, benchmarks for hot paths and the dataset A/B section
+# (.github/pr-shape.json, .github/scripts/pr_shape.py). Each gate passes with its override label,
+# so a body edit or a label re-runs them.
 #
 # pull_request_target: GitHub runs this workflow file from the pull request's base branch; the
 # script and config are checked out from the default branch, also for stacked pull requests, so
-# no pull request can change its own gate.
+# no pull request can change its own gate. The dataset gate imports scripts/eval/plan.py and reads
+# scripts/eval/impact.toml from that same checkout.
 # The base and head commits are fetched by SHA only as git objects that the script reads (diff
 # counts and Cargo.toml text); no code from the pull request runs, and the token can only read.
 on:
@@ -28,7 +29,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [size, deps, bench]
+        check: [size, deps, bench, dataset]
     steps:
       - name: Check out the default branch
         uses: actions/checkout@v4

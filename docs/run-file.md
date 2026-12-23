@@ -144,7 +144,7 @@ The sliding-window visual-inertial odometry (`VioPipeline`). There is no map and
 
 | Key | Type | Default | What it does | Pipeline | Set by |
 | --- | --- | --- | --- | --- | --- |
-| `imu_noise` | `Rig` or `Explicit(..)` | `Rig` | The IMU noise densities the estimator preintegrates with. `Rig` uses the rig's datasheet values. `Explicit(gyro_noise: .., accel_noise: .., gyro_bias_noise: .., accel_bias_noise: ..)` sets them (rad/s/√Hz, m/s²/√Hz, rad/s²/√Hz, m/s³/√Hz); each must be above 0 and all four are required. | Vio | - (`Vio(())`) |
+| `imu_noise` | `Rig` or `Explicit(..)` | `Rig` | The IMU noise densities the estimator preintegrates with. `Rig` uses the rig's datasheet values. `Explicit((gyro_noise: .., accel_noise: .., gyro_bias_noise: .., accel_bias_noise: ..))` sets them (rad/s/√Hz, m/s²/√Hz, rad/s²/√Hz, m/s³/√Hz). All four values are required and must be positive. | Vio | - (`Vio(())`) |
 | `visual_jacobians` | `FirstEstimate`, `Current` or `BasaltHybrid` | `FirstEstimate` | Where the visual rows' Jacobians are evaluated. `FirstEstimate`: each pose at its first estimate once it is in the prior. `Current`: at its current value. `BasaltHybrid`: Basalt's split, the projection at the current state and the absolute-pose chain at the first estimate. | Vio | - (`Vio(())`) |
 
 ### `pipeline: OrbSlam(..)`

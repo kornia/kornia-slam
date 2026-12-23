@@ -250,7 +250,7 @@ pub fn count_reprojection_inliers(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kornia_algebra::Mat3F64;
+    use kornia_algebra::{Mat3F64, SO3F64};
 
     fn test_camera() -> PinholeCamera {
         PinholeCamera {
@@ -306,13 +306,17 @@ mod tests {
     /// Deleting `max_iterations: config.lm_max_iterations` left the entire suite green — the
     /// plumbing had no test at all, so the knob could silently do nothing. A budget of 1 on a
     /// prior far from truth cannot converge; the default can. That difference is the wiring.
+    /// Far means turned too: one step finds a small shift on its own.
     #[test]
     fn the_configured_lm_budget_reaches_the_solver() {
         let camera = test_camera();
-        let truth = Pose3d::from_rt(Mat3F64::IDENTITY, Vec3F64::new(0.12, -0.08, 0.0));
+        let turn = SO3F64::exp(Vec3F64::new(0.2, -0.15, 0.4)).matrix();
+        let truth = Pose3d::from_rt(turn, Vec3F64::new(0.3, -0.2, 0.5));
         let (points_world, points_image) = synthetic_correspondences(&camera, &truth, 60);
         let err_with = |iters: usize| {
             let cfg = PnpConfig {
+                prior_reproj_threshold_px: 500.0,
+                final_reproj_threshold_px: 500.0,
                 lm_max_iterations: iters,
                 outlier_rounds: 1,
                 ..PnpConfig::default()

@@ -18,8 +18,9 @@ they win.
   Work on one only once your submitter is assigned (it then carries `status:in-progress`).
   Never take an issue labelled `good first issue`.
 - Check assignees, comments and linked pull requests. If the issue is assigned to someone else, stop.
-- Your submitter asks on the issue to be assigned, with a one-line plan, and a core maintainer
-  assigns it to them. Never assign an issue yourself. Then open a draft pull request with `Closes #N`
+- Your submitter asks on the issue to be assigned, with a short plan ([rubric](https://github.com/kornia/.github/blob/main/CONTRIBUTING.md#ask-to-be-assigned)), and a
+  core maintainer or their agent assigns it to them. Never assign an issue yourself (only a core
+  maintainer's own agent assigns, under AI_POLICY.md section 6). Then open a draft pull request with `Closes #N`
   within 7 days. A pull request opened before the assignment is closed automatically. One agent
   per issue.
 
@@ -39,6 +40,11 @@ they win.
   passed, what failed and what you did not run.
 - For changes that can affect accuracy or runtime, run the issue's dataset A/B
   (`scripts/eval/README.md`) against the base branch and paste the numbers.
+- Run `python3 scripts/eval/plan.py --base origin/main` (add `--defaults-change` when default
+  output may move), run the plan it prints, and paste `scripts/eval/verdict.py`'s `## Dataset A/B`
+  section into the pull-request body. The self-review in
+  [`.claude/skills/dataset-self-review/SKILL.md`](.claude/skills/dataset-self-review/SKILL.md)
+  covers what the plan cannot see from paths, such as a changed default or an uncovered caller.
 - Fill in `.github/pull_request_template.md`, including the AI disclosure. Say honestly what the
   human did; if they only asked for the task, say so. On `risk:high` work, follow the model rule in
   `AI_POLICY.md` section 2.

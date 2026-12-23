@@ -2,9 +2,11 @@
 
 use std::collections::BTreeSet;
 
+use kornia_algebra::Vec3F64;
 use kornia_image::{Image, ImageSize};
-use kornia_sensors::imu::{ImuBias, PreintegratedImu};
+use kornia_sensors::imu::{ImuBias, ImuMeasurement, PreintegratedImu};
 
+use super::frontend::image;
 use super::window::datasheet;
 use crate::odometry::SlidingWindowOdometry;
 use crate::odometry::config::VioTuning;
@@ -14,7 +16,7 @@ use crate::odometry::linearize::{Order, VarKind};
 use crate::odometry::marginalize::{Fate, marginalize_system};
 use crate::odometry::state::FrameId;
 use crate::odometry::synthetic::{
-    HEIGHT, StereoWalk, WIDTH, camera_to_body, gravity, stereo_views,
+    BASELINE_M, HEIGHT, StereoWalk, WIDTH, camera_to_body, gravity, stereo_views,
 };
 use crate::odometry::window::{FrameInput, Window};
 use crate::solver::dense_system::DenseSystem;
@@ -33,6 +35,53 @@ fn estimator(tuning: &VioTuning) -> SlidingWindowOdometry {
         corners,
     )
     .unwrap()
+}
+
+/// A plane moves two pixels left per frame at 12 px stereo disparity.
+/// After six intervals the camera has moved right by one baseline.
+#[test]
+fn process_pair_tracks_a_moving_stereo_stream() {
+    let mut odo = estimator(&VioTuning::default());
+    let mut next_imu = 0;
+    let mut step = |k: usize| {
+        let timestamp = k as f64 / 20.0;
+        // Only feed the 200 Hz samples up to this pair. At constant velocity
+        // and fixed attitude, the only specific force is opposite gravity.
+        while next_imu <= 10 * k {
+            odo.push_imu(&[ImuMeasurement {
+                timestamp: next_imu as f64 / 200.0,
+                gyro: Vec3F64::ZERO,
+                accel: -gravity(),
+            }]);
+            next_imu += 1;
+        }
+        let dx = -2.0 * k as f64;
+        let left = image(dx, 0.0, None);
+        let right = image(dx - 12.0, 0.0, None);
+        let frame = odo.process_pair(timestamp, &left, &right).unwrap();
+        assert_eq!(frame.timestamp_sec, timestamp);
+        assert_eq!(frame.segment, 0);
+        assert!(frame.observations.iter().all(|&n| n > 0));
+        frame
+    };
+    let first = step(0);
+    for k in 1..6 {
+        step(k);
+    }
+    let last = step(6);
+    assert!(last.optimized && last.rows.iter().all(|&n| n > 0));
+    assert_eq!(odo.counters().poses, 7);
+    assert_eq!(odo.counters().resets, 0);
+
+    // T_last_from_first translates the scene left. Allow one pixel of flow error.
+    let motion = last
+        .pose_world_to_cam
+        .compose(&first.pose_world_to_cam.inverse());
+    let expected = Vec3F64::new(-BASELINE_M, 0.0, 0.0);
+    assert!(
+        (motion.translation - expected).length() < BASELINE_M / 12.0,
+        "{motion:?}"
+    );
 }
 
 /// Frame `k` of `walk` through the estimator's window step.

@@ -1,0 +1,120 @@
+# Which dataset checks a change needs (scripts/eval/plan.py) and how much each row moves by noise
+# alone (scripts/eval/verdict.py). Tiers, cheapest first:
+#   none          no rule maps a changed file to a pipeline (docs, CI, tests, comments only)
+#   bit-identity  the default: EuRoC through the golden fingerprint (.github/scripts/golden.sh),
+#                 LaMAria through reproduce.sh on one control (offline-ba cost line and CP score)
+#   full-ab       plan.py --defaults-change or a shipped preset: every sequence, base vs head binary
+# A band is the largest spread across repeated runs of one binary, at least `floor`; re-measure it
+# after a dependency bump (verdict.py --measure). Wall times: seconds per run of one arm on 2 cores.
+
+[pipelines.vio]
+check = "euroc"
+preset = "configs/euroc-stereo-imu-vio.ron"
+pace = "timestamps"
+golden_row = "vio"
+key = "traj.txt"
+metric = "ate_se3_rmse"
+better = "lower"
+runs = 3
+floor = 0.005
+measured_on = "kornia-slam 8240e30 (kornia-rs 4414701b), bin md5 4ec07f61, 6 runs in two series, 2026-12-13"
+
+[pipelines.vio.sequences]
+MH_01_easy = { role = "control", band = 0.0077, wall_s = 184 }
+MH_04_difficult = { role = "hard", band = 0.0195, wall_s = 101 }
+V1_03_difficult = { role = "hard", band = 0.0079, wall_s = 108 }
+V2_03_difficult = { role = "hard", band = 0.114, wall_s = 117 }
+
+[pipelines.slam]
+check = "euroc"
+preset = "configs/euroc-stereo-imu-loop.ron"
+pace = "app"
+golden_row = "orb"
+key = "traj.txt"
+metric = "ate_se3_rmse"
+better = "lower"
+runs = 3
+floor = 0.005
+measured_on = "kornia-slam 8240e30 (kornia-rs 4414701b), bin md5 4ec07f61, 3 runs, 2026-12-13"
+
+[pipelines.slam.sequences]
+MH_01_easy = { role = "control", band = 0.0071, wall_s = 507 }
+MH_04_difficult = { role = "hard", band = 0.0388, wall_s = 234 }
+V1_03_difficult = { role = "hard", band = 0.0183, wall_s = 432 }
+V2_03_difficult = { role = "hard", band = 0.3331, wall_s = 378, measured_on = "kornia-slam 8240e30 (kornia-rs 4414701b), bin md5 4ec07f61, 6 runs in two series, 2026-12-13" }
+
+# The chain is deterministic, so one run per arm. The Python front stages (front, revisit, pgo,
+# tracks) do not use the binary, so both arms can share them unless scripts/lamaria/sd_ref changed.
+# Wall times cover the binary stages and scoring only.
+[pipelines.lamaria-offline]
+check = "lamaria"
+key = "cp_score"
+metric = "cp_score"
+better = "higher"
+runs = 1
+floor = 0
+bit_identity_sequence = "R_11_5cp"
+note = "run the front stages once and copy front.*, revisit.npz, pgo.kf.txt and tracks.txt into both arms' OUT/<seq>"
+measured_on = "kornia-slam 39f7ae2 (kornia-rs 4414701b), reproduce.sh, 2026-12-13; hard rows: CP spread under small track-set changes"
+
+[pipelines.lamaria-offline.sequences]
+R_11_5cp = { role = "control", band = 2, wall_s = 90 }
+sequence_1_20 = { role = "control", band = 2, wall_s = 430 }
+sequence_3_17 = { role = "long", band = 10, wall_s = 1060 }
+sequence_4_10 = { role = "low light", band = 10, wall_s = 300 }
+
+[checks.golden]
+wall_s = 240  # estimate: 400-frame clip, base and head per row, plus a control run
+
+# The first rule whose glob matches a file decides its pipelines; `tier` raises it to full-ab.
+# Files no rule matches are listed as unmapped.
+
+[[rule]]
+name = "docs, CI, tests, benches, eval scripts"
+paths = ["**/*.md", "docs/**", "experiments/**", ".github/**", "**/tests/**", "**/tests.rs",
+         "**/*_tests.rs", "**/benches/**", "**/bench.rs", "scripts/eval/**", "LICENSE*"]
+pipelines = []
+
+[[rule]]
+name = "VIO preset"
+paths = ["configs/euroc-stereo-imu-vio.ron"]
+pipelines = ["vio"]
+tier = "full-ab"
+
+[[rule]]
+name = "SLAM preset"
+paths = ["configs/euroc-stereo-imu-loop.ron"]
+pipelines = ["slam"]
+tier = "full-ab"
+
+# A dependency or factor change can move every pipeline; the global VI-BA builds on both crates.
+[[rule]]
+name = "dependencies and shared crates"
+paths = ["Cargo.toml", "Cargo.lock", "**/Cargo.toml", "**/Cargo.lock", "rust-toolchain*",
+         "crates/kornia-factors/**", "crates/kornia-sensors/**", "apps/kornia-slam-app/src/main.rs"]
+pipelines = ["vio", "slam", "lamaria-offline"]
+
+[[rule]]
+name = "offline chain"
+paths = ["crates/kornia-slam/src/mapping/global_vi_ba/**", "crates/kornia-slam/src/mapping/session.rs",
+         "apps/kornia-slam-app/src/session.rs", "apps/kornia-slam-app/src/session_build.rs",
+         "apps/kornia-slam-app/src/densify.rs", "apps/kornia-slam-app/src/npz.rs", "scripts/lamaria/**"]
+pipelines = ["lamaria-offline"]
+
+[[rule]]
+name = "VIO"
+paths = ["crates/kornia-slam/src/odometry/**", "apps/kornia-slam-app/src/vio.rs"]
+pipelines = ["vio"]
+
+# Tracking, system and inertial code also runs inside the VIO pipeline.
+[[rule]]
+name = "SLAM"
+paths = ["crates/kornia-slam/src/tracking/**", "crates/kornia-slam/src/mapping/**",
+         "crates/kornia-slam/src/loop_closure/**", "crates/kornia-slam/src/system/**",
+         "crates/kornia-slam/src/initialization/**", "crates/kornia-slam/src/inertial/**"]
+pipelines = ["slam", "vio"]
+
+[[rule]]
+name = "other code"
+paths = ["crates/**/*.rs", "apps/**/*.rs"]
+pipelines = ["vio", "slam"]
