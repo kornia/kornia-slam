@@ -1,9 +1,11 @@
 # Frontend fixtures
 
-FNV-1a 64-bit hashes of frontend outputs, recorded with rustc 1.100.0 against
-kornia-rs `c2bcce1` (first recorded from the app's frontend before it moved
-into `SlamSystem`, kornia-slam#149). The tests in `src/frontend/tests.rs`
-regenerate the same inputs and must reproduce these values exactly.
+FNV-1a 64-bit hashes of frontend outputs, first recorded from the app's
+frontend before it moved into `SlamSystem` (kornia-slam#149). `frontend.txt`
+and `orientations.txt` are recorded with rustc 1.98.0-nightly against kornia-rs
+`@@REV8@@`; `hilti.txt` holds since `c2bcce1` (rustc 1.100.0). The tests in
+`src/frontend/tests.rs` regenerate the same inputs and must reproduce these
+values exactly.
 
 - `frontend.txt`: ORB features (1000-keypoint budget), stereo matches and
   keypoint colors for a deterministic 376x240 texture of 4x4 blocks of
