@@ -580,34 +580,48 @@ fn a_later_round_reports_its_own_system() {
 #[test]
 fn a_failed_factorisation_keeps_the_poses_so_far() {
     let session = synthetic_session(0.03);
-    let config = OfflineBaConfig {
-        outlier_rounds: 3,
+    // One threshold for both stages, so a solve cut short drops no more.
+    let one_round = OfflineBaConfig {
+        tight_outlier_px: OfflineBaConfig::default().outlier_px,
         ..OfflineBaConfig::default()
     };
     let failing_from = |iteration: usize| {
         FAIL_FROM.set(iteration);
-        let result = try_solve(&session, &config);
+        let result = try_solve(
+            &session,
+            &OfflineBaConfig {
+                outlier_rounds: 3,
+                ..one_round
+            },
+        );
         FAIL_FROM.set(usize::MAX);
         result
+    };
+    let assert_poses = |kept: &OfflineBaResult, solved: &OfflineBaResult| {
+        for (a, b) in kept.body_poses.iter().zip(&solved.body_poses) {
+            assert_eq!(a.translation, b.translation);
+            assert_eq!(a.rotation, b.rotation);
+        }
     };
     assert!(matches!(
         failing_from(1),
         Err(OfflineBaError::CholeskyFailed(_))
     ));
 
-    let first_round = failing_from(3).unwrap().report;
-    assert_eq!(first_round.stop, OfflineStop::FactorisationFailed);
-    assert_eq!(first_round.accepted_steps, 2);
-    assert_eq!(first_round.final_cost, first_round.accepted_costs[1]);
-    assert!(first_round.later_rounds.is_empty());
+    let first_round = failing_from(3).unwrap();
+    assert_eq!(first_round.report.stop, OfflineStop::FactorisationFailed);
+    assert!(first_round.report.later_rounds.is_empty());
+    let two_iterations = OfflineBaConfig {
+        max_iterations: 2,
+        ..one_round
+    };
+    assert_poses(&first_round, &solve(&session, &two_iterations));
 
-    let once = solve(&session, &OfflineBaConfig::default());
+    let once = solve(&session, &one_round);
     let second_round = failing_from(once.report.iteration_ms.len() + 1).unwrap();
     assert_eq!(second_round.report.stop, OfflineStop::FactorisationFailed);
     assert_eq!(second_round.report.later_rounds.len(), 1);
-    for (kept, solved) in second_round.body_poses.iter().zip(&once.body_poses) {
-        assert_eq!(kept.translation, solved.translation);
-    }
+    assert_poses(&second_round, &once);
 }
 
 /// The report's cost terms sum to the cost, a 20 px mismatch sits past the
