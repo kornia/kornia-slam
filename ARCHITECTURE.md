@@ -252,6 +252,7 @@ flowchart LR
 | loop closer | [crates/kornia-slam/src/planar/closer.rs](crates/kornia-slam/src/planar/closer.rs) | its grids | the task's |
 | runner | [crates/kornia-slam/src/fusion/runner.rs](crates/kornia-slam/src/fusion/runner.rs) | the lidar front end, the pose graph, the scans of all keyframes | caller's; `LoopTask::run` on any thread |
 | gyro heading | [crates/kornia-slam/src/planar/gyro.rs](crates/kornia-slam/src/planar/gyro.rs) | the gyro's bias and recent angles | caller's |
+| wheel and lidar calibration | [crates/kornia-slam/src/calibration/mod.rs](crates/kornia-slam/src/calibration/mod.rs) | `OnlineCalibration`: the latest motion pairs and the values in use. `WheelLidarSolver`: none | caller's; meant for a background thread |
 
 - Contract: a front end reports keyframes, and edges whose information comes from its sensor data
   alone, zero where the data fixes nothing. The graph never reads sensor data.
@@ -270,6 +271,9 @@ flowchart LR
   uncertain than the widest search closes no loop. After each solve, a loop that the others
   contradict is taken out.
 - The front end's own world never jumps. A correction moves the map from odom transform.
+- Lidar yaw, wheel radius, track width and clock offset are constants, solved from scan motion against
+  wheel motion. A value the drive did not show keeps its old value, with the reason. Online, a value
+  moves by a bounded step per keyframe. Nothing calls it from the planar front end yet.
 - Keyframes hold the scan in the laser frame, for loop closing and for a map rebuilt after a
   correction. `PlanarOdometry` holds them until its caller drops them with `forget_keyframes_before`.
   `FusionRunner` holds those of the whole drive, so its memory grows with it.
