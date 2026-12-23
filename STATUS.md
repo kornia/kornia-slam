@@ -24,7 +24,7 @@ is marked "measured on an experiment branch, since deleted". Its findings are in
 | benchmark | goal | today | gap |
 |---|---|---|---|
 | EuRoC, VIO task | causal ATE at half of fair Basalt's on all 11 sequences, and faster than Basalt | sum 1.386 m timestamp-paced (1.355 with every frame fed, previous pin); 2 of 11 under fair Basalt, 0 at target. Speed on 4 sequences, timestamp-paced on 2 cores: latency p50 16–28 ms against Basalt's 37–40, half its CPU, but more late frames on MH_01 (0.8 % against 0.4 %) ([#254](https://github.com/kornia/kornia-slam/issues/254)) | target sum 0.599 (half of fair Basalt's 1.198) |
-| LaMAria | #1 (board top mean 81.5 on 2026-12-16) by category mean, with the refined on-device trajectory ([#78](https://github.com/kornia/kornia-slam/issues/78), [#253](https://github.com/kornia/kornia-slam/issues/253)); milestones L1–L6 below, L5 top 3, L6 #1 | mean CP 65.23 on 10 local sequences, not yet on-device | board top mean 81.1 on 2026-12-03, 81.2 on 2026-12-08, 81.5 on 2026-12-16 (test set; not directly comparable) |
+| LaMAria | #1 (board top mean 81.5 on 2026-12-16) by category mean, with the refined on-device trajectory ([#78](https://github.com/kornia/kornia-slam/issues/78), [#253](https://github.com/kornia/kornia-slam/issues/253)); milestones L1–L6 below, L5 top 3, L6 #1 | mean CP 69.66 on 10 local sequences, not yet on-device | board top mean 81.1 on 2026-12-03, 81.2 on 2026-12-08, 81.5 on 2026-12-16 (test set; not directly comparable) |
 
 LaMAria is the goal. EuRoC is the regression gate and the proving ground for mechanisms LaMAria
 shares; its milestone M1 is on the critical path (ROADMAP.md, Decisions).
@@ -152,7 +152,7 @@ The reference is the LaMAria baseline bundle adjustment (`ba.py`) on the same in
 
 Every row of the VI-BA column is arm FE: the four steps above, with revisit edges.
 
-Re-measured on main 39f7ae2, with the kornia-rs pin `4414701b` ([#379](https://github.com/kornia/kornia-slam/pull/379)): the 9 seeded rows reproduce the scores below to the last digit, with the same solver cost and iteration counts. sequence_1_19 has no seed and was not re-run.
+The settings of [#400](https://github.com/kornia/kornia-slam/pull/400) (gyro bias walk at calibration / 10, `relative_cost_tolerance: 1e-9`) give the VI-BA column: one solve per sequence on main 39f7ae2, with the kornia-rs pin `4414701b` ([#379](https://github.com/kornia/kornia-slam/pull/379)). sequence_1_19 has no seed, was not re-run and keeps its old score. The column "before #400" has the earlier settings; its 9 seeded rows were reproduced to the last digit on the same commit.
 
 Reproduce: `scripts/lamaria/reproduce.sh <seq>` with `SEED`, `LAMARIA_DATA`, `LAMARIA_EVAL`,
 `LAMARIA_PY` and `CV2_PY` set (its header lists them). It runs the Python front end, revisits and pose
@@ -161,26 +161,26 @@ made by main yet: they come with the pose-graph inputs in the
 [`lamaria-seeds-2026-12-14`](https://github.com/kornia/kornia-slam/releases/tag/lamaria-seeds-2026-12-14)
 release (sequence_1_19 has none).
 
-| sequence | VI-BA (main, arm FE) | reference `ba.py` |
-|---|---:|---:|
-| R_11_5cp | 88.84 | 88.9 |
-| sequence_1_20 | 88.52 | 87.1 |
-| R_13_15cp | 78.32 | 81.5 |
-| R_12_10cp | 74.06 | 63.7 |
-| sequence_1_19 | 83.78 | 79.5 |
-| sequence_5_11 | 70.64 | 77.1 |
-| sequence_3_17 | 33.92 | 52.7 |
-| sequence_3_18 | 49.88 | 32.1 |
-| sequence_4_10 | 44.66 | 31.5 |
-| sequence_4_11 | 39.66 | 9.9 |
-| **mean** | **65.23** (64.47 without revisit edges) | **60.40** |
+| sequence | VI-BA (main, arm FE) | before #400 | reference `ba.py` |
+|---|---:|---:|---:|
+| R_11_5cp | 87.34 | 88.84 | 88.9 |
+| sequence_1_20 | 90.18 | 88.52 | 87.1 |
+| R_13_15cp | 75.82 | 78.32 | 81.5 |
+| R_12_10cp | 71.40 | 74.06 | 63.7 |
+| sequence_1_19 | 83.78 | 83.78 | 79.5 |
+| sequence_5_11 | 70.46 | 70.64 | 77.1 |
+| sequence_3_17 | 56.29 | 33.92 | 52.7 |
+| sequence_3_18 | 66.57 | 49.88 | 32.1 |
+| sequence_4_10 | 51.17 | 44.66 | 31.5 |
+| sequence_4_11 | 43.58 | 39.66 | 9.9 |
+| **mean** | **69.66** | 65.23 (64.47 without revisit edges) | **60.40** |
 
-By board challenge (the board ranks by the mean of five challenge means), arm FE: Short 86.15
-(1_19, 1_20), Long 41.90 (3_17, 3_18), Low light 42.16 (4_10, 4_11), Moving platform 70.64 (5_11
+By board challenge (the board ranks by the mean of five challenge means), arm FE: Short 86.98
+(1_19, 1_20), Long 61.43 (3_17, 3_18), Low light 47.38 (4_10, 4_11), Moving platform 70.46 (5_11
 only), Medium not measured. Board best per challenge on 2026-12-08: Short 91.5, Medium 82.9, Long
 79.6, Low light 90.7, Moving platform 64.6 (ROADMAP.md, The gap).
 
-The plot uses the board of 2026-12-08. [ROADMAP.md](ROADMAP.md) has the numbers of 2026-12-16.
+The plot uses the board of 2026-12-08 and our scores before #400. [ROADMAP.md](ROADMAP.md) has the numbers of 2026-12-16.
 
 ![LaMAria by challenge: local score against the board's best entry](docs/img/status/challenges.png)
 
@@ -241,10 +241,10 @@ images, tracks and seeds. So we look at the inputs before the solver.
 4. **The gyro model** ([#324](https://github.com/kornia/kornia-slam/issues/324), [#288](https://github.com/kornia/kornia-slam/issues/288)). See below. Worth a few points, not the whole gap.
 5. **Learned matching**, outside our rules today. The top entry appears to use it: its family says so,
    the entry itself does not. Classical entries reach about 78 overall and 85–90 on Low light, so this
-   does not explain our 42 there.
+   does not explain our 47 there.
 
-If we matched the best mean entry's challenge scores, the five-challenge mean would gain about 9 from
-Low light, 8 from Long and 1 from Short. Part of the gap may be that the local sequences are harder
+If we matched the best mean entry's challenge scores, the five-challenge mean would gain about 8 from
+Low light, 4 from Long and 1 from Short. Part of the gap may be that the local sequences are harder
 than the test set. We cannot tell before a first submission.
 
 ### LaMAria: the four hard sequences ([#289](https://github.com/kornia/kornia-slam/issues/289))
@@ -264,11 +264,13 @@ than the test set. We cannot tell before a first submission.
    mean of 10, and the drift remains: the revisits we find today do not fix it alone.
 4. **The calibrated gyro bias walk is too loose, but a tighter one is not enough** ([#324](https://github.com/kornia/kornia-slam/issues/324)).
    - Against ground truth, the real bias drift over 300 s is 5–20x smaller than the calibration allows.
-   - A walk of calibration / 10 lifts Long from 41.90 to 60.21 and the mean of 10 from 65.23 to about
-     67.9 (sequence_1_19 held at its old score). It costs 4_11 9.1 points and R_13_15cp 3.1.
+   - A walk of calibration / 10 with `relative_cost_tolerance: 1e-9` ([#400](https://github.com/kornia/kornia-slam/pull/400)) lifts Long from 41.90 to
+     61.43 and the mean of 10 from 65.23 to 69.66 (sequence_1_19 held at its old score). It costs R_12_10cp 2.7
+     points, R_13_15cp 2.5 and R_11_5cp 1.5. At the old tolerance the solve of 4_11 stopped early, and the mean
+     was about 67.9.
    - The gyro has a real scale error of 0.1–0.3 %. Our solve finds it without ground truth, well on
-     three of four sequences and only partly on 3_17. Correcting it alone does not raise the score.
-     Both corrections together are not measured yet.
+     three of four sequences and only partly on 3_17. Correcting it does not raise the score, alone or
+     with the tighter walk.
 5. **Low light is not a sensor limit** ([#68](https://github.com/kornia/kornia-slam/issues/68)). Contrast, denoising, a higher keypoint cap and a
    shorter baseline do not close the gap for our SIFT front end, but other entries reach 85–90.
 6. **Score noise is large.** The offline solve is deterministic, but removing a random 1 % of the
@@ -361,12 +363,12 @@ Two mechanisms serve both LaMAria and EuRoC, so they come first:
 **LaMAria milestones**
 
 The board ranks by the mean of five challenge means. Our local sequences by challenge, arm FE:
-Short 86.15 (1_19, 1_20), Long 41.90 (3_17, 3_18), Low light 42.16 (4_10, 4_11), Moving platform
-70.64 (5_11 only), Medium not measured. Long and Low light are the gap. The goal is L6.
+Short 86.98 (1_19, 1_20), Long 61.43 (3_17, 3_18), Low light 47.38 (4_10, 4_11), Moving platform
+70.46 (5_11 only), Medium not measured. Long and Low light are the gap. The goal is L6.
 
 | milestone | exit line | today |
 |---|---|---|
-| L1 | hard sequences out of the wrong basin, offline chain: local mean ≥ 68.5 | 65.23 on main; 69.66 with #400, provisional |
+| L1 | hard sequences out of the wrong basin, offline chain: local mean ≥ 68.5 | 69.66, provisional (sequence_1_19 not re-run) |
 | L2 | the same scores from one process, no Python: each challenge within 3 of L1 | not on-device |
 | L3 | first test-set submission, Short challenge, accepted by the evaluator | none |
 | L4 | finalisation within 10 % of the recording on 2 cores, 10 of 10 | 0 of 10 |
@@ -377,7 +379,8 @@ Short 86.15 (1_19, 1_20), Long 41.90 (3_17, 3_18), Low light 42.16 (4_10, 4_11),
 
 1. Reach L1 with a correct gyro model ([#324](https://github.com/kornia/kornia-slam/issues/324)). [#400](https://github.com/kornia/kornia-slam/pull/400) sets the gyro bias walk
    to calibration / 10 and moves the local mean from 65.23 to 69.66, above 68.5. It costs R_11_5cp 1.5 points and
-   R_12_10cp 2.7; the maintainer accepts that loss as a known cost. The per-recording gyro scale is closed as a score
+   R_12_10cp 2.7; the maintainer accepts that loss as a known cost. R_13_15cp loses 2.5, mostly from its few control
+   points: its every-image score falls only 0.7. The per-recording gyro scale is closed as a score
    lever: it matches the ground-truth fit but costs 6.5 points on sequence_1_20 and about 10 on 3_17 (one twin) ([#324](https://github.com/kornia/kornia-slam/issues/324)).
 
    The L1 result is provisional for one sequence: sequence_1_19 has no seed in the release, and
@@ -394,7 +397,7 @@ Short 86.15 (1_19, 1_20), Long 41.90 (3_17, 3_18), Low light 42.16 (4_10, 4_11),
 3. One-command reproduction, stage 1
    ([#286](https://github.com/kornia/kornia-slam/issues/286)).
 
-   Exit: R_11_5cp at 88.99 ± 0.5 on a second checkout. This opens the LaMAria items to
+   Exit: R_11_5cp at 87.34 ± 0.5 on a second checkout (88.99 before #400). This opens the LaMAria items to
    contributors.
 4. A tracker that never resets on raw fisheye rigs
    ([#290](https://github.com/kornia/kornia-slam/issues/290)). Its PRs follow EuRoC step 3,
