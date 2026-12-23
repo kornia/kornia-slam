@@ -865,7 +865,7 @@ impl Solve<'_, '_> {
             };
             report.dropped_per_iteration.push(dropped);
             let mut trials = 0;
-            let probe = config.trace && (before + iteration) % trace::PROBE_EVERY == 0;
+            let probe = config.trace && (before + iteration).is_multiple_of(trace::PROBE_EVERY);
             self.probe_at.set(probe.then_some(before + iteration));
             let step = self.iterate(pattern, &state, &pims, cost, &mut damping, &mut trials);
             report.trials_per_iteration.push(trials);
