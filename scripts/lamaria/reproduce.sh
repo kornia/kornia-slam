@@ -69,7 +69,10 @@ raw_noise=false; if [ "$RAW" = 1 ]; then raw_noise=true; fi
 if [ -e "$out/run.ron" ] && [ "$(cat "$out/raw_mode" 2> /dev/null || echo 0)" != "$RAW" ]; then
   echo "reproduce.sh: $out holds a run with the other RAW setting; use another OUT" >&2; exit 2
 fi
-echo "$RAW" > "$out/raw_mode"
+# Written once and renamed into place, so an interrupted start never empties it.
+if [ "$(cat "$out/raw_mode" 2> /dev/null)" != "$RAW" ]; then
+  echo "$RAW" > "$out/raw_mode.part"; mv -f "$out/raw_mode.part" "$out/raw_mode"
+fi
 # @DATA@ last: nothing in the path is replaced.
 sed -e "s|@RAW@|$raw_noise|g" -e "s|@SEQ@|$seq|g" -e "s|@DATA@|$LAMARIA_DATA|g" "$CONFIG" > "$out/run.ron"
 echo "seq=$seq sha=$(git -C "$repo" rev-parse --short HEAD) bin_md5=$(md5sum "$BIN" | cut -c1-8) cpus=$CPUS seed=$SEED"

@@ -116,6 +116,13 @@ def landmark(obs, cams, kf_pose, bear):
     return x, keep
 
 
+def check_same_focal(aria, pinhole):
+    """The solver's raw pixel noise (`raw_fisheye_noise`) takes the raw image and the crop to have one focal length."""
+    for c in range(2):
+        raw, crop = aria[f"cam{c}"]["params"][:2], pinhole[f"cam{c}"]["params"][:2]
+        assert np.allclose(raw, crop, rtol=1e-6, atol=0), f"cam{c}: raw focal {raw} differs from the crop's {crop}"
+
+
 def main():
     ap = argparse.ArgumentParser()
     for name in ("data", "seq", "seed", "out"):
@@ -131,6 +138,7 @@ def main():
     folder = "asl"
     if args.raw:
         aria = json.load(open(f"{data}/{seq}/aria_calibrations/{seq}.json"))
+        check_same_focal(aria, cal)
         model, folder = [Fisheye624(aria[f"cam{c}"]["params"]) for c in range(2)], "asl_raw"
     cams = [body_from_cam(cal, c) for c in range(2)]
     poses = seed_poses(args.seed)

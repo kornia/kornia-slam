@@ -204,6 +204,15 @@ class ReproduceTest(unittest.TestCase):
         self.assertEqual(len([c for c in self.calls() if not c.startswith('check')]), 0)
         self.assertEqual(r.stdout.count('skipped'), 7)
 
+    def test_a_second_run_leaves_the_raw_mode_alone(self):
+        self.assertEqual(self.run_sh().returncode, 0)
+        mode = os.path.join(self.out, 'seq_a', 'raw_mode')
+        before = os.stat(mode)
+        self.assertEqual(self.run_sh().returncode, 0)
+        after = os.stat(mode)
+        self.assertEqual((before.st_ino, before.st_mtime_ns), (after.st_ino, after.st_mtime_ns))
+        self.assertFalse(os.path.exists(mode + '.part'))
+
     def test_a_failed_stage_stops_the_chain(self):
         r = self.run_sh(STUB_FAIL='pgo.py')
         self.assertEqual(r.returncode, 1)

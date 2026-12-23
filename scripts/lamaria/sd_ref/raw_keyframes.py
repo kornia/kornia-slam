@@ -52,8 +52,10 @@ def main():
             assert dt <= MAX_DT_NS, f"cam{c} has no image at {t}: nearest is {dt} ns away"
             Image.fromarray(image.to_numpy_array()).save(f"{out}/data/{t}.png", compress_level=3)
     for out in outs:
-        with open(f"{out}/data.csv", "w") as f:
+        with open(f"{out}/data.csv.part", "w") as f:
             f.writelines(f"{t},{t}.png\n" for t in stamps)
+    for out in outs:  # cam1 last: reproduce.sh looks for its index
+        os.replace(f"{out}/data.csv.part", f"{out}/data.csv")
     print(f"[raw_keyframes] {args.seq} keyframes={len(stamps)}")
 
 
