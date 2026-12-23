@@ -168,18 +168,18 @@ class ReproduceTest(unittest.TestCase):
             template = f.read()
         line = 'raw_fisheye_noise: @RAW@,'
         self.assertEqual(template.count(line), 1)
-        for text, raw, code in ((f'// {line}', '1', 2), (f'/* {line} */', '1', 2), ('', '1', 2),
+        for text, raw, code in ((line, '1', 0), (line, '0', 0), ('', '0', 0), ('', '1', 2), (line, 'yes', 2),
+                                (f'// {line}', '1', 2), (f'/*\n{line}\n*/', '1', 2), (f'{line} {line}', '1', 2),
                                 ('raw_fisheye_noise: false,', '1', 2), ('raw_fisheye_noise: true,', '0', 2),
-                                ('raw_fisheye_noise:\ttrue,', '0', 2), ('raw_fisheye_noise :\n true,', '0', 2),
-                                (line, 'yes', 2), ('', '0', 0), (f'// {line}', '0', 0), (line, '1', 0),
-                                ('raw_fisheye_noise:\t@RAW@,', '1', 0), ('raw_fisheye_noise:  @RAW@,', '1', 0)):
+                                ('raw_fisheye_noise:\ttrue,', '0', 2), ('raw_fisheye_noise\n: true,', '0', 2),
+                                ('/* https://a.b */\nraw_fisheye_noise: true, /* raw */', '0', 2)):
             with open(config, 'w') as f:
                 f.write(template.replace(line, text))
             out = tempfile.mkdtemp(dir=self.tmp.name)
             r = self.run_sh(RAW=raw, CONFIG=config, OUT=out)
             self.assertEqual(r.returncode, code, (text, raw, r.stderr))
             if code:
-                self.assertIn('RAW must be 0 or 1', r.stderr)
+                self.assertIn('RAW must be 0 or 1' if raw == 'yes' else 'must have raw_fisheye_noise once', r.stderr)
                 self.assertEqual(os.listdir(out), [])
             else:
                 self.assertEqual(self.run_sh(RAW=raw, CONFIG=config, OUT=out).returncode, 0, (text, raw, 'resume'))
@@ -190,11 +190,7 @@ class ReproduceTest(unittest.TestCase):
         with open(os.path.join(cam, 'data.csv'), 'w') as f:
             f.write('0,0.png\n')
         self.assertEqual(self.run_sh().returncode, 0)
-        ron = os.path.join(self.out, 'seq_a', 'run.ron')
-        with open(ron) as f:
-            lines = [line for line in f if 'raw_fisheye_noise' not in line]
-        with open(ron, 'w') as f:
-            f.writelines(lines)
+        os.remove(os.path.join(self.out, 'seq_a', 'raw_mode'))
         r = self.run_sh(RAW='1')
         self.assertEqual(r.returncode, 2)
         self.assertIn('other RAW setting', r.stderr)
@@ -224,6 +220,13 @@ class ReproduceTest(unittest.TestCase):
         o = os.path.join(self.out, 'seq_a')
         self.assertIn(f'traj={o}/traj.txt', self.calls()[-1])
         self.assertIn(f'--frames {self.seed}', next(c for c in self.calls() if ' densify ' in c))
+
+    def test_a_data_root_with_a_placeholder_in_its_name_is_kept(self):
+        data = os.path.join(self.tmp.name, 'x@RAW@@SEQ@')
+        os.makedirs(os.path.join(data, 'seq_a'))
+        self.assertEqual(self.run_sh(LAMARIA_DATA=data).returncode, 0)
+        with open(os.path.join(self.out, 'seq_a', 'run.ron')) as f:
+            self.assertIn(f'data: "{data}/seq_a/asl/seq_a"', f.read())
 
     def test_a_data_root_that_breaks_the_template_is_refused(self):
         bad = os.path.join(self.tmp.name, 'a&b')

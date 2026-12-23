@@ -26,11 +26,6 @@ need_env() {
 need_file() {
   [ -e "$1" ] || { echo "reproduce.sh: $2 not found: $1" >&2; exit 2; }
 }
-# The value of raw_fisheye_noise in a run file, read without comments and white space; empty if it is not set.
-noise_of() {
-  sed 's|//.*||' "$1" | tr -d '[:space:]' | sed -E 's#/\*([^*]|\*+[^*/])*\*+/##g' \
-    | grep -o 'raw_fisheye_noise:[^,)]*' | cut -d: -f2 || true
-}
 need_env SEED "the seed trajectory (world_from_imu at every image)"
 need_env LAMARIA_DATA "the LaMAria data root"
 need_env LAMARIA_EVAL "a cvg/lamaria checkout"
@@ -54,25 +49,29 @@ need_file "$CONFIG" "CONFIG"
 if [ "$RAW" = 1 ]; then
   need_file "$LAMARIA_DATA/$seq/asl_raw/$seq/aria/cam1/data.csv" "raw keyframe images (sd_ref/raw_keyframes.py)"
 fi
-# The solver's pixel noise must fit the tracks.
-noise=$(noise_of "$CONFIG")
-case "$RAW:$noise" in 0:|0:false|0:@RAW@|1:@RAW@) ;; *)
-  echo "reproduce.sh: RAW must be 0 or 1 and fit $CONFIG: RAW=1 needs raw_fisheye_noise: @RAW@," \
-    "RAW=0 must not have it true (RAW=$RAW, setting '$noise')" >&2; exit 2 ;; esac
+case $RAW in 0|1) ;; *) echo "reproduce.sh: RAW must be 0 or 1, not $RAW" >&2; exit 2 ;; esac
+# The solver's pixel noise must fit the tracks. This script does not parse RON: the setting may appear only as the
+# line that it fills in, and any other form is refused. Without the setting the solver expects crop tracks.
+if [ "$RAW" = 1 ] || grep -q raw_fisheye_noise "$CONFIG"; then
+  [ "$(grep -c raw_fisheye_noise "$CONFIG")" = 1 ] && ! grep -qF '/*' "$CONFIG" \
+    && grep -qE '^[[:space:]]*raw_fisheye_noise: @RAW@,?$' "$CONFIG" || {
+    echo "reproduce.sh: $CONFIG must have raw_fisheye_noise once, as the line 'raw_fisheye_noise: @RAW@,'," \
+      "and no block comments" >&2; exit 2; }
+fi
 for py in "$LAMARIA_PY" "$CV2_PY"; do
   command -v "$py" > /dev/null || { echo "reproduce.sh: not executable: $py" >&2; exit 2; }
 done
 export LAMARIA_REPO=${LAMARIA_REPO:-$LAMARIA_EVAL}
 
 out=${OUT:-$repo/target/lamaria-reproduce}/$seq; mkdir -p "$out/logs"; out=$(cd "$out" && pwd)
-raw_noise=false; held=false
-if [ "$RAW" = 1 ]; then raw_noise=true; fi
-# A run.ron without the setting is from before it existed: a crop run.
-if [ -e "$out/run.ron" ] && [ "$(noise_of "$out/run.ron")" = true ]; then held=true; fi
-if [ -e "$out/run.ron" ] && [ "$held" != "$raw_noise" ]; then
+raw_noise=false; if [ "$RAW" = 1 ]; then raw_noise=true; fi
+# raw_mode holds the RAW of the run in this folder; a run from before RAW existed has none and used the crops.
+if [ -e "$out/run.ron" ] && [ "$(cat "$out/raw_mode" 2> /dev/null || echo 0)" != "$RAW" ]; then
   echo "reproduce.sh: $out holds a run with the other RAW setting; use another OUT" >&2; exit 2
 fi
-sed -e "s|@SEQ@|$seq|g" -e "s|@DATA@|$LAMARIA_DATA|g" -e "s|@RAW@|$raw_noise|g" "$CONFIG" > "$out/run.ron"
+echo "$RAW" > "$out/raw_mode"
+# @DATA@ last: nothing in the path is replaced.
+sed -e "s|@RAW@|$raw_noise|g" -e "s|@SEQ@|$seq|g" -e "s|@DATA@|$LAMARIA_DATA|g" "$CONFIG" > "$out/run.ron"
 echo "seq=$seq sha=$(git -C "$repo" rev-parse --short HEAD) bin_md5=$(md5sum "$BIN" | cut -c1-8) cpus=$CPUS seed=$SEED"
 
 # stage <name> <output> cmd...: runs cmd pinned to CPUS unless <output> exists; logs to logs/<name>.log.
