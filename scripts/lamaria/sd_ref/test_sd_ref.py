@@ -74,6 +74,16 @@ class Frontend(unittest.TestCase):
         kept = b[:, 2] > frontend.MIN_Z
         np.testing.assert_allclose(m.project(b[kept]), px[kept], atol=1e-3)
 
+    def test_fisheye624_has_no_bearing_where_the_tangential_part_has_no_solution(self):
+        import numpy as np
+        import frontend
+        m = frontend.Fisheye624([241.6, 241.6, 322.9, 240.4, 0, 0, 0, 0, 0, 0, 0.3, 0, 0, 0, 0, 0])
+        u, v = np.meshgrid(np.arange(0, 640, 8.0), np.arange(0, 480, 8.0))
+        px = np.c_[u.ravel(), v.ravel()]
+        kept = m.unproject(px)[:, 2] > frontend.MIN_Z
+        self.assertTrue(0 < kept.sum() < len(px))
+        np.testing.assert_allclose(m.project(m.unproject(px[kept])), px[kept], atol=1e-3)
+
     def test_raw_needs_the_focal_of_the_crops(self):
         import frontend
         cal = lambda f: {f"cam{c}": {"params": [f, f, 320.0, 240.0]} for c in range(2)}

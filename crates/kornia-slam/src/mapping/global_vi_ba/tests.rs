@@ -728,6 +728,16 @@ fn raw_fisheye_noise_scales_the_weight_and_the_error_alike() {
         );
     }
     assert!(raw.observations.iter().any(|obs| obs.image_scale < 0.95));
+
+    let initial_cost = |raw_fisheye_noise| {
+        let config = OfflineBaConfig {
+            raw_fisheye_noise,
+            max_iterations: 0,
+            ..OfflineBaConfig::default()
+        };
+        solve(&session, &config).report.initial_cost
+    };
+    assert!(initial_cost(true) < initial_cost(false));
 }
 
 /// `imu_noise` replaces the session's: the session's own values give the
