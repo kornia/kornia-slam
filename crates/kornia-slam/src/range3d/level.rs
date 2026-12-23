@@ -21,12 +21,15 @@ const MIN_SPREAD: f64 = 0.05;
 /// body. The mount turns about a horizontal axis and moves up or down, no more.
 /// Points further than `max_range` metres from the sensor are not used.
 ///
-/// `None` if there is no floor within 6 cm and a slope of 0.1 of where `mount`
-/// puts it, or too small a part of one, as with a robot in front of a wall.
+/// `None` if there is no plane within 6 cm and a slope of 0.1 of where `mount`
+/// puts the floor, or too small a part of one, as with a robot in front of a wall.
 ///
-/// The edge of a carpet, clutter or the foot of a wall can still tilt the result
-/// by about 4 degrees, and by the same amount while the robot stands. Take the
-/// median over clouds from different places.
+/// A plane that near is taken for the floor, whatever it is. A mat a few
+/// centimetres high passes when the cloud shows more of it than of the floor. If
+/// `mount` is more than 6 cm off, the floor itself is out of reach and only
+/// another surface can pass. The edge of a carpet, clutter or the foot of a wall
+/// can tilt the result by about 4 degrees. All of these stay while the robot
+/// stands: take the median over clouds from different places.
 ///
 /// # Errors
 ///
