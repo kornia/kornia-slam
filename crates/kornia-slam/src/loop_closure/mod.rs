@@ -6,11 +6,10 @@ mod counters;
 mod episode;
 mod fusion;
 mod fusion_plan;
-mod graph;
+mod gate;
 mod odometry_gate;
 pub mod place_recognition;
 mod pose_graph;
-mod sparse_pgo;
 mod verification;
 mod worker;
 
@@ -24,9 +23,8 @@ pub use closer::{
 pub use counters::LoopCounters;
 pub use episode::{LoopEpisodeConfig, LoopEpisodeDecision, LoopEpisodeTracker};
 pub use fusion::{LoopFusionConfig, LoopFusionStats, fuse_verified_loop};
-use graph::{
-    GateDecision, GraphManifold, KeyframeLink, LoopGate, LoopMeasurement, LoopProposal,
-    OdometryConsistencyGate, PoseGraph, PoseGraphConfig, PoseGraphError, TemporalConsistencyGate,
+use gate::{
+    GateDecision, LoopGate, LoopProposal, OdometryConsistencyGate, TemporalConsistencyGate,
 };
 pub use odometry_gate::{DriftModel, LoopOdometryGate, LoopTemporalConsistency};
 use odometry_gate::{LoopCorrection, TemporalDecision};
@@ -35,6 +33,10 @@ pub use verification::{
     LoopVerificationConfig, LoopVerificationReject, VerifiedLoopEdge, verify_loop_candidate,
 };
 pub(crate) use worker::LoopSolver;
+
+use crate::graph::camera::{
+    GraphManifold, KeyframeLink, LoopMeasurement, PoseGraph, PoseGraphConfig, PoseGraphError,
+};
 
 #[cfg(test)]
 use closer::{gap_link, keyframe_poses, snapshot_graph_config, solve_in_graph};

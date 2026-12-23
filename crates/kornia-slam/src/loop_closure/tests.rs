@@ -3,11 +3,11 @@ use std::collections::HashMap;
 use super::*;
 use crate::Frame;
 use crate::features::{Features, RBrief};
-use crate::loop_closure::fusion_plan::{FusionOp, FusionSnapshot, apply_fusion};
-use crate::loop_closure::graph::{Edge, EdgeKind};
-use crate::loop_closure::sparse_pgo::{
+use crate::graph::camera::{Edge, EdgeKind};
+use crate::graph::sparse_pgo::{
     Se3Manifold, sparse_pose_graph_optimize, weighted_relative_residual,
 };
+use crate::loop_closure::fusion_plan::{FusionOp, FusionSnapshot, apply_fusion};
 use crate::mapping::map::{Keyframe, LandmarkSeed, Map, ObservationKey};
 use crate::pose_conversion::pose_to_se3;
 use kornia_3d::camera::PinholeCamera;
