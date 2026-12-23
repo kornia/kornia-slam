@@ -287,12 +287,13 @@ pub(super) struct Observation {
     pub(super) image_scale: f64,
     /// Primary-camera stereo depth (m) and its `1 / σ`.
     pub(super) depth: Option<(f64, f64)>,
-    /// Cleared once an outlier stage drops it; it never comes back.
+    /// Cleared once an outlier stage drops it; only a later outlier round
+    /// sets it again.
     pub(super) active: Active,
 }
 
 /// An observation's active flag. Atomic so threads can read a shared
-/// [`Problem`]; only the single-threaded outlier stages write it.
+/// [`Problem`]; only the single-threaded outlier stages and rounds write it.
 #[derive(Debug)]
 pub(super) struct Active(AtomicBool);
 

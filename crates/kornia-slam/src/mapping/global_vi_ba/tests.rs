@@ -435,6 +435,142 @@ fn the_tight_stage_runs_even_after_an_early_convergence() {
     assert_eq!(report.dropped_tight_outlier, 1);
 }
 
+/// Good observations that a displaced landmark loses at the start stay out
+/// of one round; a second brings them back at the solved poses, leaves a real
+/// mismatch out and still reaches the truth.
+#[test]
+fn a_second_outlier_round_readmits_what_a_poor_start_dropped() {
+    let mut session = synthetic_session(0.0);
+    session.landmarks[3].position_world[0] += 1.0;
+    session.keyframes[4].observations[7].u += 40.0;
+    let views = session.keyframes.len();
+    let once = solve(&session, &OfflineBaConfig::default());
+    assert_eq!(once.report.dropped_outlier, views + 1);
+    assert_eq!(once.landmark_costs[3].1, 0);
+    assert!(once.report.later_rounds.is_empty());
+
+    let config = OfflineBaConfig {
+        outlier_rounds: 2,
+        ..OfflineBaConfig::default()
+    };
+    let twice = solve(&session, &config);
+    let round = twice.report.later_rounds[0];
+    assert_eq!((round.readmitted, round.dropped_outlier), (views, 0));
+    assert_eq!(twice.landmark_costs[3].1, views);
+    assert_eq!(twice.landmark_costs[7].1, views - 1);
+    assert_eq!(
+        twice.report.dropped_per_iteration.len(),
+        twice.report.iteration_ms.len()
+    );
+    assert!(twice.report.iterations >= once.report.iterations);
+    for (pose, kf) in twice.body_poses.iter().zip(&session.keyframes) {
+        let truth = kf.pose_cw.to_pose();
+        assert!((pose.translation - truth.translation).length() < 1e-4);
+    }
+}
+
+/// The reported system is the last round's: observations that come back can
+/// tie keyframes together that the first round did not.
+#[test]
+fn a_later_round_reports_its_own_system() {
+    let mut session = synthetic_session(0.0);
+    session.landmarks[3].position_world[0] += 1.0;
+    let last = session.keyframes.last_mut().unwrap();
+    last.observations.retain(|o| o.landmark == 3);
+    let once = solve(&session, &OfflineBaConfig::default()).report;
+    let config = OfflineBaConfig {
+        outlier_rounds: 2,
+        ..OfflineBaConfig::default()
+    };
+    let twice = solve(&session, &config).report;
+    assert!(twice.nnz_reduced > once.nnz_reduced);
+    assert!(twice.nnz_factor > once.nnz_factor);
+}
+
+/// The solve of `session` when every factorisation from `iteration` on fails.
+fn solve_failing_from(
+    iteration: usize,
+    session: &SessionDump,
+    config: &OfflineBaConfig,
+) -> Result<OfflineBaResult, OfflineBaError> {
+    FAIL_FROM.set(iteration);
+    let result = try_solve(session, config);
+    FAIL_FROM.set(usize::MAX);
+    result
+}
+
+fn assert_same_poses(a: &OfflineBaResult, b: &OfflineBaResult) {
+    for (a, b) in a.body_poses.iter().zip(&b.body_poses) {
+        assert_eq!(a.translation, b.translation);
+        assert_eq!(a.rotation, b.rotation);
+    }
+}
+
+/// A factorisation that fails in the first round ends the solve at the last
+/// accepted poses, and no further round starts. In the first iteration it is
+/// an error.
+#[test]
+fn a_failed_factorisation_keeps_the_poses_so_far() {
+    let session = synthetic_session(0.03);
+    let config = OfflineBaConfig {
+        outlier_rounds: 3,
+        ..OfflineBaConfig::default()
+    };
+    assert!(matches!(
+        solve_failing_from(1, &session, &config),
+        Err(OfflineBaError::CholeskyFailed(_))
+    ));
+    let failed = solve_failing_from(3, &session, &config).unwrap();
+    assert_eq!(failed.report.stop, OfflineStop::FactorisationFailed);
+    assert!(failed.report.later_rounds.is_empty());
+    let two_iterations = OfflineBaConfig {
+        max_iterations: 2,
+        // The last iteration runs the tight stage, which the failed solve did not reach.
+        tight_outlier_px: config.outlier_px,
+        ..OfflineBaConfig::default()
+    };
+    assert_same_poses(&failed, &solve(&session, &two_iterations));
+}
+
+/// A later round that fails in its setup, in its first iteration or after an
+/// accepted step leaves the result of the round before, although it had
+/// already brought observations back.
+#[test]
+fn a_failed_later_round_is_undone() {
+    let mut session = synthetic_session(0.03);
+    session.landmarks[3].position_world[0] += 1.0;
+    let config = OfflineBaConfig {
+        outlier_rounds: 2,
+        ..OfflineBaConfig::default()
+    };
+    let twice = solve(&session, &config);
+    assert!(twice.report.later_rounds[0].readmitted > 0);
+    let once = solve(&session, &OfflineBaConfig::default());
+    let iterations = once.report.iteration_ms.len();
+    assert!(twice.report.iteration_ms.len() >= iterations + 2);
+
+    FAIL_SETUP.set(true);
+    let setup = try_solve(&session, &config);
+    FAIL_SETUP.set(false);
+    for failed in [
+        setup,
+        solve_failing_from(iterations + 1, &session, &config),
+        solve_failing_from(iterations + 2, &session, &config),
+    ] {
+        let failed = failed.unwrap();
+        assert_eq!(failed.report.stop, OfflineStop::FactorisationFailed);
+        assert_same_poses(&failed, &once);
+        assert_eq!(failed.landmark_costs, once.landmark_costs);
+        let expected = OfflineBaReport {
+            stop: failed.report.stop,
+            iteration_ms: failed.report.iteration_ms.clone(),
+            phase_ms: failed.report.phase_ms,
+            ..once.report.clone()
+        };
+        assert_eq!(failed.report, expected);
+    }
+}
+
 /// The report's cost terms sum to the cost, a 20 px mismatch sits past the
 /// Huber knee, and the per-iteration drops add up to the tight stage's.
 #[test]
@@ -2134,6 +2270,30 @@ fn tracing_keeps_the_bits() {
     );
     assert_eq!(report.probes.len() % 4, 0);
     assert!(report.probes.iter().all(|p| p.iteration % 25 == 0));
+}
+
+/// Later rounds continue the trace: a probe every [`trace::PROBE_EVERY`]
+/// iterations of the whole solve, and a round's first step compared with the
+/// last step before the round.
+#[test]
+fn the_trace_continues_across_outlier_rounds() {
+    let config = OfflineBaConfig {
+        trace: true,
+        max_iterations: 1,
+        outlier_rounds: trace::PROBE_EVERY,
+        ..uncapped()
+    };
+    let report = solve(&synthetic_session(0.03), &config).report;
+    let second = &report.trace[1];
+    assert_eq!(second.iteration, 2);
+    assert!(second.position_cos_previous.is_finite());
+    assert!(!report.probes.is_empty());
+    assert!(
+        report
+            .probes
+            .iter()
+            .all(|p| p.iteration == trace::PROBE_EVERY)
+    );
 }
 
 /// `session` with one revisit edge from keyframe `j` to `i` at its dumped

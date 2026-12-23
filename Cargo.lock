@@ -5228,28 +5228,29 @@ checksum = "a4933f3f57a8e9d9da04db23fb153356ecaf00cbd14aee46279c33dc80925c37"
 [[package]]
 name = "kornia-3d"
 version = "0.2.0"
-source = "git+https://github.com/kornia/kornia-rs?rev=fbfc0946601cf8ccd7bc654c02e737e3c895a0d7#fbfc0946601cf8ccd7bc654c02e737e3c895a0d7"
+source = "git+https://github.com/kornia/kornia-rs?rev=12f41144270a69ed6a6ded2cfac03ecd90418ade#12f41144270a69ed6a6ded2cfac03ecd90418ade"
 dependencies = [
  "bincode 2.0.1",
  "faer",
  "kiddo",
  "kornia-algebra",
- "kornia-image 0.2.0 (git+https://github.com/kornia/kornia-rs?rev=fbfc0946601cf8ccd7bc654c02e737e3c895a0d7)",
+ "kornia-image 0.2.0 (git+https://github.com/kornia/kornia-rs?rev=12f41144270a69ed6a6ded2cfac03ecd90418ade)",
  "kornia-imgproc",
  "kornia-oxide-kernels",
- "kornia-tensor 0.2.0 (git+https://github.com/kornia/kornia-rs?rev=fbfc0946601cf8ccd7bc654c02e737e3c895a0d7)",
+ "kornia-tensor 0.2.0 (git+https://github.com/kornia/kornia-rs?rev=12f41144270a69ed6a6ded2cfac03ecd90418ade)",
  "log",
  "nalgebra",
  "rand 0.10.2",
  "rayon",
  "serde",
  "thiserror 2.0.19",
+ "wide",
 ]
 
 [[package]]
 name = "kornia-algebra"
 version = "0.2.0"
-source = "git+https://github.com/kornia/kornia-rs?rev=fbfc0946601cf8ccd7bc654c02e737e3c895a0d7#fbfc0946601cf8ccd7bc654c02e737e3c895a0d7"
+source = "git+https://github.com/kornia/kornia-rs?rev=12f41144270a69ed6a6ded2cfac03ecd90418ade#12f41144270a69ed6a6ded2cfac03ecd90418ade"
 dependencies = [
  "approx",
  "glam 0.34.3",
@@ -5262,7 +5263,7 @@ dependencies = [
 [[package]]
 name = "kornia-bow"
 version = "0.2.0"
-source = "git+https://github.com/kornia/kornia-rs?rev=fbfc0946601cf8ccd7bc654c02e737e3c895a0d7#fbfc0946601cf8ccd7bc654c02e737e3c895a0d7"
+source = "git+https://github.com/kornia/kornia-rs?rev=12f41144270a69ed6a6ded2cfac03ecd90418ade#12f41144270a69ed6a6ded2cfac03ecd90418ade"
 dependencies = [
  "bincode 2.0.1",
  "rand 0.10.2",
@@ -5297,9 +5298,9 @@ dependencies = [
 [[package]]
 name = "kornia-image"
 version = "0.2.0"
-source = "git+https://github.com/kornia/kornia-rs?rev=fbfc0946601cf8ccd7bc654c02e737e3c895a0d7#fbfc0946601cf8ccd7bc654c02e737e3c895a0d7"
+source = "git+https://github.com/kornia/kornia-rs?rev=12f41144270a69ed6a6ded2cfac03ecd90418ade#12f41144270a69ed6a6ded2cfac03ecd90418ade"
 dependencies = [
- "kornia-tensor 0.2.0 (git+https://github.com/kornia/kornia-rs?rev=fbfc0946601cf8ccd7bc654c02e737e3c895a0d7)",
+ "kornia-tensor 0.2.0 (git+https://github.com/kornia/kornia-rs?rev=12f41144270a69ed6a6ded2cfac03ecd90418ade)",
  "num-traits",
  "rayon",
  "thiserror 2.0.19",
@@ -5308,11 +5309,11 @@ dependencies = [
 [[package]]
 name = "kornia-imgproc"
 version = "0.2.0"
-source = "git+https://github.com/kornia/kornia-rs?rev=fbfc0946601cf8ccd7bc654c02e737e3c895a0d7#fbfc0946601cf8ccd7bc654c02e737e3c895a0d7"
+source = "git+https://github.com/kornia/kornia-rs?rev=12f41144270a69ed6a6ded2cfac03ecd90418ade#12f41144270a69ed6a6ded2cfac03ecd90418ade"
 dependencies = [
  "kornia-algebra",
- "kornia-image 0.2.0 (git+https://github.com/kornia/kornia-rs?rev=fbfc0946601cf8ccd7bc654c02e737e3c895a0d7)",
- "kornia-tensor 0.2.0 (git+https://github.com/kornia/kornia-rs?rev=fbfc0946601cf8ccd7bc654c02e737e3c895a0d7)",
+ "kornia-image 0.2.0 (git+https://github.com/kornia/kornia-rs?rev=12f41144270a69ed6a6ded2cfac03ecd90418ade)",
+ "kornia-tensor 0.2.0 (git+https://github.com/kornia/kornia-rs?rev=12f41144270a69ed6a6ded2cfac03ecd90418ade)",
  "num-traits",
  "rayon",
  "thiserror 2.0.19",
@@ -5322,13 +5323,13 @@ dependencies = [
 [[package]]
 name = "kornia-io"
 version = "0.2.0"
-source = "git+https://github.com/kornia/kornia-rs?rev=fbfc0946601cf8ccd7bc654c02e737e3c895a0d7#fbfc0946601cf8ccd7bc654c02e737e3c895a0d7"
+source = "git+https://github.com/kornia/kornia-rs?rev=12f41144270a69ed6a6ded2cfac03ecd90418ade#12f41144270a69ed6a6ded2cfac03ecd90418ade"
 dependencies = [
  "exr",
  "image-webp",
  "jpeg-encoder",
- "kornia-image 0.2.0 (git+https://github.com/kornia/kornia-rs?rev=fbfc0946601cf8ccd7bc654c02e737e3c895a0d7)",
- "kornia-tensor 0.2.0 (git+https://github.com/kornia/kornia-rs?rev=fbfc0946601cf8ccd7bc654c02e737e3c895a0d7)",
+ "kornia-image 0.2.0 (git+https://github.com/kornia/kornia-rs?rev=12f41144270a69ed6a6ded2cfac03ecd90418ade)",
+ "kornia-tensor 0.2.0 (git+https://github.com/kornia/kornia-rs?rev=12f41144270a69ed6a6ded2cfac03ecd90418ade)",
  "little_exif",
  "log",
  "png 0.18.1",
@@ -5341,7 +5342,7 @@ dependencies = [
 [[package]]
 name = "kornia-oxide-kernels"
 version = "0.2.0"
-source = "git+https://github.com/kornia/kornia-rs?rev=fbfc0946601cf8ccd7bc654c02e737e3c895a0d7#fbfc0946601cf8ccd7bc654c02e737e3c895a0d7"
+source = "git+https://github.com/kornia/kornia-rs?rev=12f41144270a69ed6a6ded2cfac03ecd90418ade#12f41144270a69ed6a6ded2cfac03ecd90418ade"
 
 [[package]]
 name = "kornia-sensors"
@@ -5349,7 +5350,7 @@ version = "0.2.0"
 dependencies = [
  "kornia-3d",
  "kornia-algebra",
- "kornia-image 0.2.0 (git+https://github.com/kornia/kornia-rs?rev=fbfc0946601cf8ccd7bc654c02e737e3c895a0d7)",
+ "kornia-image 0.2.0 (git+https://github.com/kornia/kornia-rs?rev=12f41144270a69ed6a6ded2cfac03ecd90418ade)",
  "ron 0.12.2",
  "serde",
  "thiserror 1.0.69",
@@ -5366,7 +5367,7 @@ dependencies = [
  "kornia-algebra",
  "kornia-bow",
  "kornia-factors",
- "kornia-image 0.2.0 (git+https://github.com/kornia/kornia-rs?rev=fbfc0946601cf8ccd7bc654c02e737e3c895a0d7)",
+ "kornia-image 0.2.0 (git+https://github.com/kornia/kornia-rs?rev=12f41144270a69ed6a6ded2cfac03ecd90418ade)",
  "kornia-imgproc",
  "kornia-sensors",
  "ron 0.12.2",
@@ -5383,12 +5384,12 @@ dependencies = [
  "crossterm 0.28.1",
  "kornia-3d",
  "kornia-algebra",
- "kornia-image 0.2.0 (git+https://github.com/kornia/kornia-rs?rev=fbfc0946601cf8ccd7bc654c02e737e3c895a0d7)",
+ "kornia-image 0.2.0 (git+https://github.com/kornia/kornia-rs?rev=12f41144270a69ed6a6ded2cfac03ecd90418ade)",
  "kornia-imgproc",
  "kornia-io",
  "kornia-sensors",
  "kornia-slam",
- "kornia-tensor 0.2.0 (git+https://github.com/kornia/kornia-rs?rev=fbfc0946601cf8ccd7bc654c02e737e3c895a0d7)",
+ "kornia-tensor 0.2.0 (git+https://github.com/kornia/kornia-rs?rev=12f41144270a69ed6a6ded2cfac03ecd90418ade)",
  "libc",
  "mcap 0.21.0",
  "nokhwa",
@@ -5417,7 +5418,7 @@ dependencies = [
 [[package]]
 name = "kornia-tensor"
 version = "0.2.0"
-source = "git+https://github.com/kornia/kornia-rs?rev=fbfc0946601cf8ccd7bc654c02e737e3c895a0d7#fbfc0946601cf8ccd7bc654c02e737e3c895a0d7"
+source = "git+https://github.com/kornia/kornia-rs?rev=12f41144270a69ed6a6ded2cfac03ecd90418ade#12f41144270a69ed6a6ded2cfac03ecd90418ade"
 dependencies = [
  "num-traits",
  "rayon",

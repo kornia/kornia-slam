@@ -373,7 +373,7 @@ impl Random {
 fn hostile_inputs_never_panic_nor_stick() {
     let (mut refused, mut taken) = (0, 0);
     for seed in 1..=60 {
-        let mut random = Random(seed * 0x9E37_79B9_7F4A_7C15);
+        let mut random = Random(0x9E37_79B9_7F4A_7C15u64.wrapping_mul(seed));
         let mut odometry = PlanarOdometry::new(PlanarConfig::default()).unwrap();
         let mut time = 0.0;
         let mut index = 0;
