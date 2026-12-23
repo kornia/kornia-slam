@@ -10,6 +10,9 @@ written for users of the `kornia-slam` and `kornia-sensors` crates and the
 
 ## [Unreleased]
 
+**Wheel and lidar calibration.** `calibration` solves lidar yaw, wheel scale, track width and clock offset from a
+drive, offline or in bounded steps; a value the drive did not show stays, with the reason.
+
 **Lidar SLAM with loop closing.** `fusion::FusionRunner` runs the planar lidar front end, joins its keyframes
 and those of any other front end in one pose graph with an edge from the wheels, and closes loops with
 `planar::LoopCloser`. The search and the solve are a `LoopTask` for a background thread; each correction
