@@ -1008,6 +1008,11 @@ impl OfflineBaConfig {
             AT_LEAST_ONE,
         )?;
         check(
+            at("outlier_rounds"),
+            self.outlier_rounds as f64,
+            AT_LEAST_ONE,
+        )?;
+        check(
             at("landmark_damping_floor"),
             self.landmark_damping_floor,
             OPEN_UNIT_UPPER,
