@@ -496,6 +496,7 @@ pub struct OutlierRound {
     pub dropped_outlier: usize,
     /// The measured reprojection noise (px at octave 0), when the round
     /// switched to it.
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
     pub noise_px: Option<f64>,
     /// The cost before and after the observations and the weights changed.
     pub cost_before: f64,
@@ -1106,8 +1107,8 @@ impl Solve<'_, '_> {
                         || linearization.landmark_steps(lambda, &dx, &dc),
                     );
                     let candidate = linearization.state.retracted(&dx, &dl, &dc);
-                    // A mirrored focal (`1 + s <= 0`) can still lower the cost.
-                    if !candidate.calibration.is_admissible(self.layout) {
+                    // A focal that mirrors the image can still lower the cost.
+                    if !self.problem.admits(&candidate.calibration, self.layout) {
                         damping.refuse();
                         continue;
                     }

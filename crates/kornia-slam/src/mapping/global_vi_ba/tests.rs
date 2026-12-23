@@ -471,8 +471,8 @@ fn a_second_outlier_round_readmits_what_a_poor_start_dropped() {
 
 /// Adds Gaussian noise of `sigma` px to every pixel of `session` (xorshift
 /// and Box-Muller, so the test needs no crate and repeats exactly).
-fn add_pixel_noise(session: &mut SessionDump, sigma: f64) {
-    let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+fn add_pixel_noise(session: &mut SessionDump, sigma: f64, draw: u64) {
+    let mut seed = 0x9E37_79B9_7F4A_7C15_u64.wrapping_mul(2 * draw + 1);
     let mut uniform = || {
         seed ^= seed << 13;
         seed ^= seed >> 7;
@@ -492,27 +492,34 @@ fn add_pixel_noise(session: &mut SessionDump, sigma: f64) {
 }
 
 /// The measured kernel is the pixels' noise at any track length, and the
-/// raw residuals' would not be: two views leave half of the noise.
+/// raw residuals' would not be: two views leave half of the noise, all of it
+/// on one line. The mean of many draws, as one has only 30 tracks; the poses
+/// are held, as two views would spend 5 of these 30 errors on theirs.
 #[test]
 fn the_measured_kernel_follows_the_noise_not_the_track_length() {
-    for views in [2, 9] {
-        let mut session = synthetic_session(0.0);
-        // Each landmark keeps its first and last views, or all nine.
-        let last = session.keyframes.len() - 1;
-        for (k, kf) in session.keyframes.iter_mut().enumerate() {
-            if views == 2 && k != 0 && k != last {
-                kf.observations.clear();
+    for (views, draws) in [(2, 40), (9, 4)] {
+        let measure = |draw| {
+            let mut session = synthetic_session(0.0);
+            // Each landmark keeps its first and last views, or all nine.
+            let last = session.keyframes.len() - 1;
+            for (k, kf) in session.keyframes.iter_mut().enumerate() {
+                if views == 2 && k != 0 && k != last {
+                    kf.observations.clear();
+                }
             }
-        }
-        add_pixel_noise(&mut session, 0.3);
-        let config = OfflineBaConfig {
-            outlier_rounds: 2,
-            measured_noise_last_round: true,
-            ..OfflineBaConfig::default()
+            add_pixel_noise(&mut session, 0.3, draw);
+            let config = OfflineBaConfig {
+                outlier_rounds: 2,
+                measured_noise_last_round: true,
+                fix_poses: true,
+                relative_cost_tolerance: 1e-4,
+                ..OfflineBaConfig::default()
+            };
+            let report = solve(&session, &config).report;
+            report.later_rounds[0].noise_px.unwrap()
         };
-        let report = solve(&session, &config).report;
-        let sigma = report.later_rounds[0].noise_px.unwrap();
-        assert!((0.2..0.4).contains(&sigma), "{views} views: {sigma} px");
+        let sigma = (0..draws).map(measure).sum::<f64>() / draws as f64;
+        assert!((sigma / 0.3 - 1.0).abs() < 0.1, "{views} views: {sigma} px");
     }
 }
 
@@ -1744,7 +1751,14 @@ fn check_rotation_and_focal_recovered(lens: CameraLens, outlier_rounds: usize) {
         outlier_rounds,
         ..uncapped()
     };
-    let report = solve(&session, &config).report;
+    let result = solve(&session, &config);
+    let report = &result.report;
+    if outlier_rounds > 1 {
+        let views = (session.keyframes.iter().flat_map(|kf| &kf.observations))
+            .filter(|obs| obs.landmark == 0)
+            .count();
+        assert_eq!(result.landmark_costs[0].1, views, "{lens:?}: landmark 0");
+    }
     assert!(
         report.final_cost < 1e-3,
         "{lens:?}: cost {}",

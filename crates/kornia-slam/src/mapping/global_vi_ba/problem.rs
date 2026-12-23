@@ -566,6 +566,15 @@ impl<'a> Problem<'a> {
         (self.lens == CameraLens::Equidistant).then(|| state.calibration.values[column])
     }
 
+    /// Whether no focal state mirrors the image of its lens.
+    pub(super) fn admits(&self, calibration: &Calibration, layout: &Layout) -> bool {
+        calibration.is_admissible(layout)
+            && (self.lens == CameraLens::Pinhole
+                || layout
+                    .focals()
+                    .all(|column| fisheye_focal::is_admissible(calibration.values[column])))
+    }
+
     /// The focal state's scale `1 + s` of the pinhole image of `obs`.
     pub(super) fn focal_scale(&self, obs: &Observation, state: &State, layout: &Layout) -> f64 {
         match (

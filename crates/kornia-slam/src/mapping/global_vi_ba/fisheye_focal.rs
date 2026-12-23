@@ -8,6 +8,12 @@
 /// constant, so the map has no pole; a rectified image ends well before it.
 const MAX_ANGLE: f64 = 1.4;
 
+/// Whether the focal change `s` keeps every ray in front of the camera: from
+/// about 12 % on, the ray at [`MAX_ANGLE`] passes 90 degrees and mirrors.
+pub(super) fn is_admissible(s: f64) -> bool {
+    (1.0 + s) * MAX_ANGLE < std::f64::consts::FRAC_PI_2
+}
+
 /// A normalised image point under a focal change.
 pub(super) struct SeenPoint {
     pub(super) point: [f64; 2],
@@ -105,6 +111,14 @@ mod tests {
                 assert!((back[0] - x).hypot(back[1] - y) < 1e-10, "{x} {y} at {s}");
             }
         }
+    }
+
+    /// Up to the largest admissible change the far points keep their side;
+    /// past it they mirror.
+    #[test]
+    fn a_change_that_mirrors_is_inadmissible() {
+        assert!(is_admissible(0.12) && seen(0.12, 9.0, 2.0).point[0] > 0.0);
+        assert!(!is_admissible(0.13) && seen(0.13, 9.0, 2.0).point[0] < 0.0);
     }
 
     /// The angle scales, and near the axis that is the pinhole zoom.
