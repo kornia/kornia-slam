@@ -2,6 +2,8 @@
 // the offline_ba block. @SEQ@, @DATA@ and @RAW@ are filled in.
 // 1000 iterations, gain-ratio damping down to lambda_min 1e-16 (Ceres' bound), no camera-state
 // reintegration, 2 threads, revisit edges at the reference BA's weights, camera rotation and focal states.
+// The gyro bias walk is a tenth of the factory calibration's: the calibrated one lets the bias absorb yaw
+// drift. The cost tolerance is low because one near-zero step ends the solve while the cost still falls.
 (
     source: Lamaria((
         data: "@DATA@/@SEQ@/asl/@SEQ@",
@@ -17,6 +19,7 @@
     ),
     offline_ba: (
         max_iterations: 1000,
+        relative_cost_tolerance: 1e-9,
         min_parallax_deg: 1.0,
         min_landmark_depth_m: 0.1,
         lambda_update: GainRatio,
@@ -24,6 +27,7 @@
         reintegrate_for_camera_states: false,
         threads: 2,
         raw_fisheye_noise: @RAW@,
+        imu_noise: Some((gyro_noise: 0.00017453292519943296, accel_noise: 0.0007844799999999999, gyro_bias_noise: 2.4437102728225855e-05, accel_bias_noise: 0.0064483304620110765)),
         revisit_edges: Some((sigma_rot_deg: 0.2864788975654116, sigma_trans_m: 0.15, cauchy_scale: 1.0)),
         calibration: (
             camera_rotation: Some((step_sigma_deg: 0.05, value_sigma_deg: 1.0)),

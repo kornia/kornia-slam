@@ -3,11 +3,11 @@ use std::collections::HashMap;
 use super::*;
 use crate::Frame;
 use crate::features::{Features, RBrief};
-use crate::loop_closure::fusion_plan::{FusionOp, FusionSnapshot, apply_fusion};
-use crate::loop_closure::graph::{Edge, EdgeKind};
-use crate::loop_closure::sparse_pgo::{
+use crate::graph::camera::{Edge, EdgeKind};
+use crate::graph::sparse_pgo::{
     Se3Manifold, sparse_pose_graph_optimize, weighted_relative_residual,
 };
+use crate::loop_closure::fusion_plan::{FusionOp, FusionSnapshot, apply_fusion};
 use crate::mapping::map::{Keyframe, LandmarkSeed, Map, ObservationKey};
 use crate::pose_conversion::pose_to_se3;
 use kornia_3d::camera::PinholeCamera;
@@ -221,6 +221,49 @@ fn loop_episode_suppresses_redundant_edges_after_ready() {
         LoopEpisodeDecision::Suppressed {
             representative_query_kf_idx: representative.query_kf_idx,
             representative_candidate_kf_idx: representative.candidate_kf_idx,
+        }
+    );
+}
+
+#[test]
+fn loop_episode_can_retry_after_clear_ready() {
+    let mut tracker = LoopEpisodeTracker::new(LoopEpisodeConfig {
+        min_consistent_edges: 2,
+        ..LoopEpisodeConfig::default()
+    });
+    let first = verified_edge(100, 20, 40, 0.9, 1.0, 8);
+    let second = verified_edge(101, 21, 32, 0.8, 1.3, 7);
+    assert!(matches!(
+        tracker.observe(20, 5, first.clone()),
+        LoopEpisodeDecision::Pending {
+            hits: 1,
+            required: 2
+        }
+    ));
+    assert_eq!(
+        tracker.observe(21, 6, second),
+        LoopEpisodeDecision::Ready {
+            representative: first,
+            hits: 2,
+        }
+    );
+
+    tracker.clear_ready();
+
+    let retry_first = verified_edge(102, 22, 30, 0.8, 1.4, 7);
+    let retry_second = verified_edge(103, 23, 36, 0.85, 1.1, 8);
+    assert_eq!(
+        tracker.observe(22, 7, retry_first),
+        LoopEpisodeDecision::Pending {
+            hits: 1,
+            required: 2,
+        }
+    );
+    assert_eq!(
+        tracker.observe(23, 8, retry_second.clone()),
+        LoopEpisodeDecision::Ready {
+            representative: retry_second,
+            hits: 2,
         }
     );
 }
@@ -2724,5 +2767,302 @@ fn a_relocalization_then_a_reseed_both_culled_keep_the_reseed() {
                 sigma_rad: 0.3
             }
         )])
+    );
+}
+
+fn revisit_loop_fixture(
+    min_consistent_edges: usize,
+) -> (LoopCloser, Map, Pose3d, Vec<[f32; 2]>, Vec<[u8; 32]>) {
+    let (mut map, query_pose) = synthetic_loop_map();
+    let query_frame = map.get_keyframe(10).unwrap().frame.clone();
+    let query_pixels = query_frame.features.keypoints_xy;
+    let query_descriptors: Vec<[u8; 32]> = query_frame
+        .features
+        .descriptors
+        .iter()
+        .map(|d| d.0)
+        .collect();
+    map.remove_keyframe(10).unwrap();
+
+    for (idx, x) in [1.0, 2.0, 3.0, 4.0, 5.0, 4.0, 3.0, 2.0]
+        .into_iter()
+        .enumerate()
+    {
+        let pose = Pose3d::new(Mat3F64::IDENTITY, -Vec3F64::new(x, 0.0, 0.0));
+        map.insert_keyframe(Keyframe::from_frame(frame(idx + 1, pose, &[], Vec::new())))
+            .unwrap();
+    }
+
+    let local_descriptors: Vec<[u8; 32]> = (100..140).map(descriptor).collect();
+    let local_pixels = vec![[320.0_f32, 240.0_f32]; local_descriptors.len()];
+    let kf9_pose = Pose3d::new(Mat3F64::IDENTITY, -Vec3F64::new(1.0, 0.0, 0.0));
+    map.insert_keyframe(Keyframe::from_frame(frame(
+        9,
+        kf9_pose,
+        &local_pixels,
+        local_descriptors.clone(),
+    )))
+    .unwrap();
+    for feature_idx in 0..16 {
+        map.insert_landmark(LandmarkSeed {
+            position: Vec3F64::new(1.0, 0.0, 4.0),
+            color: [0; 3],
+            reference: ObservationKey {
+                keyframe_idx: 9,
+                feature_idx,
+            },
+        })
+        .unwrap();
+    }
+
+    let training: Vec<_> = map
+        .get_keyframe(0)
+        .unwrap()
+        .frame
+        .features
+        .descriptors
+        .iter()
+        .chain(
+            map.get_keyframe(9)
+                .unwrap()
+                .frame
+                .features
+                .descriptors
+                .iter(),
+        )
+        .map(|d| kornia_bow::orb_slam3::pack_orb_descriptor(&d.0))
+        .collect();
+    let vocabulary =
+        crate::loop_closure::place_recognition::Vocabulary::train(&training, 2).unwrap();
+
+    let mut config = closing_config();
+    config.episode.min_consistent_edges = min_consistent_edges;
+    config.odometry_gate = LoopOdometryGate::sim_fitted();
+    config.optimizer.loop_edge_weight = 100.0;
+    let mut closer = LoopCloser::new(vocabulary, config, false);
+
+    let ctx0 = context_at(&map, 0);
+    assert!(
+        closer
+            .on_keyframe(&mut map, &camera(), 0, ctx0)
+            .events
+            .is_empty()
+    );
+    let ctx9 = context_at(&map, 9);
+    assert!(
+        closer
+            .on_keyframe(&mut map, &camera(), 9, ctx9)
+            .events
+            .is_empty()
+    );
+    assert_eq!(closer.counters(), LoopCounters::default());
+
+    (closer, map, query_pose, query_pixels, query_descriptors)
+}
+
+fn insert_revisit_query_keyframe(
+    map: &mut Map,
+    kf_idx: usize,
+    pose: Pose3d,
+    query_pixels: &[[f32; 2]],
+    query_descriptors: &[[u8; 32]],
+    matched_features: usize,
+) {
+    let mut points = query_pixels[..matched_features].to_vec();
+    let mut descriptors = query_descriptors[..matched_features].to_vec();
+    let local_base = points.len();
+    points.extend(std::iter::repeat_n([320.0_f32, 240.0_f32], 16));
+    descriptors.extend((100..116).map(descriptor));
+    map.insert_keyframe(Keyframe::from_frame(frame(
+        kf_idx,
+        pose,
+        &points,
+        descriptors,
+    )))
+    .unwrap();
+    for offset in 0..16 {
+        map.link_observation(kf_idx, local_base + offset, 36 + offset)
+            .unwrap();
+    }
+}
+
+fn context_at(map: &Map, kf_idx: usize) -> LoopClosingContext {
+    LoopClosingContext {
+        pose_world_to_cam: map.get_keyframe(kf_idx).unwrap().frame.pose_world_to_cam,
+        velocity_world: Vec3F64::ZERO,
+        current_keyframe_idx: Some(kf_idx),
+        loss_anchor_kf: None,
+        imu_initialized: false,
+        gravity_world: Vec3F64::ZERO,
+    }
+}
+
+#[test]
+fn loop_closer_rejects_stale_ready_representative_and_retries() {
+    let (mut closer, mut map, query_pose, query_pixels, query_descriptors) =
+        revisit_loop_fixture(2);
+
+    insert_revisit_query_keyframe(
+        &mut map,
+        10,
+        query_pose,
+        &query_pixels,
+        &query_descriptors,
+        36,
+    );
+    let mut drifted_query = query_pose;
+    drifted_query.translation.x += 0.5;
+    map.set_keyframe_pose_for_test(10, drifted_query);
+
+    let ctx10 = context_at(&map, 10);
+    let first = closer.on_keyframe(&mut map, &camera(), 10, ctx10);
+    assert!(first.events.is_empty());
+    assert!(first.tracking_correction.is_none());
+    assert_eq!(closer.verified_loop_count(), 0);
+    assert_eq!(
+        closer.counters(),
+        LoopCounters {
+            loop_candidate_keyframes: 1,
+            loop_episode_holds: 1,
+            ..Default::default()
+        }
+    );
+
+    let mut moved_candidate = map.get_keyframe(0).unwrap().frame.pose_world_to_cam;
+    moved_candidate.translation.x += 2.0;
+    map.set_keyframe_pose_for_test(0, moved_candidate);
+
+    insert_revisit_query_keyframe(
+        &mut map,
+        11,
+        drifted_query,
+        &query_pixels,
+        &query_descriptors,
+        35,
+    );
+    let ctx11 = context_at(&map, 11);
+    let second = closer.on_keyframe(&mut map, &camera(), 11, ctx11);
+    assert!(second.events.is_empty(), "{:?}", second.events);
+    assert!(second.tracking_correction.is_none());
+    assert_eq!(closer.verified_loop_count(), 0);
+    assert!(
+        second.gate_messages.iter().any(|line| {
+            line.starts_with("[loop-reject]")
+                && line.contains("stage=odometry_gate")
+                && line.contains("representative")
+        }),
+        "{:?}",
+        second.gate_messages
+    );
+    assert_eq!(
+        closer.counters(),
+        LoopCounters {
+            loop_candidate_keyframes: 2,
+            loop_odometry_rejects: 1,
+            loop_episode_holds: 1,
+            loop_episodes_ready: 0,
+            ..Default::default()
+        }
+    );
+
+    insert_revisit_query_keyframe(
+        &mut map,
+        12,
+        drifted_query,
+        &query_pixels,
+        &query_descriptors,
+        35,
+    );
+    let ctx12 = context_at(&map, 12);
+    let third = closer.on_keyframe(&mut map, &camera(), 12, ctx12);
+    assert!(third.events.is_empty(), "{:?}", third.events);
+    assert_eq!(closer.verified_loop_count(), 0);
+    assert_eq!(
+        closer.counters(),
+        LoopCounters {
+            loop_candidate_keyframes: 3,
+            loop_odometry_rejects: 1,
+            loop_episode_holds: 2,
+            loop_episodes_ready: 0,
+            ..Default::default()
+        }
+    );
+
+    insert_revisit_query_keyframe(
+        &mut map,
+        13,
+        drifted_query,
+        &query_pixels,
+        &query_descriptors,
+        35,
+    );
+    let ctx13 = context_at(&map, 13);
+    let fourth = closer.on_keyframe(&mut map, &camera(), 13, ctx13);
+    assert!(
+        matches!(
+            fourth.events.as_slice(),
+            [LoopClosureEvent::Accepted { .. }]
+        ),
+        "{:?}",
+        fourth.events
+    );
+    assert_eq!(closer.verified_loop_count(), 1);
+    let counters = closer.counters();
+    assert_eq!(counters.loop_candidate_keyframes, 4);
+    assert_eq!(counters.loop_odometry_rejects, 1);
+    assert_eq!(counters.loop_episode_holds, 2);
+    assert_eq!(counters.loop_episodes_ready, 1);
+    assert_eq!(
+        counters.loop_events_applied + counters.loop_events_unapplied,
+        1
+    );
+}
+
+#[test]
+fn loop_closer_current_representative_gated_once() {
+    let (mut closer, mut map, query_pose, query_pixels, query_descriptors) =
+        revisit_loop_fixture(1);
+
+    insert_revisit_query_keyframe(
+        &mut map,
+        10,
+        query_pose,
+        &query_pixels,
+        &query_descriptors,
+        36,
+    );
+    let mut drifted_query = query_pose;
+    drifted_query.translation.x += 0.5;
+    map.set_keyframe_pose_for_test(10, drifted_query);
+
+    let ctx10 = context_at(&map, 10);
+    let outcome = closer.on_keyframe(&mut map, &camera(), 10, ctx10);
+    let gate_lines: Vec<_> = outcome
+        .gate_messages
+        .iter()
+        .filter(|line| line.starts_with("[loop-gate]"))
+        .collect();
+    assert_eq!(
+        gate_lines.len(),
+        1,
+        "expected one [loop-gate] line, got {:?}",
+        outcome.gate_messages
+    );
+    assert!(
+        matches!(
+            outcome.events.as_slice(),
+            [LoopClosureEvent::Accepted { .. }]
+        ),
+        "{:?}",
+        outcome.events
+    );
+    assert_eq!(closer.verified_loop_count(), 1);
+    let counters = closer.counters();
+    assert_eq!(counters.loop_candidate_keyframes, 1);
+    assert_eq!(counters.loop_episodes_ready, 1);
+    assert_eq!(counters.loop_odometry_rejects, 0);
+    assert_eq!(
+        counters.loop_events_applied + counters.loop_events_unapplied,
+        1
     );
 }
