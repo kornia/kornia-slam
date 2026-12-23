@@ -1,6 +1,7 @@
 use kornia_3d::pose::Pose3d;
-use kornia_algebra::Vec3F64;
+use kornia_algebra::{SMatF64, Vec3F64};
 
+use super::reprojection_noise::unit_medians;
 use super::synthetic_walk::{Sampling, body_position, body_rotation, body_velocity, exact_reading};
 use super::*;
 use crate::mapping::session::{
@@ -1648,6 +1649,52 @@ fn check_visual_rows(lens: CameraLens, fy: f64) {
     for o in (0..problem.observations.len()).step_by(17) {
         check_observation_rows(&problem, &state, &layout, o);
     }
+}
+
+/// Two views keep the noise along the one direction their four rows do not
+/// span, here from the rows' minors. A camera that moves towards the point
+/// changes each view's part of it, and so do unequal sigmas.
+#[test]
+fn a_residuals_median_follows_the_views_of_its_track() {
+    // Whitened rows of a camera at `(x, 0, z)` that sees the point (1, 0.5, 4).
+    let view = |x: f64, z: f64, inv_sigma: f64| {
+        let (p, s) = ([1.0 - x, 0.5, 4.0 - z], FX * inv_sigma / (4.0 - z));
+        let mut j = SMatF64::<3, 3>::zeros();
+        (j[(0, 0)], j[(0, 2)]) = (s, -s * p[0] / p[2]);
+        (j[(1, 1)], j[(1, 2)]) = (s, -s * p[1] / p[2]);
+        j
+    };
+    let octave_6 = 1.2_f64.powi(-6);
+    let first = view(0.0, 0.0, 1.0);
+    // Sideways, towards the point, and towards it with a coarser last view.
+    for last in [
+        view(1.0, 0.0, 1.0),
+        view(0.0, 2.0, 1.0),
+        view(0.0, 2.0, octave_6),
+    ] {
+        let row = |r: usize| {
+            let j = if r < 2 { &first } else { &last };
+            Vec3F64::new(j[(r % 2, 0)], j[(r % 2, 1)], j[(r % 2, 2)])
+        };
+        let minor = |a, b, c| row(a).dot(row(b).cross(row(c)));
+        let free = [
+            minor(1, 2, 3),
+            minor(0, 2, 3),
+            minor(0, 1, 3),
+            minor(0, 1, 2),
+        ];
+        let length = free.iter().map(|n| n * n).sum::<f64>().sqrt();
+        let medians = unit_medians(&[first, last]);
+        for (i, median) in medians.into_iter().enumerate() {
+            let expected = 0.674_49 * free[2 * i].hypot(free[2 * i + 1]) / length;
+            assert!((median - expected).abs() < 1e-4, "{median} {expected}");
+        }
+    }
+    // The point takes little from any one of many views.
+    let many: Vec<_> = (0..200)
+        .map(|i| view(0.01 * f64::from(i), 0.0, 1.0))
+        .collect();
+    assert!((unit_medians(&many)[100] - (2.0 * 2.0_f64.ln()).sqrt()).abs() < 0.01);
 }
 
 /// Counting in raw image pixels halves both the error and the sigmas of an
