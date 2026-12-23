@@ -5,6 +5,7 @@ use std::fmt;
 use kornia_sensors::imu::ImuBias;
 
 use super::problem::State;
+use super::reduced::Pattern;
 use super::{CostTerms, OfflineBaReport, OfflineStop};
 use crate::mapping::ba::calibration_states::{Calibration, Layout};
 
@@ -22,6 +23,13 @@ impl OfflineStop {
 }
 
 impl OfflineBaReport {
+    /// The size of the reduced system the solve runs on.
+    pub(super) fn record_pattern(&mut self, pattern: &Pattern) {
+        self.nnz_reduced = pattern.nnz();
+        self.nnz_factor = pattern.nnz_factor();
+        self.covisible_median = pattern.covisible_median();
+    }
+
     /// The accel and gyro bias spans of the solved keyframes; 0 without any.
     pub(super) fn record_bias_spans(&mut self, state: &State) {
         let span = |of: fn(&ImuBias) -> [f64; 3]| {

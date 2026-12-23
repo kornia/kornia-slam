@@ -556,6 +556,24 @@ fn the_measured_kernel_needs_a_second_round() {
     ));
 }
 
+/// The reported system is the last round's: observations that come back can
+/// tie keyframes together that the first round did not.
+#[test]
+fn a_later_round_reports_its_own_system() {
+    let mut session = synthetic_session(0.0);
+    session.landmarks[3].position_world[0] += 1.0;
+    let last = session.keyframes.last_mut().unwrap();
+    last.observations.retain(|o| o.landmark == 3);
+    let once = solve(&session, &OfflineBaConfig::default()).report;
+    let config = OfflineBaConfig {
+        outlier_rounds: 2,
+        ..OfflineBaConfig::default()
+    };
+    let twice = solve(&session, &config).report;
+    assert!(twice.nnz_reduced > once.nnz_reduced);
+    assert!(twice.nnz_factor > once.nnz_factor);
+}
+
 /// The report's cost terms sum to the cost, a 20 px mismatch sits past the
 /// Huber knee, and the per-iteration drops add up to the tight stage's.
 #[test]
