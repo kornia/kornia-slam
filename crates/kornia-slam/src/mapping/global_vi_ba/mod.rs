@@ -428,7 +428,8 @@ pub enum OfflineStop {
     NoDescent,
     /// `max_iterations` ran out.
     IterationCap,
-    /// The reduced system failed to factorise after the first iteration.
+    /// The reduced system failed to factorise after the first iteration of
+    /// the solve, which ended at the last accepted poses.
     FactorisationFailed,
 }
 
@@ -630,6 +631,12 @@ impl OfflineBaConfig {
             self.min_landmark_depth_m,
         )
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The iteration of the whole solve from which every factorisation fails.
+    static FAIL_FROM: Cell<usize> = const { Cell::new(usize::MAX) };
 }
 
 /// The session's revisit edges and their weights.
@@ -907,6 +914,12 @@ impl Solve<'_, '_> {
             let probe = config.trace && (before + iteration).is_multiple_of(trace::PROBE_EVERY);
             self.probe_at.set(probe.then_some(before + iteration));
             let step = self.iterate(pattern, &state, &pims, cost, &mut damping, &mut trials);
+            #[cfg(test)]
+            let step = if before + iteration < FAIL_FROM.get() {
+                step
+            } else {
+                Err(OfflineBaError::CholeskyFailed("injected".into()))
+            };
             report.trials_per_iteration.push(trials);
             report
                 .iteration_ms
@@ -956,7 +969,7 @@ impl Solve<'_, '_> {
                     )
                 }
                 Ok(None) => (true, OfflineStop::NoDescent),
-                // A later round keeps what the rounds before it solved.
+                // A later round starts from solved poses, which are kept.
                 Err(error) if before + iteration == 1 => return Err(error),
                 Err(_) => {
                     stop = OfflineStop::FactorisationFailed;

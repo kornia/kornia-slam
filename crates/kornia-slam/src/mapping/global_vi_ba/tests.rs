@@ -574,6 +574,42 @@ fn a_later_round_reports_its_own_system() {
     assert!(twice.nnz_factor > once.nnz_factor);
 }
 
+/// A failed factorisation ends the solve at the last accepted poses, starts
+/// no further round and brings nothing more back. Only a failure in the first
+/// iteration of the solve is an error.
+#[test]
+fn a_failed_factorisation_keeps_the_poses_so_far() {
+    let session = synthetic_session(0.03);
+    let config = OfflineBaConfig {
+        outlier_rounds: 3,
+        ..OfflineBaConfig::default()
+    };
+    let failing_from = |iteration: usize| {
+        FAIL_FROM.set(iteration);
+        let result = try_solve(&session, &config);
+        FAIL_FROM.set(usize::MAX);
+        result
+    };
+    assert!(matches!(
+        failing_from(1),
+        Err(OfflineBaError::CholeskyFailed(_))
+    ));
+
+    let first_round = failing_from(3).unwrap().report;
+    assert_eq!(first_round.stop, OfflineStop::FactorisationFailed);
+    assert_eq!(first_round.accepted_steps, 2);
+    assert_eq!(first_round.final_cost, first_round.accepted_costs[1]);
+    assert!(first_round.later_rounds.is_empty());
+
+    let once = solve(&session, &OfflineBaConfig::default());
+    let second_round = failing_from(once.report.iteration_ms.len() + 1).unwrap();
+    assert_eq!(second_round.report.stop, OfflineStop::FactorisationFailed);
+    assert_eq!(second_round.report.later_rounds.len(), 1);
+    for (kept, solved) in second_round.body_poses.iter().zip(&once.body_poses) {
+        assert_eq!(kept.translation, solved.translation);
+    }
+}
+
 /// The report's cost terms sum to the cost, a 20 px mismatch sits past the
 /// Huber knee, and the per-iteration drops add up to the tight stage's.
 #[test]
