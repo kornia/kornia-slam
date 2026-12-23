@@ -469,8 +469,9 @@ fn a_second_outlier_round_readmits_what_a_poor_start_dropped() {
     }
 }
 
-/// Adds Gaussian noise of `sigma` px to every pixel of `session` (xorshift
-/// and Box-Muller, so the test needs no crate and repeats exactly).
+/// Adds Gaussian noise of `sigma` px, grown by its octave's scale, to every
+/// pixel of `session` (xorshift and Box-Muller, so the test needs no crate
+/// and repeats exactly).
 fn add_pixel_noise(session: &mut SessionDump, sigma: f64, draw: u64) {
     let mut seed = 0x9E37_79B9_7F4A_7C15_u64.wrapping_mul(2 * draw + 1);
     let mut uniform = || {
@@ -479,11 +480,13 @@ fn add_pixel_noise(session: &mut SessionDump, sigma: f64, draw: u64) {
         seed ^= seed << 17;
         (seed >> 11) as f64 / (1_u64 << 53) as f64
     };
+    let scale = session.scale_factor;
     for obs in session
         .keyframes
         .iter_mut()
         .flat_map(|kf| &mut kf.observations)
     {
+        let sigma = sigma * scale.powi(obs.octave.into());
         let radius = sigma * (-2.0 * (1.0 - uniform()).ln()).sqrt();
         let angle = std::f64::consts::TAU * uniform();
         obs.u += (radius * angle.cos()) as f32;
@@ -493,11 +496,12 @@ fn add_pixel_noise(session: &mut SessionDump, sigma: f64, draw: u64) {
 
 /// The measured kernel is the pixels' noise at any track length, and the
 /// raw residuals' would not be: two views leave half of the noise, all of it
-/// on one line. The mean of many draws, as one has only 30 tracks; the poses
-/// are held, as two views would spend 5 of these 30 errors on theirs.
+/// on one line, and more of the coarser view's. The mean of many draws, as
+/// one has only 30 tracks; the poses are held, as two views would spend 5 of
+/// these 30 errors on theirs.
 #[test]
 fn the_measured_kernel_follows_the_noise_not_the_track_length() {
-    for (views, draws) in [(2, 40), (9, 4)] {
+    for (views, last_octave, draws) in [(2, 0, 40), (2, 6, 40), (9, 0, 4)] {
         let measure = |draw| {
             let mut session = synthetic_session(0.0);
             // Each landmark keeps its first and last views, or all nine.
@@ -505,6 +509,9 @@ fn the_measured_kernel_follows_the_noise_not_the_track_length() {
             for (k, kf) in session.keyframes.iter_mut().enumerate() {
                 if views == 2 && k != 0 && k != last {
                     kf.observations.clear();
+                }
+                if k == last {
+                    (kf.observations.iter_mut()).for_each(|obs| obs.octave = last_octave);
                 }
             }
             add_pixel_noise(&mut session, 0.3, draw);
@@ -515,11 +522,15 @@ fn the_measured_kernel_follows_the_noise_not_the_track_length() {
                 relative_cost_tolerance: 1e-4,
                 ..OfflineBaConfig::default()
             };
-            let report = solve(&session, &config).report;
-            report.later_rounds[0].noise_px.unwrap()
+            let visual = VisualInformation::OctaveScaled;
+            let result = offline_visual_inertial_ba(&session, visual, &config).unwrap();
+            result.report.later_rounds[0].noise_px.unwrap()
         };
         let sigma = (0..draws).map(measure).sum::<f64>() / draws as f64;
-        assert!((sigma / 0.3 - 1.0).abs() < 0.1, "{views} views: {sigma} px");
+        assert!(
+            (sigma / 0.3 - 1.0).abs() < 0.1,
+            "{views} views, octave {last_octave}: {sigma} px"
+        );
     }
 }
 
@@ -1599,12 +1610,15 @@ fn rotation_and_focal(time_slices: usize) -> OfflineCalibrationConfig {
 #[test]
 fn the_visual_rows_are_their_residual_derivatives() {
     for lens in [CameraLens::Pinhole, CameraLens::Equidistant] {
-        check_visual_rows(lens);
+        for fy in [FX, 1.1 * FX] {
+            check_visual_rows(lens, fy);
+        }
     }
 }
 
-fn check_visual_rows(lens: CameraLens) {
-    let session = session_with_depths();
+fn check_visual_rows(lens: CameraLens, fy: f64) {
+    let mut session = session_with_depths();
+    session.rig.cameras[0].fy = fy;
     let layout = Layout::offline(&rotation_and_focal(1), 1);
     let (problem, start) = Problem::new(&session, VisualInformation::Unit, &layout).unwrap();
     let mut problem = problem.without_kernels();
@@ -1641,6 +1655,34 @@ fn the_measured_noise_counts_the_image_scale_once() {
     }
     let sigma = plain.measured_noise_px(&state, &layout).unwrap();
     assert_eq!(raw.measured_noise_px(&state, &layout), Some(0.5 * sigma));
+}
+
+/// A stereo depth holds the point too, so its track says less of the noise:
+/// the measurement is that of the other tracks, and none without them.
+#[test]
+fn the_measured_noise_leaves_tracks_with_a_depth_out() {
+    let layout = Layout::offline(&OfflineCalibrationConfig::default(), 1);
+    let measured = |kept: &dyn Fn(&mut SessionObservation) -> bool| {
+        let mut session = session_with_depths();
+        add_pixel_noise(&mut session, 0.3, 0);
+        for kf in &mut session.keyframes {
+            kf.observations.retain_mut(kept);
+        }
+        let (problem, state) =
+            Problem::new(&session, VisualInformation::default(), &layout).unwrap();
+        problem.measured_noise_px(&state, &layout)
+    };
+    let some_with = measured(&|obs| {
+        obs.depth = obs.depth.filter(|_| obs.landmark < 10);
+        true
+    });
+    let others_alone = measured(&|obs| {
+        obs.depth = None;
+        obs.landmark >= 10
+    });
+    assert!(others_alone.is_some());
+    assert_eq!(some_with, others_alone);
+    assert_eq!(measured(&|_| true), None);
 }
 
 /// Under the measured noise the rows are the gradient of the cost, and a small

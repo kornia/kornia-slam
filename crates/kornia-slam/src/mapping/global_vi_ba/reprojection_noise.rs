@@ -4,6 +4,8 @@
 //! at full weight, though it is many sigmas out, and the images weigh several
 //! times too little against the IMU.
 
+use std::f64::consts::SQRT_2;
+
 use super::problem::{Problem, State};
 use crate::mapping::ba::calibration_states::Layout;
 
@@ -14,7 +16,7 @@ pub(super) const CAUCHY_SIGMAS: f64 = 2.385;
 const MEDIAN_NORM: f64 = 1.177_41;
 /// The same for one Gaussian with their summed variance: `0.6745 sqrt(2)`.
 /// The point of two views takes up all but the error across the epipolar
-/// line, so their residuals lie on one line.
+/// line, so their residuals lie on one line. At equal sigmas.
 const MEDIAN_NORM_TWO_VIEWS: f64 = 0.953_87;
 /// Residual rows of one observation, and the DoF of a landmark.
 const ROWS: f64 = 2.0;
@@ -29,25 +31,33 @@ impl Problem<'_> {
     /// views. Each residual is divided by that and by its median at unit
     /// noise, so the median of all of them is the noise at any mix of track
     /// lengths (three views read about 5 % low), and the few mismatches do
-    /// not move it.
+    /// not move it. A stereo depth holds the point as well, which makes the
+    /// pixel residuals larger, so a track with one is left out.
     pub(super) fn measured_noise_px(&self, state: &State, layout: &Layout) -> Option<f64> {
         let mut errors = Vec::new();
         for list in &self.by_landmark {
-            let active = || list.iter().copied().filter(|&o| self.is_active(o));
-            let views = active().count();
-            if views < 2 {
+            let views: Vec<usize> = (list.iter().copied())
+                .filter(|&o| self.is_active(o))
+                .collect();
+            let has_depth = |&o: &usize| self.observations[o].depth.is_some();
+            if views.len() < 2 || views.iter().any(has_depth) {
                 continue;
             }
-            let share = (1.0 - LANDMARK_DOF / (ROWS * views as f64)).sqrt();
-            let median = match views {
-                2 => MEDIAN_NORM_TWO_VIEWS,
-                _ => MEDIAN_NORM,
-            };
-            errors.extend(active().map(|o| {
-                let obs = &self.observations[o];
+            let share = (1.0 - LANDMARK_DOF / (ROWS * views.len() as f64)).sqrt();
+            let inv_sigma = |o: usize| self.observations[o].inv_sigma;
+            errors.extend(views.iter().map(|&o| {
+                let median = match views[..] {
+                    // The point follows the finer view, whose residual is
+                    // the smaller one in sigmas.
+                    [a, b] => {
+                        let other = inv_sigma(a + b - o);
+                        MEDIAN_NORM_TWO_VIEWS * (SQRT_2 * other / inv_sigma(o).hypot(other))
+                    }
+                    _ => MEDIAN_NORM,
+                };
                 // `inv_sigma` holds the image scale too.
-                let error = self.pixel_error(o, state, layout) / obs.image_scale;
-                error * obs.inv_sigma / (share * median)
+                let error = self.pixel_error(o, state, layout) / self.observations[o].image_scale;
+                error * inv_sigma(o) / (share * median)
             }));
         }
         if errors.is_empty() {
