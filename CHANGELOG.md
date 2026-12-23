@@ -16,6 +16,10 @@ refuses to solve while a keyframe is free to move, and names it; `PoseGraph::unc
 uncertainty of a keyframe relative to every other. `fusion` holds the types a front end reports in:
 `Keyframe`, `Edge`, `Health`, `FrontEndUpdate`. Nothing in the app uses it yet.
 
+**Clouds from a depth camera.** `range3d::DepthToCloud` turns depth images into clouds without flying pixels,
+judged by the noise of the sensor. `range3d::level_mount` corrects roll, pitch and height of the camera's mount
+by the floor that a cloud sees. Nothing in the app uses them yet.
+
 **Offline global VI-BA for whole recordings.** `offline-ba` refines a session written by the new
 `session-build` subcommand (tracks plus seed poses), and `densify` puts a pose on every tracker frame from
 the refined keyframes. New opt-in `offline_ba` knobs: gain-ratio damping, a conditioning gate, `fix_poses`,
