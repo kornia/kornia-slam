@@ -25,6 +25,7 @@ use std::cell::{Cell, RefCell};
 use std::time::Instant;
 
 use kornia_3d::pose::Pose3d;
+use kornia_algebra::Vec3F64;
 use kornia_sensors::imu::{ImuNoise, PreintegratedImu};
 
 use super::ba::calibration_states::{Layout, PriorRow, offline_prior_rows};
@@ -74,7 +75,8 @@ pub struct OfflineBaConfig {
     /// Times the solve runs through its two outlier stages. Before each round
     /// after the first, every dropped observation within `outlier_px` of the
     /// solved states comes back, so a poor start does not decide for good
-    /// which observations count. `max_iterations` bounds each round.
+    /// which observations count. `max_iterations` bounds each round. A round
+    /// whose system exceeds the offline limits is an error, as in one round.
     pub outlier_rounds: usize,
     /// Landmark damping floor, a fraction of its largest Hessian diagonal entry.
     pub landmark_damping_floor: f64,
@@ -281,7 +283,8 @@ pub struct OfflineBaReport {
     pub stop: OfflineStop,
     pub initial_cost: f64,
     pub final_cost: f64,
-    /// Observations dropped at `outlier_px`, and at `tight_outlier_px`.
+    /// Observations dropped at `outlier_px` before the first round
+    /// (`later_rounds` has the others'), and at `tight_outlier_px` in all.
     pub dropped_outlier: usize,
     pub dropped_tight_outlier: usize,
     /// What each outlier round after the first started from.
@@ -528,6 +531,7 @@ pub fn offline_visual_inertial_ba(
         phases: Cell::new(PhaseMs::default()),
         probe_at: Cell::new(None),
         probes: RefCell::new(Vec::new()),
+        last_moves: RefCell::new(Vec::new()),
     };
     let pims = imu.integrate_all(&edges, &start, &layout);
     report.imu_rot_whitened0 = imu.mean_rotation_whitened(&edges, &pims, &start);
@@ -619,6 +623,8 @@ struct Solve<'s, 'a> {
     /// With `trace`, the iteration whose linearization is probed.
     probe_at: Cell<Option<usize>>,
     probes: RefCell<Vec<StepProbe>>,
+    /// With `trace`, the keyframe position changes of the last accepted step.
+    last_moves: RefCell<Vec<Vec3F64>>,
 }
 
 /// An accepted step: the new state, its integrations when they changed
@@ -848,7 +854,6 @@ impl Solve<'_, '_> {
         let mut damping = Damping::start(config.lambda_update, config.lambda_min);
         let mut tightened = false;
         let mut stop = OfflineStop::IterationCap;
-        let mut previous_moves = Vec::new();
         for iteration in 1..=config.max_iterations {
             let started = Instant::now();
             // The last iteration at the latest, so every budget has a tight solve.
@@ -860,7 +865,7 @@ impl Solve<'_, '_> {
             };
             report.dropped_per_iteration.push(dropped);
             let mut trials = 0;
-            let probe = config.trace && iteration % trace::PROBE_EVERY == 0;
+            let probe = config.trace && (before + iteration) % trace::PROBE_EVERY == 0;
             self.probe_at.set(probe.then_some(before + iteration));
             let step = self.iterate(pattern, &state, &pims, cost, &mut damping, &mut trials);
             report.trials_per_iteration.push(trials);
@@ -890,12 +895,12 @@ impl Solve<'_, '_> {
                             actual_decrease: cost - candidate_cost,
                             model_decrease: model,
                             step,
-                            position_cos_previous: trace::cosine(&moves, &previous_moves),
+                            position_cos_previous: trace::cosine(&moves, &self.last_moves.borrow()),
                             active_observations: active,
                             past_knee_observations: past,
                             past_knee_cost_share: share,
                         });
-                        previous_moves = moves;
+                        self.last_moves.replace(moves);
                     }
                     state = candidate;
                     cost = candidate_cost;
@@ -912,7 +917,8 @@ impl Solve<'_, '_> {
                     )
                 }
                 Ok(None) => (true, OfflineStop::NoDescent),
-                Err(error) if iteration == 1 => return Err(error),
+                // A later round keeps what the rounds before it solved.
+                Err(error) if before + iteration == 1 => return Err(error),
                 Err(_) => {
                     stop = OfflineStop::FactorisationFailed;
                     break;

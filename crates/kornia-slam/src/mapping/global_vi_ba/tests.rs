@@ -2131,6 +2131,30 @@ fn tracing_keeps_the_bits() {
     assert!(report.probes.iter().all(|p| p.iteration % 25 == 0));
 }
 
+/// Later rounds continue the trace: a probe every [`trace::PROBE_EVERY`]
+/// iterations of the whole solve, and a round's first step compared with the
+/// last step before the round.
+#[test]
+fn the_trace_continues_across_outlier_rounds() {
+    let config = OfflineBaConfig {
+        trace: true,
+        max_iterations: 1,
+        outlier_rounds: trace::PROBE_EVERY,
+        ..uncapped()
+    };
+    let report = solve(&synthetic_session(0.03), &config).report;
+    let second = &report.trace[1];
+    assert_eq!(second.iteration, 2);
+    assert!(second.position_cos_previous.is_finite());
+    assert!(!report.probes.is_empty());
+    assert!(
+        report
+            .probes
+            .iter()
+            .all(|p| p.iteration == trace::PROBE_EVERY)
+    );
+}
+
 /// `session` with one revisit edge from keyframe `j` to `i` at its dumped
 /// start poses.
 fn with_revisit_edge(mut session: SessionDump, i: usize, j: usize) -> SessionDump {
