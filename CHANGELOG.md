@@ -43,7 +43,9 @@ by the floor that a cloud sees. Nothing in the app uses them yet.
 the refined keyframes. New opt-in `offline_ba` knobs: gain-ratio damping, a conditioning gate, `fix_poses`,
 landmark work on N `threads`, and `lambda_min`, the floor of the LM damping (default `1e-9`, unchanged
 results; must lie in (0, 1e-3]). A floor near `1e-16`, Ceres' bound, lets the solver keep moving along
-low-curvature modes. Aria recordings now apply the factory IMU clock offsets with the rectification.
+low-curvature modes. `raw_fisheye_noise` (default `false`) reads sigmas and outlier thresholds in raw image
+pixels, for tracks measured on an equidistant fisheye image. Aria recordings now apply the factory IMU
+clock offsets with the rectification.
 
 **Outlier rounds in the offline VI-BA.** The solve drops observations by their error at its start poses, so a
 poor start drops good ones for good. With `offline_ba.outlier_rounds` above 1 (default `1`, unchanged
