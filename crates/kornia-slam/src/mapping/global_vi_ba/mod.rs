@@ -76,7 +76,7 @@ pub struct OfflineBaConfig {
     /// after the first, every dropped observation within `outlier_px` of the
     /// solved states comes back, so a poor start does not decide for good
     /// which observations count. `max_iterations` bounds each round. A later
-    /// round that fails ends the solve at the last accepted poses.
+    /// round that fails is undone, and the solve ends with the round before.
     pub outlier_rounds: usize,
     /// Landmark damping floor, a fraction of its largest Hessian diagonal entry.
     pub landmark_damping_floor: f64,
@@ -405,7 +405,8 @@ pub enum OfflineStop {
     IterationCap,
     /// The reduced system failed to factorise after the first iteration of
     /// the solve, or that of a later outlier round could not be set up. The
-    /// solve ended at the last accepted poses.
+    /// result is that of the last accepted step of the first round, or of the
+    /// round before the one that failed.
     FactorisationFailed,
 }
 
@@ -541,6 +542,24 @@ pub fn offline_visual_inertial_ba(
     report.final_cost = report.initial_cost;
     report.initial_terms = solve.terms(&start, &pims);
     report.revisit0 = solve.revisit_stats(&start);
+    let finish = |state: &State, pims: &[PreintegratedImu], mut report: OfflineBaReport| {
+        report.phase_ms = solve.phases.get();
+        report.probes = solve.probes.borrow().clone();
+        report.final_terms = solve.terms(state, pims);
+        report.revisit = solve.revisit_stats(state);
+        report.imu_rot_whitened = imu.mean_rotation_whitened(&edges, pims, state);
+        report.record_bias_spans(state);
+        report.record_calibration(&layout, &state.calibration);
+        let body_poses = match config.export {
+            OfflineExport::Solved => problem.dump_body_poses(session, state),
+            OfflineExport::FactoryRig => problem.factory_rig_body_poses(session, state, &layout),
+        };
+        OfflineBaResult {
+            body_poses,
+            report,
+            landmark_costs: problem.landmark_costs(state, &layout),
+        }
+    };
     let (state, pims) = if solves {
         let revisit_pairs: Vec<(usize, usize)> = revisit
             .iter()
@@ -555,10 +574,11 @@ pub fn offline_visual_inertial_ba(
         report.record_pattern(&pattern);
         let mut solved = solve.run(&pattern, start, pims, &mut report)?;
         for _ in 1..config.outlier_rounds {
-            // Another round would overwrite the stop that says this one failed.
+            // Only the first round gets here with this stop.
             if report.stop == OfflineStop::FactorisationFailed {
                 break;
             }
+            let mut completed = finish(&solved.0, &solved.1, report.clone());
             let observers = solve.readmit(&mut solved.0, &solved.1, &mut report);
             let keyframes = solved.0.keyframes.len();
             let pattern = Pattern::new(keyframes, &imu_pairs, &revisit_pairs, &observers);
@@ -568,34 +588,21 @@ pub fn offline_visual_inertial_ba(
             } else {
                 pattern
             };
-            let Ok(pattern) = pattern else {
-                report.stop = OfflineStop::FactorisationFailed;
-                break;
-            };
-            report.record_pattern(&pattern);
-            solved = solve.run(&pattern, solved.0, solved.1, &mut report)?;
+            if let Ok(pattern) = &pattern {
+                report.record_pattern(pattern);
+                solved = solve.run(pattern, solved.0, solved.1, &mut report)?;
+            }
+            // A round that fails is undone, its counters and costs included.
+            if pattern.is_err() || report.stop == OfflineStop::FactorisationFailed {
+                completed.report.stop = OfflineStop::FactorisationFailed;
+                return Ok(completed);
+            }
         }
-        report.phase_ms = solve.phases.get();
-        report.probes = solve.probes.take();
         solved
     } else {
         (start, pims)
     };
-    report.final_terms = solve.terms(&state, &pims);
-    report.revisit = solve.revisit_stats(&state);
-    report.imu_rot_whitened = imu.mean_rotation_whitened(&edges, &pims, &state);
-    report.record_bias_spans(&state);
-    report.record_calibration(&layout, &state.calibration);
-    let body_poses = match config.export {
-        OfflineExport::Solved => problem.dump_body_poses(session, &state),
-        OfflineExport::FactoryRig => problem.factory_rig_body_poses(session, &state, &layout),
-    };
-    let landmark_costs = problem.landmark_costs(&state, &layout);
-    Ok(OfflineBaResult {
-        body_poses,
-        report,
-        landmark_costs,
-    })
+    Ok(finish(&state, &pims, report))
 }
 
 impl OfflineBaConfig {
