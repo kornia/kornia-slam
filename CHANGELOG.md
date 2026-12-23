@@ -10,6 +10,12 @@ written for users of the `kornia-slam` and `kornia-sensors` crates and the
 
 ## [Unreleased]
 
+**Pose graph for any sensor.** `graph::PoseGraph` holds body poses of any front end and edges between them, in
+f64. An edge may leave directions open, as a 2D lidar does, and carries a robust kernel of its own. The graph
+refuses to solve while a keyframe is free to move, and names it; `PoseGraph::uncertainty_of` gives the
+uncertainty of a keyframe relative to every other. `fusion` holds the types a front end reports in:
+`Keyframe`, `Edge`, `Health`, `FrontEndUpdate`. Nothing in the app uses it yet.
+
 **Offline global VI-BA for whole recordings.** `offline-ba` refines a session written by the new
 `session-build` subcommand (tracks plus seed poses), and `densify` puts a pose on every tracker frame from
 the refined keyframes. New opt-in `offline_ba` knobs: gain-ratio damping, a conditioning gate, `fix_poses`,

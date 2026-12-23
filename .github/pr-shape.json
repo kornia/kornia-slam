@@ -26,6 +26,7 @@
       "crates/kornia-slam/src/mapping/**",
       "crates/kornia-slam/src/solver/**",
       "crates/kornia-slam/src/loop_closure/**",
+      "crates/kornia-slam/src/graph/**",
       "crates/kornia-factors/src/**"
     ],
     "bench_paths": [
