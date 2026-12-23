@@ -10,6 +10,8 @@ written for users of the `kornia-slam` and `kornia-sensors` crates and the
 
 ## [Unreleased]
 
+**Rust 1.95.** The crates and the app need Rust 1.95 or newer, set by kornia-rs.
+
 **Wheel and lidar calibration.** `calibration` solves lidar yaw, wheel scale, track width and clock offset from a
 drive, offline or in bounded steps; a value the drive did not show stays, with the reason.
 
