@@ -5,8 +5,6 @@
 //! random walk in the path between them; verified loops add loop edges. The solve hands the
 //! solver the odometry edges in map order, then the loop edges in the order they were added.
 
-mod gate;
-
 #[cfg(test)]
 mod tests;
 
@@ -18,15 +16,11 @@ use kornia_3d::ransac::{CauchyKernel, RobustKernel};
 use kornia_algebra::{Mat3F64, Vec3F64};
 use thiserror::Error;
 
-use crate::loop_closure::sparse_pgo::{
+use crate::graph::sparse_pgo::{
     GravityManifold, InformationEdge, Se3Manifold, SparsePgoError, SparsePgoResult,
     sparse_pose_graph_optimize, weighted_relative_residual,
 };
 use crate::pose_conversion::pose_to_se3;
-
-pub(crate) use gate::{
-    GateDecision, LoopGate, LoopProposal, OdometryConsistencyGate, TemporalConsistencyGate,
-};
 
 /// A node's index, in map order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

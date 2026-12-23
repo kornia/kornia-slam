@@ -24,7 +24,7 @@ preview = ["pixi-build"]
 # ==============================================================================
 
 [feature.rust.dependencies]
-rust = ">=1.91"  # the app via rerun; the libraries need 1.89
+rust = ">=1.95"  # set by kornia-rs
 cmake = "*"
 cxx-compiler = "*"
 

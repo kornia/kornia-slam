@@ -10,6 +10,34 @@ written for users of the `kornia-slam` and `kornia-sensors` crates and the
 
 ## [Unreleased]
 
+**Rust 1.95.** The crates and the app need Rust 1.95 or newer, set by kornia-rs.
+
+**Wheel and lidar calibration.** `calibration` solves lidar yaw, wheel scale, track width and clock offset from a
+drive, offline or in bounded steps; a value the drive did not show stays, with the reason.
+
+**Lidar SLAM with loop closing.** `fusion::FusionRunner` runs the planar lidar front end, joins its keyframes
+and those of any other front end in one pose graph with an edge from the wheels, and closes loops with
+`planar::LoopCloser`. The search and the solve are a `LoopTask` for a background thread; each correction
+reports its size. The `carmen_slam` example runs all of it on CARMEN logs and scores the relations of Kümmerle
+et al. (2009).
+
+**Planar lidar odometry.** `planar::PlanarOdometry` matches a 2D scan against the recent ones, from a motion
+prior such as the wheels'. It refines every match below the grid cell,
+searches wider when the prior is uncertain or a scan matches nowhere, reports `Lost` when that fails, and
+restarts with `reset`. Every added scan is a `fusion::Keyframe`; `front_end_update` gives the result in the terms
+of the pose graph, with the information of the scan alone. `planar::GyroHeading` takes the heading of the motion
+from a gyro.
+
+**Pose graph for any sensor.** `graph::PoseGraph` holds body poses of any front end and edges between them, in
+f64. An edge may leave directions open, as a 2D lidar does, and carries a robust kernel of its own. The graph
+refuses to solve while a keyframe is free to move, and names it; `PoseGraph::uncertainty_of` gives the
+uncertainty of a keyframe relative to every other. `fusion` holds the types a front end reports in:
+`Keyframe`, `Edge`, `Health`, `FrontEndUpdate`. Nothing in the app uses it yet.
+
+**Clouds from a depth camera.** `range3d::DepthToCloud` turns depth images into clouds without flying pixels,
+judged by the noise of the sensor. `range3d::level_mount` corrects roll, pitch and height of the camera's mount
+by the floor that a cloud sees. Nothing in the app uses them yet.
+
 **Offline global VI-BA for whole recordings.** `offline-ba` refines a session written by the new
 `session-build` subcommand (tracks plus seed poses), and `densify` puts a pose on every tracker frame from
 the refined keyframes. New opt-in `offline_ba` knobs: gain-ratio damping, a conditioning gate, `fix_poses`,
