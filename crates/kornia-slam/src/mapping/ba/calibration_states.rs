@@ -139,6 +139,12 @@ impl Layout {
             .map(|at| at + camera * self.slices + slice)
     }
 
+    /// The focal column of every camera and slice.
+    pub(crate) fn focals(&self) -> impl Iterator<Item = usize> {
+        let count = self.cameras * self.slices;
+        self.focal.into_iter().flat_map(move |at| at..at + count)
+    }
+
     /// First of the six gyro columns: three scales, then shear xy, xz, yz.
     pub(crate) fn gyro(&self) -> Option<usize> {
         self.gyro
@@ -202,10 +208,7 @@ impl Calibration {
     /// `1 + s <= 0` the image mirrors through the principal point.
     pub(crate) fn is_admissible(&self, layout: &Layout) -> bool {
         self.values.iter().all(|v| v.is_finite())
-            && (0..layout.cameras)
-                .flat_map(|camera| (0..layout.slices()).map(move |slice| (camera, slice)))
-                .filter_map(|(camera, slice)| layout.focal_at(camera, slice))
-                .all(|at| 1.0 + self.values[at] > 0.0)
+            && layout.focals().all(|at| 1.0 + self.values[at] > 0.0)
     }
 
     pub(crate) fn retracted(&self, step: &[f64]) -> Self {
@@ -436,6 +439,7 @@ mod tests {
             camera_rotation: all.camera_rotation,
             camera_focal: all.camera_focal,
             gyro_intrinsics: all.gyro_intrinsics,
+            ..OfflineCalibrationConfig::default()
         };
         let layout = Layout::offline(&offline, 2);
         assert_eq!(layout.len, 2 * 4 * 3 + 2 * 4 + 6);

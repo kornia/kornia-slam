@@ -9,6 +9,7 @@
 //! Jacobian reads the body state directly.
 
 use std::collections::HashMap;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use kornia_3d::pose::Pose3d;
@@ -16,7 +17,9 @@ use kornia_3d::ransac::{CauchyKernel, RobustKernel};
 use kornia_algebra::{Mat3F64, SE3F64, SMatF64, SO3F64, SVecF64, Vec3F64};
 use kornia_sensors::imu::{ImuBias, ImuNoise};
 
-use super::{MAX_KEYFRAMES, MAX_SYSTEM_ENTRIES, OfflineBaError};
+use super::fisheye_focal::{self, SeenPoint};
+use super::reprojection_noise::CAUCHY_SIGMAS;
+use super::{CameraLens, MAX_KEYFRAMES, MAX_SYSTEM_ENTRIES, OfflineBaError};
 use crate::features::ScalePyramid;
 use crate::mapping::ba::calibration_states::{Calibration, Layout};
 use crate::mapping::ba::schur::{ViBaParams, visual_huber};
@@ -202,6 +205,21 @@ pub(super) struct Camera {
     pub(super) centre: Vec3F64,
 }
 
+impl Camera {
+    /// Pixels of an equidistant fisheye image per pinhole pixel at `pixel`,
+    /// both of this focal: the geometric mean of the radial `cos²θ` and the
+    /// tangential `θ / tan θ`, at `θ` from the axis. An approximation: at
+    /// 57° each direction is a factor of 1.5 from the mean, and the lens
+    /// distortion left out is 3 % up to 60° and 19 % at 84° on Aria's cameras.
+    pub(super) fn fisheye_pixels_per_pinhole_pixel(&self, pixel: [f64; 2]) -> f64 {
+        let tan = ((pixel[0] - self.cx) / self.fx).hypot((pixel[1] - self.cy) / self.fy);
+        if tan < 1e-6 {
+            return 1.0;
+        }
+        (tan.atan() / (tan * (1.0 + tan * tan))).sqrt()
+    }
+}
+
 /// A keyframe's 15-DoF state: `T_bw`, world velocity (m/s) and IMU bias.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct KeyframeState {
@@ -268,14 +286,17 @@ pub(super) struct Observation {
     pub(super) pixel: [f64; 2],
     /// `1 / σ_px` of its octave.
     pub(super) inv_sigma: f64,
+    /// Image pixels per pixel of `pixel`; 1 unless the image was a fisheye.
+    pub(super) image_scale: f64,
     /// Primary-camera stereo depth (m) and its `1 / σ`.
     pub(super) depth: Option<(f64, f64)>,
-    /// Cleared once an outlier stage drops it; it never comes back.
+    /// Cleared once an outlier stage drops it; only a later outlier round
+    /// sets it again.
     pub(super) active: Active,
 }
 
 /// An observation's active flag. Atomic so threads can read a shared
-/// [`Problem`]; only the single-threaded outlier stages write it.
+/// [`Problem`]; only the single-threaded outlier stages and rounds write it.
 #[derive(Debug)]
 pub(super) struct Active(AtomicBool);
 
@@ -338,6 +359,8 @@ struct Projection {
     offset: Option<(usize, Vec3F64)>,
     focal: Option<usize>,
     focal_scale: f64,
+    /// The point under a focal state that scales a fisheye image.
+    seen: Option<SeenPoint>,
     pixel: [f64; 2],
 }
 
@@ -366,6 +389,12 @@ pub(super) struct Problem<'a> {
     huber_depth: f64,
     /// `c²` of a Cauchy reprojection kernel that replaces the Huber.
     cauchy_reproj: Option<f64>,
+    /// Reprojection noise (px at octave 0) of the last outlier round, once
+    /// measured: it weights the residuals, under a Cauchy kernel that replaces
+    /// both kernels above.
+    measured_noise: OnceLock<f64>,
+    /// The lens whose image a focal state scales.
+    lens: CameraLens,
 }
 
 impl<'a> Problem<'a> {
@@ -433,12 +462,39 @@ impl<'a> Problem<'a> {
             huber_reproj: online.huber_reproj_px_sq,
             huber_depth: online.huber_depth_sigma_sq,
             cauchy_reproj: None,
+            measured_noise: OnceLock::new(),
+            lens: CameraLens::Pinhole,
         };
         Ok((problem, state))
     }
 
     pub(super) fn use_reprojection_cauchy(&mut self, scale_px: f64) {
         self.cauchy_reproj = Some(scale_px * scale_px);
+    }
+
+    /// Weights every reprojection residual by the noise `sigma_px` under a
+    /// Cauchy kernel from here on; only the first call counts.
+    pub(super) fn use_measured_noise(&self, sigma_px: f64) {
+        self.measured_noise.get_or_init(|| sigma_px);
+    }
+
+    pub(super) fn use_lens(&mut self, lens: CameraLens) {
+        self.lens = lens;
+    }
+
+    /// Squared reprojection residual in sigmas, the information that a
+    /// residual of `obs.inv_sigma` px⁻¹ takes on top, and `c²` of the Cauchy
+    /// kernel; without one the kernel is the Huber.
+    fn whitened(&self, obs: &Observation, pixel: [f64; 2]) -> (f64, f64, Option<f64>) {
+        let chi2 = (pixel[0] * pixel[0] + pixel[1] * pixel[1]) * obs.inv_sigma * obs.inv_sigma;
+        match self.measured_noise.get() {
+            Some(sigma) => {
+                let information = 1.0 / (sigma * sigma);
+                let c_sq = CAUCHY_SIGMAS * CAUCHY_SIGMAS;
+                (chi2 * information, information, Some(c_sq))
+            }
+            None => (chi2, 1.0, self.cauchy_reproj),
+        }
     }
 
     /// The problem with plain least squares, so a row is the exact derivative
@@ -471,11 +527,20 @@ impl<'a> Problem<'a> {
             point_cam.z = MIN_DEPTH.copysign(point_cam.z);
         }
         let focal = layout.focal_at(obs.camera, slice);
-        let focal_scale = focal.map_or(1.0, |column| 1.0 + state.calibration.values[column]);
-        let pixel = [
-            focal_scale * camera.fx * point_cam.x / point_cam.z + camera.cx,
-            focal_scale * camera.fy * point_cam.y / point_cam.z + camera.cy,
-        ];
+        let focal_scale = self.focal_scale(obs, state, layout);
+        let seen = self
+            .fisheye_focal(obs, state, layout)
+            .map(|s| fisheye_focal::seen(s, point_cam.x / point_cam.z, point_cam.y / point_cam.z));
+        let pixel = match &seen {
+            Some(seen) => [
+                camera.fx * seen.point[0] + camera.cx,
+                camera.fy * seen.point[1] + camera.cy,
+            ],
+            None => [
+                focal_scale * camera.fx * point_cam.x / point_cam.z + camera.cx,
+                focal_scale * camera.fy * point_cam.y / point_cam.z + camera.cy,
+            ],
+        };
         Projection {
             point_cam,
             clamped,
@@ -484,7 +549,40 @@ impl<'a> Problem<'a> {
             offset,
             focal,
             focal_scale,
+            seen,
             pixel,
+        }
+    }
+
+    /// The focal change `s` that scales the fisheye image of `obs`; `None`
+    /// without a focal state, or when it scales the pinhole image.
+    pub(super) fn fisheye_focal(
+        &self,
+        obs: &Observation,
+        state: &State,
+        layout: &Layout,
+    ) -> Option<f64> {
+        let column = layout.focal_at(obs.camera, self.slices[obs.keyframe])?;
+        (self.lens == CameraLens::Equidistant).then(|| state.calibration.values[column])
+    }
+
+    /// Whether no focal state mirrors the image of its lens.
+    pub(super) fn admits(&self, calibration: &Calibration, layout: &Layout) -> bool {
+        calibration.is_admissible(layout)
+            && (self.lens == CameraLens::Pinhole
+                || layout
+                    .focals()
+                    .all(|column| fisheye_focal::is_admissible(calibration.values[column])))
+    }
+
+    /// The focal state's scale `1 + s` of the pinhole image of `obs`.
+    pub(super) fn focal_scale(&self, obs: &Observation, state: &State, layout: &Layout) -> f64 {
+        match (
+            self.lens,
+            layout.focal_at(obs.camera, self.slices[obs.keyframe]),
+        ) {
+            (CameraLens::Pinhole, Some(column)) => 1.0 + state.calibration.values[column],
+            _ => 1.0,
         }
     }
 
@@ -515,10 +613,10 @@ impl<'a> Problem<'a> {
     /// Kernel-weighted cost and the square roots of the kernel weights,
     /// reprojection then depth.
     fn kernel(&self, obs: &Observation, pixel: [f64; 2], depth: Option<f64>) -> (f64, f64, f64) {
-        let chi2 = (pixel[0] * pixel[0] + pixel[1] * pixel[1]) * obs.inv_sigma * obs.inv_sigma;
-        let (w, mut cost) = match self.cauchy_reproj {
+        let (chi2, information, cauchy) = self.whitened(obs, pixel);
+        let (w, mut cost) = match cauchy {
             Some(c_sq) => (
-                CauchyKernel.weight(chi2, c_sq),
+                information * CauchyKernel.weight(chi2, c_sq),
                 0.5 * CauchyKernel.rho(chi2, c_sq),
             ),
             None => visual_huber(chi2, self.huber_reproj),
@@ -599,15 +697,24 @@ impl<'a> Problem<'a> {
         poses
     }
 
-    /// Reprojection error (px) at `state`; infinite behind the camera.
-    fn pixel_error(&self, o: usize, state: &State, layout: &Layout) -> f64 {
+    /// Read the sigmas and outlier thresholds in raw fisheye pixels.
+    pub(super) fn use_raw_fisheye_noise(&mut self) {
+        for obs in &mut self.observations {
+            let scale = self.cameras[obs.camera].fisheye_pixels_per_pinhole_pixel(obs.pixel);
+            obs.image_scale = scale;
+            obs.inv_sigma *= scale;
+        }
+    }
+
+    /// Reprojection error (image px) at `state`; infinite behind the camera.
+    pub(super) fn pixel_error(&self, o: usize, state: &State, layout: &Layout) -> f64 {
         let obs = &self.observations[o];
         let projection = self.project(obs, state, layout);
         if projection.point_cam.z < 0.0 {
             return f64::INFINITY;
         }
         let ([du, dv], _) = Self::residuals(obs, &projection);
-        du.hypot(dv)
+        du.hypot(dv) * obs.image_scale
     }
 
     pub(super) fn observation_cost(&self, o: usize, state: &State, layout: &Layout) -> f64 {
@@ -640,8 +747,8 @@ impl<'a> Problem<'a> {
         let projection = self.project(obs, state, layout);
         let (pixel, depth) = Self::residuals(obs, &projection);
         let cost = self.kernel(obs, pixel, depth).0;
-        let chi2 = (pixel[0] * pixel[0] + pixel[1] * pixel[1]) * obs.inv_sigma * obs.inv_sigma;
-        let past_knee = match self.cauchy_reproj {
+        let (chi2, _, cauchy) = self.whitened(obs, pixel);
+        let past_knee = match cauchy {
             Some(c_sq) => chi2 > c_sq,
             // A zero threshold is no kernel, so no knee.
             None => self.huber_reproj > 0.0 && chi2 > self.huber_reproj,
@@ -677,6 +784,14 @@ impl<'a> Problem<'a> {
             projection.focal_scale * camera.fy,
             p,
         );
+        // ∂u/∂s = fx·x/z for the focal scale `fx (1 + s)`.
+        let mut d_focal = [camera.fx * p.x / p.z, camera.fy * p.y / p.z];
+        if let Some(seen) = &projection.seen {
+            let [[xx, xy], [yx, yy]] = seen.jacobian;
+            let aspect = camera.fx / camera.fy;
+            (du, dv) = (du * xx + dv * (xy * aspect), du * (yx / aspect) + dv * yy);
+            d_focal = [camera.fx * seen.by_focal[0], camera.fy * seen.by_focal[1]];
+        }
         // A clamped depth is a constant: neither the pixel nor the depth row
         // moves with it.
         let depth_row = if projection.clamped {
@@ -687,8 +802,6 @@ impl<'a> Problem<'a> {
             Vec3F64::new(0.0, 0.0, 1.0)
         };
         let s = sw_pixel * obs.inv_sigma;
-        // ∂u/∂s = fx·x/z for the focal scale `fx (1 + s)`.
-        let d_focal = [camera.fx * p.x / p.z, camera.fy * p.y / p.z];
         let point = state.landmarks[obs.landmark];
         rows.set(0, du * s, pixel[0] * s, d_focal[0] * s, &projection, point);
         rows.set(1, dv * s, pixel[1] * s, d_focal[1] * s, &projection, point);
@@ -835,6 +948,7 @@ fn observations(
                 camera,
                 pixel: [f64::from(obs.u), f64::from(obs.v)],
                 inv_sigma: 1.0 / pixel_sigma,
+                image_scale: 1.0,
                 depth,
                 active: Active::new(true),
             });
