@@ -135,6 +135,7 @@ impl Tracker {
                 u_right: Vec::new(),
                 depth: Vec::new(),
                 keypoints_undist: Vec::new(),
+                keypoints_raw: Vec::new(),
                 rig: RigFeatures::default(),
             },
             flow_seeds: FlowSeeds::default(),

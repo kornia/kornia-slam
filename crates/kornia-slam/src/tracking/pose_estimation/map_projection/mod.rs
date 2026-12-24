@@ -1040,6 +1040,7 @@ mod matching_tests {
             u_right: Vec::new(),
             depth: Vec::new(),
             keypoints_undist: keypoints,
+            keypoints_raw: Vec::new(),
             rig: Default::default(),
         }
     }

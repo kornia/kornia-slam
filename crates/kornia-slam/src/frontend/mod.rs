@@ -230,6 +230,7 @@ impl OrbFrontend {
             u_right: Vec::new(),
             depth: Vec::new(),
             keypoints_undist: Vec::new(),
+            keypoints_raw: Vec::new(),
             rig: RigFeatures {
                 geometry: Some(Arc::clone(rig.rig())),
                 camera_ranges,
@@ -290,6 +291,7 @@ impl OrbFrontend {
             u_right,
             depth,
             keypoints_undist: Vec::new(),
+            keypoints_raw: Vec::new(),
             rig: RigFeatures::default(),
         }
     }
