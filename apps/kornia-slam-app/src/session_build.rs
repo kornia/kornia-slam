@@ -799,7 +799,15 @@ fn session(
 
 #[cfg(test)]
 mod tests {
+    use kornia_3d::camera::Camera;
+    use kornia_image::Image;
+    use kornia_io::png::write_image_png_rgb8;
+    use kornia_sensors::imu::ImuNoise;
+
     use super::*;
+    use crate::datasets::euroc::DatasetSample;
+    use crate::datasets::lamaria::{LamariaCalibration, LamariaCamera};
+    use crate::sift_tracks::tests::blobs;
 
     /// Matches chain across images into one track; a track that reaches two
     /// keypoints of one image is dropped, and a lone keypoint is no track.
@@ -912,6 +920,82 @@ mod tests {
         std::fs::write(&path, "1 3500000 0 1 1 0\n").unwrap();
         assert!(extra_tracks(&stamps, &mut views, &path).is_err());
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// `--sift-tracks` keypoints sit past the ORB ones of each view, and the tracks name them
+    /// there: the right image shows the left one moved by 8 px, so a track's two pixels do too.
+    #[test]
+    fn sift_tracks_point_past_the_orb_keypoints() {
+        let shift = -8.0;
+        let folder = std::env::temp_dir().join(format!("sift-tracks-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let samples = [0.0, shift].map(|x| {
+            let image_path = folder.join(format!("{x}.png"));
+            let gray = blobs([x, 0.0]);
+            let rgb = gray.as_slice().iter().flat_map(|&v| [v; 3]).collect();
+            let rgb = Image::<u8, 3>::new(gray.size(), rgb).unwrap();
+            write_image_png_rgb8(&image_path, &rgb).unwrap();
+            vec![DatasetSample {
+                timestamp_sec: 0.0,
+                timestamp_ns: 0,
+                image_path,
+            }]
+        });
+        let camera = || LamariaCamera {
+            model: Camera::Pinhole(view(Pose3d::IDENTITY, &[], &[]).camera),
+            width: 320,
+            height: 240,
+            camera_to_body: Pose3d::IDENTITY,
+        };
+        let dataset = LamariaDataset {
+            calibration: LamariaCalibration {
+                cameras: [camera(), camera()],
+                imu_noise: ImuNoise {
+                    gyro_noise: 0.0,
+                    accel_noise: 0.0,
+                    gyro_bias_noise: 0.0,
+                    accel_bias_noise: 0.0,
+                },
+            },
+            cameras: samples,
+            imu_samples: Vec::new(),
+            imu_rectified: true,
+        };
+        // Two ORB keypoints on the left and three on the right, so the two shifts differ.
+        let points = [0.0, 0.5, 1.0].map(|x| Vec3F64::new(x, -0.2, 4.0));
+        let orb = [2, 3];
+        let mut views: Vec<View> = orb
+            .iter()
+            .map(|&n| view(Pose3d::IDENTITY, &points[..n], &[0x0f, 0xf0, 0xff][..n]))
+            .collect();
+        let before: Vec<Vec<Vec2F64>> = views.iter().map(|v| v.pixels.clone()).collect();
+
+        let tracks = sift_tracks(&dataset, &[(0, Pose3d::IDENTITY)], &mut views).unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+
+        assert!(tracks.len() >= 100, "{}", tracks.len());
+        for (t, track) in tracks.iter().enumerate() {
+            assert_eq!(*track, [(0, orb[0] + t), (1, orb[1] + t)]);
+        }
+        for ((view, before), n) in views.iter().zip(&before).zip(orb) {
+            assert_eq!(view.pixels[..n], before[..]);
+            assert_eq!(view.pixels.len(), n + tracks.len());
+            assert_eq!(view.features.keypoints_xy.len(), view.pixels.len());
+            assert_eq!(view.features.octaves.len(), view.pixels.len());
+        }
+        // The RANSAC cannot see a wrong match along the epipolar line, so a few may stay.
+        let moved = tracks
+            .iter()
+            .filter(|track| {
+                let [p, q] = [track[0], track[1]].map(|(image, i)| views[image].pixels[i]);
+                (q.x - p.x - shift).hypot(q.y - p.y) < 0.5
+            })
+            .count();
+        assert!(
+            moved * 100 >= tracks.len() * 95,
+            "{moved} of {}",
+            tracks.len()
+        );
     }
 
     #[test]

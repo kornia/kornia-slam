@@ -208,7 +208,7 @@ fn match_pair(a: &Described, b: &Described) -> Vec<(usize, usize)> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
@@ -230,7 +230,7 @@ mod tests {
     }
 
     /// Dark and bright blobs of several sizes on gray, all moved by `shift` pixels.
-    fn blobs(shift: [f64; 2]) -> Image<u8, 1> {
+    pub(crate) fn blobs(shift: [f64; 2]) -> Image<u8, 1> {
         let mut seed = 7u64;
         let mut next = |range: f64| {
             seed = seed
