@@ -13,11 +13,8 @@ use crate::features::{DescriptorSet, Features};
 use crate::rig::{RigGeometry, RigView};
 
 /// A camera observation: features extracted at a known pose. `D` is the
-/// descriptor type; ORB's by default. `#[non_exhaustive]`: build it with
-/// [`Self::new`] and assign optional fields. Constructor-built frames flow on
-/// `features.keypoints_xy`; only the frontend fills the raw keypoint cache.
+/// descriptor type; ORB's by default.
 #[derive(Debug, Clone)]
-#[non_exhaustive]
 pub struct Frame<D = RBrief> {
     /// Frame index.
     pub idx: usize,
