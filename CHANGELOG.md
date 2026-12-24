@@ -10,6 +10,16 @@ written for users of the `kornia-slam` and `kornia-sensors` crates and the
 
 ## [Unreleased]
 
+**Smoothed trajectory for library callers.** `SlamSystem::process_with_trajectory` takes a `Capture` (mono, stereo
+or rig) and returns, with the tracking result, a `TrajectoryAnchor`: the frame's pose and those of its reference
+keyframe and that keyframe's parent, copied before the mapper can correct them. Pass it to
+`KeyframeAnchoredTrajectory::record_anchor` and read `final_poses` at the end, as `--trajectory-smoothed` does. A caller
+that culls keyframes passes the removed ones to `KeyframeAnchoredTrajectory::record_cull`, with the poses read just
+before the cull, so their frames follow every correction up to it.
+
+**Corrected first visual-inertial pose.** The frame on which inertial initialization succeeds is now returned, and
+written to the trajectory, in the aligned world; before, its pose was still in the world from before the alignment.
+
 **Rust 1.95.** The crates and the app need Rust 1.95 or newer, set by kornia-rs.
 
 **Wheel and lidar calibration.** `calibration` solves lidar yaw, wheel scale, track width and clock offset from a
