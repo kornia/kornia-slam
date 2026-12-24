@@ -23,7 +23,7 @@ use crate::mapping::ba::online_calibration::OnlineCalibrationConfig;
 use crate::mapping::ba::outlier_erase::OutlierErase;
 use crate::mapping::ba::stereo_depth_sigma::StereoDepthSigma;
 use crate::mapping::global_vi_ba::{
-    CHUNK_TIE, ImuEdgeModel, LAMBDA_START, OfflineBaConfig, OfflineCalibrationConfig,
+    CHUNK_TIE, CameraLens, ImuEdgeModel, LAMBDA_START, OfflineBaConfig, OfflineCalibrationConfig,
     RevisitEdgeConfig,
 };
 use crate::mapping::map::LocalBaMerge;
@@ -94,6 +94,11 @@ pub enum ConfigError {
          it cannot run with mapping.local_ba.online_calibration"
     )]
     PropagatedMergeWithOnlineCalibration,
+    #[error(
+        "offline_ba.calibration.camera_lens is the lens of the focal state: set \
+         offline_ba.calibration.camera_focal"
+    )]
+    CameraLensWithoutFocal,
     #[error(
         "tracking.pose_inertial_min_inliers WithPrediction has no effect with tracking.pose_inertial \
          Off: it is the bar after the pose-inertial solve"
@@ -1026,6 +1031,13 @@ impl OfflineBaConfig {
             self.outlier_rounds as f64,
             AT_LEAST_ONE,
         )?;
+        if self.measured_noise_last_round && self.outlier_rounds < 2 {
+            return Err(ConfigError::InvalidSetting {
+                setting: at("outlier_rounds"),
+                value: self.outlier_rounds as f64,
+                requirement: ">= 2 with offline_ba.measured_noise_last_round",
+            });
+        }
         check(
             at("landmark_damping_floor"),
             self.landmark_damping_floor,
@@ -1165,6 +1177,8 @@ fn validate_offline_calibration(config: &OfflineCalibrationConfig) -> Result<(),
         let (step, value) = (prior.step_sigma, prior.value_sigma);
         sigma("camera_focal.step_sigma", step, step)?;
         sigma("camera_focal.value_sigma", value, value)?;
+    } else if config.camera_lens != CameraLens::Pinhole {
+        return Err(ConfigError::CameraLensWithoutFocal);
     }
     if let Some(prior) = config.gyro_intrinsics {
         sigma("gyro_intrinsics.sigma", prior.sigma, prior.sigma)?;
