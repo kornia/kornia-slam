@@ -275,10 +275,16 @@ impl OrbFrontend {
             .extend_from_slice(&features.keypoints_xy);
         // Every per-feature array, stereo included, must stay aligned, so the
         // mapping runs before colors are sampled. A fisheye rig is never stereo.
-        if let Some(fisheye) = &self.fisheye {
-            fisheye.map_keypoints(&mut features);
-        }
-        let keypoint_colors = sample_colors(image, &features.keypoints_xy);
+        let keypoints_raw = match &self.fisheye {
+            Some(fisheye) => fisheye.map_keypoints(&mut features),
+            None => Vec::new(),
+        };
+        let raw_xy = if keypoints_raw.is_empty() {
+            &features.keypoints_xy
+        } else {
+            &keypoints_raw
+        };
+        let keypoint_colors = sample_colors(image, raw_xy);
 
         self.staging.stereo_matched = stereo_matched;
         self.staging.duration = start.elapsed();
@@ -291,7 +297,7 @@ impl OrbFrontend {
             u_right,
             depth,
             keypoints_undist: Vec::new(),
-            keypoints_raw: Vec::new(),
+            keypoints_raw,
             rig: RigFeatures::default(),
         }
     }
@@ -341,11 +347,13 @@ struct FisheyeMapping {
 }
 
 impl FisheyeMapping {
-    /// Remaps keypoints in place and drops those beyond the incidence cap,
-    /// keeping orientations, descriptors and octaves aligned.
-    fn map_keypoints(&self, features: &mut Features) {
+    /// Remaps keypoints in place, drops those beyond the incidence cap
+    /// keeping orientations, descriptors and octaves aligned, and returns the
+    /// kept raw image pixels in the same order.
+    fn map_keypoints(&self, features: &mut Features) -> Vec<[f32; 2]> {
         let mut kept = Vec::with_capacity(features.len());
         let mut keypoints_xy = Vec::with_capacity(features.len());
+        let mut keypoints_raw = Vec::with_capacity(features.len());
         for (i, &[u, v]) in features.keypoints_xy.iter().enumerate() {
             let Some(bearing) = self
                 .model
@@ -359,6 +367,7 @@ impl FisheyeMapping {
             let pu = self.camera.fx * xn + self.camera.cx;
             let pv = self.camera.fy * yn + self.camera.cy;
             keypoints_xy.push([pu as f32, pv as f32]);
+            keypoints_raw.push([u, v]);
             kept.push(i);
         }
 
@@ -369,6 +378,7 @@ impl FisheyeMapping {
             .map(|orientations| kept.iter().map(|&i| orientations[i]).collect());
         features.descriptors = kept.iter().map(|&i| features.descriptors[i]).collect();
         features.octaves = kept.iter().map(|&i| features.octaves[i]).collect();
+        keypoints_raw
     }
 }
 

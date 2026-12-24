@@ -534,8 +534,9 @@ impl Tracker {
         survivors: &[FlowSurvivor],
         frame: &Frame,
     ) -> Option<Vec<(usize, usize)>> {
+        let raw_keypoints = frame.raw_keypoints();
         if self.rig.is_none() {
-            let primary_keypoints = &frame.features.keypoints_xy[frame.camera_range(0)];
+            let primary_keypoints = &raw_keypoints[frame.camera_range(0)];
             let snapped = snap_unique(&self.track_set, survivors, primary_keypoints, 3.0);
             self.snap_errors += u64::from(snapped.is_err());
             return Some(
@@ -563,7 +564,7 @@ impl Tracker {
             let snapped = snap_unique(
                 &self.track_set,
                 &in_camera,
-                &frame.features.keypoints_xy[range.clone()],
+                &raw_keypoints[range.clone()],
                 3.0,
             );
             self.snap_errors += u64::from(snapped.is_err());
@@ -714,6 +715,7 @@ impl Tracker {
         frame.keypoint_colors.clear();
         frame.keypoint_colors.resize(seeded.len(), [0; 3]);
         frame.keypoints_undist.clear();
+        frame.keypoints_raw.clear();
         frame.ensure_undistorted(camera);
         Some(seeded)
     }
@@ -918,10 +920,11 @@ fn reconcile(
     matches: &[(usize, usize)],
     frame: &Frame,
 ) -> bool {
+    let raw = frame.raw_keypoints();
     let keypoints = if rig_flow {
-        &frame.features.keypoints_xy[..]
+        raw
     } else {
-        &frame.features.keypoints_xy[frame.camera_range(0)]
+        &raw[frame.camera_range(0)]
     };
     let track_matches: Vec<MapKeypointMatch> = matches
         .iter()
