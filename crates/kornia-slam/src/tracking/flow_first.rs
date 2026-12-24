@@ -21,11 +21,14 @@ use crate::tracking::pose_estimation::Estimate;
 use crate::tracking::timings::TrackingTimings;
 use crate::tracking::tracker::{AnalyticSeedSource, FrameInput, Tracker};
 
-/// The images of one capture, kept until its features are extracted.
+/// Grayscale images from the same capture timestamp.
 #[derive(Clone, Copy)]
-pub(crate) enum Capture<'a> {
+pub enum Capture<'a> {
+    /// Image from the mono camera.
     Mono(&'a Image<u8, 1>),
+    /// Rectified left and right stereo images, in that order.
     Stereo(&'a Image<u8, 1>, &'a Image<u8, 1>),
+    /// Images in [`SensorRig::cameras`](kornia_sensors::SensorRig::cameras) order.
     Rig(&'a [&'a Image<u8, 1>]),
 }
 
