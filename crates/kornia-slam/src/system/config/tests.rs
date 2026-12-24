@@ -2217,6 +2217,21 @@ mod runtime_settings {
         assert_eq!(close_depth(StereoCloseDepth::Disabled), None);
     }
 
+    /// Without the baseline, `Disparity` would silently act as `Fixed`.
+    #[test]
+    fn stereo_settings_carry_the_baseline_into_local_ba() {
+        let model = StereoDepthSigma::Disparity { sigma_px: 0.5 };
+        let mut config = SystemConfig {
+            sensors: sensors(CameraSelection::Stereo, true),
+            ..SystemConfig::default()
+        };
+        orb_mut(&mut config).mapping.local_ba.stereo_depth_sigma = model;
+        let rig = config.sensors.select_rig(stereo_imu_rig()).unwrap();
+        let local_ba = config.settings(&rig).local_ba;
+        assert_eq!(local_ba.stereo_baseline_m, Some(0.11));
+        assert_eq!(local_ba.stereo_depth_sigma, model);
+    }
+
     /// The selection, not the rig, decides the layout: a rectified pair run as
     /// mono has no baseline and no close depth.
     #[test]

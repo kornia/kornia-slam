@@ -848,7 +848,13 @@ fn a_cauchy_loss_caps_a_mismatch_and_landmark_costs_sum_to_the_visual_cost() {
 fn the_fisheye_scale_is_the_equidistant_maps_area_scale() {
     let session = synthetic_session(0.0);
     let layout = Layout::offline(&OfflineCalibrationConfig::default(), 1);
-    let (problem, _) = Problem::new(&session, VisualInformation::default(), &layout).unwrap();
+    let (problem, _) = Problem::new(
+        &session,
+        VisualInformation::default(),
+        StereoDepthSigma::Fixed,
+        &layout,
+    )
+    .unwrap();
     let camera = &problem.cameras[0];
     let raw = |u: f64, v: f64| {
         let (x, y) = ((u - CX) / FX, (v - CY) / FX);
@@ -873,7 +879,15 @@ fn the_fisheye_scale_is_the_equidistant_maps_area_scale() {
 fn raw_fisheye_noise_scales_the_weight_and_the_error_alike() {
     let session = synthetic_session(0.01);
     let layout = Layout::offline(&OfflineCalibrationConfig::default(), 1);
-    let build = || Problem::new(&session, VisualInformation::default(), &layout).unwrap();
+    let build = || {
+        Problem::new(
+            &session,
+            VisualInformation::default(),
+            StereoDepthSigma::Fixed,
+            &layout,
+        )
+        .unwrap()
+    };
     let (plain, state) = build();
     let (mut raw, _) = build();
     raw.use_raw_fisheye_noise();
