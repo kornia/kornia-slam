@@ -1,6 +1,7 @@
 use kornia_3d::pose::Pose3d;
-use kornia_algebra::Vec3F64;
+use kornia_algebra::{SMatF64, Vec3F64};
 
+use super::reprojection_noise::unit_medians;
 use super::synthetic_walk::{Sampling, body_position, body_rotation, body_velocity, exact_reading};
 use super::*;
 use crate::mapping::session::{
@@ -360,7 +361,7 @@ fn an_oversized_session_is_refused() {
                 step_sigma: 5e-4,
                 value_sigma: 0.01,
             }),
-            gyro_intrinsics: None,
+            ..OfflineCalibrationConfig::default()
         },
         ..OfflineBaConfig::default()
     };
@@ -433,6 +434,265 @@ fn the_tight_stage_runs_even_after_an_early_convergence() {
     assert!(report.iterations < 50, "{} iterations", report.iterations);
     assert_eq!(report.dropped_outlier, 0);
     assert_eq!(report.dropped_tight_outlier, 1);
+}
+
+/// Good observations that a displaced landmark loses at the start stay out
+/// of one round; a second brings them back at the solved poses, leaves a real
+/// mismatch out and still reaches the truth.
+#[test]
+fn a_second_outlier_round_readmits_what_a_poor_start_dropped() {
+    let mut session = synthetic_session(0.0);
+    session.landmarks[3].position_world[0] += 1.0;
+    session.keyframes[4].observations[7].u += 40.0;
+    let views = session.keyframes.len();
+    let once = solve(&session, &OfflineBaConfig::default());
+    assert_eq!(once.report.dropped_outlier, views + 1);
+    assert_eq!(once.landmark_costs[3].1, 0);
+    assert!(once.report.later_rounds.is_empty());
+
+    let config = OfflineBaConfig {
+        outlier_rounds: 2,
+        ..OfflineBaConfig::default()
+    };
+    let twice = solve(&session, &config);
+    let round = twice.report.later_rounds[0];
+    assert_eq!((round.readmitted, round.dropped_outlier), (views, 0));
+    assert_eq!(twice.landmark_costs[3].1, views);
+    assert_eq!(twice.landmark_costs[7].1, views - 1);
+    assert_eq!(
+        twice.report.dropped_per_iteration.len(),
+        twice.report.iteration_ms.len()
+    );
+    assert!(twice.report.iterations >= once.report.iterations);
+    for (pose, kf) in twice.body_poses.iter().zip(&session.keyframes) {
+        let truth = kf.pose_cw.to_pose();
+        assert!((pose.translation - truth.translation).length() < 1e-4);
+    }
+}
+
+/// Adds Gaussian noise of `sigma` px, grown by its octave's scale, to every
+/// pixel of `session` (xorshift and Box-Muller, so the test needs no crate
+/// and repeats exactly).
+fn add_pixel_noise(session: &mut SessionDump, sigma: f64, draw: u64) {
+    let mut seed = 0x9E37_79B9_7F4A_7C15_u64.wrapping_mul(2 * draw + 1);
+    let mut uniform = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 11) as f64 / (1_u64 << 53) as f64
+    };
+    let scale = session.scale_factor;
+    for obs in session
+        .keyframes
+        .iter_mut()
+        .flat_map(|kf| &mut kf.observations)
+    {
+        let sigma = sigma * scale.powi(obs.octave.into());
+        let radius = sigma * (-2.0 * (1.0 - uniform()).ln()).sqrt();
+        let angle = std::f64::consts::TAU * uniform();
+        obs.u += (radius * angle.cos()) as f32;
+        obs.v += (radius * angle.sin()) as f32;
+    }
+}
+
+/// The measured kernel is the pixels' noise at any track length, and the
+/// raw residuals' would not be: two views leave half of the noise, all of it
+/// on one line, and more of the coarser view's. Tracks held by a stereo depth
+/// do not change it. The mean of many draws, as one has only 30 tracks; the
+/// poses are held, as two views would spend 5 of these 30 errors on theirs.
+#[test]
+fn the_measured_kernel_follows_the_noise_not_the_track_length() {
+    // Views, octave of the last one, tracks with a depth, draws. The depth
+    // holds the point where the views are close together.
+    let cases: [(&[usize], u8, u32, u64); 4] = [
+        (&[0, 8], 0, 0, 40),
+        (&[0, 8], 6, 0, 40),
+        (&[0, 1], 0, 15, 40),
+        (&[0, 1, 2, 3, 4, 5, 6, 7, 8], 0, 0, 4),
+    ];
+    for (views, last_octave, with_depth, draws) in cases {
+        let measure = |draw| {
+            let mut session = session_with_depths();
+            let last = views[views.len() - 1];
+            for (k, kf) in session.keyframes.iter_mut().enumerate() {
+                for obs in &mut kf.observations {
+                    obs.depth = obs.depth.filter(|_| obs.landmark < with_depth);
+                }
+                if !views.contains(&k) {
+                    kf.observations.clear();
+                }
+                if k == last {
+                    (kf.observations.iter_mut()).for_each(|obs| obs.octave = last_octave);
+                }
+            }
+            add_pixel_noise(&mut session, 0.3, draw);
+            let config = OfflineBaConfig {
+                outlier_rounds: 2,
+                measured_noise_last_round: true,
+                fix_poses: true,
+                relative_cost_tolerance: 1e-4,
+                ..OfflineBaConfig::default()
+            };
+            let visual = VisualInformation::OctaveScaled;
+            let result = offline_visual_inertial_ba(&session, visual, &config).unwrap();
+            result.report.later_rounds[0].noise_px.unwrap()
+        };
+        let sigma = (0..draws).map(measure).sum::<f64>() / draws as f64;
+        assert!(
+            (sigma / 0.3 - 1.0).abs() < 0.1,
+            "views {views:?}, octave {last_octave}, {with_depth} with a depth: {sigma} px"
+        );
+    }
+}
+
+/// Observations 2 px off pull at full weight under the 1 px kernel; the
+/// measured noise leaves the poses nearer to the truth. The other pixels are
+/// exact: with noise on them the exact IMU stream would reward the 1 px
+/// weights, which lean on it. Without the setting nothing is measured.
+#[test]
+fn the_measured_kernel_keeps_small_mismatches_from_bending_the_poses() {
+    let mut session = synthetic_session(0.0);
+    for kf in &mut session.keyframes[5..] {
+        for obs in &mut kf.observations[..3] {
+            obs.u += 2.0;
+        }
+    }
+    let error = |measured: bool| {
+        let config = OfflineBaConfig {
+            outlier_rounds: 2,
+            measured_noise_last_round: measured,
+            ..OfflineBaConfig::default()
+        };
+        let result = solve(&session, &config);
+        assert_eq!(result.report.later_rounds[0].noise_px.is_some(), measured);
+        (result.body_poses.iter().zip(&session.keyframes))
+            .map(|(pose, kf)| (pose.translation - kf.pose_cw.to_pose().translation).length())
+            .fold(0.0, f64::max)
+    };
+    let (wide, measured) = (error(false), error(true));
+    assert!(measured < 0.5 * wide, "{measured} against {wide}");
+}
+
+#[test]
+fn the_measured_kernel_needs_a_second_round() {
+    let config = OfflineBaConfig {
+        measured_noise_last_round: true,
+        ..OfflineBaConfig::default()
+    };
+    assert!(matches!(
+        try_solve(&synthetic_session(0.0), &config),
+        Err(OfflineBaError::InvalidConfig(_))
+    ));
+}
+
+/// The reported system is the last round's: observations that come back can
+/// tie keyframes together that the first round did not.
+#[test]
+fn a_later_round_reports_its_own_system() {
+    let mut session = synthetic_session(0.0);
+    session.landmarks[3].position_world[0] += 1.0;
+    let last = session.keyframes.last_mut().unwrap();
+    last.observations.retain(|o| o.landmark == 3);
+    let once = solve(&session, &OfflineBaConfig::default()).report;
+    let config = OfflineBaConfig {
+        outlier_rounds: 2,
+        ..OfflineBaConfig::default()
+    };
+    let twice = solve(&session, &config).report;
+    assert!(twice.nnz_reduced > once.nnz_reduced);
+    assert!(twice.nnz_factor > once.nnz_factor);
+}
+
+/// The solve of `session` when every factorisation from `iteration` on fails.
+fn solve_failing_from(
+    iteration: usize,
+    session: &SessionDump,
+    config: &OfflineBaConfig,
+) -> Result<OfflineBaResult, OfflineBaError> {
+    FAIL_FROM.set(iteration);
+    let result = try_solve(session, config);
+    FAIL_FROM.set(usize::MAX);
+    result
+}
+
+fn assert_same_poses(a: &OfflineBaResult, b: &OfflineBaResult) {
+    for (a, b) in a.body_poses.iter().zip(&b.body_poses) {
+        assert_eq!(a.translation, b.translation);
+        assert_eq!(a.rotation, b.rotation);
+    }
+}
+
+/// A factorisation that fails in the first round ends the solve at the last
+/// accepted poses, and no further round starts. In the first iteration it is
+/// an error.
+#[test]
+fn a_failed_factorisation_keeps_the_poses_so_far() {
+    let session = synthetic_session(0.03);
+    let config = OfflineBaConfig {
+        outlier_rounds: 3,
+        ..OfflineBaConfig::default()
+    };
+    assert!(matches!(
+        solve_failing_from(1, &session, &config),
+        Err(OfflineBaError::CholeskyFailed(_))
+    ));
+    let failed = solve_failing_from(3, &session, &config).unwrap();
+    assert_eq!(failed.report.stop, OfflineStop::FactorisationFailed);
+    assert!(failed.report.later_rounds.is_empty());
+    let two_iterations = OfflineBaConfig {
+        max_iterations: 2,
+        // The last iteration runs the tight stage, which the failed solve did not reach.
+        tight_outlier_px: config.outlier_px,
+        ..OfflineBaConfig::default()
+    };
+    assert_same_poses(&failed, &solve(&session, &two_iterations));
+}
+
+/// A later round that fails in its setup, in its first iteration or after an
+/// accepted step leaves the result of the round before, although it had
+/// already brought observations back.
+#[test]
+fn a_failed_later_round_is_undone() {
+    for measured in [false, true] {
+        failed_later_round_is_undone(measured);
+    }
+}
+
+fn failed_later_round_is_undone(measured: bool) {
+    let mut session = synthetic_session(0.03);
+    session.landmarks[3].position_world[0] += 1.0;
+    let config = OfflineBaConfig {
+        outlier_rounds: 2,
+        measured_noise_last_round: measured,
+        ..OfflineBaConfig::default()
+    };
+    let twice = solve(&session, &config);
+    assert!(twice.report.later_rounds[0].readmitted > 0);
+    assert_eq!(twice.report.later_rounds[0].noise_px.is_some(), measured);
+    let once = solve(&session, &OfflineBaConfig::default());
+    let iterations = once.report.iteration_ms.len();
+    assert!(twice.report.iteration_ms.len() >= iterations + 2);
+
+    FAIL_SETUP.set(true);
+    let setup = try_solve(&session, &config);
+    FAIL_SETUP.set(false);
+    for failed in [
+        setup,
+        solve_failing_from(iterations + 1, &session, &config),
+        solve_failing_from(iterations + 2, &session, &config),
+    ] {
+        let failed = failed.unwrap();
+        assert_eq!(failed.report.stop, OfflineStop::FactorisationFailed);
+        assert_same_poses(&failed, &once);
+        assert_eq!(failed.landmark_costs, once.landmark_costs);
+        let expected = OfflineBaReport {
+            stop: failed.report.stop,
+            iteration_ms: failed.report.iteration_ms.clone(),
+            phase_ms: failed.report.phase_ms,
+            ..once.report.clone()
+        };
+        assert_eq!(failed.report, expected);
+    }
 }
 
 /// The report's cost terms sum to the cost, a 20 px mismatch sits past the
@@ -622,6 +882,16 @@ fn offline_settings_are_checked_by_field() {
     );
     refused(
         OfflineBaConfig {
+            calibration: OfflineCalibrationConfig {
+                camera_lens: CameraLens::Equidistant,
+                ..OfflineCalibrationConfig::default()
+            },
+            ..OfflineBaConfig::default()
+        },
+        "offline_ba.calibration.camera_lens",
+    );
+    refused(
+        OfflineBaConfig {
             threads: 0,
             ..OfflineBaConfig::default()
         },
@@ -681,6 +951,63 @@ fn a_cauchy_loss_caps_a_mismatch_and_landmark_costs_sum_to_the_visual_cost() {
         mismatch(&huber)
     );
     assert!(cauchy.report.final_terms.visual_outlier > 0.0);
+}
+
+/// The scale against finite differences of the equidistant map `r = f θ` on
+/// the pinhole plane `ρ = f tan θ`.
+#[test]
+fn the_fisheye_scale_is_the_equidistant_maps_area_scale() {
+    let session = synthetic_session(0.0);
+    let layout = Layout::offline(&OfflineCalibrationConfig::default(), 1);
+    let (problem, _) = Problem::new(&session, VisualInformation::default(), &layout).unwrap();
+    let camera = &problem.cameras[0];
+    let raw = |u: f64, v: f64| {
+        let (x, y) = ((u - CX) / FX, (v - CY) / FX);
+        let tan = x.hypot(y);
+        let k = FX * tan.atan() / tan;
+        (k * x, k * y)
+    };
+    assert_eq!(camera.fisheye_pixels_per_pinhole_pixel([CX, CY]), 1.0);
+    for (u, v) in [(CX + 90.0, CY), (CX + 400.0, CY - 200.0), (CX, CY + 1500.0)] {
+        let h = 1e-3;
+        let (a, b) = (raw(u + h, v), raw(u - h, v));
+        let (c, d) = (raw(u, v + h), raw(u, v - h));
+        let det = ((a.0 - b.0) * (c.1 - d.1) - (a.1 - b.1) * (c.0 - d.0)) / (4.0 * h * h);
+        let scale = camera.fisheye_pixels_per_pinhole_pixel([u, v]);
+        assert!((scale - det.sqrt()).abs() < 1e-6, "{scale} {}", det.sqrt());
+    }
+}
+
+/// A wide observation weighs less and passes a larger pinhole error; one on
+/// the axis keeps its weight.
+#[test]
+fn raw_fisheye_noise_scales_the_weight_and_the_error_alike() {
+    let session = synthetic_session(0.01);
+    let layout = Layout::offline(&OfflineCalibrationConfig::default(), 1);
+    let build = || Problem::new(&session, VisualInformation::default(), &layout).unwrap();
+    let (plain, state) = build();
+    let (mut raw, _) = build();
+    raw.use_raw_fisheye_noise();
+    for (o, (a, b)) in plain.observations.iter().zip(&raw.observations).enumerate() {
+        let scale = plain.cameras[a.camera].fisheye_pixels_per_pinhole_pixel(a.pixel);
+        assert!(scale <= 1.0);
+        assert_eq!(b.inv_sigma, a.inv_sigma * scale);
+        assert_eq!(
+            raw.pixel_error(o, &state, &layout),
+            plain.pixel_error(o, &state, &layout) * scale
+        );
+    }
+    assert!(raw.observations.iter().any(|obs| obs.image_scale < 0.95));
+
+    let initial_cost = |raw_fisheye_noise| {
+        let config = OfflineBaConfig {
+            raw_fisheye_noise,
+            max_iterations: 0,
+            ..OfflineBaConfig::default()
+        };
+        solve(&session, &config).report.initial_cost
+    };
+    assert!(initial_cost(true) < initial_cost(false));
 }
 
 /// `imu_noise` replaces the session's: the session's own values give the
@@ -1290,13 +1617,23 @@ fn rotation_and_focal(time_slices: usize) -> OfflineCalibrationConfig {
 }
 
 /// The visual rows match central differences at a turned, rescaled camera
-/// off the truth: pose, point, rotation offset and focal.
+/// off the truth: pose, point, rotation offset and focal of either lens.
 #[test]
 fn the_visual_rows_are_their_residual_derivatives() {
-    let session = session_with_depths();
+    for lens in [CameraLens::Pinhole, CameraLens::Equidistant] {
+        for fy in [FX, 1.1 * FX] {
+            check_visual_rows(lens, fy);
+        }
+    }
+}
+
+fn check_visual_rows(lens: CameraLens, fy: f64) {
+    let mut session = session_with_depths();
+    session.rig.cameras[0].fy = fy;
     let layout = Layout::offline(&rotation_and_focal(1), 1);
     let (problem, start) = Problem::new(&session, VisualInformation::Unit, &layout).unwrap();
-    let problem = problem.without_kernels();
+    let mut problem = problem.without_kernels();
+    problem.use_lens(lens);
     let mut calibration = vec![0.0; layout.len];
     let theta = layout.rotation_at(0, 0).unwrap();
     calibration[theta..theta + 3].copy_from_slice(&[0.01, -0.02, 0.015]);
@@ -1311,6 +1648,131 @@ fn the_visual_rows_are_their_residual_derivatives() {
     let state = start.retracted(&dx, &landmarks, &calibration);
     for o in (0..problem.observations.len()).step_by(17) {
         check_observation_rows(&problem, &state, &layout, o);
+    }
+}
+
+/// Two views keep the noise along the one direction their four rows do not
+/// span, here from the rows' minors. A camera that moves towards the point
+/// changes each view's part of it, and so do unequal sigmas.
+#[test]
+fn a_residuals_median_follows_the_views_of_its_track() {
+    // Whitened rows of a camera at `(x, 0, z)` that sees the point (1, 0.5, 4).
+    let view = |x: f64, z: f64, inv_sigma: f64| {
+        let (p, s) = ([1.0 - x, 0.5, 4.0 - z], FX * inv_sigma / (4.0 - z));
+        let mut j = SMatF64::<3, 3>::zeros();
+        (j[(0, 0)], j[(0, 2)]) = (s, -s * p[0] / p[2]);
+        (j[(1, 1)], j[(1, 2)]) = (s, -s * p[1] / p[2]);
+        j
+    };
+    let octave_6 = 1.2_f64.powi(-6);
+    let first = view(0.0, 0.0, 1.0);
+    // Sideways, towards the point, and towards it with a coarser last view.
+    for last in [
+        view(1.0, 0.0, 1.0),
+        view(0.0, 2.0, 1.0),
+        view(0.0, 2.0, octave_6),
+    ] {
+        let row = |r: usize| {
+            let j = if r < 2 { &first } else { &last };
+            Vec3F64::new(j[(r % 2, 0)], j[(r % 2, 1)], j[(r % 2, 2)])
+        };
+        let minor = |a, b, c| row(a).dot(row(b).cross(row(c)));
+        let free = [
+            minor(1, 2, 3),
+            minor(0, 2, 3),
+            minor(0, 1, 3),
+            minor(0, 1, 2),
+        ];
+        let length = free.iter().map(|n| n * n).sum::<f64>().sqrt();
+        let medians = unit_medians(&[first, last]);
+        for (i, median) in medians.into_iter().enumerate() {
+            let expected = 0.674_49 * free[2 * i].hypot(free[2 * i + 1]) / length;
+            assert!((median - expected).abs() < 1e-4, "{median} {expected}");
+        }
+    }
+    // The point takes little from any one of many views.
+    let many: Vec<_> = (0..200)
+        .map(|i| view(0.01 * f64::from(i), 0.0, 1.0))
+        .collect();
+    assert!((unit_medians(&many)[100] - (2.0 * 2.0_f64.ln()).sqrt()).abs() < 0.01);
+}
+
+/// Counting in raw image pixels halves both the error and the sigmas of an
+/// image at half the scale, and the noise measured in it is half as large.
+#[test]
+fn the_measured_noise_counts_the_image_scale_once() {
+    let session = synthetic_session(0.01);
+    let layout = Layout::offline(&OfflineCalibrationConfig::default(), 1);
+    let build = || Problem::new(&session, VisualInformation::default(), &layout).unwrap();
+    let (plain, state) = build();
+    let (mut raw, _) = build();
+    for obs in &mut raw.observations {
+        obs.image_scale = 0.5;
+        obs.inv_sigma *= 0.5;
+    }
+    let sigma = plain.measured_noise_px(&state, &layout).unwrap();
+    assert_eq!(raw.measured_noise_px(&state, &layout), Some(0.5 * sigma));
+}
+
+/// A stereo depth holds the point too, so its track says less of the noise:
+/// the measurement is that of the other tracks, and none without them.
+#[test]
+fn the_measured_noise_leaves_tracks_with_a_depth_out() {
+    let layout = Layout::offline(&OfflineCalibrationConfig::default(), 1);
+    let measured = |kept: &dyn Fn(&mut SessionObservation) -> bool| {
+        let mut session = session_with_depths();
+        add_pixel_noise(&mut session, 0.3, 0);
+        for kf in &mut session.keyframes {
+            kf.observations.retain_mut(kept);
+        }
+        let (problem, state) =
+            Problem::new(&session, VisualInformation::default(), &layout).unwrap();
+        problem.measured_noise_px(&state, &layout)
+    };
+    let some_with = measured(&|obs| {
+        obs.depth = obs.depth.filter(|_| obs.landmark < 10);
+        true
+    });
+    let others_alone = measured(&|obs| {
+        obs.depth = None;
+        obs.landmark >= 10
+    });
+    assert!(others_alone.is_some());
+    assert_eq!(some_with, others_alone);
+    assert_eq!(measured(&|_| true), None);
+}
+
+/// Under the measured noise the rows are the gradient of the cost, and a small
+/// residual counts `1 / σ²` times as much as at 1 px.
+#[test]
+fn the_measured_noise_weights_the_cost_and_the_rows_alike() {
+    let session = synthetic_session(0.0);
+    let layout = Layout::offline(&OfflineCalibrationConfig::default(), 1);
+    let new = || Problem::new(&session, VisualInformation::Unit, &layout).unwrap();
+    let ((unit, start), (measured, _)) = (new(), new());
+    measured.use_measured_noise(0.25);
+    let still = vec![0.0; 15 * start.keyframes.len()];
+    let moved = |by: Vec3F64| start.retracted(&still, &vec![by; start.landmarks.len()], &[]);
+    let near = moved(Vec3F64::new(1e-5, 0.0, 0.0));
+    let ratio = measured.observation_cost_split(0, &near, &layout).0
+        / unit.observation_cost_split(0, &near, &layout).0;
+    assert!((ratio - 16.0).abs() < 1e-3, "{ratio}");
+
+    // About 1 px off: past the kernel's knee at 0.6 px.
+    let at = Vec3F64::new(0.01, -0.004, 0.0);
+    let rows = measured.linearize_observation(0, &moved(at), &layout);
+    let gradient = rows.j_point.transpose() * rows.residual;
+    for d in 0..3 {
+        let mut step = [0.0; 3];
+        step[d] = 1e-6;
+        let step = Vec3F64::from_array(step);
+        let cost = |by| measured.observation_cost_split(0, &moved(by), &layout).0;
+        let numeric = (cost(at + step) - cost(at - step)) / 2e-6;
+        assert!(
+            (numeric - gradient[d]).abs() < 1e-5 * numeric.abs().max(1.0),
+            "{d}: {numeric} against {}",
+            gradient[d]
+        );
     }
 }
 
@@ -1330,7 +1792,7 @@ fn a_clamped_projection_has_no_depth_derivative() {
 
 /// The rotating walk seen by a camera turned by `Exp(theta)` and with focal
 /// scale `1 + s`: what a drifted calibration measures.
-fn session_seen_through(theta: Vec3F64, s: f64) -> SessionDump {
+fn session_seen_through(theta: Vec3F64, s: f64, lens: CameraLens) -> SessionDump {
     let mut session = sampled_session(0.0, Sampling::Rotating);
     let landmarks = wall();
     let r_off = kornia_algebra::SO3F64::exp(theta).matrix();
@@ -1340,18 +1802,37 @@ fn session_seen_through(theta: Vec3F64, s: f64) -> SessionDump {
         let truth = Pose3d::new(r_bw, r_bw * -body_position(t));
         for obs in &mut kf.observations {
             let c = r_off * truth.transform_point(&landmarks[obs.landmark as usize]);
-            obs.u = ((1.0 + s) * FX * c.x / c.z + CX) as f32;
-            obs.v = ((1.0 + s) * FX * c.y / c.z + CY) as f32;
+            let (x, y) = (c.x / c.z, c.y / c.z);
+            let r = x.hypot(y);
+            let scale = match lens {
+                CameraLens::Equidistant if r > 0.0 => ((1.0 + s) * r.atan()).tan() / r,
+                _ => 1.0 + s,
+            };
+            obs.u = (scale * FX * x + CX) as f32;
+            obs.v = (scale * FX * y + CY) as f32;
         }
     }
     session
 }
 
-/// A 0.5° rotation offset and a +1 % focal are recovered from a zero start.
+/// A 0.5° rotation offset and a +1 % focal are recovered from a zero start,
+/// for either lens, also when a second round triangulates lost landmarks.
 #[test]
 fn a_known_rotation_offset_and_focal_are_recovered() {
+    for lens in [CameraLens::Pinhole, CameraLens::Equidistant] {
+        for outlier_rounds in [1, 2] {
+            check_rotation_and_focal_recovered(lens, outlier_rounds);
+        }
+    }
+}
+
+fn check_rotation_and_focal_recovered(lens: CameraLens, outlier_rounds: usize) {
     let theta = Vec3F64::new(1.0, 1.0, 0.0) * (0.5f64.to_radians() / 2f64.sqrt());
-    let session = session_seen_through(theta, 0.01);
+    let mut session = session_seen_through(theta, 0.01, lens);
+    if outlier_rounds > 1 {
+        // Far enough off that the first round drops every view of it.
+        session.landmarks[0].position_world[0] += 5.0;
+    }
     // Priors loose enough that the data, not the pull to zero, decide.
     let config = OfflineBaConfig {
         calibration: OfflineCalibrationConfig {
@@ -1363,11 +1844,25 @@ fn a_known_rotation_offset_and_focal_are_recovered() {
                 step_sigma: 1.0,
                 value_sigma: 1.0,
             }),
+            camera_lens: lens,
             ..rotation_and_focal(1)
         },
+        outlier_rounds,
         ..uncapped()
     };
-    let report = solve(&session, &config).report;
+    let result = solve(&session, &config);
+    let report = &result.report;
+    if outlier_rounds > 1 {
+        let views = (session.keyframes.iter().flat_map(|kf| &kf.observations))
+            .filter(|obs| obs.landmark == 0)
+            .count();
+        assert_eq!(result.landmark_costs[0].1, views, "{lens:?}: landmark 0");
+    }
+    assert!(
+        report.final_cost < 1e-3,
+        "{lens:?}: cost {}",
+        report.final_cost
+    );
     let (rotation, focal) = (
         report.camera_rotation_deg[0][0],
         report.camera_focal_pct[0][0],
@@ -2077,6 +2572,30 @@ fn tracing_keeps_the_bits() {
     );
     assert_eq!(report.probes.len() % 4, 0);
     assert!(report.probes.iter().all(|p| p.iteration % 25 == 0));
+}
+
+/// Later rounds continue the trace: a probe every [`trace::PROBE_EVERY`]
+/// iterations of the whole solve, and a round's first step compared with the
+/// last step before the round.
+#[test]
+fn the_trace_continues_across_outlier_rounds() {
+    let config = OfflineBaConfig {
+        trace: true,
+        max_iterations: 1,
+        outlier_rounds: trace::PROBE_EVERY,
+        ..uncapped()
+    };
+    let report = solve(&synthetic_session(0.03), &config).report;
+    let second = &report.trace[1];
+    assert_eq!(second.iteration, 2);
+    assert!(second.position_cos_previous.is_finite());
+    assert!(!report.probes.is_empty());
+    assert!(
+        report
+            .probes
+            .iter()
+            .all(|p| p.iteration == trace::PROBE_EVERY)
+    );
 }
 
 /// `session` with one revisit edge from keyframe `j` to `i` at its dumped

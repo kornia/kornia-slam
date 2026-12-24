@@ -56,7 +56,7 @@ flowchart LR
 |---|---|---|---|
 | kornia-sensors | [crates/kornia-sensors/src/lib.rs](crates/kornia-sensors/src/lib.rs) | none: types only. `SensorRig` and `ImuCalibration` ([rig.rs](crates/kornia-sensors/src/rig.rs)), IMU samples, noise and `PreintegratedImu` ([imu.rs](crates/kornia-sensors/src/imu.rs)), the rig calibration file ([rig_calibration.rs](crates/kornia-sensors/src/rig_calibration.rs)), wheel types ([wheel.rs](crates/kornia-sensors/src/wheel.rs)) | caller's |
 | kornia-factors | [crates/kornia-factors/src/lib.rs](crates/kornia-factors/src/lib.rs) | none: residuals, Jacobians and information matrices. The caller owns states and solver. Preintegrated IMU factor ([inertial/preintegration.rs](crates/kornia-factors/src/inertial/preintegration.rs)), reprojection ([reprojection.rs](crates/kornia-factors/src/reprojection.rs)), relative pose ([relative_pose.rs](crates/kornia-factors/src/relative_pose.rs)), wheel odometry ([wheel_odometry.rs](crates/kornia-factors/src/wheel_odometry.rs)) | caller's |
-| kornia-slam | [crates/kornia-slam/src/lib.rs](crates/kornia-slam/src/lib.rs) | the runtime: `SlamSystem` (OrbSlam), `VioSystem` (Vio), the offline global VI-BA | see section 5 |
+| kornia-slam | [crates/kornia-slam/src/lib.rs](crates/kornia-slam/src/lib.rs) | the runtime: `SlamSystem` (OrbSlam), `VioSystem` (Vio), the offline global VI-BA | see section 6 |
 | kornia-slam-app | [apps/kornia-slam-app/src/main.rs](apps/kornia-slam-app/src/main.rs) | the CLI: run file, frame sources, pacing, output files, subcommands `offline-ba`, `session-build`, `session-slice`, `densify` | main thread |
 | eval scripts | [scripts/eval/README.md](scripts/eval/README.md) | EuRoC runs and scores (`run.sh`, `evaluate.py`, `score.py`) | separate processes |
 | LaMAria scripts | [scripts/lamaria/check.sh](scripts/lamaria/check.sh) | one-line CP score of a window or a trajectory; the Python reference rebuild in [scripts/lamaria/sd_ref](scripts/lamaria/sd_ref/README.md) | separate processes |
@@ -161,7 +161,9 @@ flowchart LR
 | map | [crates/kornia-slam/src/mapping/map/mod.rs](crates/kornia-slam/src/mapping/map/mod.rs) | keyframes, map points, IMU factors, world epoch (behind `Arc<Mutex<Map>>`) | shared |
 | loop closer | [crates/kornia-slam/src/loop_closure/closer.rs](crates/kornia-slam/src/loop_closure/closer.rs), [loop_closure/verification.rs](crates/kornia-slam/src/loop_closure/verification.rs), [loop_closure/episode.rs](crates/kornia-slam/src/loop_closure/episode.rs), [loop_closure/fusion.rs](crates/kornia-slam/src/loop_closure/fusion.rs) | bag-of-words database, acceptance history | main |
 | place recognition | [crates/kornia-slam/src/loop_closure/place_recognition.rs](crates/kornia-slam/src/loop_closure/place_recognition.rs) | keyframe database on the kornia-bow vocabulary | main |
-| pose graph | [crates/kornia-slam/src/loop_closure/graph/mod.rs](crates/kornia-slam/src/loop_closure/graph/mod.rs), [loop_closure/sparse_pgo.rs](crates/kornia-slam/src/loop_closure/sparse_pgo.rs) | graph built per solve | main, or `slam-loop-closing` |
+| pose graph | [crates/kornia-slam/src/graph/camera.rs](crates/kornia-slam/src/graph/camera.rs), [graph/sparse_pgo.rs](crates/kornia-slam/src/graph/sparse_pgo.rs) | graph built per solve | main, or `slam-loop-closing` |
+| range pose graph | [crates/kornia-slam/src/graph/mod.rs](crates/kornia-slam/src/graph/mod.rs) | body poses and [front-end](crates/kornia-slam/src/fusion/mod.rs) edges of any source, solved in f64; used by the fusion runner | the caller's |
+| depth clouds | [crates/kornia-slam/src/range3d/mod.rs](crates/kornia-slam/src/range3d/mod.rs) | `DepthToCloud`: a mask buffer; `level_mount`: none. Nothing in the app uses them yet | the caller's; the filter uses the current rayon pool |
 | loop solve worker | [crates/kornia-slam/src/loop_closure/worker.rs](crates/kornia-slam/src/loop_closure/worker.rs) | one solve in flight, result channel | `slam-loop-closing` (opt-in; default `Synchronous`) |
 | shutdown trajectory | [crates/kornia-slam/src/trajectory.rs](crates/kornia-slam/src/trajectory.rs) | frames re-anchored to their keyframe's final pose | main |
 | session recording | [crates/kornia-slam/src/mapping/session.rs](crates/kornia-slam/src/mapping/session.rs), file in [apps/kornia-slam-app/src/session.rs](apps/kornia-slam-app/src/session.rs) | keyframes, landmarks and IMU of the run (`--session-out`) | main |
@@ -225,7 +227,63 @@ flowchart LR
 - A refiner check on public data (`session-build` and `offline-ba` on EuRoC) is
   [#328](https://github.com/kornia/kornia-slam/issues/328).
 
-## 5. Threads and time budgets
+## 5. Range path: planar lidar, the runner and its loops
+
+This path does not need a camera. It is a library path today: no run file or app uses it yet. The
+example [carmen_slam.rs](crates/kornia-slam/examples/carmen_slam.rs) runs it on CARMEN logs and scores
+the relations.
+
+```mermaid
+flowchart LR
+    scan["2D scan, deskewed by the caller"] --> odo["PlanarOdometry"]
+    prior["motion prior: wheels, or GyroHeading"] --> odo
+    other["another front end"] -->|"keyframe, edge"| runner
+    odo -->|"FrontEndUpdate: keyframe, edge, health"| runner["FusionRunner: one PoseGraph"]
+    wheels["wheel motion"] -->|"edge between nodes"| runner
+    runner -->|"pose, map from odom"| caller["caller"]
+    runner -->|"LoopTask"| closer["LoopCloser, then the solve"]
+    closer -->|"LoopResult"| runner
+```
+
+| block | module path | state it owns | thread |
+|---|---|---|---|
+| front-end contract | [crates/kornia-slam/src/fusion/mod.rs](crates/kornia-slam/src/fusion/mod.rs) | none: types only. `Keyframe`, `Edge`, `Health`, `FrontEndUpdate` | caller's |
+| planar odometry | [crates/kornia-slam/src/planar/odometry.rs](crates/kornia-slam/src/planar/odometry.rs) | the map of the last scans, its likelihood grids, the stored keyframes | caller's; the matcher uses the current rayon pool |
+| recovery | [crates/kornia-slam/src/planar/recovery.rs](crates/kornia-slam/src/planar/recovery.rs) | none: how far to search, and when a match is not trusted | caller's |
+| loop closer | [crates/kornia-slam/src/planar/closer.rs](crates/kornia-slam/src/planar/closer.rs) | its grids | the task's |
+| runner | [crates/kornia-slam/src/fusion/runner.rs](crates/kornia-slam/src/fusion/runner.rs) | the lidar front end, the pose graph, the scans of all keyframes | caller's; `LoopTask::run` on any thread |
+| gyro heading | [crates/kornia-slam/src/planar/gyro.rs](crates/kornia-slam/src/planar/gyro.rs) | the gyro's bias and recent angles | caller's |
+| wheel and lidar calibration | [crates/kornia-slam/src/calibration/mod.rs](crates/kornia-slam/src/calibration/mod.rs) | `OnlineCalibration`: the latest motion pairs and the values in use. `WheelLidarSolver`: none | caller's; meant for a background thread |
+
+- Contract: a front end reports keyframes, and edges whose information comes from its sensor data
+  alone, zero where the data fixes nothing. The graph never reads sensor data.
+- The covariance of a planar match is not information: the matcher penalises poses away from the
+  motion prior and looks only inside its window. The information of an edge comes from a refinement
+  of the match on the scan alone.
+- Each sensor counts once. Two nodes that follow each other in time get one wheel edge, beside the
+  scan edge. Where the scan leaves a direction open, the lidar's pose rests on the wheels already;
+  the wheel edge then holds that pose. Wheels that disagree with the scan edge slipped, and their
+  covariance grows until it explains the difference.
+- `GyroHeading` makes a prior. It may be the runner's motion only while no other front end uses that
+  gyro, or the gyro would count twice.
+- A loop is looked for over the whole uncertainty of the pose, summed along the best chain of edges,
+  without a preference for the expected place. It is taken only if one place alone explains the last
+  scans, most returns lie on the old map, and the place agrees with the uncertainty. A pose more
+  uncertain than the widest search closes no loop. After each solve, a loop that the others
+  contradict is taken out.
+- The front end's own world never jumps. A correction moves the map from odom transform.
+- Lidar yaw, wheel radius, track width and clock offset are constants, solved from scan motion against
+  wheel motion. A value the drive did not show keeps its old value, with the reason. Online, a value
+  moves by a bounded step per keyframe. Nothing calls it from the planar front end yet.
+- Keyframes hold the scan in the laser frame, for loop closing and for a map rebuilt after a
+  correction. `PlanarOdometry` holds them until its caller drops them with `forget_keyframes_before`.
+  `FusionRunner` holds those of the whole drive, so its memory grows with it.
+- A scan that matches nowhere doubles the search window, up to 1 m and 45 degrees. If that finds
+  nothing, the health is `Lost` and no scan is added until a scan matches in one place only, or
+  until `reset`. All places along a corridor look alike, so a front end that is lost there stays lost
+  until a `reset`.
+
+## 6. Threads and time budgets
 
 ```mermaid
 flowchart TB
@@ -273,7 +331,7 @@ Budgets. Each line is a goal or a milestone exit line from [ROADMAP.md](ROADMAP.
 | LaMAria while recording | at most 4 cores (project rule) | not on-device yet |
 | LaMAria finalisation | within 10 % of the recording length on 2 cores, 10 of 10 sequences (L4, [#287](https://github.com/kornia/kornia-slam/issues/287)) | 0 of 10 |
 
-## 6. Configuration: run file to pipeline
+## 7. Configuration: run file to pipeline
 
 ```mermaid
 flowchart LR
@@ -320,6 +378,6 @@ flowchart LR
 | T1 Shared frontend | Vio flow frontend, flow shards, window solve speed | [odometry/frontend.rs](crates/kornia-slam/src/odometry/frontend.rs), [tracking/flow_tracker.rs](crates/kornia-slam/src/tracking/flow_tracker.rs), [tracking/flow_pool.rs](crates/kornia-slam/src/tracking/flow_pool.rs), [tracking/optical_flow.rs](crates/kornia-slam/src/tracking/optical_flow.rs), [odometry/linearize.rs](crates/kornia-slam/src/odometry/linearize.rs), [odometry/solve.rs](crates/kornia-slam/src/odometry/solve.rs) |
 | T2 Never-reset rig VIO | Vio window cameras, restart rule, first state, IMU interpolation, LaMAria source | [odometry/mod.rs](crates/kornia-slam/src/odometry/mod.rs), [odometry/window.rs](crates/kornia-slam/src/odometry/window.rs), [odometry/init.rs](crates/kornia-slam/src/odometry/init.rs), [rig.rs](crates/kornia-slam/src/rig.rs), [kornia-sensors imu.rs](crates/kornia-sensors/src/imu.rs), [source/lamaria.rs](apps/kornia-slam-app/src/source/lamaria.rs) |
 | T3 Refiner accuracy | global VI-BA problem, IMU edges, gauge, revisit factors | [mapping/global_vi_ba](crates/kornia-slam/src/mapping/global_vi_ba/mod.rs), [problem.rs](crates/kornia-slam/src/mapping/global_vi_ba/problem.rs), [imu_edges.rs](crates/kornia-slam/src/mapping/global_vi_ba/imu_edges.rs), [gauge.rs](crates/kornia-slam/src/mapping/global_vi_ba/gauge.rs) |
-| T4 Refiner on-device | session build, keyframe tracks, revisits, pose graph, refiner thread | [session_build.rs](apps/kornia-slam-app/src/session_build.rs), [mapping/session.rs](crates/kornia-slam/src/mapping/session.rs), [loop_closure/sparse_pgo.rs](crates/kornia-slam/src/loop_closure/sparse_pgo.rs), [densify.rs](apps/kornia-slam-app/src/densify.rs); Python blocks to replace in [sd_ref](scripts/lamaria/sd_ref/README.md) |
+| T4 Refiner on-device | session build, keyframe tracks, revisits, pose graph, refiner thread | [session_build.rs](apps/kornia-slam-app/src/session_build.rs), [mapping/session.rs](crates/kornia-slam/src/mapping/session.rs), [graph/sparse_pgo.rs](crates/kornia-slam/src/graph/sparse_pgo.rs), [densify.rs](apps/kornia-slam-app/src/densify.rs); Python blocks to replace in [sd_ref](scripts/lamaria/sd_ref/README.md) |
 | T5 Submission | trajectory files, scoring | [trajectory.rs](apps/kornia-slam-app/src/trajectory.rs), [scripts/lamaria/check.sh](scripts/lamaria/check.sh) |
 | T6 Docs and API | crate docs, this page, Python bindings (planned crate) | [kornia-slam lib.rs](crates/kornia-slam/src/lib.rs), [kornia-sensors lib.rs](crates/kornia-sensors/src/lib.rs), [kornia-factors lib.rs](crates/kornia-factors/src/lib.rs), [app main.rs](apps/kornia-slam-app/src/main.rs) |

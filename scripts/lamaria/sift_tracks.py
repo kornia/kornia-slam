@@ -11,9 +11,9 @@ def root(d):
     return np.sqrt(d).astype(np.float32)
 
 
-def image_paths(data, seq, ns, camera):
-    """The pinhole crop of `camera` within 1 ms of each stamp in ns."""
-    cam = f"{data}/{seq}/asl/{seq}/aria/cam{camera}"
+def image_paths(data, seq, ns, camera, folder="asl"):
+    """The image of `camera` within 1 ms of each stamp in ns: `asl` the pinhole crops, `asl_raw` the fisheye images."""
+    cam = f"{data}/{seq}/{folder}/{seq}/aria/cam{camera}"
     rows = [line.strip().split(",") for line in open(f"{cam}/data.csv") if line[0].isdigit()]
     stamps = np.array([int(r[0]) for r in rows])
     out = []
@@ -22,6 +22,50 @@ def image_paths(data, seq, ns, camera):
         assert abs(stamps[i] - t) <= 1_000_000, f"cam{camera} has no image at {t}"
         out.append(f"{cam}/data/{rows[i][1]}")
     return out
+
+
+class Fisheye624:
+    """Aria FISHEYE624 (projectaria FisheyeRadTanThinPrism): params f f cu cv k0..k5 p0 p1 s0..s3."""
+
+    def __init__(self, params):
+        p = np.asarray(params, float)
+        self.f, self.c, self.k, self.p, self.s = p[0], p[2:4], p[4:10], p[10:12], p[12:16]
+
+    def _tangential(self, xr):
+        r2 = (xr**2).sum(1)
+        uv = xr + 2 * (xr @ self.p)[:, None] * xr + r2[:, None] * self.p
+        return uv + np.c_[self.s[0] * r2 + self.s[1] * r2**2, self.s[2] * r2 + self.s[3] * r2**2]
+
+    def _radial(self, th):
+        return th * (1 + sum(k * th ** (2 * i + 2) for i, k in enumerate(self.k)))
+
+    def project(self, xyz):
+        ab = xyz[:, :2] / xyz[:, 2:3]
+        r = np.linalg.norm(ab, axis=1)
+        scale = np.where(r > 1e-9, self._radial(np.arctan(r)) / np.maximum(r, 1e-9), 1.0)
+        return self.f * self._tangential(ab * scale[:, None]) + self.c
+
+    def unproject(self, px, iters=20):
+        """Unit bearings: Newton on the tangential / thin-prism part, then on the radial polynomial. NaN for a
+        pixel outside the image of the front hemisphere, or where either part has no solution."""
+        uv = (px - self.c) / self.f
+        xr = uv.copy()
+        for _ in range(iters):
+            e, h = self._tangential(xr) - uv, 1e-7
+            jx = (self._tangential(xr + [h, 0]) - self._tangential(xr)) / h
+            jy = (self._tangential(xr + [0, h]) - self._tangential(xr)) / h
+            det = jx[:, 0] * jy[:, 1] - jy[:, 0] * jx[:, 1]
+            xr -= np.c_[jy[:, 1] * e[:, 0] - jy[:, 0] * e[:, 1], -jx[:, 1] * e[:, 0] + jx[:, 0] * e[:, 1]] / det[:, None]
+        rd = np.linalg.norm(xr, axis=1)
+        th = rd.copy()
+        for _ in range(iters):
+            h = 1e-7
+            th -= (self._radial(th) - rd) / ((self._radial(th + h) - self._radial(th)) / h)
+        solved = (rd <= self._radial(np.pi / 2)) & (np.abs(self._radial(th) - rd) < 1e-6)
+        solved &= np.linalg.norm(self._tangential(xr) - uv, axis=1) < 1e-6
+        th = np.where(solved, th, np.nan)
+        d = xr / np.maximum(rd, 1e-12)[:, None]
+        return np.c_[d * np.sin(th)[:, None], np.cos(th)]
 
 
 def orb_level(o):

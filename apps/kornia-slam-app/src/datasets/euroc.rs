@@ -336,7 +336,6 @@ pub fn read_camera_csv(csv: &Path, data_dir: &Path) -> Result<Vec<DatasetSample>
 #[derive(Debug, Clone)]
 pub struct EurocDataset {
     /// Base directory of the extracted dataset.
-    #[allow(dead_code)]
     pub root: std::path::PathBuf,
     /// Ordered left-camera (`cam0`) samples.
     pub left_samples: Vec<DatasetSample>,
@@ -361,6 +360,13 @@ impl EurocDataset {
     /// Opens the dataset from `<root>/mav0/cam0/data.csv`, also loading `cam1`
     /// when present.
     pub fn open(root: impl AsRef<Path>) -> Result<Self, DatasetError> {
+        let mut dataset = Self::open_sensors(root)?;
+        dataset.ground_truth = Self::load_ground_truth(&dataset.root);
+        Ok(dataset)
+    }
+
+    /// Frame playback needs the camera and IMU samples only.
+    pub(crate) fn open_sensors(root: impl AsRef<Path>) -> Result<Self, DatasetError> {
         let root = root.as_ref().to_path_buf();
         let left_calibration = Self::load_camera_calibration(&root, "cam0")?;
         let left_samples = Self::load_camera_samples(&root, "cam0")?;
@@ -376,7 +382,6 @@ impl EurocDataset {
             (None, Vec::new())
         };
 
-        let ground_truth = Self::load_ground_truth(&root);
         let imu_samples = Self::load_imu_samples(&root)?;
         let right_for_left =
             match_by_timestamp(&left_samples, &right_samples, STEREO_SYNC_TOLERANCE_SEC);
@@ -388,7 +393,7 @@ impl EurocDataset {
             right_samples,
             right_for_left,
             right_calibration,
-            ground_truth,
+            ground_truth: Vec::new(),
             imu_samples,
         })
     }
@@ -654,6 +659,22 @@ mod tests {
         assert_eq!(camera.k2, 0.07395907);
         assert_eq!(camera.p1, 0.00019359);
         assert_eq!(camera.p2, 1.76187114e-05);
+    }
+
+    #[test]
+    fn only_the_full_dataset_loads_ground_truth() {
+        let dir = TestDir::new("euroc-ground-truth");
+        write_minimal_euroc_tree(dir.path(), true);
+        let reference = dir.path().join("mav0/state_groundtruth_estimate0");
+        fs::create_dir_all(&reference).unwrap();
+        fs::write(reference.join("data.csv"), "2000000000,1,2,3,1,0,0,0\n").unwrap();
+
+        let dataset = EurocDataset::open(dir.path()).unwrap();
+        assert_eq!(dataset.ground_truth().len(), 1);
+        assert_eq!(dataset.ground_truth()[0].tz, 3.0);
+        let sensors = EurocDataset::open_sensors(dir.path()).unwrap();
+        assert!(sensors.ground_truth().is_empty());
+        assert_eq!(sensors.samples().len(), 1);
     }
 
     #[test]

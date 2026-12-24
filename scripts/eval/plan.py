@@ -74,9 +74,10 @@ def euroc_commands(name, p, tier, seqs):
 
 
 def lamaria_commands(name, p, tier, seqs):
-    cmds = [f"for s in {' '.join(seqs)}; do SEED=$SEEDS/$s.txt BIN={bin_} OUT=runs/{name}/{arm} "
-            f"scripts/lamaria/reproduce.sh $s | tail -n 1; done > {name}-{arm}.txt"
-            for arm, bin_ in (('base', '$BASE/target/release/kornia-slam'), ('head', 'target/release/kornia-slam'))]
+    # Each arm runs its own tree's reproduce.sh, which resolves the Python front stages next to itself.
+    cmds = [f"for s in {' '.join(seqs)}; do SEED=$SEEDS/$s.txt BIN={tree}target/release/kornia-slam "
+            f"OUT=runs/{name}/{arm} {tree}scripts/lamaria/reproduce.sh $s | tail -n 1; done > {name}-{arm}.txt"
+            for arm, tree in (('base', '$BASE/'), ('head', ''))]
     if tier == 'bit-identity':
         base, head = (f'runs/{name}/{arm}/{seqs[0]}/logs/offline-ba.log' for arm in ('base', 'head'))
         grep = "grep -h 'offline_ba. keyframes='"

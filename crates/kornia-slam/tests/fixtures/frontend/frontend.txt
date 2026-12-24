@@ -1,8 +1,8 @@
 keypoints 995
-keypoints_xy cd81fe0438771620
-descriptors a273da0b3cf7ce24
+keypoints_xy aa59612aca20a514
+descriptors cca69d4a3fd79bac
 octaves eb6ae65209217770
-stereo_matched 524
-u_right eab9a8b63d3e13a5
-depth 0a49af16ca7b9880
-colors 88bf41c28a8234cf
+stereo_matched 529
+u_right bbc2dc78d4d22848
+depth 1b6c49a7eec4f709
+colors 17398c1c4ff90a85

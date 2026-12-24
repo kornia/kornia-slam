@@ -10,12 +10,53 @@ written for users of the `kornia-slam` and `kornia-sensors` crates and the
 
 ## [Unreleased]
 
+**Rust 1.95.** The crates and the app need Rust 1.95 or newer, set by kornia-rs.
+
+**Wheel and lidar calibration.** `calibration` solves lidar yaw, wheel scale, track width and clock offset from a
+drive, offline or in bounded steps; a value the drive did not show stays, with the reason.
+
+**Lidar SLAM with loop closing.** `fusion::FusionRunner` runs the planar lidar front end, joins its keyframes
+and those of any other front end in one pose graph with an edge from the wheels, and closes loops with
+`planar::LoopCloser`. The search and the solve are a `LoopTask` for a background thread; each correction
+reports its size. The `carmen_slam` example runs all of it on CARMEN logs and scores the relations of Kümmerle
+et al. (2009).
+
+**Planar lidar odometry.** `planar::PlanarOdometry` matches a 2D scan against the recent ones, from a motion
+prior such as the wheels'. It refines every match below the grid cell,
+searches wider when the prior is uncertain or a scan matches nowhere, reports `Lost` when that fails, and
+restarts with `reset`. Every added scan is a `fusion::Keyframe`; `front_end_update` gives the result in the terms
+of the pose graph, with the information of the scan alone. `planar::GyroHeading` takes the heading of the motion
+from a gyro.
+
+**Pose graph for any sensor.** `graph::PoseGraph` holds body poses of any front end and edges between them, in
+f64. An edge may leave directions open, as a 2D lidar does, and carries a robust kernel of its own. The graph
+refuses to solve while a keyframe is free to move, and names it; `PoseGraph::uncertainty_of` gives the
+uncertainty of a keyframe relative to every other. `fusion` holds the types a front end reports in:
+`Keyframe`, `Edge`, `Health`, `FrontEndUpdate`. Nothing in the app uses it yet.
+
+**Clouds from a depth camera.** `range3d::DepthToCloud` turns depth images into clouds without flying pixels,
+judged by the noise of the sensor. `range3d::level_mount` corrects roll, pitch and height of the camera's mount
+by the floor that a cloud sees. Nothing in the app uses them yet.
+
 **Offline global VI-BA for whole recordings.** `offline-ba` refines a session written by the new
 `session-build` subcommand (tracks plus seed poses), and `densify` puts a pose on every tracker frame from
 the refined keyframes. New opt-in `offline_ba` knobs: gain-ratio damping, a conditioning gate, `fix_poses`,
 landmark work on N `threads`, and `lambda_min`, the floor of the LM damping (default `1e-9`, unchanged
 results; must lie in (0, 1e-3]). A floor near `1e-16`, Ceres' bound, lets the solver keep moving along
-low-curvature modes. Aria recordings now apply the factory IMU clock offsets with the rectification.
+low-curvature modes. `raw_fisheye_noise` (default `false`) reads sigmas and outlier thresholds in raw image
+pixels, for tracks measured on an equidistant fisheye image. Aria recordings now apply the factory IMU
+clock offsets with the rectification.
+
+**Outlier rounds in the offline VI-BA.** The solve drops observations by their error at its start poses, so a
+poor start drops good ones for good. With `offline_ba.outlier_rounds` above 1 (default `1`, unchanged
+results), each solve that did not fail then takes back every dropped observation within `outlier_px` of the
+solved states and runs both outlier stages again. `OfflineBaReport::later_rounds` says what came back. Code
+that builds `OfflineBaConfig` or `OfflineBaReport` without `..Default::default()` must add the new field.
+
+**Measured pixel noise and a fisheye focal in the offline VI-BA.** Two opt-in settings, both off by default.
+`offline_ba.measured_noise_last_round` weights the last outlier round by the reprojection noise measured on the
+round before, under a Cauchy kernel, instead of by 1 px. `offline_ba.calibration.camera_lens: Equidistant` lets
+the focal state scale the raw image of a fisheye lens, as heat does, instead of the rectified one.
 
 **Run counters in `[summary]`, and a per-frame trace.** Six counter groups now print one `[summary]` line
 each, only when the run file turns their stage on: `coast` (any non-default `tracking_loss` field), `reseed`

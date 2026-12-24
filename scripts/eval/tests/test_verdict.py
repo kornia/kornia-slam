@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 
 EVAL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -16,8 +17,9 @@ SLAM_HEAD = {'MH_01_easy': [0.047], 'MH_04_difficult': [0.190], 'V1_03_difficult
              'V2_03_difficult': [0.5323, 0.6273, 0.6328]}
 
 
-def jsonl(runs, status='ok'):
-    return ''.join(json.dumps({'seq': s, 'status': status, 'traj.txt': {'ate_se3_rmse': v}}) + '\n'
+def jsonl(runs, status='ok', wall=None):
+    extra = {} if wall is None else {'wall': wall}
+    return ''.join(json.dumps({'seq': s, 'status': status, 'traj.txt': {'ate_se3_rmse': v}, **extra}) + '\n'
                    for s, vs in runs.items() for v in vs)
 
 
@@ -78,9 +80,77 @@ class VerdictTest(unittest.TestCase):
     def test_bit_identity_fails_on_any_difference(self):
         base = 'R_11_5cp 0-ends cp_score=88.8405 exit=0\n'
         p = self.ab('lamaria-offline', base, base, '--tier', 'bit-identity')
+        self.assertEqual(p.returncode, 0, p.stdout)
         self.assertIn('| R_11_5cp | 88.84 (1) | 88.84 (1) | +0 | 0 | inside band |', p.stdout)
+        self.assertNotIn('sequence_3_17', p.stdout)
+        p = self.ab('lamaria-offline', base, '', '--tier', 'bit-identity')
+        self.assertIn('**FAIL** missing', self.row(p.stdout, 'R_11_5cp'))
         p = self.ab('lamaria-offline', base, 'R_11_5cp 0-ends cp_score=88.9 exit=0\n', '--tier', 'bit-identity')
         self.assertIn('**FAIL** differs', self.row(p.stdout, 'R_11_5cp'))
+
+    def measure(self, pipeline, *texts):
+        files = [self.file(f'm{i}', t) for i, t in enumerate(texts)]
+        return self.verdict('--measure', pipeline, *files, '--measured-on', 'test pin')
+
+    def test_measure_pools_series_and_floors_quiet_rows(self):
+        series = {'MH_01_easy': [0.050, 0.054, 0.0505], 'MH_04_difficult': [0.20, 0.25, 0.22],
+                  'V1_03_difficult': [0.10, 0.11, 0.105]}
+        p = self.measure('slam', jsonl({**series, 'V2_03_difficult': SLAM_BASE['V2_03_difficult']}, wall=300),
+                         jsonl({'V2_03_difficult': SLAM_HEAD['V2_03_difficult']}, wall=310))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        snippet = p.stdout[p.stdout.index('[pipelines.slam]'):]
+        table = tomllib.loads(snippet)['pipelines']['slam']
+        self.assertEqual(table['measured_on'], 'test pin')
+        seqs = table['sequences']
+        self.assertEqual(seqs['V2_03_difficult'], {'role': 'hard', 'band': 0.266, 'wall_s': 305})
+        self.assertEqual(seqs['MH_01_easy']['band'], 0.005)
+        self.assertEqual(seqs['MH_04_difficult']['band'], 0.05)
+        self.assertIn('6 run(s), spread 0.266', p.stdout)
+
+    def test_measure_without_enough_runs_keeps_the_band_and_fails(self):
+        p = self.measure('slam', jsonl({'MH_01_easy': [0.05, 0.06], 'V2_03_difficult': [0.7, 0.8, 0.6]}))
+        self.assertEqual(p.returncode, 1)
+        self.assertIn('MH_01_easy: 2 run(s)', p.stdout)
+        self.assertIn('needs 3 scored runs', p.stdout)
+        seqs = tomllib.loads(p.stdout[p.stdout.index('[pipelines.slam]'):])['pipelines']['slam']['sequences']
+        self.assertEqual(seqs['MH_01_easy']['band'], 0.0071)
+
+    def test_measure_keeps_a_failed_run_from_a_pooled_series(self):
+        good = {'MH_01_easy': [0.05, 0.06, 0.055], 'MH_04_difficult': [0.2, 0.21, 0.2],
+                'V1_03_difficult': [0.1, 0.11, 0.1], 'V2_03_difficult': [0.7, 0.8, 0.6]}
+        p = self.measure('slam', jsonl(good), jsonl({'MH_01_easy': [0.05, 0.06]})
+                         + jsonl({'MH_01_easy': [0.01]}, 'failed'))
+        self.assertEqual(p.returncode, 1)
+        self.assertIn('MH_01_easy: 6 run(s), spread -', p.stdout)
+        self.assertIn('a run failed', p.stdout)
+
+    def test_measure_refuses_a_diverged_run(self):
+        runs = {'MH_01_easy': [0.05, 0.06, 0.055], 'MH_04_difficult': [0.2, 0.21, 0.2],
+                'V1_03_difficult': [0.1, 0.1, 75.8], 'V2_03_difficult': [0.7, 0.8, 0.6]}
+        p = self.measure('slam', jsonl(runs, wall=400))
+        self.assertEqual(p.returncode, 1)
+        self.assertIn('a run diverged', p.stdout)
+        seqs = tomllib.loads(p.stdout[p.stdout.index('[pipelines.slam]'):])['pipelines']['slam']['sequences']
+        self.assertEqual(seqs['V1_03_difficult']['band'], 0.0183)
+
+    def test_measure_deterministic_pipeline_keeps_hand_set_bands(self):
+        line = '{} 0-ends cp_score={} exit=0\n'.format
+        seqs = ('R_11_5cp', 'sequence_1_20', 'sequence_3_17', 'sequence_4_10')
+        a = ''.join(line(s, 80) for s in seqs)
+        b = ''.join(line(s, 80.5 if s == 'sequence_3_17' else 80) for s in seqs)
+        p = self.measure('lamaria-offline', a, b)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn('sequence_3_17: 2 run(s), spread 0.5', p.stdout)
+        self.assertIn('NOT deterministic', p.stdout)
+        out = tomllib.loads(p.stdout[p.stdout.index('[pipelines.lamaria-offline]'):])
+        self.assertEqual(out['pipelines']['lamaria-offline']['sequences']['sequence_3_17']['band'], 10)
+
+    def test_ceil_sig(self):
+        sys.path.insert(0, EVAL)
+        from verdict import ceil_sig
+        self.assertEqual([ceil_sig(x) for x in (0, 0.3331, 0.0077, 0.004, 0.7983 - 0.5323, 12.31)],
+                         [0, 0.334, 0.0077, 0.004, 0.266, 12.4])
+
 
 if __name__ == '__main__':
     unittest.main()

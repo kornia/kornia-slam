@@ -8,11 +8,14 @@
 //! parallelism is never touched.
 
 mod conditioning;
+mod fisheye_focal;
 mod gauge;
 mod imu_edges;
 mod problem;
+mod readmission;
 mod reduced;
 mod report;
+mod reprojection_noise;
 mod revisit;
 #[cfg(test)]
 mod synthetic_walk;
@@ -24,6 +27,7 @@ use std::cell::{Cell, RefCell};
 use std::time::Instant;
 
 use kornia_3d::pose::Pose3d;
+use kornia_algebra::Vec3F64;
 use kornia_sensors::imu::{ImuNoise, PreintegratedImu};
 
 use super::ba::calibration_states::{Layout, PriorRow, offline_prior_rows};
@@ -70,6 +74,18 @@ pub struct OfflineBaConfig {
     /// First LM iteration (1-based) of the tight stage; a smaller
     /// `max_iterations` runs it on the last iteration.
     pub tighten_from_iteration: usize,
+    /// Times the solve runs through its two outlier stages. Before each round
+    /// after the first, every dropped observation within `outlier_px` of the
+    /// solved states comes back, so a poor start does not decide for good
+    /// which observations count. `max_iterations` bounds each round. A later
+    /// round that fails is undone, and the solve ends with the round before.
+    pub outlier_rounds: usize,
+    /// Weight the last outlier round's reprojection residuals by the noise
+    /// measured on the round before, under a Cauchy kernel at 2.385 sigma,
+    /// instead of by 1 px. Needs `outlier_rounds` of 2 or more: a poor start
+    /// first needs the wide kernel, under which a good observation far off
+    /// still moves the poses.
+    pub measured_noise_last_round: bool,
     /// Landmark damping floor, a fraction of its largest Hessian diagonal entry.
     pub landmark_damping_floor: f64,
     /// Hold every keyframe pose at its start: only landmarks, velocities,
@@ -86,6 +102,11 @@ pub struct OfflineBaConfig {
     /// online Huber; `None` keeps the Huber. A Cauchy loss, as in COLMAP-style
     /// bundle adjusters, bounds the pull of a mismatch where the Huber does not.
     pub reprojection_cauchy_px: Option<f64>,
+    /// The pixels were measured on an equidistant fisheye image of the same
+    /// focal and then written as pinhole pixels: sigmas and outlier
+    /// thresholds are raw image pixels, scaled per observation to the pinhole
+    /// pixels they cover at its angle from the axis.
+    pub raw_fisheye_noise: bool,
     /// IMU edge model in place of the preintegrated information and the
     /// session's gravity; `None` keeps them.
     pub imu_edge: Option<ImuEdgeModel>,
@@ -213,12 +234,15 @@ impl Default for OfflineBaConfig {
             outlier_px: 10.0,
             tight_outlier_px: 3.0,
             tighten_from_iteration: 8,
+            outlier_rounds: 1,
+            measured_noise_last_round: false,
             landmark_damping_floor: 0.01,
             fix_poses: false,
             export: OfflineExport::Solved,
             calibration: OfflineCalibrationConfig::default(),
             imu_noise: None,
             reprojection_cauchy_px: None,
+            raw_fisheye_noise: false,
             imu_edge: None,
             min_parallax_deg: 0.0,
             min_landmark_depth_m: 0.0,
@@ -230,6 +254,19 @@ impl Default for OfflineBaConfig {
             revisit_edges: None,
         }
     }
+}
+
+/// The lens a camera's focal state belongs to. Keypoints are measured on the
+/// rectified (pinhole) image in both cases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum CameraLens {
+    /// The focal scale zooms the rectified image.
+    #[default]
+    Pinhole,
+    /// A fisheye with the image radius `f·θ`: the focal scale zooms the raw
+    /// image, which bends the rectified one towards its edges. Heat does this.
+    Equidistant,
 }
 
 /// Calibration states the offline solve estimates; each is off when `None`.
@@ -245,6 +282,8 @@ pub struct OfflineCalibrationConfig {
     pub camera_rotation: Option<RotationSlicePrior>,
     /// Per camera, the focal scale relative to the factory focal.
     pub camera_focal: Option<FocalSlicePrior>,
+    /// The lens whose image `camera_focal` scales.
+    pub camera_lens: CameraLens,
     /// The symmetric gyro correction `ω ← (I + S) ω`, one for the recording.
     pub gyro_intrinsics: Option<GyroIntrinsicsPrior>,
 }
@@ -255,6 +294,7 @@ impl Default for OfflineCalibrationConfig {
             time_slices: 8,
             camera_rotation: None,
             camera_focal: None,
+            camera_lens: CameraLens::Pinhole,
             gyro_intrinsics: None,
         }
     }
@@ -274,9 +314,13 @@ pub struct OfflineBaReport {
     pub stop: OfflineStop,
     pub initial_cost: f64,
     pub final_cost: f64,
-    /// Observations dropped at `outlier_px`, and at `tight_outlier_px`.
+    /// Observations dropped at `outlier_px` before the first round
+    /// (`later_rounds` has the others'), and at `tight_outlier_px` in all.
     pub dropped_outlier: usize,
     pub dropped_tight_outlier: usize,
+    /// What each outlier round after the first started from.
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Vec::is_empty"))]
+    pub later_rounds: Vec<OutlierRound>,
     /// Landmarks the conditioning gate dropped (`min_parallax_deg`,
     /// `min_landmark_depth_m`).
     pub dropped_ill_conditioned: usize,
@@ -390,7 +434,10 @@ pub enum OfflineStop {
     NoDescent,
     /// `max_iterations` ran out.
     IterationCap,
-    /// The reduced system failed to factorise after the first iteration.
+    /// The reduced system failed to factorise after the first iteration of
+    /// the solve, or that of a later outlier round could not be set up. The
+    /// result is that of the last accepted step of the first round, or of the
+    /// round before the one that failed.
     FactorisationFailed,
 }
 
@@ -438,6 +485,24 @@ pub enum OfflineBaError {
     InvalidConfig(#[from] ConfigError),
 }
 
+/// The start of an outlier round after the first.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct OutlierRound {
+    /// LM iterations run before it.
+    pub after_iteration: usize,
+    /// Observations that came back, and those then past `outlier_px`.
+    pub readmitted: usize,
+    pub dropped_outlier: usize,
+    /// The measured reprojection noise (px at octave 0), when the round
+    /// switched to it.
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub noise_px: Option<f64>,
+    /// The cost before and after the observations and the weights changed.
+    pub cost_before: f64,
+    pub cost_after: f64,
+}
+
 /// Solves one global VI-BA over `session`, weighting each observation by its
 /// octave's pixel sigma (`visual`) and its stereo depth as the local VI-BA
 /// does. A keyframe the dump could not stamp is left out of the solve.
@@ -451,11 +516,15 @@ pub fn offline_visual_inertial_ba(
     let layout = Layout::offline(&config.calibration, session.rig.cameras.len());
     check_dimensions(session.keyframes.len(), &layout)?;
     let (mut problem, start) = Problem::new(session, visual, &layout)?;
+    problem.use_lens(config.calibration.camera_lens);
     if let Some(noise) = config.imu_noise {
         problem.noise = noise;
     }
     if let Some(scale_px) = config.reprojection_cauchy_px {
         problem.use_reprojection_cauchy(scale_px);
+    }
+    if config.raw_fisheye_noise {
+        problem.use_raw_fisheye_noise();
     }
     if let Some(magnitude) = config.imu_edge.and_then(|m| m.gravity_magnitude) {
         problem.gravity = problem.gravity * (magnitude / problem.gravity.length());
@@ -504,6 +573,7 @@ pub fn offline_visual_inertial_ba(
         phases: Cell::new(PhaseMs::default()),
         probe_at: Cell::new(None),
         probes: RefCell::new(Vec::new()),
+        last_moves: RefCell::new(Vec::new()),
     };
     let pims = imu.integrate_all(&edges, &start, &layout);
     report.imu_rot_whitened0 = imu.mean_rotation_whitened(&edges, &pims, &start);
@@ -511,6 +581,24 @@ pub fn offline_visual_inertial_ba(
     report.final_cost = report.initial_cost;
     report.initial_terms = solve.terms(&start, &pims);
     report.revisit0 = solve.revisit_stats(&start);
+    let finish = |state: &State, pims: &[PreintegratedImu], mut report: OfflineBaReport| {
+        report.phase_ms = solve.phases.get();
+        report.probes = solve.probes.borrow().clone();
+        report.final_terms = solve.terms(state, pims);
+        report.revisit = solve.revisit_stats(state);
+        report.imu_rot_whitened = imu.mean_rotation_whitened(&edges, pims, state);
+        report.record_bias_spans(state);
+        report.record_calibration(&layout, &state.calibration);
+        let body_poses = match config.export {
+            OfflineExport::Solved => problem.dump_body_poses(session, state),
+            OfflineExport::FactoryRig => problem.factory_rig_body_poses(session, state, &layout),
+        };
+        OfflineBaResult {
+            body_poses,
+            report,
+            landmark_costs: problem.landmark_costs(state, &layout),
+        }
+    };
     let (state, pims) = if solves {
         let revisit_pairs: Vec<(usize, usize)> = revisit
             .iter()
@@ -522,31 +610,39 @@ pub fn offline_visual_inertial_ba(
             &revisit_pairs,
             &observers,
         )?;
-        report.nnz_reduced = pattern.nnz();
-        report.nnz_factor = pattern.nnz_factor();
-        report.covisible_median = pattern.covisible_median();
-        let solved = solve.run(&pattern, start, pims, &mut report)?;
-        report.phase_ms = solve.phases.get();
-        report.probes = solve.probes.take();
+        report.record_pattern(&pattern);
+        let mut solved = solve.run(&pattern, start, pims, &mut report)?;
+        for round in 2..=config.outlier_rounds {
+            // Only the first round gets here with this stop.
+            if report.stop == OfflineStop::FactorisationFailed {
+                break;
+            }
+            let mut completed = finish(&solved.0, &solved.1, report.clone());
+            let measure = config.measured_noise_last_round && round == config.outlier_rounds;
+            let observers = solve.readmit(&mut solved.0, &solved.1, measure, &mut report);
+            let keyframes = solved.0.keyframes.len();
+            let pattern = Pattern::new(keyframes, &imu_pairs, &revisit_pairs, &observers);
+            #[cfg(test)]
+            let pattern = if FAIL_SETUP.get() {
+                Err(OfflineBaError::CholeskyFailed("injected".into()))
+            } else {
+                pattern
+            };
+            if let Ok(pattern) = &pattern {
+                report.record_pattern(pattern);
+                solved = solve.run(pattern, solved.0, solved.1, &mut report)?;
+            }
+            // A round that fails is undone, its counters and costs included.
+            if pattern.is_err() || report.stop == OfflineStop::FactorisationFailed {
+                completed.report.stop = OfflineStop::FactorisationFailed;
+                return Ok(completed);
+            }
+        }
         solved
     } else {
         (start, pims)
     };
-    report.final_terms = solve.terms(&state, &pims);
-    report.revisit = solve.revisit_stats(&state);
-    report.imu_rot_whitened = imu.mean_rotation_whitened(&edges, &pims, &state);
-    report.record_bias_spans(&state);
-    report.record_calibration(&layout, &state.calibration);
-    let body_poses = match config.export {
-        OfflineExport::Solved => problem.dump_body_poses(session, &state),
-        OfflineExport::FactoryRig => problem.factory_rig_body_poses(session, &state, &layout),
-    };
-    let landmark_costs = problem.landmark_costs(&state, &layout);
-    Ok(OfflineBaResult {
-        body_poses,
-        report,
-        landmark_costs,
-    })
+    Ok(finish(&state, &pims, report))
 }
 
 impl OfflineBaConfig {
@@ -563,6 +659,14 @@ impl OfflineBaConfig {
             self.min_landmark_depth_m,
         )
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The iteration of the whole solve from which every factorisation fails.
+    static FAIL_FROM: Cell<usize> = const { Cell::new(usize::MAX) };
+    /// Whether the system of every later outlier round fails to set up.
+    static FAIL_SETUP: Cell<bool> = const { Cell::new(false) };
 }
 
 /// The session's revisit edges and their weights.
@@ -586,6 +690,8 @@ struct Solve<'s, 'a> {
     /// With `trace`, the iteration whose linearization is probed.
     probe_at: Cell<Option<usize>>,
     probes: RefCell<Vec<StepProbe>>,
+    /// With `trace`, the keyframe position changes of the last accepted step.
+    last_moves: RefCell<Vec<Vec3F64>>,
 }
 
 /// An accepted step: the new state, its integrations when they changed
@@ -763,8 +869,50 @@ impl Solve<'_, '_> {
         dropped
     }
 
-    /// Levenberg-Marquardt from `state`: observations past `outlier_px` were
-    /// dropped before, those past `tight_outlier_px` go from
+    /// Starts another outlier round at `state`: dropped observations within
+    /// `outlier_px` come back, the start's gates run again, and the gauge and
+    /// `report.final_cost` follow. With `measure`, the weights first change to
+    /// the noise of the observations that `state` was solved from. Returns the
+    /// new observers, whose pattern the round needs.
+    fn readmit(
+        &self,
+        state: &mut State,
+        pims: &[PreintegratedImu],
+        measure: bool,
+        report: &mut OfflineBaReport,
+    ) -> Vec<Vec<usize>> {
+        let (problem, threshold) = (self.problem, self.config.outlier_px);
+        let noise_px = measure
+            .then(|| problem.measured_noise_px(state, self.layout))
+            .flatten();
+        if let Some(sigma_px) = noise_px {
+            problem.use_measured_noise(sigma_px);
+        }
+        let mut round = OutlierRound {
+            after_iteration: report.iteration_ms.len(),
+            readmitted: problem.readmit(state, self.layout, threshold),
+            noise_px,
+            cost_before: report.final_cost,
+            ..OutlierRound::default()
+        };
+        round.dropped_outlier = problem.drop_outliers(state, self.layout, threshold);
+        let gated = self
+            .config
+            .drop_ill_conditioned(problem, state, self.layout);
+        report.dropped_ill_conditioned += gated.landmarks;
+        let observers = problem.observers();
+        let gauge = problem.gauge_anchors(self.imu_pairs, &observers, state);
+        report.components = gauge.len();
+        *self.gauge.borrow_mut() = gauge;
+        report.final_cost = self.cost(state, pims);
+        round.cost_after = report.final_cost;
+        report.later_rounds.push(round);
+        observers
+    }
+
+    /// Levenberg-Marquardt from `state`, whose cost is `report.final_cost`:
+    /// observations past `outlier_px` were dropped before, those past
+    /// `tight_outlier_px` go from
     /// `tighten_from_iteration` on (visloc's two stages), or from the last
     /// iteration, or once the solve stops before then: the tight stage
     /// always runs.
@@ -776,11 +924,12 @@ impl Solve<'_, '_> {
         report: &mut OfflineBaReport,
     ) -> Result<(State, Vec<PreintegratedImu>), OfflineBaError> {
         let config = self.config;
-        let mut cost = report.initial_cost;
+        let mut cost = report.final_cost;
+        // Iterations of the rounds before.
+        let before = report.iteration_ms.len();
         let mut damping = Damping::start(config.lambda_update, config.lambda_min);
         let mut tightened = false;
         let mut stop = OfflineStop::IterationCap;
-        let mut previous_moves = Vec::new();
         for iteration in 1..=config.max_iterations {
             let started = Instant::now();
             // The last iteration at the latest, so every budget has a tight solve.
@@ -792,9 +941,15 @@ impl Solve<'_, '_> {
             };
             report.dropped_per_iteration.push(dropped);
             let mut trials = 0;
-            let probe = config.trace && iteration % trace::PROBE_EVERY == 0;
-            self.probe_at.set(probe.then_some(iteration));
+            let probe = config.trace && (before + iteration).is_multiple_of(trace::PROBE_EVERY);
+            self.probe_at.set(probe.then_some(before + iteration));
             let step = self.iterate(pattern, &state, &pims, cost, &mut damping, &mut trials);
+            #[cfg(test)]
+            let step = if before + iteration < FAIL_FROM.get() {
+                step
+            } else {
+                Err(OfflineBaError::CholeskyFailed("injected".into()))
+            };
             report.trials_per_iteration.push(trials);
             report
                 .iteration_ms
@@ -809,25 +964,25 @@ impl Solve<'_, '_> {
                     gain,
                     model,
                 ))) => {
-                    report.iterations = iteration;
+                    report.iterations = before + iteration;
                     report.accepted_steps += 1;
                     let decrease = (cost - candidate_cost) / cost.max(f64::MIN_POSITIVE);
                     if config.trace {
                         let (step, moves) = trace::step_size(&state, &candidate);
                         let (active, past, share) = self.knee_share(&candidate);
                         report.trace.push(IterationTrace {
-                            iteration,
+                            iteration: before + iteration,
                             lambda: accepted_at,
                             gain,
                             actual_decrease: cost - candidate_cost,
                             model_decrease: model,
                             step,
-                            position_cos_previous: trace::cosine(&moves, &previous_moves),
+                            position_cos_previous: trace::cosine(&moves, &self.last_moves.borrow()),
                             active_observations: active,
                             past_knee_observations: past,
                             past_knee_cost_share: share,
                         });
-                        previous_moves = moves;
+                        self.last_moves.replace(moves);
                     }
                     state = candidate;
                     cost = candidate_cost;
@@ -844,7 +999,8 @@ impl Solve<'_, '_> {
                     )
                 }
                 Ok(None) => (true, OfflineStop::NoDescent),
-                Err(error) if iteration == 1 => return Err(error),
+                // A later round starts from solved poses, which are kept.
+                Err(error) if before + iteration == 1 => return Err(error),
                 Err(_) => {
                     stop = OfflineStop::FactorisationFailed;
                     break;
@@ -951,8 +1107,8 @@ impl Solve<'_, '_> {
                         || linearization.landmark_steps(lambda, &dx, &dc),
                     );
                     let candidate = linearization.state.retracted(&dx, &dl, &dc);
-                    // A mirrored focal (`1 + s <= 0`) can still lower the cost.
-                    if !candidate.calibration.is_admissible(self.layout) {
+                    // A focal that mirrors the image can still lower the cost.
+                    if !self.problem.admits(&candidate.calibration, self.layout) {
                         damping.refuse();
                         continue;
                     }

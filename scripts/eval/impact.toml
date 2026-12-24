@@ -5,7 +5,7 @@
 #                 LaMAria through reproduce.sh on one control (offline-ba cost line and CP score)
 #   full-ab       plan.py --defaults-change or a shipped preset: every sequence, base vs head binary
 # A band is the largest spread across repeated runs of one binary, at least `floor`; re-measure it
-# after a dependency bump. Wall times: seconds per run of one arm on 2 cores.
+# after a dependency bump (verdict.py --measure). Wall times: seconds per run of one arm on 2 cores.
 
 [pipelines.vio]
 check = "euroc"
@@ -17,13 +17,13 @@ metric = "ate_se3_rmse"
 better = "lower"
 runs = 3
 floor = 0.005
-measured_on = "kornia-slam 8240e30 (kornia-rs 4414701b), bin md5 4ec07f61, 3 runs, 2026-12-13"
+measured_on = "kornia-slam 8240e30 (kornia-rs 4414701b), bin md5 4ec07f61, 6 runs in two series, 2026-12-13"
 
 [pipelines.vio.sequences]
 MH_01_easy = { role = "control", band = 0.0077, wall_s = 184 }
 MH_04_difficult = { role = "hard", band = 0.0195, wall_s = 101 }
-V1_03_difficult = { role = "hard", band = 0.005, wall_s = 108 }
-V2_03_difficult = { role = "hard", band = 0.0435, wall_s = 117 }
+V1_03_difficult = { role = "hard", band = 0.0079, wall_s = 108 }
+V2_03_difficult = { role = "hard", band = 0.114, wall_s = 117 }
 
 [pipelines.slam]
 check = "euroc"

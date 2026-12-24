@@ -67,6 +67,11 @@ The PR shape gate (`pr_shape.py --check dataset`) wants a `### <pipeline> (<tier
 planned pipeline and only `Result: pass` lines; paste one verdict per pipeline. The golden
 fingerprint covers an EuRoC pipeline at bit-identity, so write that part by hand from the
 `golden_verdict.py` output (`### vio (bit-identity)`, the verdict line, then `Result: pass`).
+After a dependency bump, run each EuRoC pipeline 3 times with one binary and re-derive its bands
+with `verdict.py --measure <pipeline> <score files>`. It prints the pipeline's sequence table for
+`impact.toml`. Several files pool into one spread, such as two series of the same binary. A row
+whose spread is above its median holds a diverged run, so it gets no band. LaMAria runs once per
+arm, so its bands stay hand-set, and `--measure` only reports any spread as non-determinism.
 
 ## Output keys
 
