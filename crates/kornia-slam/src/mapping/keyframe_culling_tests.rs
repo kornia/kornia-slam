@@ -5,6 +5,7 @@ use crate::mapping::ba::{
 use crate::mapping::map::tests::{assert_map_consistent, test_frame_with_pose};
 use crate::mapping::map::{ImuFactor, MapInsertion};
 use crate::mapping::map::{Keyframe, LandmarkSeed, Map, ObservationKey};
+use crate::trajectory::{KeyframeAnchoredTrajectory, KeyframePoses};
 use kornia_3d::camera::PinholeCamera;
 use kornia_3d::pose::Pose3d;
 use kornia_algebra::Mat3F64;
@@ -183,6 +184,53 @@ fn visual_ba_runs_on_the_culled_map() {
     assert!(!result.keyframe_corrections.is_empty());
     assert!(result.map_points_updated > 0);
     assert_map_consistent(&map);
+}
+
+/// Every keyframe is the reference of one frame, a loop correction then moves
+/// each keyframe 2 cm more than the one before, and a cull removes three of
+/// them: each frame keeps its recorded offset from its keyframe's last pose,
+/// which only the cull-time link knows. Without it the frame on 11, two
+/// keyframes after the surviving 3, is the worst, 4 cm off.
+#[test]
+fn frames_on_culled_keyframes_follow_a_loop_correction_before_the_cull() {
+    let poses = |map: &Map| {
+        let of = |kf: &Keyframe| (kf.frame.idx, kf.frame.pose_world_to_cam);
+        KeyframePoses::new(map.keyframes().iter().map(of), map.world_scale())
+    };
+    let mut map = culling_fixture();
+    let recorded = poses(&map);
+    let offset = Pose3d::new(Mat3F64::IDENTITY, Vec3F64::new(0.02, 0.0, 0.01));
+    let mut trajectory = KeyframeAnchoredTrajectory::default();
+    for id in IDS {
+        let frame = offset.compose(&recorded.get(id).unwrap());
+        trajectory.record(id as i64, &frame, Some(id), &recorded);
+    }
+
+    let drifted = IDS.map(|id| recorded.get(id).unwrap());
+    let mut corrected = drifted;
+    for (slot, pose) in corrected.iter_mut().enumerate() {
+        pose.translation.x += 0.02 * slot as f64;
+    }
+    map.apply_pose_graph_correction(&IDS, &drifted, &corrected)
+        .unwrap();
+    let before = poses(&map);
+    let removed = cull_redundant_keyframes(&mut map, &enabled(), None, None).removed;
+    assert_eq!(removed, vec![7, 11, 19]);
+
+    let worst = |trajectory: &KeyframeAnchoredTrajectory| {
+        let (written, unanchored) = trajectory.final_poses(&poses(&map));
+        assert_eq!(unanchored, 0);
+        let error = |(id, pose): &(i64, Pose3d)| {
+            let expected = offset.compose(&before.get(*id as usize).unwrap());
+            (pose.translation - expected.translation).length()
+        };
+        written.iter().map(error).fold(0.0, f64::max)
+    };
+    let stale = worst(&trajectory);
+    trajectory.record_cull(&removed, &before);
+    let fixed = worst(&trajectory);
+    assert!((stale - 0.04).abs() < 1e-12, "{stale} m");
+    assert!(fixed < 1e-12, "{fixed} m");
 }
 
 #[test]
