@@ -570,8 +570,20 @@ impl<D: Descriptor> LoopAcceptance<D> {
                 .observe(query_order, candidate_order, edge.clone());
             return match decision {
                 LoopEpisodeDecision::Ready { representative, .. } => {
-                    self.counters.loop_episodes_ready += 1;
-                    Some(representative)
+                    if self.ready_representative_still_accepted(
+                        map,
+                        &representative,
+                        &edge,
+                        gravity,
+                        kf_idx,
+                        candidate.kf_idx,
+                        outcome,
+                    ) {
+                        self.counters.loop_episodes_ready += 1;
+                        Some(representative)
+                    } else {
+                        None
+                    }
                 }
                 held => {
                     self.counters.loop_episode_holds += 1;
@@ -584,6 +596,64 @@ impl<D: Descriptor> LoopAcceptance<D> {
             };
         }
         None
+    }
+
+    /// Re-checks an earlier episode representative against the current map and
+    /// odometry gate before accepting it into the pose graph.
+    #[allow(clippy::too_many_arguments)]
+    fn ready_representative_still_accepted(
+        &mut self,
+        map: &Map<D>,
+        representative: &VerifiedLoopEdge,
+        current_edge: &VerifiedLoopEdge,
+        gravity: Option<Vec3F64>,
+        kf_idx: usize,
+        candidate_kf_idx: usize,
+        outcome: &mut LoopClosingOutcome,
+    ) -> bool {
+        if !self.odometry_gate.is_enabled() || representative == current_edge {
+            return true;
+        }
+        let order_of = |idx: usize| {
+            map.keyframes()
+                .iter()
+                .position(|keyframe| keyframe.frame.idx == idx)
+        };
+        let correction = order_of(representative.query_kf_idx)
+            .zip(order_of(representative.candidate_kf_idx))
+            .and_then(|(query_order, candidate_order)| {
+                loop_correction(map, query_order, candidate_order, representative, gravity)
+                    .map(|correction| (query_order, candidate_order, correction))
+            });
+        let Some((query_order, candidate_order, correction)) = correction else {
+            outcome.gate_messages.push(format!(
+                "[loop-reject] kf={kf_idx} candidate={candidate_kf_idx} stage=odometry_gate representative={}~{} outside map",
+                representative.query_kf_idx, representative.candidate_kf_idx,
+            ));
+            self.episode_tracker.clear_ready();
+            return false;
+        };
+        let proposal = LoopProposal {
+            edge: representative,
+            correction,
+            query_order,
+            candidate_order,
+        };
+        match self
+            .odometry_gate
+            .decide(&proposal, &mut outcome.gate_messages)
+        {
+            GateDecision::Reject(reason) => {
+                outcome.gate_messages.push(format!(
+                    "[loop-reject] kf={kf_idx} candidate={candidate_kf_idx} stage=odometry_gate representative={}~{} {reason}",
+                    representative.query_kf_idx, representative.candidate_kf_idx,
+                ));
+                self.episode_tracker.clear_ready();
+                self.counters.loop_odometry_rejects += 1;
+                false
+            }
+            GateDecision::Accept | GateDecision::Hold => true,
+        }
     }
 
     /// Drops the loops whose keyframes left the map, as a reset or a keyframe removal leaves

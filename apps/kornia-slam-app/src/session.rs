@@ -452,6 +452,16 @@ mod tests {
         assert!(write_report(Path::new("/dev/full"), &report).is_err());
     }
 
+    /// A solve of one round reports nothing about later ones.
+    #[test]
+    fn a_report_names_later_rounds_only_when_they_ran() {
+        let mut report = OfflineBaReport::default();
+        let json = |r: &OfflineBaReport| serde_json::to_string(r).unwrap();
+        assert!(!json(&report).contains("later_rounds"));
+        report.later_rounds.push(Default::default());
+        assert!(json(&report).contains("later_rounds"));
+    }
+
     /// A EuRoC stamp reaches the trajectory exactly: through f64 seconds it
     /// came back 256 ns off.
     #[test]

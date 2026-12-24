@@ -73,7 +73,6 @@ impl KannalaBrandtCalibration {
 #[derive(Debug, Clone)]
 pub struct HiltiDataset {
     /// Base directory of the extracted sequence.
-    #[allow(dead_code)]
     pub root: PathBuf,
     /// Ordered `cam0` image samples.
     pub cam0_samples: Vec<DatasetSample>,
@@ -111,6 +110,16 @@ impl HiltiDataset {
         data_root: impl AsRef<Path>,
         calibration: impl AsRef<Path>,
     ) -> Result<Self, DatasetError> {
+        let mut dataset = Self::open_sensors(data_root, calibration)?;
+        dataset.ground_truth = read_optional_ground_truth(&dataset.root)?;
+        Ok(dataset)
+    }
+
+    /// Open the sensor stream without requiring a valid reference trajectory.
+    pub(crate) fn open_sensors(
+        data_root: impl AsRef<Path>,
+        calibration: impl AsRef<Path>,
+    ) -> Result<Self, DatasetError> {
         let root = data_root.as_ref().to_path_buf();
         let calibration = calibration.as_ref().to_path_buf();
 
@@ -120,7 +129,6 @@ impl HiltiDataset {
 
         let cam0_samples = read_image_samples(&root, "cam0")?;
         let imu_samples = read_optional_imu_samples(&root)?;
-        let ground_truth = read_optional_ground_truth(&root)?;
 
         Ok(Self {
             root,
@@ -128,7 +136,7 @@ impl HiltiDataset {
             imu_samples,
             cam0_calibration,
             t_cam0_imu,
-            ground_truth,
+            ground_truth: Vec::new(),
         })
     }
 
@@ -656,6 +664,29 @@ cam1:
 
         assert_eq!(dataset.ground_truth().len(), 1);
         assert_eq!(dataset.ground_truth()[0].tz, 3.0);
+    }
+
+    #[test]
+    fn playback_ignores_malformed_ground_truth_but_the_dataset_reports_it() {
+        use crate::source::hilti::{FrameWindow, HiltiSource};
+
+        let dir = TestDir::new("hilti-playback");
+        let calibration = write_calibration(dir.path());
+        write_camera(dir.path(), "cam0", "1000000000,1000000000.png\n");
+        let reference = dir.path().join("state_groundtruth_estimate0");
+        fs::create_dir_all(&reference).unwrap();
+        fs::write(reference.join("data.csv"), "1000000000,1.0\n").unwrap();
+
+        assert!(matches!(
+            HiltiDataset::open(dir.path(), &calibration),
+            Err(DatasetError::Parse(_))
+        ));
+        let window = FrameWindow {
+            start_frame: 0,
+            max_frames: 1,
+        };
+        let source = HiltiSource::open(dir.path(), &calibration, window, false, false).unwrap();
+        assert_eq!(source.dataset_len(), 1);
     }
 
     #[test]

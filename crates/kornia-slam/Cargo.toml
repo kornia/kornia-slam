@@ -43,5 +43,13 @@ name = "vio"
 harness = false
 required-features = ["bench"]
 
+[[bench]]
+name = "planar"
+harness = false
+
+[[bench]]
+name = "posegraph"
+harness = false
+
 [package.metadata.docs.rs]
 features = ["serde"]

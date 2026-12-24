@@ -19,8 +19,9 @@ with the refined on-device trajectory:** a real-time pose from our tracker, refi
 background global visual-inertial BA in the same process, with a pose for every image.
 
 - The board has no mean column. We rank by the mean of the five challenge scores. The top mean was
-  81.1 on 2026-12-03. On 2026-12-08 it is 81.2 (Ariadne-S), computed from the board.
-- Top 3 is an intermediate milestone (L5). Third place on 2026-12-08: 78.3 (Sinanju).
+  81.2 on 2026-12-08. On 2026-12-16 it is 81.5 (Ariadne-S), computed from the board.
+- Top 3 is an intermediate milestone (L5). Third place on 2026-12-16: 80.1
+  (slopvib+RGB+bridge and Ariadne-M are within 0.1 of each other). It was 78.3 on 2026-12-08.
 - **EuRoC** is the regression gate and the proving ground for mechanisms that LaMAria shares.
   Milestone M1 (fair Basalt's sum, real time) is on the critical path, because the patch frontend
   is shared. M2 and M3 (every sequence at fair Basalt, then at half of it) stay as goals but rank
@@ -33,19 +34,21 @@ the test set. The two are not directly comparable.
 
 | challenge | local sequences | local CP (VI-BA, arm FE) | board best per challenge | board top entry by mean (Ariadne-S) | local minus board best |
 |---|---|---:|---:|---:|---:|
-| Short | sequence_1_19, sequence_1_20 | 86.15 | 91.5 (Sinanju) | 90.9 | −5.4 |
-| Medium | none yet ([#305](https://github.com/kornia/kornia-slam/issues/305)) | not measured | 82.9 (Ariadne-M) | 80.6 | — |
-| Long | sequence_3_17, sequence_3_18 | 41.90 | 79.6 (Ariadne-M) | 79.3 | −37.7 |
-| Low light | sequence_4_10, sequence_4_11 | 42.16 | 90.7 (Ariadne-S) | 90.7 | −48.5 |
-| Moving platform | sequence_5_11 only | 70.64 | 64.6 (Ariadne-S) | 64.6 | +6.0 |
-| **mean** | | not complete | | **81.2** | |
+| Short | sequence_1_19, sequence_1_20 | 86.98 | 94.0 (CalibNeuralSLAM) | 90.2 | −7.0 |
+| Medium | none yet ([#305](https://github.com/kornia/kornia-slam/issues/305)) | not measured | 84.9 (CalibNeuralSLAM) | 82.7 | — |
+| Long | sequence_3_17, sequence_3_18 | 61.43 | 83.3 (CalibNeuralSLAM) | 81.5 | −21.9 |
+| Low light | sequence_4_10, sequence_4_11 | 47.38 | 89.6 (Sinanju) | 89.1 | −42.2 |
+| Moving platform | sequence_5_11 only | 70.46 | 70.2 (slopvib+RGB+bridge) | 64.1 | +0.3 |
+| **mean** | | not complete | | **81.5** | |
 
-- Board numbers read on 2026-12-08. The best per challenge comes from different entries.
-- Arm FE is the VI-BA on main with revisit edges (local mean 65.23 on 10 sequences, STATUS.md).
-  Without revisit edges (mean 64.47) the challenge means are Short 85.0, Long 42.4, Low light 38.9,
+- Board numbers read on 2026-12-16; the plot below still uses 2026-12-08 and our scores before #400. The best per challenge comes from different entries.
+- Arm FE is the VI-BA on main with revisit edges (local mean 69.66 on 10 sequences, STATUS.md).
+  Before #400 (mean 65.23), without revisit edges (64.47), the challenge means are Short 85.0, Long 42.4, Low light 38.9,
   Moving platform 70.7.
 - **Long and Low light are the gap.** Medium is not measured. The scored chain still uses Python
   seeds and tracks, so it is not on-device yet.
+- Why we are behind, ranked: [STATUS.md](STATUS.md), "What separates us from the leaders". In
+  short: raw fisheye input, correct matches over time, the starting trajectory, then the gyro model.
 
 ![LaMAria by challenge: local score against the board's best entry](docs/img/status/challenges.png)
 
@@ -76,10 +79,10 @@ issue states its data tier, check command, numeric pass line, what blocks it, an
 
 | track | what | issues | exit line |
 |---|---|---|---|
-| **T0 Open the work** | reproduction, runners, eval scripts, setup guide | [#286](https://github.com/kornia/kornia-slam/issues/286), [#302](https://github.com/kornia/kornia-slam/issues/302), [#301](https://github.com/kornia/kornia-slam/issues/301), [#292](https://github.com/kornia/kornia-slam/issues/292), [#305](https://github.com/kornia/kornia-slam/issues/305), [#327](https://github.com/kornia/kornia-slam/issues/327), [#328](https://github.com/kornia/kornia-slam/issues/328), [PR #281](https://github.com/kornia/kornia-slam/pull/281), [PR #229](https://github.com/kornia/kornia-slam/pull/229) | a second checkout reproduces R_11_5cp at 88.99 ± 0.5 and the EuRoC VIO row |
+| **T0 Open the work** | reproduction, runners, eval scripts, setup guide | [#286](https://github.com/kornia/kornia-slam/issues/286), [#302](https://github.com/kornia/kornia-slam/issues/302), [#301](https://github.com/kornia/kornia-slam/issues/301), [#292](https://github.com/kornia/kornia-slam/issues/292), [#305](https://github.com/kornia/kornia-slam/issues/305), [#327](https://github.com/kornia/kornia-slam/issues/327), [#328](https://github.com/kornia/kornia-slam/issues/328), [PR #281](https://github.com/kornia/kornia-slam/pull/281), [PR #229](https://github.com/kornia/kornia-slam/pull/229) | a second checkout reproduces R_11_5cp at 87.34 ± 0.5 and the EuRoC VIO row |
 | **T1 Shared frontend** | the patch tracker and its speed | [#299](https://github.com/kornia/kornia-slam/issues/299), [#303](https://github.com/kornia/kornia-slam/issues/303), [#308](https://github.com/kornia/kornia-slam/issues/308), [#311](https://github.com/kornia/kornia-slam/issues/311), [#312](https://github.com/kornia/kornia-slam/issues/312), [#313](https://github.com/kornia/kornia-slam/issues/313), [#316](https://github.com/kornia/kornia-slam/issues/316), [#304](https://github.com/kornia/kornia-slam/issues/304) | EuRoC M1: sum under 1.198 timestamp-paced on 2 cores, no more late frames than Basalt |
 | **T2 Never-reset rig VIO** | raw fisheye, lens-model window cameras, rest start | [#290](https://github.com/kornia/kornia-slam/issues/290), [#325](https://github.com/kornia/kornia-slam/issues/325), [#300](https://github.com/kornia/kornia-slam/issues/300), [#214](https://github.com/kornia/kornia-slam/issues/214), [#248](https://github.com/kornia/kornia-slam/issues/248) | one segment on the 9 local sequences without a moving platform; seed CP on R_11_5cp ≥ 61; frontend ≤ 20 ms on one core |
-| **T3 Refiner accuracy** | Long and Low light: start basin, yaw-rate mode, bias model, dark images | [#289](https://github.com/kornia/kornia-slam/issues/289), [#288](https://github.com/kornia/kornia-slam/issues/288), [#322](https://github.com/kornia/kornia-slam/issues/322), [#323](https://github.com/kornia/kornia-slam/issues/323), [#324](https://github.com/kornia/kornia-slam/issues/324), [#249](https://github.com/kornia/kornia-slam/issues/249), [#68](https://github.com/kornia/kornia-slam/issues/68) | L1: local mean ≥ 68.5 with sequence_1_20 and R_11_5cp within 2 of today; then Long ≥ 65 and Low light ≥ 60 |
+| **T3 Refiner accuracy** | Long and Low light: raw fisheye input, start basin, yaw-rate mode, gyro model, dark images | [#289](https://github.com/kornia/kornia-slam/issues/289), [#288](https://github.com/kornia/kornia-slam/issues/288), [#322](https://github.com/kornia/kornia-slam/issues/322), [#323](https://github.com/kornia/kornia-slam/issues/323), [#324](https://github.com/kornia/kornia-slam/issues/324), [#249](https://github.com/kornia/kornia-slam/issues/249), [#68](https://github.com/kornia/kornia-slam/issues/68), [#394](https://github.com/kornia/kornia-slam/issues/394) | L1: local mean ≥ 68.5 with sequence_1_20 and R_11_5cp within 2 of today; then Long ≥ 65 and Low light ≥ 60 |
 | **T4 Refiner on-device** | Rust tracks, Rust revisits and pose graph, background thread, time budget | [#306](https://github.com/kornia/kornia-slam/issues/306), [#307](https://github.com/kornia/kornia-slam/issues/307), [#166](https://github.com/kornia/kornia-slam/issues/166), [#291](https://github.com/kornia/kornia-slam/issues/291), [#287](https://github.com/kornia/kornia-slam/issues/287), [kornia-rs #1588](https://github.com/kornia/kornia-rs/issues/1588) | L2: the same scores from one process, no Python; L4: finalisation ≤ 10 % of the recording on 2 cores |
 | **T5 Submission** | per-challenge scoring, Moving platform, uploads | [#305](https://github.com/kornia/kornia-slam/issues/305), [#78](https://github.com/kornia/kornia-slam/issues/78), [#326](https://github.com/kornia/kornia-slam/issues/326) | L3: first Short submission; L5: top 3; L6: #1 |
 | **T6 Docs and API** | architecture, API docs, Python API | [ARCHITECTURE.md](ARCHITECTURE.md), [#336](https://github.com/kornia/kornia-slam/issues/336), [#333](https://github.com/kornia/kornia-slam/issues/333), [#334](https://github.com/kornia/kornia-slam/issues/334), [#335](https://github.com/kornia/kornia-slam/issues/335), [#330](https://github.com/kornia/kornia-slam/issues/330) | ARCHITECTURE.md on `main`; `cargo doc` clean with `missing_docs`; `pip install kornia-slam` runs EuRoC VIO from Python |
@@ -96,8 +99,8 @@ touches the code".
 | L2 | the same scores from one process, no Python: each challenge within 3 of L1 |
 | L3 | first test-set submission, Short challenge, accepted by the evaluator |
 | L4 | finalisation within 10 % of the recording on 2 cores, 10 of 10 sequences |
-| L5 | top 3: category mean above third place (78.3 on 2026-12-08) |
-| L6 | #1: category mean above the top entry (81.2 on 2026-12-08) |
+| L5 | top 3: category mean above third place (80.1 on 2026-12-16) |
+| L6 | #1: category mean above the top entry (81.5 on 2026-12-16) |
 
 ### Order
 

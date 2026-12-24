@@ -5,6 +5,7 @@ use std::fmt;
 use kornia_sensors::imu::ImuBias;
 
 use super::problem::State;
+use super::reduced::Pattern;
 use super::{CostTerms, OfflineBaReport, OfflineStop};
 use crate::mapping::ba::calibration_states::{Calibration, Layout};
 
@@ -22,6 +23,13 @@ impl OfflineStop {
 }
 
 impl OfflineBaReport {
+    /// The size of the reduced system the solve runs on.
+    pub(super) fn record_pattern(&mut self, pattern: &Pattern) {
+        self.nnz_reduced = pattern.nnz();
+        self.nnz_factor = pattern.nnz_factor();
+        self.covisible_median = pattern.covisible_median();
+    }
+
     /// The accel and gyro bias spans of the solved keyframes; 0 without any.
     pub(super) fn record_bias_spans(&mut self, state: &State) {
         let span = |of: fn(&ImuBias) -> [f64; 3]| {
@@ -114,6 +122,22 @@ impl fmt::Display for OfflineBaReport {
             "[offline_ba] components={} covis_median={} nnz_m={} nnz_l={}",
             self.components, self.covisible_median, self.nnz_reduced, self.nnz_factor
         )?;
+        for (k, r) in self.later_rounds.iter().enumerate() {
+            write!(
+                f,
+                "[offline_ba] round={} after_iteration={} readmitted={} dropped_outlier={} cost_before={:.6e} cost_after={:.6e}",
+                k + 2,
+                r.after_iteration,
+                r.readmitted,
+                r.dropped_outlier,
+                r.cost_before,
+                r.cost_after
+            )?;
+            if let Some(sigma) = r.noise_px {
+                write!(f, " noise_px={sigma:.4}")?;
+            }
+            writeln!(f)?;
+        }
         if self.dropped_ill_conditioned > 0 {
             writeln!(
                 f,
