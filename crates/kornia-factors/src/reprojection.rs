@@ -66,7 +66,7 @@ impl AnchoredLandmark {
         }
         let d = *point_h * (1.0 / distance);
         let denominator = 1.0 + d.z;
-        (denominator > 1e-9).then(|| Self {
+        (denominator > 1e-9).then_some(Self {
             bearing: [d.x / denominator, d.y / denominator],
             inverse_distance: 1.0 / distance,
         })
