@@ -940,7 +940,11 @@ mod windowed_flow {
     /// `flow` on `WindowedU8` with an 11 px window, its other kernel knobs
     /// kept.
     fn windowed(flow: FlowConfig) -> SystemConfig {
-        let mut config = config(CameraSelection::Stereo, false, LoopClosingMode::Disabled);
+        windowed_with(CameraSelection::Stereo, flow)
+    }
+
+    fn windowed_with(cameras: CameraSelection, flow: FlowConfig) -> SystemConfig {
+        let mut config = config(cameras, false, LoopClosingMode::Disabled);
         let PipelineDefinition::OrbSlam(orb) = &mut config.pipeline else {
             unreachable!()
         };
@@ -1246,6 +1250,234 @@ mod windowed_flow {
         assert_eq!(system.tracker.followed_baseline(), landmarks);
         system.adopt_landmarks();
         assert_eq!(system.tracker.tracks(), &tracks[..], "adopted once");
+    }
+
+    /// A keyframe on a raw fisheye primary keeps a raw pixel for the feature
+    /// whose virtual-pinhole pixel differs from it. Adoption must seed the
+    /// track at the raw pixel so it matches the flow tracker's pixel space.
+    #[test]
+    fn adoption_seeds_raw_pixels_on_a_fisheye_primary() {
+        use crate::mapping::map::{Keyframe, LandmarkSeed, Map, ObservationKey};
+
+        let rig = SensorRig::from_cameras(vec![kornia_sensors::RigCamera::primary(
+            crate::rig::tests::aria_lens(),
+            IMAGE_SIZE,
+        )])
+        .unwrap();
+        let mut system =
+            SlamSystem::build(windowed_with(CameraSelection::Mono, adopting()), rig).unwrap();
+        let point = Vec3F64::new(0.0, 0.0, 5.0);
+        let mut keyframe = frame_seeing_points(0, Pose3d::IDENTITY, &[point]);
+        let virtual_pixel = keyframe.features.keypoints_xy[0];
+        let raw_pixel = [virtual_pixel[0] + 40.0, virtual_pixel[1] + 25.0];
+        keyframe.keypoints_raw = vec![raw_pixel];
+        let mut map = Map::new();
+        map.insert_keyframe(Keyframe::from_frame(keyframe)).unwrap();
+        map.insert_landmark(LandmarkSeed {
+            position: point,
+            color: [0; 3],
+            reference: ObservationKey {
+                keyframe_idx: 0,
+                feature_idx: 0,
+            },
+        })
+        .unwrap();
+        *system.map.lock().unwrap() = map;
+        system.state.last_keyframe_idx = Some(0);
+        system.next_frame_idx = 2;
+
+        let image = Image::from_size_val(IMAGE_SIZE, 128u8).unwrap();
+        system.prepare_flow(&[&image], 0);
+        system.prepare_flow(&[&image], 1);
+        system.adopt_landmarks();
+
+        let tracks = system.tracker.tracks();
+        assert_eq!(tracks.len(), 1, "the keyframe landmark is adopted once");
+        assert_eq!(
+            tracks[0].pixel(),
+            raw_pixel,
+            "adoption must seed the raw pixel, not the virtual-pinhole pixel {virtual_pixel:?}"
+        );
+    }
+
+    /// A landmark carried from an older keyframe starts in raw fisheye pixels,
+    /// not at the virtual-pinhole projection of the same world point. The point
+    /// sits 50 degrees off axis, where the two projections are far apart.
+    #[test]
+    fn carried_landmarks_start_at_raw_fisheye_pixels() {
+        let size = ImageSize {
+            width: 640,
+            height: 480,
+        };
+        let rig = SensorRig::from_cameras(vec![kornia_sensors::RigCamera::primary(
+            crate::rig::tests::aria_lens(),
+            size,
+        )])
+        .unwrap();
+        let system = SlamSystem::build(
+            windowed_with(CameraSelection::Mono, FlowConfig::default()),
+            rig,
+        )
+        .unwrap();
+        let point = Vec3F64::new(
+            5.0 * 50f64.to_radians().sin(),
+            0.0,
+            5.0 * 50f64.to_radians().cos(),
+        );
+        let raw = system.rig.primary().model.project(&point).unwrap();
+        let pinhole = system.camera.project_to_pixel(&point, 1e-6).unwrap();
+        let start = system
+            .landmark_start_pixel(
+                0,
+                &Pose3d::IDENTITY,
+                &point,
+                [pinhole.x as f32, pinhole.y as f32],
+            )
+            .expect("the primary camera has a start pixel");
+
+        let separation = ((raw.x - pinhole.x).powi(2) + (raw.y - pinhole.y).powi(2)).sqrt();
+        assert!(
+            separation > 10.0,
+            "raw ({:.1}, {:.1}) and pinhole ({:.1}, {:.1}) projections must be far apart",
+            raw.x,
+            raw.y,
+            pinhole.x,
+            pinhole.y
+        );
+        let error = ((start[0] - raw.x as f32).powi(2) + (start[1] - raw.y as f32).powi(2)).sqrt();
+        assert!(
+            error < 0.01,
+            "carried start {start:?} must be the raw pixel ({:.1}, {:.1}), not the pinhole pixel ({:.1}, {:.1})",
+            raw.x,
+            raw.y,
+            pinhole.x,
+            pinhole.y
+        );
+    }
+
+    /// A landmark of an older kept keyframe is adopted through the carried
+    /// branch, not at its own keyframe's frame, and lands at the raw pixel.
+    /// The point sits 50 degrees off axis, where the raw and virtual-pinhole
+    /// projections are far apart, so tracking from the pinhole pixel cannot
+    /// land on the raw template.
+    #[test]
+    fn carried_adoption_from_an_older_keyframe_tracks_the_raw_pixel() {
+        use crate::mapping::map::{Keyframe, LandmarkSeed, Map, ObservationKey};
+
+        let size = ImageSize {
+            width: 640,
+            height: 480,
+        };
+        let rig = SensorRig::from_cameras(vec![kornia_sensors::RigCamera::primary(
+            crate::rig::tests::aria_lens(),
+            size,
+        )])
+        .unwrap();
+        let mut system =
+            SlamSystem::build(windowed_with(CameraSelection::Mono, adopting()), rig).unwrap();
+        let point = Vec3F64::new(
+            5.0 * 50f64.to_radians().sin(),
+            0.0,
+            5.0 * 50f64.to_radians().cos(),
+        );
+        let raw = system.rig.primary().model.project(&point).unwrap();
+        let pinhole = system.camera.project_to_pixel(&point, 1e-6).unwrap();
+        let separation = ((raw.x - pinhole.x).powi(2) + (raw.y - pinhole.y).powi(2)).sqrt();
+        assert!(
+            separation > 10.0,
+            "raw ({:.1}, {:.1}) and pinhole ({:.1}, {:.1}) projections must be far apart",
+            raw.x,
+            raw.y,
+            pinhole.x,
+            pinhole.y
+        );
+        let raw_pixel = [raw.x as f32, raw.y as f32];
+        let mut keyframe = frame_seeing_points(0, Pose3d::IDENTITY, &[point]);
+        keyframe.keypoints_raw = vec![raw_pixel];
+        let mut map = Map::new();
+        map.insert_keyframe(Keyframe::from_frame(keyframe)).unwrap();
+        map.insert_landmark(LandmarkSeed {
+            position: point,
+            color: [0; 3],
+            reference: ObservationKey {
+                keyframe_idx: 0,
+                feature_idx: 0,
+            },
+        })
+        .unwrap();
+        *system.map.lock().unwrap() = map;
+        system.state.last_keyframe_idx = Some(0);
+        system.state.pose_world_to_cam = Pose3d::IDENTITY;
+        system.next_frame_idx = 3;
+
+        let image = synthetic_pair(640, 480, 0).1;
+        system.prepare_flow(&[&image], 0);
+        system.rig_flow.as_mut().unwrap().keep_keyframe().unwrap();
+        system.prepare_flow(&[&image], 1);
+        system.prepare_flow(&[&image], 2);
+        system.adopt_landmarks();
+
+        let tracks = system.tracker.tracks();
+        assert_eq!(tracks.len(), 1, "the older keyframe landmark is adopted");
+        let error = ((tracks[0].pixel()[0] - raw_pixel[0]).powi(2)
+            + (tracks[0].pixel()[1] - raw_pixel[1]).powi(2))
+        .sqrt();
+        assert!(
+            error < 0.5,
+            "carried track {:?} must land at the raw pixel {raw_pixel:?} (error {error})",
+            tracks[0].pixel()
+        );
+    }
+
+    /// A carried landmark of a secondary camera with no rig view has no
+    /// start pixel to project to, so nothing is adopted from it.
+    #[test]
+    fn carried_landmark_without_rig_view_adopts_nothing() {
+        use crate::tracking::flow_config::{ForwardBackward, GyroGuess, KltRetry, TrackRefill};
+
+        let mut system =
+            SlamSystem::build(windowed_with(CameraSelection::Mono, adopting()), mono_rig())
+                .unwrap();
+        let settings = RigFlowSettings {
+            threads: 1,
+            window: 11,
+            predicted: (0, 8),
+            unpredicted: (0, 8),
+            epsilon: 0.01,
+            retry: KltRetry::Off,
+            forward_backward: ForwardBackward::Off,
+            refill: TrackRefill::Enabled {
+                per_camera: 48,
+                min_spacing_px: 23.0,
+                refill_below: 0.8,
+                border_px: 9,
+            },
+            gyro_guess: GyroGuess::Off,
+            refill_cameras: RefillCameras::RoundRobin,
+        };
+        let camera = RigFlowCamera {
+            camera: camera(),
+            camera_from_primary: None,
+        };
+        let mut flow = RigFlow::new(settings, vec![camera.clone(), camera]).unwrap();
+        let image = textured(0);
+        let mut timings = crate::tracking::timings::TrackingTimings::default();
+        flow.prepare(&[&image, &image], 0, &mut timings).unwrap();
+        flow.keep_keyframe().unwrap();
+        flow.prepare(&[&image, &image], 1, &mut timings).unwrap();
+        system.rig_flow = Some(flow);
+
+        let carried = system.carry_landmark(
+            0,
+            1,
+            [100.0, 100.0],
+            &Pose3d::IDENTITY,
+            &Vec3F64::new(0.0, 0.0, 5.0),
+        );
+        assert_eq!(
+            carried, None,
+            "without a rig view for camera 1 no start pixel exists"
+        );
     }
 
     /// Frame `k` of a camera sliding sideways one pixel a frame over a
