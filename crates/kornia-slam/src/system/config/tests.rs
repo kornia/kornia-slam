@@ -759,7 +759,7 @@ fn frontend_and_keyframe_settings_are_range_checked() {
     for px in [0.0, -1.0, f64::NAN, f64::INFINITY] {
         assert_eq!(
             parallax(Some(px)).as_deref(),
-            Some("keyframes.insertion.Parallax.min_parallax_px"),
+            Some("keyframes.insertion.min_parallax_px"),
             "parallax {px}"
         );
     }
@@ -2696,6 +2696,13 @@ mod ron_files {
         assert!(matches!(
             parse_error(
                 "(version: 1, pipeline: OrbSlam((keyframes: (insertion: FrameBased, min_parallax_px: None))))",
+            ),
+            ron::Error::Message(message)
+                if message == "keyframes.insertion and legacy keyframes.min_parallax_px are ambiguous"
+        ));
+        assert!(matches!(
+            parse_error(
+                "(version: 1, pipeline: OrbSlam((keyframes: (insertion: Parallax(min_parallax_px: 12.0), min_parallax_px: Some(10.0)))))",
             ),
             ron::Error::Message(message)
                 if message == "keyframes.insertion and legacy keyframes.min_parallax_px are ambiguous"

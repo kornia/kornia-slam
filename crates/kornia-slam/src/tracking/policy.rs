@@ -1,5 +1,16 @@
 //! Policies controlling keyframe insertion and short tracking-loss recovery.
 
+/// The criterion that earns a keyframe after the standard safety checks.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+pub enum KeyframeInsertionStrategy {
+    /// Preserve the default frame-based insertion behavior.
+    FrameBased,
+    /// Insert once rotation-compensated parallax reaches this threshold in pixels.
+    Parallax { min_parallax_px: f64 },
+}
+
 /// Keyframe insertion heuristics.
 ///
 /// The defaults are the frame-count policy: a keyframe at least every
@@ -13,17 +24,6 @@
 /// buffers (and rescans) every sample of the stop and then bridges it with
 /// one IMU edge. [`SlamSystem::build`](crate::system::SlamSystem::build)
 /// refuses an inertial system with neither bound.
-/// The criterion that earns a keyframe after the standard safety checks.
-#[derive(Debug, Clone, Copy, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
-pub enum KeyframeInsertionStrategy {
-    /// Preserve the default frame-based insertion behavior.
-    FrameBased,
-    /// Insert once rotation-compensated parallax reaches this threshold.
-    Parallax { min_parallax_px: f64 },
-}
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct KeyframePolicy {
@@ -331,7 +331,6 @@ impl Default for KeyframePolicyCompat {
 #[cfg(feature = "serde")]
 #[derive(Default)]
 struct InsertionField {
-    present: bool,
     value: Option<KeyframeInsertionStrategy>,
 }
 
@@ -342,7 +341,6 @@ impl<'de> serde::Deserialize<'de> for InsertionField {
         D: serde::Deserializer<'de>,
     {
         Ok(Self {
-            present: true,
             value: Some(KeyframeInsertionStrategy::deserialize(deserializer)?),
         })
     }
@@ -351,8 +349,7 @@ impl<'de> serde::Deserialize<'de> for InsertionField {
 #[cfg(feature = "serde")]
 #[derive(Default)]
 struct LegacyParallaxField {
-    present: bool,
-    value: Option<f64>,
+    value: Option<Option<f64>>,
 }
 
 #[cfg(feature = "serde")]
@@ -362,8 +359,7 @@ impl<'de> serde::Deserialize<'de> for LegacyParallaxField {
         D: serde::Deserializer<'de>,
     {
         Ok(Self {
-            present: true,
-            value: Option::<f64>::deserialize(deserializer)?,
+            value: Some(Option::<f64>::deserialize(deserializer)?),
         })
     }
 }
@@ -377,27 +373,16 @@ impl<'de> serde::Deserialize<'de> for KeyframePolicy {
         use serde::de::Error as _;
 
         let compat = KeyframePolicyCompat::deserialize(deserializer)?;
-        let insertion = match (compat.insertion, compat.min_parallax_px) {
-            (InsertionField { present: true, .. }, LegacyParallaxField { present: true, .. }) => {
+        let insertion = match (compat.insertion.value, compat.min_parallax_px.value) {
+            (Some(_), Some(_)) => {
                 return Err(D::Error::custom(
                     "keyframes.insertion and legacy keyframes.min_parallax_px are ambiguous",
                 ));
             }
-            (
-                InsertionField {
-                    value: Some(insertion),
-                    ..
-                },
-                _,
-            ) => insertion,
-            (
-                InsertionField { present: false, .. },
-                LegacyParallaxField {
-                    value: Some(min_parallax_px),
-                    ..
-                },
-            ) => KeyframeInsertionStrategy::Parallax { min_parallax_px },
-            (InsertionField { present: false, .. }, _) => KeyframeInsertionStrategy::FrameBased,
+            (Some(insertion), _) => insertion,
+            (None, Some(Some(min_parallax_px))) => {
+                KeyframeInsertionStrategy::Parallax { min_parallax_px }
+            }
             _ => KeyframeInsertionStrategy::FrameBased,
         };
         Ok(Self {
