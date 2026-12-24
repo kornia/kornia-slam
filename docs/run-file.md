@@ -304,6 +304,7 @@ What the system does while tracking is lost. `TrackingLossConfig`. Opt-in: the d
 | `outlier_px` | f64 | `10.0` | Observations above this reprojection error (px) are dropped; above 0. |
 | `tight_outlier_px` | f64 | `3.0` | The tighter threshold used from `tighten_from_iteration` on; above 0 and at most `outlier_px`. |
 | `tighten_from_iteration` | usize | `8` | First LM iteration (1-based) of the tight stage; at least 1. |
+| `outlier_rounds` | usize | `1` | Times the solve runs through its two outlier stages. Before each round after the first, every dropped observation within `outlier_px` of the solved states comes back. `max_iterations` bounds each round. If the first iteration of the solve does not factorise, the solve is an error. If the first round fails later, the solve ends at its last accepted poses; if a later round fails, or its system cannot be set up, that round is undone and the result is that of the round before (`stop=factorisation_failed` in both cases). At least 1. |
 | `landmark_damping_floor` | f64 | `0.01` | Landmark damping floor, a fraction of its largest Hessian diagonal entry; in `(0, 1]`. |
 | `fix_poses` | bool | `false` | Hold every keyframe pose at its start; only landmarks, velocities, biases and calibration states move. |
 | `export` | `Solved` or `FactoryRig` | `Solved` | Which body poses the solve returns. `FactoryRig`: body poses that give the primary camera's solved pose under the factory extrinsic, for an evaluator that composes body poses with the factory rig. |
@@ -314,6 +315,7 @@ What the system does while tracking is lost. `TrackingLossConfig`. Opt-in: the d
 | `calibration.gyro_intrinsics` | optional `(sigma)` | none | The symmetric gyro correction `ω ← (I + S) ω`, one for the recording. |
 | `imu_noise` | optional struct of four noise densities | none | IMU noise of the solve in place of the session's. A loose bias walk absorbs a slow scale error, so a recording-level solve may want tighter walks than the datasheet's. Fields as in `Vio`'s `Explicit` noise. |
 | `reprojection_cauchy_px` | optional f64 | none | Cauchy scale (px at octave 0) on the reprojection term in place of the online Huber. Above 0. |
+| `raw_fisheye_noise` | bool | `false` | The session's pixels come from an equidistant fisheye image of the same focal, written as pinhole pixels. Sigmas and outlier thresholds then count raw image pixels, so a wide-angle observation is not over-weighted. |
 | `imu_edge` | optional struct | none | An IMU edge model in place of the preintegrated information and the session's gravity. Parts, each off when `None`: `bias_chunk_sec`, `chunk_walk: (gyro, accel)`, `whitening: (rotation, velocity, position)` with each an `(a, b)` pair, and `gravity_magnitude`. |
 | `min_parallax_deg` | f64 | `0.0` | Landmarks whose active rays span less than this angle lose every observation; `0` is off; at least 0. |
 | `min_landmark_depth_m` | f64 | `0.0` | Landmarks nearer than this along the axis of any active view lose every observation; `0` is off; at least 0. |
