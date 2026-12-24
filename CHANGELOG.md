@@ -53,6 +53,11 @@ results), each solve that did not fail then takes back every dropped observation
 solved states and runs both outlier stages again. `OfflineBaReport::later_rounds` says what came back. Code
 that builds `OfflineBaConfig` or `OfflineBaReport` without `..Default::default()` must add the new field.
 
+**Measured pixel noise and a fisheye focal in the offline VI-BA.** Two opt-in settings, both off by default.
+`offline_ba.measured_noise_last_round` weights the last outlier round by the reprojection noise measured on the
+round before, under a Cauchy kernel, instead of by 1 px. `offline_ba.calibration.camera_lens: Equidistant` lets
+the focal state scale the raw image of a fisheye lens, as heat does, instead of the rectified one.
+
 **Run counters in `[summary]`, and a per-frame trace.** Six counter groups now print one `[summary]` line
 each, only when the run file turns their stage on: `coast` (any non-default `tracking_loss` field), `reseed`
 (`tracking_loss.reseed.keep_inertial`), `relocalization` (non-default `tracking_loss.relocalization` or

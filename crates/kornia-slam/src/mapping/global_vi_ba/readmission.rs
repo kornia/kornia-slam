@@ -5,6 +5,7 @@
 use kornia_3d::pose::{Pose3d, triangulate_n_view_linear};
 use kornia_algebra::{SO3F64, Vec2F64, Vec3F64};
 
+use super::fisheye_focal;
 use super::problem::{Observation, Problem, State};
 use crate::mapping::ba::calibration_states::Layout;
 
@@ -59,7 +60,7 @@ impl Problem<'_> {
                 let pose = self
                     .view_pose(obs, state, layout)
                     .compose(&world_from_first);
-                let pixel = Vec2F64::new(obs.pixel[0], obs.pixel[1]);
+                let pixel = self.pinhole_pixel(obs, state, layout);
                 (pixel, self.projection_matrix(obs, &pose, state, layout))
             })
             .unzip();
@@ -71,6 +72,20 @@ impl Problem<'_> {
             pose.transform_point(&point).z > 0.0
         };
         (finite && list.iter().all(in_front)).then_some(point)
+    }
+
+    /// The pixel of `obs` as the factory lens would have it.
+    fn pinhole_pixel(&self, obs: &Observation, state: &State, layout: &Layout) -> Vec2F64 {
+        let Some(s) = self.fisheye_focal(obs, state, layout) else {
+            return Vec2F64::new(obs.pixel[0], obs.pixel[1]);
+        };
+        let camera = &self.cameras[obs.camera];
+        let [x, y] = fisheye_focal::unseen(
+            s,
+            (obs.pixel[0] - camera.cx) / camera.fx,
+            (obs.pixel[1] - camera.cy) / camera.fy,
+        );
+        Vec2F64::new(camera.fx * x + camera.cx, camera.fy * y + camera.cy)
     }
 
     /// World to the camera that made `obs`, its rotation offset included.
@@ -96,9 +111,7 @@ impl Problem<'_> {
         layout: &Layout,
     ) -> [f64; 12] {
         let camera = &self.cameras[obs.camera];
-        let scale = layout
-            .focal_at(obs.camera, self.slices[obs.keyframe])
-            .map_or(1.0, |column| 1.0 + state.calibration.values[column]);
+        let scale = self.focal_scale(obs, state, layout);
         let r = pose.rotation.to_cols_array();
         let t = pose.translation.to_array();
         let row = |i: usize| [r[i], r[3 + i], r[6 + i], t[i]];
