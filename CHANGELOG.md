@@ -10,6 +10,11 @@ written for users of the `kornia-slam` and `kornia-sensors` crates and the
 
 ## [Unreleased]
 
+**LaMAria offline chain: new default settings.** `scripts/lamaria/offline-ba.ron.in` now solves in three outlier
+rounds, weights the images by their measured noise in the last one, scales the raw fisheye image with the focal
+state, and holds the accelerometer bias walk at a tenth of the calibration. The mean score of nine local sequences
+rises from 68.1 to 79.2. A solve takes longer. The defaults of the binary do not change.
+
 **Rust 1.95.** The crates and the app need Rust 1.95 or newer, set by kornia-rs.
 
 **Wheel and lidar calibration.** `calibration` solves lidar yaw, wheel scale, track width and clock offset from a
