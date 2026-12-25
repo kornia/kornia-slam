@@ -68,12 +68,30 @@ These are the defaults the roadmap uses. A maintainer can change them on the tra
 - **EuRoC role:** regression gate and proving ground. M1 stays on the critical path. M2 and M3
   rank behind every LaMAria step. Fair Basalt is the EuRoC reference.
 - **OrbSlam (SLAM column) items:** kept open under `lane:slam`, off the goal path, reviewed at
-  lower priority. Nothing a contributor already holds is closed.
+  lower priority. Nothing a contributor already holds is closed. Since 2026-12-25 no new OrbSlam
+  feature starts (next section).
 - **Rules:** see [Rules](#rules).
+
+## One motion estimator (2026-12-25)
+
+**One estimator takes whichever sensors the robot has: cameras, IMU, wheels, lidar or a depth camera.
+Every sensor is optional, the IMU too.** It is the `pipeline: Vio` window, made general. The plan, with a
+pass line for each step, is [#426](https://github.com/kornia/kornia-slam/issues/426) (track T7).
+
+- Each sensor counts once. If one fails, the others carry the position on.
+- `pipeline: OrbSlam` is removed at the end, after everything that only it has today has a new home or is
+  dropped by a written decision.
+- Kept from `OrbSlam`: loops found by camera, and finding the position again after a loss. Both read what a
+  keyframe holds: its own points and descriptors.
+- Dropped with `OrbSlam`: the persistent map of points. The pose graph remembers the places.
+- The shared pose graph stays behind the estimator and closes the loops.
+
+![One motion estimator with optional sensors: what works today, what only OrbSlam has, what is missing](docs/img/status/one-estimator.png)
 
 ## VIO task: the tracks
 
-Seven tracks, ranked by points per cost. Each track is one milestone with an exit line. Each
+Eight tracks. T0 to T6 are ranked by points per cost; T7 is a decision on the design. Each track is one
+milestone with an exit line. Each
 issue states its data tier, check command, numeric pass line, what blocks it, and its size.
 
 | track | what | issues | exit line |
@@ -85,6 +103,7 @@ issue states its data tier, check command, numeric pass line, what blocks it, an
 | **T4 Refiner on-device** | Rust tracks, Rust revisits and pose graph, background thread, time budget | [#306](https://github.com/kornia/kornia-slam/issues/306), [#307](https://github.com/kornia/kornia-slam/issues/307), [#166](https://github.com/kornia/kornia-slam/issues/166), [#291](https://github.com/kornia/kornia-slam/issues/291), [#287](https://github.com/kornia/kornia-slam/issues/287), [kornia-rs #1588](https://github.com/kornia/kornia-rs/issues/1588) | L2: the same scores from one process, no Python; L4: finalisation ≤ 10 % of the recording on 2 cores |
 | **T5 Submission** | per-challenge scoring, Moving platform, uploads | [#305](https://github.com/kornia/kornia-slam/issues/305), [#78](https://github.com/kornia/kornia-slam/issues/78), [#326](https://github.com/kornia/kornia-slam/issues/326) | L3: first Short submission; L5: top 3; L6: #1 |
 | **T6 Docs and API** | architecture, API docs, Python API | [ARCHITECTURE.md](ARCHITECTURE.md), [#336](https://github.com/kornia/kornia-slam/issues/336), [#333](https://github.com/kornia/kornia-slam/issues/333), [#334](https://github.com/kornia/kornia-slam/issues/334), [#335](https://github.com/kornia/kornia-slam/issues/335), [#330](https://github.com/kornia/kornia-slam/issues/330) | ARCHITECTURE.md on `main`; `cargo doc` clean with `missing_docs`; `pip install kornia-slam` runs EuRoC VIO from Python |
+| **T7 One estimator** | IMU optional in the window, wheels and lidar in the window, camera loops in the shared graph, `OrbSlam` removed | [#426](https://github.com/kornia/kornia-slam/issues/426), [#186](https://github.com/kornia/kornia-slam/issues/186), [#196](https://github.com/kornia/kornia-slam/issues/196), [#424](https://github.com/kornia/kornia-slam/issues/424) | every sensor set in [#426](https://github.com/kornia/kornia-slam/issues/426) runs in one estimator, or a written decision says why not; it finds its position again after a loss; `OrbSlam` is removed |
 
 Each track's code is listed in [ARCHITECTURE.md](ARCHITECTURE.md), "Where each roadmap track
 touches the code".
@@ -113,12 +132,17 @@ flowchart LR
     T4 --> T5["T5 Submission"]
     T0 -.-> T6a["T6 Architecture and API docs"]
     T2 -.-> T6b["T6 Python API"]
+    T0 -.-> T7a["T7 Window without an IMU"]
+    T7a -.-> T7b["T7 Wheels, lidar, loops"]
+    T2 -.-> T7b
 ```
 
 - Critical path: T0, then T1 and T3 in parallel, then T2, T4 and T5.
 - T3 runs on the offline chain now. It does not wait for T2 or T4.
 - T6's architecture and API docs land with T0: a new contributor reads them first. The Python API
   follows once the `pipeline: Vio` API is stable, after T2.
+- T7 does not block the goal. Two of its steps, raw-lens cameras and no restarts, are T2 itself. Its first
+  step, a window without an IMU, needs nothing from T2. Wheels, lidar and loops follow T2.
 
 ## Take a task
 
@@ -168,13 +192,15 @@ Lanes are issue labels. They sort issues by kind; the tracks above rank them.
 
 - `lane:lamaria`, `lane:accuracy`, `lane:realtime`, `lane:reviewable`, `lane:upstream`: as before.
 - `lane:slam` ([open](https://github.com/kornia/kornia-slam/issues?q=is%3Aopen+label%3Alane%3Aslam)):
-  `pipeline: OrbSlam` work. Off the goal path, lower review priority.
+  `pipeline: OrbSlam` work. Off the goal path, lower review priority. No new features (T7).
 - General kernels (solvers, camera models, image ops) move to
   [kornia-rs](https://github.com/kornia/kornia-rs): one implementation for every kornia user.
 
 ## SLAM items (`lane:slam`)
 
 These act on `pipeline: OrbSlam`. They move the SLAM column of the EuRoC table, not the goal.
+`OrbSlam` is to be removed (T7, [#426](https://github.com/kornia/kornia-slam/issues/426)): work that someone already holds is finished, and a new item needs a
+maintainer's yes first.
 
 - real time without losing V1_03: [#259](https://github.com/kornia/kornia-slam/issues/259), [#257](https://github.com/kornia/kornia-slam/issues/257);
 - match search after a frame gap: [#251](https://github.com/kornia/kornia-slam/issues/251);
@@ -197,7 +223,7 @@ Parked under `vision`, not on the goal path:
 - dense and TSDF maps from fixed poses [#141](https://github.com/kornia/kornia-slam/issues/141);
 - monocular metric scale [#71](https://github.com/kornia/kornia-slam/issues/71);
 - line features for low-texture scenes [#164](https://github.com/kornia/kornia-slam/issues/164);
-- multi-sensor fusion and range odometry [#186](https://github.com/kornia/kornia-slam/issues/186), [#196](https://github.com/kornia/kornia-slam/issues/196);
+- more sensors in the estimator, after T7: GNSS, radar, barometer, compass, tags [#186](https://github.com/kornia/kornia-slam/issues/186);
 - a map anchored to the pose graph (submaps, save and load) [#187](https://github.com/kornia/kornia-slam/issues/187);
 - Atlas, a manifold-native estimation foundation [#59](https://github.com/kornia/kornia-slam/issues/59);
 - GPU acceleration of the per-frame hot paths;
