@@ -182,6 +182,7 @@ release (sequence_1_19 has none).
 - Repeats that drop a random 1 % of the tracks give 88.2 on sequence_1_20, 81.1 on 4_11 and 86.9 on 3_18 (means of 3).
 - The settings were chosen on these sequences, so the gain on new recordings may be smaller.
 - A solve takes 5 to 34 minutes on 2 cores, measured with three other solves on the same machine.
+  On four sequences that is 2.5 times as long as with the settings before.
 
 By board challenge (the board ranks by the mean of five challenge means), arm FE: Short 86.04
 (1_19, 1_20), Long 78.47 (3_17, 3_18), Low light 75.78 (4_10, 4_11), Moving platform 74.06 (5_11
