@@ -176,7 +176,8 @@ impl KeyframeAnchoredTrajectory {
     /// [`KeyframeCullReport::removed`](crate::mapping::culling::KeyframeCullReport::removed))
     /// at `before`, every keyframe's pose read under the map lock that removed
     /// them, before the removal. A keyframe whose parent was culled earlier is
-    /// linked to the nearest ancestor `before` holds; without one its link
+    /// linked to the nearest ancestor `before` holds, as ORB-SLAM3 gives the
+    /// children of a culled keyframe another parent; without one its link
     /// stays as recorded. Record pending anchors first: one captured before
     /// the cull would overwrite the link with older poses.
     pub fn record_cull(&mut self, culled: &[usize], before: &KeyframePoses) {
@@ -252,7 +253,9 @@ impl KeyframeAnchoredTrajectory {
     /// Every recorded frame as `(timestamp_ns, keyframe, T_frame_from_kf)`
     /// against the nearest keyframe of its parent chain that `kept` holds,
     /// at the world scale it was recorded at; a frame with no such keyframe
-    /// is left out.
+    /// is left out. After [`Self::record_cull`], `kept` should hold only
+    /// keyframes the map still holds: the chain of a keyframe culled later
+    /// can skip one culled before it.
     pub fn anchored_frames<'a>(
         &'a self,
         kept: impl Fn(usize) -> bool + 'a,
