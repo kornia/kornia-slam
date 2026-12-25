@@ -19,7 +19,7 @@ use super::linearize::{Cost, Order, Rows, VarKind, imu_edge, landmark_rows_keyed
 #[cfg(test)]
 use super::marginalize::nullspace_residual;
 use super::marginalize::{Fate, MargPrior, MarginalizeError, PriorEntry, marginalize_system};
-use super::motion::{MotionEdge, align_newest, motion_edge};
+use super::motion::{MotionEdge, align_newest, landmarks_holding, motion_edge};
 use super::solve::{SolveReport, SolveScratch, optimize};
 use super::state::{FrameId, POSE_DOF, PoseWithLin, StateWithLin};
 use crate::inertial::nav_state::FrameNavState;
@@ -296,12 +296,12 @@ impl Window {
             report.landmarks_created = self.create_landmarks(input.id);
         }
         if inertial.is_none() {
-            let in_view = if first {
+            let holding = if first {
                 report.landmarks_created
             } else {
-                self.counts.connected.values().sum()
+                landmarks_holding(self, input.id)
             };
-            self.check_held(input.id, first, in_view)?;
+            self.check_held(input.id, first, holding)?;
         }
         self.lost = self.landmarks.lost_in(input.id);
 
@@ -364,9 +364,9 @@ impl Window {
         &mut self,
         id: FrameId,
         first: bool,
-        in_view: usize,
+        holding: usize,
     ) -> Result<(), OdometryError> {
-        if in_view >= MIN_POSE_LANDMARKS {
+        if holding >= MIN_POSE_LANDMARKS {
             self.last_held = id;
         } else if first || seconds(self.last_held, id) > self.tuning.max_coast_sec {
             return Err(OdometryError::TooFewLandmarks);
@@ -378,10 +378,10 @@ impl Window {
     fn predict_pose(&mut self, from: FrameId, to: FrameId) -> Result<(), OdometryError> {
         let pose = self.frame_pose(from).ok_or(OdometryError::NotInitialized)?;
         let before = self
-            .recent
+            .poses
             .range(..from)
             .next_back()
-            .and_then(|&id| Some((self.frame_pose(id)?, seconds(id, from))));
+            .map(|(&id, pose)| (pose.value(), seconds(id, from)));
         let (edge, next) = MotionEdge::predict(&pose, before, to, seconds(from, to), &self.tuning);
         self.recent.insert(to);
         self.poses.insert(to, PoseWithLin::new(next));

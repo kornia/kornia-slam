@@ -480,11 +480,11 @@ fn the_initial_prior_fixes_position_and_yaw() {
 fn the_initial_pose_prior_fixes_every_direction() {
     let prior = MargPrior::initial_pose(0, 1e8);
     assert_eq!(prior.dim(), 6);
-    for (d, n) in nullspace_residual(&prior, [0.0; 3], &[None])
-        .iter()
-        .enumerate()
-    {
-        assert!(*n > 0.1, "direction {d}: {n}");
+    for row in 0..6 {
+        for col in 0..6 {
+            let expected = if row == col { 1e8 } else { 0.0 };
+            assert_eq!(prior.h[(row, col)], expected, "({row}, {col})");
+        }
     }
 }
 
