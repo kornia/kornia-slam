@@ -59,7 +59,7 @@ fn drive(
             None
         } else {
             let t0 = StereoWalk::time(k - 1);
-            let bias = window.newest().unwrap().1.value().bias;
+            let bias = window.newest_state().unwrap().value().bias;
             Some(PreintegratedImu::from_measurements(
                 bias,
                 datasheet(),
@@ -168,7 +168,7 @@ fn walk_run(arm: VisualJacobians) -> &'static WalkRun {
             None,
             false,
             |k, window, report| {
-                let state = window.newest().unwrap().1.value();
+                let state = window.newest_state().unwrap().value();
                 est.push(body_position(&state));
                 truth.push(body_position(&walk.truth(k)));
                 if let Some(solve) = report.solve {
@@ -312,7 +312,7 @@ fn a_moving_noisy_start_converges() {
             }
             chi2_marg.extend_from_slice(&report.imu_chi2_marg);
             if k == start + 200 {
-                let state = window.newest().unwrap().1.value();
+                let state = window.newest_state().unwrap().value();
                 at_10s = Some((
                     (state.bias.accel - walk.bias.accel).length(),
                     (state.bias.gyro - walk.bias.gyro).length(),
@@ -661,7 +661,7 @@ fn a_noisy_walk_recovers_bias_gravity_and_path() {
         Some(0.5),
         false,
         |k, window, report| {
-            let state = window.newest().unwrap().1.value();
+            let state = window.newest_state().unwrap().value();
             est.push(body_position(&state));
             truth.push(body_position(&walk.truth(k)));
             failed += report.solve.map_or(0, |s| usize::from(s.failed));

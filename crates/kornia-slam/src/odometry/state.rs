@@ -85,7 +85,8 @@ impl StateWithLin {
     }
 }
 
-/// A keyframe pose that left the frame states, `T_cw` of camera 0.
+/// A pose without inertial variables, `T_cw` of camera 0: a keyframe that
+/// left the frame states, or any frame of a window without an IMU.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PoseWithLin {
     lin: Pose3d,
@@ -94,7 +95,6 @@ pub(crate) struct PoseWithLin {
 }
 
 impl PoseWithLin {
-    #[cfg(test)]
     pub(crate) fn new(pose: Pose3d) -> Self {
         Self {
             lin: pose,

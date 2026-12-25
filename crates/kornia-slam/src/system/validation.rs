@@ -170,11 +170,8 @@ impl SystemConfig {
     }
 }
 
-/// The sliding window tracks a rectified pair and preintegrates the IMU.
+/// The sliding window tracks a rectified pair; the IMU noise needs the IMU.
 fn validate_vio(vio: &VioPipeline, sensors: &SensorSelection) -> Result<(), ConfigError> {
-    if !sensors.imu {
-        return Err(ConfigError::InertialKnobWithoutImu("pipeline Vio"));
-    }
     if sensors.cameras != CameraSelection::Stereo {
         return Err(ConfigError::PipelineNeeds {
             pipeline: "Vio",
@@ -182,6 +179,11 @@ fn validate_vio(vio: &VioPipeline, sensors: &SensorSelection) -> Result<(), Conf
         });
     }
     if let OdometryImuNoise::Explicit(noise) = vio.imu_noise {
+        if !sensors.imu {
+            return Err(ConfigError::InertialKnobWithoutImu(
+                "pipeline.Vio.imu_noise",
+            ));
+        }
         for (field, value) in [
             ("gyro_noise", noise.gyro_noise),
             ("accel_noise", noise.accel_noise),

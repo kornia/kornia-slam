@@ -19,6 +19,7 @@ use super::linearize::{Cost, Order, Rows, VarKind, imu_edge, landmark_rows_keyed
 #[cfg(test)]
 use super::marginalize::nullspace_residual;
 use super::marginalize::{Fate, MargPrior, MarginalizeError, PriorEntry, marginalize_system};
+use super::motion::{MotionEdge, align_newest, motion_edge};
 use super::solve::{SolveReport, SolveScratch, optimize};
 use super::state::{FrameId, POSE_DOF, PoseWithLin, StateWithLin};
 use crate::inertial::nav_state::FrameNavState;
@@ -42,8 +43,9 @@ pub(crate) struct Observation {
 }
 
 /// One frame for the window: its id, the IMU preintegrated from the
-/// previous frame at the previous state's bias (`None` on the first frame),
-/// and its observations sorted by (camera, landmark).
+/// previous frame at the previous state's bias (`None` on the first frame
+/// and in a window without an IMU), and its observations sorted by
+/// (camera, landmark).
 pub(crate) struct FrameInput<'a> {
     pub id: FrameId,
     pub imu: Option<PreintegratedImu>,
@@ -84,15 +86,25 @@ pub(crate) struct ImuEdge {
     pub omega: Mat15F64,
 }
 
+/// Fewest landmarks that fix a frame's pose from the images alone.
+const MIN_POSE_LANDMARKS: usize = 3;
+
 pub(crate) struct Window {
     pub(super) tuning: VioTuning,
     pub(super) cameras: [StereoView; 2],
     pub(super) t_bc: Pose3d,
     pub(super) gravity: Vec3F64,
+    /// The newest frames: each a state, or a pose in a window without an IMU.
+    /// The window's other frames are keyframe poses.
+    pub(super) recent: BTreeSet<FrameId>,
     pub(super) states: BTreeMap<FrameId, StateWithLin>,
     pub(super) poses: BTreeMap<FrameId, PoseWithLin>,
     /// Keyed by the edge's first state.
     pub(super) imu: BTreeMap<FrameId, ImuEdge>,
+    /// The edges of a window without an IMU, by the frame they start at.
+    pub(super) motions: BTreeMap<FrameId, MotionEdge>,
+    /// The newest frame whose landmarks alone fix its pose, without an IMU.
+    last_held: FrameId,
     pub(super) keyframes: BTreeSet<FrameId>,
     /// Every observation of each window frame, landmark or not.
     pub(super) frame_observations: BTreeMap<FrameId, Vec<Observation>>,
@@ -124,15 +136,18 @@ impl Window {
             cameras,
             t_bc,
             gravity,
+            recent: BTreeSet::new(),
             states: BTreeMap::new(),
             poses: BTreeMap::new(),
             imu: BTreeMap::new(),
+            motions: BTreeMap::new(),
+            last_held: 0,
             keyframes: BTreeSet::new(),
             frame_observations: BTreeMap::new(),
             landmarks: LandmarkStore::default(),
-            prior: MargPrior::zero(0),
+            prior: MargPrior::zero(0, VarKind::State),
             #[cfg(test)]
-            twin: MargPrior::zero(0),
+            twin: MargPrior::zero(0, VarKind::State),
             counts: KeyframeCounts::default(),
             lost: Vec::new(),
             optimization_started: false,
@@ -163,16 +178,36 @@ impl Window {
         first.set_linearized();
         self.states.insert(id, first);
         let g = self.gravity * (1.0 / self.gravity.length());
-        self.prior = MargPrior::initial(
+        let prior = MargPrior::initial(
             id,
             g.to_array(),
             self.tuning.gauge_weight,
             self.tuning.initial_gyro_bias_sigma,
             self.tuning.initial_accel_bias_sigma,
         );
+        self.start_from(id, VarKind::State, prior);
+    }
+
+    /// Clears the window and starts it without an IMU at frame `id`, whose
+    /// camera 0 is the world: every frame is a pose, moved by the images
+    /// alone.
+    pub(crate) fn initialize_without_imu(&mut self, id: FrameId) {
+        self.clear();
+        let mut first = PoseWithLin::new(Pose3d::IDENTITY);
+        first.set_linearized();
+        self.poses.insert(id, first);
+        let prior = MargPrior::initial_pose(id, self.tuning.gauge_weight);
+        self.start_from(id, VarKind::Pose, prior);
+    }
+
+    /// Makes `id` the window's only frame, held by `prior`.
+    #[cfg_attr(not(test), allow(unused_variables))]
+    fn start_from(&mut self, id: FrameId, kind: VarKind, prior: MargPrior) {
+        self.recent.insert(id);
+        self.prior = prior;
         #[cfg(test)]
         {
-            self.twin = MargPrior::zero(id);
+            self.twin = MargPrior::zero(id, kind);
         }
         #[cfg(test)]
         if let Some(ledger) = self.ledger.as_mut() {
@@ -183,9 +218,11 @@ impl Window {
     /// Empties the window; [`Self::newest`] is `None` until it is
     /// initialized again.
     pub(crate) fn clear(&mut self) {
+        self.recent.clear();
         self.states.clear();
         self.poses.clear();
         self.imu.clear();
+        self.motions.clear();
         self.keyframes.clear();
         self.frame_observations.clear();
         self.landmarks = LandmarkStore::default();
@@ -193,10 +230,10 @@ impl Window {
         self.lost.clear();
         self.optimization_started = false;
         self.frames_after_keyframe = 0;
-        self.prior = MargPrior::zero(0);
+        self.prior = MargPrior::zero(0, VarKind::State);
         #[cfg(test)]
         {
-            self.twin = MargPrior::zero(0);
+            self.twin = MargPrior::zero(0, VarKind::State);
         }
     }
 
@@ -209,8 +246,13 @@ impl Window {
         self.indefinite_marginals
     }
 
-    pub(crate) fn newest(&self) -> Option<(FrameId, &StateWithLin)> {
-        self.states.iter().next_back().map(|(id, s)| (*id, s))
+    pub(crate) fn newest(&self) -> Option<FrameId> {
+        self.recent.last().copied()
+    }
+
+    /// The newest frame's state, `None` in a window without an IMU.
+    pub(crate) fn newest_state(&self) -> Option<&StateWithLin> {
+        self.states.get(&self.newest()?)
     }
 
     pub(crate) fn add_frame(
@@ -218,17 +260,22 @@ impl Window {
         input: FrameInput<'_>,
     ) -> Result<FrameReport, OdometryError> {
         let mut report = FrameReport::default();
-        let (newest_id, newest) = self.newest().ok_or(OdometryError::NotInitialized)?;
-        let newest = *newest;
-        match input.imu {
-            Some(pim) if pim.dt > 0.0 && input.id > newest_id => {
+        let newest_id = self.newest().ok_or(OdometryError::NotInitialized)?;
+        let inertial = self.newest_state().copied();
+        // The first frame is at the pose the window was initialized with.
+        let first = input.id == newest_id;
+        match (inertial, input.imu) {
+            (Some(newest), Some(pim)) if pim.dt > 0.0 && input.id > newest_id => {
                 self.predict(newest_id, &newest, input.id, pim)?;
             }
-            // The first frame, at the state the window was initialized with.
-            None if input.id == newest_id => {}
+            (None, None) if input.id > newest_id => self.predict_pose(newest_id, input.id)?,
+            (_, None) if first => {}
             _ => return Err(OdometryError::ImuGap),
         }
         let connected0 = self.add_observations(input.id, input.observations);
+        if inertial.is_none() && !first {
+            align_newest(self, newest_id);
+        }
         let unconnected0 = input
             .observations
             .iter()
@@ -248,9 +295,22 @@ impl Window {
             report.keyframe = true;
             report.landmarks_created = self.create_landmarks(input.id);
         }
+        if inertial.is_none() {
+            let in_view = if first {
+                report.landmarks_created
+            } else {
+                self.counts.connected.values().sum()
+            };
+            self.check_held(input.id, first, in_view)?;
+        }
         self.lost = self.landmarks.lost_in(input.id);
 
-        if self.optimization_started || self.states.len() > self.tuning.min_states_to_optimize {
+        // Speed, bias and gravity need several frames; a pose needs one pair.
+        let unoptimized = match inertial {
+            Some(_) => self.tuning.min_states_to_optimize,
+            None => 1,
+        };
+        if self.optimization_started || self.recent.len() > unoptimized {
             self.optimization_started = true;
             let mut scratch = std::mem::take(&mut self.scratch);
             let solve = optimize(self, &mut scratch);
@@ -292,8 +352,40 @@ impl Window {
             bias: current.bias,
         };
         let omega = information(&pim, 1.0).omega;
+        self.recent.insert(to);
         self.states.insert(to, StateWithLin::new(next));
         self.imu.insert(from, ImuEdge { to, pim, omega });
+        Ok(())
+    }
+
+    /// Refuses a frame without an IMU once the motion model alone has carried
+    /// the pose for too long, or at once on the first frame.
+    fn check_held(
+        &mut self,
+        id: FrameId,
+        first: bool,
+        in_view: usize,
+    ) -> Result<(), OdometryError> {
+        if in_view >= MIN_POSE_LANDMARKS {
+            self.last_held = id;
+        } else if first || seconds(self.last_held, id) > self.tuning.max_coast_sec {
+            return Err(OdometryError::TooFewLandmarks);
+        }
+        Ok(())
+    }
+
+    /// The new pose at the velocity that led to the newest one, `from`.
+    fn predict_pose(&mut self, from: FrameId, to: FrameId) -> Result<(), OdometryError> {
+        let pose = self.frame_pose(from).ok_or(OdometryError::NotInitialized)?;
+        let before = self
+            .recent
+            .range(..from)
+            .next_back()
+            .and_then(|&id| Some((self.frame_pose(id)?, seconds(id, from))));
+        let (edge, next) = MotionEdge::predict(&pose, before, to, seconds(from, to), &self.tuning);
+        self.recent.insert(to);
+        self.poses.insert(to, PoseWithLin::new(next));
+        self.motions.insert(from, edge);
         Ok(())
     }
 
@@ -469,9 +561,9 @@ impl Window {
     }
 
     fn plan(&self) -> Option<MargPlan> {
-        let states: Vec<FrameId> = self.states.keys().copied().collect();
+        let recent: Vec<FrameId> = self.recent.iter().copied().collect();
         plan_marginalization(
-            &states,
+            &recent,
             &self.keyframes,
             &self.counts,
             |id| self.body_position(id),
@@ -537,7 +629,7 @@ impl Window {
     ) -> Result<(), OdometryError> {
         let lsm = plan.last_state_to_marg;
         let mut order = Order::default();
-        for &id in self.poses.keys() {
+        for &id in self.poses.keys().take_while(|&&id| id <= lsm) {
             order.push(id, VarKind::Pose);
         }
         for &id in self.states.keys().take_while(|&&id| id <= lsm) {
@@ -561,6 +653,17 @@ impl Window {
                 .push(nav.dot(&(edge.omega.fixed_view::<9, 9>(0, 0) * nav)) / 9.0);
             #[cfg(test)]
             ledger.extend(self.ledger_imu(from, edge, &residual, &j_i, &j_j));
+        }
+        for (&from, edge) in &self.motions {
+            let (Some(oi), Some(oj)) = (order.pose_offset(from), order.pose_offset(edge.to)) else {
+                continue;
+            };
+            let Some((_, residual, j)) = motion_edge(self, from, edge) else {
+                continue;
+            };
+            factors.add_pair(Some((oi, &j)), Some((oj, &-j)), edge.omega(), &residual);
+            #[cfg(test)]
+            ledger.extend(self.ledger_motion(from, edge, &residual, &j));
         }
         let leaving: BTreeSet<LandmarkId> = self
             .landmarks
@@ -648,23 +751,29 @@ impl Window {
 
         if let Some(state) = self.states.get_mut(&lsm) {
             state.set_linearized();
+        } else if let Some(pose) = self.poses.get_mut(&lsm) {
+            pose.set_linearized();
         }
         for id in &plan.states_vel_bias {
             if let Some(state) = self.states.remove(id) {
-                let mut pose = state.to_pose();
+                self.poses.insert(*id, state.to_pose());
+            }
+            if let Some(pose) = self.poses.get_mut(id) {
                 pose.set_linearized();
-                self.poses.insert(*id, pose);
             }
         }
         for id in &plan.states_all {
             self.states.remove(id);
+            self.poses.remove(id);
         }
+        self.recent.retain(|id| *id >= lsm);
         for id in &plan.keyframes_to_marg {
             self.poses.remove(id);
             self.keyframes.remove(id);
             self.counts.created.remove(id);
         }
         self.imu.retain(|from, _| *from >= lsm);
+        self.motions.retain(|from, _| *from >= lsm);
         let delta = self.prior_delta(&prior);
         prior.recentre(&delta);
         #[cfg(test)]
@@ -709,4 +818,8 @@ impl Window {
         }
         Ok(())
     }
+}
+
+fn seconds(from: FrameId, to: FrameId) -> f64 {
+    (to - from) as f64 * 1e-9
 }

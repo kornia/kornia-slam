@@ -87,9 +87,9 @@ pub enum CameraSelection {
 #[allow(clippy::large_enum_variant)]
 pub enum PipelineDefinition {
     OrbSlam(OrbSlamPipeline),
-    /// Sliding-window visual-inertial odometry on a rectified stereo pair and
-    /// the IMU, run by [`VioSystem`](crate::odometry::VioSystem): no map and
-    /// no loop closing.
+    /// Sliding-window odometry on a rectified stereo pair, with the IMU when
+    /// `sensors.imu` selects it, run by
+    /// [`VioSystem`](crate::odometry::VioSystem): no map and no loop closing.
     Vio(VioPipeline),
 }
 
@@ -740,7 +740,7 @@ impl fmt::Display for SystemConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let orb = match &self.pipeline {
             PipelineDefinition::OrbSlam(orb) => orb,
-            PipelineDefinition::Vio(vio) => return write_vio(f, self.version, vio),
+            PipelineDefinition::Vio(vio) => return write_vio(f, self, vio),
         };
         let FrontendConfig::Orb(frontend) = orb.frontend;
         writeln!(f, "OrbSlam pipeline (config version {})", self.version)?;
@@ -963,12 +963,18 @@ impl fmt::Display for SystemConfig {
 }
 
 /// The Vio pipeline's header: its version and its one stage.
-fn write_vio(f: &mut fmt::Formatter<'_>, version: u32, vio: &VioPipeline) -> fmt::Result {
-    writeln!(f, "Vio pipeline (config version {version})")?;
+fn write_vio(f: &mut fmt::Formatter<'_>, config: &SystemConfig, vio: &VioPipeline) -> fmt::Result {
+    writeln!(f, "Vio pipeline (config version {})", config.version)?;
+    let jacobians = vio.visual_jacobians;
+    if !config.sensors.imu {
+        return writeln!(
+            f,
+            "  sliding window: rectified stereo pair, no IMU, visual Jacobians {jacobians:?}"
+        );
+    }
     write!(
         f,
-        "  sliding window: rectified stereo pair and IMU, visual Jacobians {:?}, IMU noise ",
-        vio.visual_jacobians
+        "  sliding window: rectified stereo pair and IMU, visual Jacobians {jacobians:?}, IMU noise "
     )?;
     match vio.imu_noise {
         OdometryImuNoise::Rig => writeln!(f, "from the rig"),

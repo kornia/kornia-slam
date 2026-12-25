@@ -1,5 +1,5 @@
-//! Sliding-window visual-inertial odometry: a Basalt-style fixed-lag
-//! smoother over the rectified stereo pair.
+//! Sliding-window odometry: a Basalt-style fixed-lag smoother over the
+//! rectified stereo pair, with or without an IMU.
 //!
 //! [`SlidingWindowOdometry`] owns its IMU queue, a two-camera flow frontend
 //! and the window, and reads nothing but its inputs. [`VioSystem`] runs it
@@ -15,6 +15,7 @@ mod keyframes;
 mod landmarks;
 mod linearize;
 mod marginalize;
+mod motion;
 mod solve;
 mod state;
 #[cfg(any(test, feature = "bench"))]
@@ -61,6 +62,10 @@ pub enum OdometryError {
     NoGravity,
     #[error("no IMU interval between the frames")]
     ImuGap,
+    /// Without an IMU, on the first frame or for longer than the motion model
+    /// may carry the pose.
+    #[error("too few landmarks in view to hold the pose without an IMU")]
+    TooFewLandmarks,
     #[error("a state or the prior is not finite")]
     NonFinite,
     #[error("a prior variable is not in the window")]
@@ -77,12 +82,14 @@ pub enum OdometryError {
 #[derive(Debug, Clone, Copy)]
 pub struct OdometryOutput {
     pub timestamp_sec: f64,
-    /// World to left camera; the world is z-up, its origin the first body
-    /// position.
+    /// World to left camera. With an IMU the world is z-up and its origin is
+    /// the first body position; without one the world is the first left camera
+    /// frame, so its z axis is not up.
     pub pose_world_to_cam: Pose3d,
-    /// World frame, m/s.
-    pub velocity_world: Vec3F64,
-    pub bias: ImuBias,
+    /// World frame, m/s; `None` without an IMU.
+    pub velocity_world: Option<Vec3F64>,
+    /// `None` without an IMU.
+    pub bias: Option<ImuBias>,
     pub keyframe: bool,
     pub optimized: bool,
     /// Counts the window's restarts: each starts a new world at the origin,
@@ -197,12 +204,13 @@ impl OdometryCounters {
     }
 }
 
-/// The sliding-window VIO, run on the calling thread: feed IMU samples with
-/// [`Self::push_imu`] and each rectified stereo pair with
+/// The sliding-window odometry, run on the calling thread: feed IMU samples
+/// with [`Self::push_imu`] and each rectified stereo pair with
 /// [`Self::process_pair`].
 pub struct SlidingWindowOdometry {
     noise: ImuNoise,
-    t_bc: Pose3d,
+    /// `T_BC` of the left camera, `None` without an IMU.
+    t_bc: Option<Pose3d>,
     imu: VecDeque<ImuMeasurement>,
     /// Timestamp (s) of the newest sample pruned from `imu`.
     imu_pruned_to: f64,
@@ -219,13 +227,13 @@ pub struct SlidingWindowOdometry {
 
 impl SlidingWindowOdometry {
     /// The estimator for `rig`, `None` unless the rig is a rectified stereo
-    /// pair (`SensorRig::rectified_stereo_baseline_m`) with an IMU. Camera 0
-    /// is the left (primary) camera.
+    /// pair (`SensorRig::rectified_stereo_baseline_m`). Camera 0 is the left
+    /// (primary) camera. A rig without an IMU is estimated from the images
+    /// alone.
     pub fn new(config: &VioPipeline, rig: &SensorRig) -> Result<Option<Self>, OdometryError> {
-        let (Some(t_bc), Some(_)) = (rig.camera_to_body(), rig.rectified_stereo_baseline_m())
-        else {
+        if rig.rectified_stereo_baseline_m().is_none() {
             return Ok(None);
-        };
+        }
         let [left, right] = rig.cameras() else {
             return Ok(None);
         };
@@ -242,13 +250,20 @@ impl SlidingWindowOdometry {
             ..config.tuning
         };
         let corners = corners_per_frame(left.size, tuning.detection_grid_px);
-        Self::from_views(&tuning, [view(left), view(right)], t_bc, noise, corners).map(Some)
+        Self::from_views(
+            &tuning,
+            [view(left), view(right)],
+            rig.camera_to_body(),
+            noise,
+            corners,
+        )
+        .map(Some)
     }
 
     fn from_views(
         tuning: &VioTuning,
         cameras: [StereoView; 2],
-        t_bc: Pose3d,
+        t_bc: Option<Pose3d>,
         noise: ImuNoise,
         corners: usize,
     ) -> Result<Self, OdometryError> {
@@ -259,7 +274,7 @@ impl SlidingWindowOdometry {
             imu: VecDeque::new(),
             imu_pruned_to: f64::NEG_INFINITY,
             frontend: FlowFrontend::new(tuning, &cameras, corners)?,
-            window: Window::new(tuning, cameras, t_bc, gravity),
+            window: Window::new(tuning, cameras, t_bc.unwrap_or(Pose3d::IDENTITY), gravity),
             last: None,
             segment: 0,
             started: false,
@@ -270,8 +285,12 @@ impl SlidingWindowOdometry {
 
     /// Queues IMU samples (body frame, timestamps in s, increasing). Keeps
     /// one second behind the latest frame and at most 20 000 samples; a
-    /// frame whose interval was dropped restarts the window.
+    /// frame whose interval was dropped restarts the window. Samples for a
+    /// rig without an IMU are ignored.
     pub fn push_imu(&mut self, samples: &[ImuMeasurement]) {
+        if self.t_bc.is_none() {
+            return;
+        }
         self.imu
             .extend(samples.iter().filter(|s| s.timestamp.is_finite()).copied());
         if let Some(last) = self.last {
@@ -313,10 +332,9 @@ impl SlidingWindowOdometry {
         self.counters.frames += 1;
         let pim = self.preintegrate(timestamp_sec);
         // R_cur_prev of the left camera: R_cb ΔRᵀ R_bc.
-        let r_bc = self.t_bc.rotation;
-        let rotation = pim
-            .as_ref()
-            .map(|p| r_bc.transpose() * p.delta_rotation.transpose() * r_bc);
+        let rotation = pim.as_ref().zip(self.t_bc).map(|(p, t_bc)| {
+            t_bc.rotation.transpose() * p.delta_rotation.transpose() * t_bc.rotation
+        });
         self.observations.clear();
         self.observations
             .extend_from_slice(self.frontend.process(left, right, rotation)?);
@@ -336,11 +354,12 @@ impl SlidingWindowOdometry {
     }
 
     /// The IMU interval from the newest frame to `timestamp_sec` at its
-    /// bias; `None` before the first frame. Its `dt` is 0 when samples of
-    /// the interval were pruned or none arrived after the newest frame
-    /// (`from_measurements` would hold the stale one over the interval).
+    /// bias; `None` before the first frame and without an IMU. Its `dt` is 0
+    /// when samples of the interval were pruned or none arrived after the
+    /// newest frame (`from_measurements` would hold the stale one over the
+    /// interval).
     fn preintegrate(&mut self, timestamp_sec: f64) -> Option<PreintegratedImu> {
-        let (Some(t0), Some((_, state))) = (self.last, self.window.newest()) else {
+        let (Some(t0), Some(state)) = (self.last, self.window.newest_state()) else {
             return None;
         };
         let bias = state.value().bias;
@@ -361,8 +380,9 @@ impl SlidingWindowOdometry {
     }
 
     /// Adds a frame's observations with its IMU interval `pim` (`None` for
-    /// the first frame), restarting the window at this frame whenever the
-    /// window refuses it. A failed restart empties the window.
+    /// the first frame and without an IMU), restarting the window at this
+    /// frame whenever the window refuses it. A failed restart empties the
+    /// window.
     fn add_frame(
         &mut self,
         timestamp_sec: f64,
@@ -377,6 +397,13 @@ impl SlidingWindowOdometry {
                 observations,
             }),
             Some(_) => Err(OdometryError::ImuGap),
+            None if self.t_bc.is_none() && self.last.is_some() => {
+                self.window.add_frame(FrameInput {
+                    id,
+                    imu: None,
+                    observations,
+                })
+            }
             None => self.start(id, timestamp_sec, observations),
         };
         let result = match result {
@@ -407,10 +434,14 @@ impl SlidingWindowOdometry {
         timestamp_sec: f64,
         observations: &[Observation],
     ) -> Result<FrameReport, OdometryError> {
-        let accel = self
-            .accel_at(timestamp_sec)
-            .ok_or(OdometryError::NoGravity)?;
-        self.window.initialize(id, accel)?;
+        if self.t_bc.is_some() {
+            let accel = self
+                .accel_at(timestamp_sec)
+                .ok_or(OdometryError::NoGravity)?;
+            self.window.initialize(id, accel)?;
+        } else {
+            self.window.initialize_without_imu(id);
+        }
         let report = self.window.add_frame(FrameInput {
             id,
             imu: None,
@@ -472,14 +503,18 @@ impl SlidingWindowOdometry {
         timestamp_sec: f64,
         report: &FrameReport,
     ) -> Result<OdometryOutput, OdometryError> {
-        let (_, state) = self.window.newest().ok_or(OdometryError::NotInitialized)?;
-        let value = state.value();
+        let pose_world_to_cam = self
+            .window
+            .newest()
+            .and_then(|id| self.window.frame_pose(id))
+            .ok_or(OdometryError::NotInitialized)?;
+        let state = self.window.newest_state().map(|state| state.value());
         self.counters.poses += 1;
         Ok(OdometryOutput {
             timestamp_sec,
-            pose_world_to_cam: value.pose_cw,
-            velocity_world: value.velocity,
-            bias: value.bias,
+            pose_world_to_cam,
+            velocity_world: state.map(|s| s.velocity),
+            bias: state.map(|s| s.bias),
             keyframe: report.keyframe,
             optimized: report.optimized,
             segment: self.segment,

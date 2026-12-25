@@ -113,6 +113,13 @@ pub struct VioTuning {
     pub klt_window: usize,
     /// Set from [`VioPipeline::visual_jacobians`].
     pub visual_jacobians: VisualJacobians,
+    /// Without an IMU: the acceleration, m/s², and angular acceleration,
+    /// rad/s², that constant velocity between frames leaves out (one sigma).
+    pub motion_accel_sigma: f64,
+    pub motion_angular_accel_sigma: f64,
+    /// Without an IMU: longest time the motion model alone carries the pose,
+    /// s.
+    pub max_coast_sec: f64,
 }
 
 impl Default for VioTuning {
@@ -143,6 +150,9 @@ impl Default for VioTuning {
             klt_iterations: 5,
             klt_window: 11,
             visual_jacobians: VisualJacobians::FirstEstimate,
+            motion_accel_sigma: 10.0,
+            motion_angular_accel_sigma: 50.0,
+            max_coast_sec: 0.5,
         }
     }
 }

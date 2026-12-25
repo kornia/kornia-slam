@@ -471,7 +471,21 @@ fn the_initial_prior_fixes_position_and_yaw() {
     }
     assert_eq!(n[3], 0.0);
     assert_eq!(n[4], 0.0);
-    assert_eq!(MargPrior::zero(3).h[(0, 0)], 0.0);
+    assert_eq!(MargPrior::zero(3, VarKind::State).h[(0, 0)], 0.0);
+}
+
+/// Without an IMU nothing else observes the attitude: the first pose's prior
+/// leaves no direction free.
+#[test]
+fn the_initial_pose_prior_fixes_every_direction() {
+    let prior = MargPrior::initial_pose(0, 1e8);
+    assert_eq!(prior.dim(), 6);
+    for (d, n) in nullspace_residual(&prior, [0.0; 3], &[None])
+        .iter()
+        .enumerate()
+    {
+        assert!(*n > 0.1, "direction {d}: {n}");
+    }
 }
 
 /// `KeepPose` keeps the first six dimensions of a state and marginalizes
@@ -503,7 +517,7 @@ fn keep_pose_keeps_the_pose_of_a_state() {
 /// check measures `‖Hn‖`.
 #[test]
 fn the_nullspace_check_sees_a_cross_coupling() {
-    let mut prior = MargPrior::zero(0);
+    let mut prior = MargPrior::zero(0, VarKind::State);
     prior.h[(3, 5)] = 1.0;
     prior.h[(5, 3)] = 1.0;
     let n = nullspace_residual(&prior, [0.0; 3], &[Some([0.0; 3])]);
