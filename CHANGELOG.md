@@ -10,6 +10,11 @@ written for users of the `kornia-slam` and `kornia-sensors` crates and the
 
 ## [Unreleased]
 
+**LaMAria offline chain: new default settings.** `scripts/lamaria/offline-ba.ron.in` now solves in three outlier
+rounds, weights the images by their measured noise in the last one, scales the raw fisheye image with the focal
+state, and holds the accelerometer bias walk at a tenth of the calibration. The mean score of nine local sequences
+rises from 68.1 to 79.2. A solve takes longer. The defaults of the binary do not change.
+
 **Smoothed trajectory for library callers.** `SlamSystem::process_with_trajectory` takes a `Capture` (mono, stereo
 or rig) and returns, with the tracking result, a `TrajectoryAnchor`: the frame's pose and those of its reference
 keyframe and that keyframe's parent, copied before the mapper can correct them. Pass it to
