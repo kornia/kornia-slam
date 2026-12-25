@@ -81,6 +81,9 @@ pass line for each step, is [#426](https://github.com/kornia/kornia-slam/issues/
 - Each sensor counts once. If one fails, the others carry the position on.
 - `pipeline: OrbSlam` is removed at the end, after everything that only it has today has a new home or is
   dropped by a written decision.
+- Kept from `OrbSlam`: loops found by camera, and finding the position again after a loss. Both read what a
+  keyframe holds: its own points and descriptors.
+- Dropped with `OrbSlam`: the persistent map of points. The pose graph remembers the places.
 - The shared pose graph stays behind the estimator and closes the loops.
 
 ![One motion estimator with optional sensors: what works today, what only OrbSlam has, what is missing](docs/img/status/one-estimator.png)
