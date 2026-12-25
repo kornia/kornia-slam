@@ -103,7 +103,7 @@ issue states its data tier, check command, numeric pass line, what blocks it, an
 | **T4 Refiner on-device** | Rust tracks, Rust revisits and pose graph, background thread, time budget | [#306](https://github.com/kornia/kornia-slam/issues/306), [#307](https://github.com/kornia/kornia-slam/issues/307), [#166](https://github.com/kornia/kornia-slam/issues/166), [#291](https://github.com/kornia/kornia-slam/issues/291), [#287](https://github.com/kornia/kornia-slam/issues/287), [kornia-rs #1588](https://github.com/kornia/kornia-rs/issues/1588) | L2: the same scores from one process, no Python; L4: finalisation ≤ 10 % of the recording on 2 cores |
 | **T5 Submission** | per-challenge scoring, Moving platform, uploads | [#305](https://github.com/kornia/kornia-slam/issues/305), [#78](https://github.com/kornia/kornia-slam/issues/78), [#326](https://github.com/kornia/kornia-slam/issues/326) | L3: first Short submission; L5: top 3; L6: #1 |
 | **T6 Docs and API** | architecture, API docs, Python API | [ARCHITECTURE.md](ARCHITECTURE.md), [#336](https://github.com/kornia/kornia-slam/issues/336), [#333](https://github.com/kornia/kornia-slam/issues/333), [#334](https://github.com/kornia/kornia-slam/issues/334), [#335](https://github.com/kornia/kornia-slam/issues/335), [#330](https://github.com/kornia/kornia-slam/issues/330) | ARCHITECTURE.md on `main`; `cargo doc` clean with `missing_docs`; `pip install kornia-slam` runs EuRoC VIO from Python |
-| **T7 One estimator** | IMU optional in the window, wheels and lidar in the window, camera loops in the shared graph, `OrbSlam` removed | [#426](https://github.com/kornia/kornia-slam/issues/426), [#186](https://github.com/kornia/kornia-slam/issues/186), [#196](https://github.com/kornia/kornia-slam/issues/196), [#424](https://github.com/kornia/kornia-slam/issues/424) | every sensor set in [#426](https://github.com/kornia/kornia-slam/issues/426) runs in one estimator, or a written decision says why not |
+| **T7 One estimator** | IMU optional in the window, wheels and lidar in the window, camera loops in the shared graph, `OrbSlam` removed | [#426](https://github.com/kornia/kornia-slam/issues/426), [#186](https://github.com/kornia/kornia-slam/issues/186), [#196](https://github.com/kornia/kornia-slam/issues/196), [#424](https://github.com/kornia/kornia-slam/issues/424) | every sensor set in [#426](https://github.com/kornia/kornia-slam/issues/426) runs in one estimator, or a written decision says why not; it finds its position again after a loss; `OrbSlam` is removed |
 
 Each track's code is listed in [ARCHITECTURE.md](ARCHITECTURE.md), "Where each roadmap track
 touches the code".
@@ -132,7 +132,9 @@ flowchart LR
     T4 --> T5["T5 Submission"]
     T0 -.-> T6a["T6 Architecture and API docs"]
     T2 -.-> T6b["T6 Python API"]
-    T2 -.-> T7["T7 One estimator"]
+    T0 -.-> T7a["T7 Window without an IMU"]
+    T7a -.-> T7b["T7 Wheels, lidar, loops"]
+    T2 -.-> T7b
 ```
 
 - Critical path: T0, then T1 and T3 in parallel, then T2, T4 and T5.
