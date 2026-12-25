@@ -152,7 +152,7 @@ The reference is the LaMAria baseline bundle adjustment (`ba.py`) on the same in
 
 Every row of the VI-BA column is arm FE: the four steps above, with revisit edges.
 
-The VI-BA column has the settings of `scripts/lamaria/offline-ba.ron.in` since @PR@: three outlier rounds ([#412](https://github.com/kornia/kornia-slam/pull/412)), the
+The VI-BA column has the settings of `scripts/lamaria/offline-ba.ron.in` since [#425](https://github.com/kornia/kornia-slam/pull/425): three outlier rounds ([#412](https://github.com/kornia/kornia-slam/pull/412)), the
 measured pixel noise in the last round and a fisheye focal state ([#413](https://github.com/kornia/kornia-slam/pull/413)), and an accelerometer bias walk at
 calibration / 10, on top of the gyro bias walk and the cost tolerance of [#400](https://github.com/kornia/kornia-slam/pull/400). One solve per sequence on main
 f3070d9e. sequence_1_19 has no seed, was not re-run and keeps its old score. The column "before" has the settings of [#400](https://github.com/kornia/kornia-slam/pull/400).
@@ -256,7 +256,7 @@ than the test set. We cannot tell before a first submission.
 
 ### LaMAria: the four hard sequences ([#289](https://github.com/kornia/kornia-slam/issues/289))
 
-1. **Solved offline: good observations were dropped at a poor start** ([#412](https://github.com/kornia/kornia-slam/pull/412), [#413](https://github.com/kornia/kornia-slam/pull/413), @PR@).
+1. **Solved offline: good observations were dropped at a poor start** ([#412](https://github.com/kornia/kornia-slam/pull/412), [#413](https://github.com/kornia/kornia-slam/pull/413), [#425](https://github.com/kornia/kornia-slam/pull/425)).
    - Outliers are judged at the start poses. From ground truth, the same tracks of 4_11 score 76.6 instead of 43.1.
    - Taking dropped observations back in a second round lifts 4_11 from 43 to 58 and 3_18 from 68 to 87, but costs
      sequence_1_20 5.7 points (means of 3 runs).
@@ -392,7 +392,7 @@ Short 86.04 (1_19, 1_20), Long 78.47 (3_17, 3_18), Low light 75.78 (4_10, 4_11),
 
 **LaMAria**
 
-1. L1 is reached on the offline chain ([#400](https://github.com/kornia/kornia-slam/pull/400), [#412](https://github.com/kornia/kornia-slam/pull/412), [#413](https://github.com/kornia/kornia-slam/pull/413), @PR@), and so are the next lines of T3, Long ≥ 65 and Low
+1. L1 is reached on the offline chain ([#400](https://github.com/kornia/kornia-slam/pull/400), [#412](https://github.com/kornia/kornia-slam/pull/412), [#413](https://github.com/kornia/kornia-slam/pull/413), [#425](https://github.com/kornia/kornia-slam/pull/425)), and so are the next lines of T3, Long ≥ 65 and Low
    light ≥ 60. sequence_1_20 is 1.9 points lower than before. Next on accuracy:
    - low light ([#68](https://github.com/kornia/kornia-slam/issues/68), [#396](https://github.com/kornia/kornia-slam/issues/396)): longer tracks on 4_10 and 4_11;
    - R_12_10cp, which stays between 71 and 74 with every setting tried.
