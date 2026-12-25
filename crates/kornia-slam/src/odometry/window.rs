@@ -42,13 +42,20 @@ pub(crate) struct Observation {
     pub pixel: [f64; 2],
 }
 
-/// One frame for the window: its id, the IMU preintegrated from the
-/// previous frame at the previous state's bias (`None` on the first frame
-/// and in a window without an IMU), and its observations sorted by
-/// (camera, landmark).
+/// The IMU between two frames, integrated at the first one's bias.
+pub(crate) struct ImuInterval {
+    pub pim: PreintegratedImu,
+    /// Whether samples cover the interval, or [`coast`](super::motion::coast)
+    /// stands in for them.
+    pub measured: bool,
+}
+
+/// One frame for the window: its id, the IMU since the previous frame (`None`
+/// on the first frame and in a window without an IMU), and its observations
+/// sorted by (camera, landmark).
 pub(crate) struct FrameInput<'a> {
     pub id: FrameId,
-    pub imu: Option<PreintegratedImu>,
+    pub imu: Option<ImuInterval>,
     pub observations: &'a [Observation],
 }
 
@@ -103,7 +110,7 @@ pub(crate) struct Window {
     pub(super) imu: BTreeMap<FrameId, ImuEdge>,
     /// The edges of a window without an IMU, by the frame they start at.
     pub(super) motions: BTreeMap<FrameId, MotionEdge>,
-    /// The newest frame whose landmarks alone fix its pose, without an IMU.
+    /// The newest frame whose pose an IMU or its landmarks alone fix.
     last_held: FrameId,
     pub(super) keyframes: BTreeSet<FrameId>,
     /// Every observation of each window frame, landmark or not.
@@ -264,9 +271,10 @@ impl Window {
         let inertial = self.newest_state().copied();
         // The first frame is at the pose the window was initialized with.
         let first = input.id == newest_id;
+        let measured = input.imu.as_ref().is_some_and(|imu| imu.measured);
         match (inertial, input.imu) {
-            (Some(newest), Some(pim)) if pim.dt > 0.0 && input.id > newest_id => {
-                self.predict(newest_id, &newest, input.id, pim)?;
+            (Some(newest), Some(imu)) if imu.pim.dt > 0.0 && input.id > newest_id => {
+                self.predict(newest_id, &newest, input.id, imu.pim)?;
             }
             (None, None) if input.id > newest_id => self.predict_pose(newest_id, input.id)?,
             (_, None) if first => {}
@@ -295,7 +303,9 @@ impl Window {
             report.keyframe = true;
             report.landmarks_created = self.create_landmarks(input.id);
         }
-        if inertial.is_none() {
+        if measured || (first && inertial.is_some()) {
+            self.last_held = input.id;
+        } else {
             let in_view = if first {
                 report.landmarks_created
             } else {
@@ -358,8 +368,8 @@ impl Window {
         Ok(())
     }
 
-    /// Refuses a frame without an IMU once the motion model alone has carried
-    /// the pose for too long, or at once on the first frame.
+    /// Refuses a frame without IMU samples once the motion model alone has
+    /// carried the pose for too long, or at once on the first frame.
     fn check_held(
         &mut self,
         id: FrameId,
@@ -820,6 +830,6 @@ impl Window {
     }
 }
 
-fn seconds(from: FrameId, to: FrameId) -> f64 {
+pub(super) fn seconds(from: FrameId, to: FrameId) -> f64 {
     (to - from) as f64 * 1e-9
 }

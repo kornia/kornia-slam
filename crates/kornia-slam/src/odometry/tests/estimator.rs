@@ -1,6 +1,7 @@
 //! The estimator around the window: resets, segments and refused input.
 
 use std::collections::BTreeSet;
+use std::ops::Range;
 
 use kornia_3d::pose::Pose3d;
 use kornia_algebra::Vec3F64;
@@ -9,6 +10,7 @@ use kornia_sensors::imu::{ImuBias, ImuMeasurement, PreintegratedImu};
 
 use super::frontend::image;
 use super::window::datasheet;
+use crate::inertial::nav_state::FrameNavState;
 use crate::odometry::config::VioTuning;
 use crate::odometry::corners_per_frame;
 use crate::odometry::keyframes::{KeyframeCounts, plan_marginalization};
@@ -18,8 +20,8 @@ use crate::odometry::state::FrameId;
 use crate::odometry::synthetic::{
     BASELINE_M, HEIGHT, StereoWalk, WIDTH, camera_to_body, gravity, stereo_views,
 };
-use crate::odometry::window::{FrameInput, Window};
-use crate::odometry::{OdometryError, SlidingWindowOdometry};
+use crate::odometry::window::{FrameInput, ImuInterval, Window};
+use crate::odometry::{OdometryError, SlidingWindowOdometry, longest_hold};
 use crate::solver::dense_system::DenseSystem;
 
 fn estimator(tuning: &VioTuning) -> SlidingWindowOdometry {
@@ -176,24 +178,87 @@ fn a_prior_outside_the_window_restarts_at_the_frame() {
     assert_eq!(odo.segment, 1);
 }
 
-/// A frame with no IMU interval restarts the window.
-#[test]
-fn a_frame_without_imu_interval_restarts_the_window() {
-    let walk = StereoWalk::new(1.0, ImuBias::default(), None);
+/// The newest state of every frame of `walk`, whose IMU has no samples inside
+/// `gap`, and the estimator.
+fn states_over(walk: &StereoWalk, gap: Range<f64>) -> (Vec<FrameNavState>, SlidingWindowOdometry) {
     let mut odo = estimator(&VioTuning::default());
-    odo.push_imu(&walk.readings);
-    feed(&mut odo, &walk, 0).unwrap();
-    feed(&mut odo, &walk, 1).unwrap();
-    let empty = PreintegratedImu::new(ImuBias::default(), datasheet());
-    odo.add_frame(
-        StereoWalk::time(2),
-        Some(empty),
-        &walk.observations(2, None),
-    )
-    .unwrap();
+    // The walk's first sample comes after its first frame.
+    let states = (1..walk.frames())
+        .map(|k| {
+            let new = walk.samples(StereoWalk::time(k - 1), StereoWalk::time(k));
+            let kept = new.iter().filter(|s| !gap.contains(&s.timestamp));
+            odo.push_imu(&kept.copied().collect::<Vec<_>>());
+            feed(&mut odo, walk, k).unwrap();
+            odo.window.newest_state().unwrap().value()
+        })
+        .collect();
+    (states, odo)
+}
+
+/// A second without IMU samples does not restart the window: the images hold
+/// the poses, and the samples after it find the speed and the bias again.
+#[test]
+fn a_gap_in_the_imu_keeps_the_window() {
+    let bias = ImuBias {
+        gyro: Vec3F64::new(0.01, -0.02, 0.015),
+        accel: Vec3F64::new(0.05, 0.08, -0.04),
+    };
+    let walk = StereoWalk::new(8.0, bias, None);
+    let (whole, odo) = states_over(&walk, 0.0..0.0);
+    assert_eq!(odo.counters.imu_gaps, 0);
+    let (cut, odo) = states_over(&walk, 4.0005..5.0005);
+    assert_eq!((odo.counters.resets, odo.segment), (0, 0));
+    assert_eq!(odo.counters.imu_gaps, 20);
+    let apart = |a: &FrameNavState, b: &FrameNavState| {
+        let position = a.pose_cw.camera_centre() - b.pose_cw.camera_centre();
+        (position.length(), (a.velocity - b.velocity).length())
+    };
+    let worst = whole.iter().zip(&cut).map(|(a, b)| apart(a, b).0);
+    let worst = worst.fold(0.0, f64::max);
+    assert!(worst < 0.03, "{worst} m");
+    // The second frame with samples again.
+    let (_, speed) = apart(&whole[101], &cut[101]);
+    assert!(speed < 0.01, "{speed} m/s");
+}
+
+/// A gap that the images do not bridge either restarts the window.
+#[test]
+fn a_blind_gap_in_the_imu_restarts_the_window() {
+    let walk = StereoWalk::new(3.0, ImuBias::default(), None);
+    let mut odo = estimator(&VioTuning::default());
+    odo.push_imu(walk.samples(0.0, 1.0));
+    for k in 0..=20 {
+        feed(&mut odo, &walk, k).unwrap();
+    }
+    let mut blind = 0;
+    let error = loop {
+        blind += 1;
+        let t = StereoWalk::time(20 + blind);
+        let imu = odo.preintegrate(t);
+        if let Err(error) = odo.add_frame(t, imu, &[]) {
+            break error;
+        }
+    };
+    let carried = StereoWalk::time(blind);
+    let limit = VioTuning::default().max_coast_sec;
+    assert!(carried > limit && carried < limit + 0.1, "{carried} s");
+    assert!(matches!(error, OdometryError::NoGravity), "{error:?}");
     assert_eq!(odo.counters.resets, 1);
-    assert_eq!(odo.window.states.len(), 1);
-    assert_eq!(odo.segment, 1);
+}
+
+#[test]
+fn the_longest_hold_counts_both_ends_of_the_interval() {
+    let at = |timestamp| ImuMeasurement {
+        timestamp,
+        gyro: Vec3F64::ZERO,
+        accel: Vec3F64::ZERO,
+    };
+    let hold = |times: &[f64]| longest_hold(&times.iter().map(|&t| at(t)).collect(), 1.0, 2.0);
+    assert_eq!(hold(&[]), 1.0);
+    assert_eq!(hold(&[0.5, 1.0, 2.5]), 1.0);
+    assert_eq!(hold(&[1.5, 2.0]), 0.5);
+    assert_eq!(hold(&[1.25, 1.5]), 0.5);
+    assert_eq!(hold(&[1.75, 2.0]), 0.75);
 }
 
 /// A restart that fails (no accelerometer sample) empties the window; the
@@ -205,11 +270,12 @@ fn a_failed_restart_empties_the_window() {
     odo.push_imu(&walk.readings);
     feed(&mut odo, &walk, 0).unwrap();
     odo.imu.clear();
-    assert!(feed(&mut odo, &walk, 1).is_err());
+    let blind = odo.preintegrate(StereoWalk::time(11));
+    assert!(odo.add_frame(StereoWalk::time(11), blind, &[]).is_err());
     assert!(odo.window.newest().is_none());
     assert!(odo.last.is_none());
     odo.push_imu(&walk.readings);
-    feed(&mut odo, &walk, 2).unwrap();
+    feed(&mut odo, &walk, 12).unwrap();
     assert_eq!(odo.segment, 1);
     assert_eq!(odo.window.states.len(), 1);
 }
@@ -281,7 +347,10 @@ fn a_repeated_frame_id_is_an_imu_gap() {
     );
     let result = window.add_frame(FrameInput {
         id: 0,
-        imu: Some(pim),
+        imu: Some(ImuInterval {
+            pim,
+            measured: true,
+        }),
         observations: &[],
     });
     assert!(
@@ -346,9 +415,9 @@ fn imu_pushed_ahead_of_the_frames_is_kept() {
 }
 
 /// A frame with no IMU sample after the previous frame gets no factor
-/// extrapolated from the last stale reading: it restarts the window.
+/// extrapolated from the last stale reading: the window coasts.
 #[test]
-fn a_frame_without_a_new_imu_sample_restarts_the_window() {
+fn a_frame_without_a_new_imu_sample_coasts() {
     let walk = StereoWalk::new(1.0, ImuBias::default(), None);
     let mut odo = estimator(&VioTuning::default());
     let t0 = StereoWalk::time(1);
@@ -361,6 +430,11 @@ fn a_frame_without_a_new_imu_sample_restarts_the_window() {
     odo.push_imu(&until_t0);
     feed(&mut odo, &walk, 1).unwrap();
     feed(&mut odo, &walk, 2).unwrap();
-    assert_eq!(odo.counters.resets, 1);
-    assert_eq!(odo.window.states.len(), 1);
+    assert_eq!((odo.counters.resets, odo.counters.imu_gaps), (0, 1));
+    let edge = odo.window.imu.values().next().unwrap();
+    assert!(edge.pim.calib.accel_noise > 100.0 * datasheet().accel_noise);
+    assert_eq!(
+        edge.pim.calib.accel_bias_noise,
+        datasheet().accel_bias_noise
+    );
 }

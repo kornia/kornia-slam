@@ -14,7 +14,7 @@ use super::OdometryError;
 use super::config::VioTuning;
 use super::frontend::FlowFrontend;
 use super::synthetic::{Gauss, HEIGHT, StereoWalk, WIDTH, camera_to_body, gravity, stereo_views};
-use super::window::{FrameInput, FrameReport, Observation, Window};
+use super::window::{FrameInput, FrameReport, ImuInterval, Observation, Window};
 
 const IMU_SEED: u64 = 0x5eed;
 const PIXEL_SEED: u64 = 0x9e37;
@@ -106,7 +106,10 @@ impl WindowBench {
         let started = Instant::now();
         let report = self.window.add_frame(FrameInput {
             id: StereoWalk::id(k),
-            imu,
+            imu: imu.map(|pim| ImuInterval {
+                pim,
+                measured: true,
+            }),
             observations: &self.observations[k],
         })?;
         Ok((started.elapsed(), report))

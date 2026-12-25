@@ -41,11 +41,15 @@ use kornia_sensors::imu::{GRAVITY_MAGNITUDE, ImuBias, ImuMeasurement, ImuNoise, 
 use crate::tracking::flow_pool::FlowPoolError;
 use crate::tracking::optical_flow::TrackSetError;
 use frontend::FlowFrontend;
+use motion::coast;
 use state::FrameId;
-use window::{FrameInput, FrameReport, Observation, StereoView, Window};
+use window::{FrameInput, FrameReport, ImuInterval, Observation, StereoView, Window};
 
 /// IMU samples kept behind the latest frame, s.
 const IMU_KEEP_SEC: f64 = 1.0;
+
+/// Longest time one IMU sample may stand for, s: a longer hole is a gap.
+const MAX_HOLD_SEC: f64 = 0.025;
 /// Most IMU samples queued: 20 s at 1 kHz, so a stream without frames or
 /// one far ahead of them stays bounded.
 const MAX_IMU_SAMPLES: usize = 20_000;
@@ -62,9 +66,9 @@ pub enum OdometryError {
     NoGravity,
     #[error("no IMU interval between the frames")]
     ImuGap,
-    /// Without an IMU, on the first frame or for longer than the motion model
-    /// may carry the pose.
-    #[error("too few landmarks in view to hold the pose without an IMU")]
+    /// Without IMU samples, on the first frame or for longer than the motion
+    /// model may carry the pose.
+    #[error("too few landmarks in view to hold the pose without IMU samples")]
     TooFewLandmarks,
     #[error("a state or the prior is not finite")]
     NonFinite,
@@ -134,6 +138,8 @@ pub struct OdometryCounters {
     pub solves: u64,
     pub solve_failures: u64,
     pub resets: u64,
+    /// Frame intervals that the IMU samples do not cover.
+    pub imu_gaps: u64,
     pub attempts: u64,
     pub rejected_steps: u64,
     pub landmarks_sum: u64,
@@ -212,8 +218,6 @@ pub struct SlidingWindowOdometry {
     /// `T_BC` of the left camera, `None` without an IMU.
     t_bc: Option<Pose3d>,
     imu: VecDeque<ImuMeasurement>,
-    /// Timestamp (s) of the newest sample pruned from `imu`.
-    imu_pruned_to: f64,
     frontend: FlowFrontend,
     window: Window,
     /// Timestamp (s) of the newest frame in the window.
@@ -272,7 +276,6 @@ impl SlidingWindowOdometry {
             noise,
             t_bc,
             imu: VecDeque::new(),
-            imu_pruned_to: f64::NEG_INFINITY,
             frontend: FlowFrontend::new(tuning, &cameras, corners)?,
             window: Window::new(tuning, cameras, t_bc.unwrap_or(Pose3d::IDENTITY), gravity),
             last: None,
@@ -284,9 +287,9 @@ impl SlidingWindowOdometry {
     }
 
     /// Queues IMU samples (body frame, timestamps in s, increasing). Keeps
-    /// one second behind the latest frame and at most 20 000 samples; a
-    /// frame whose interval was dropped restarts the window. Samples for a
-    /// rig without an IMU are ignored.
+    /// one second behind the latest frame and at most 20 000 samples. Over an
+    /// interval without samples the window goes on at its last speed and turn
+    /// rate, held by the images. Samples for a rig without an IMU are ignored.
     pub fn push_imu(&mut self, samples: &[ImuMeasurement]) {
         if self.t_bc.is_none() {
             return;
@@ -296,24 +299,22 @@ impl SlidingWindowOdometry {
         if let Some(last) = self.last {
             self.prune_imu(last - IMU_KEEP_SEC);
         }
-        while self.imu.len() > MAX_IMU_SAMPLES {
-            if let Some(sample) = self.imu.pop_front() {
-                self.imu_pruned_to = self.imu_pruned_to.max(sample.timestamp);
-            }
-        }
+        let surplus = self.imu.len().saturating_sub(MAX_IMU_SAMPLES);
+        self.imu.drain(..surplus);
     }
 
     pub fn counters(&self) -> &OdometryCounters {
         &self.counters
     }
 
-    /// The first accelerometer reading at or after `t`, else the latest.
+    /// The first accelerometer reading at or after `t`, else the latest if it
+    /// still stands for `t`.
     fn accel_at(&mut self, t: f64) -> Option<Vec3F64> {
         let samples = self.imu.make_contiguous();
         samples
             .iter()
             .find(|s| s.timestamp >= t)
-            .or_else(|| samples.last())
+            .or_else(|| samples.last().filter(|s| t - s.timestamp <= MAX_HOLD_SEC))
             .map(|s| s.accel)
     }
 
@@ -330,10 +331,10 @@ impl SlidingWindowOdometry {
         }
         let started = Instant::now();
         self.counters.frames += 1;
-        let pim = self.preintegrate(timestamp_sec);
+        let imu = self.preintegrate(timestamp_sec);
         // R_cur_prev of the left camera: R_cb ΔRᵀ R_bc.
-        let rotation = pim.as_ref().zip(self.t_bc).map(|(p, t_bc)| {
-            t_bc.rotation.transpose() * p.delta_rotation.transpose() * t_bc.rotation
+        let rotation = imu.as_ref().zip(self.t_bc).map(|(imu, t_bc)| {
+            t_bc.rotation.transpose() * imu.pim.delta_rotation.transpose() * t_bc.rotation
         });
         self.observations.clear();
         self.observations
@@ -343,7 +344,7 @@ impl SlidingWindowOdometry {
         self.update_frontend_counts();
 
         let observations = std::mem::take(&mut self.observations);
-        let result = self.add_frame(timestamp_sec, pim, &observations);
+        let result = self.add_frame(timestamp_sec, imu, &observations);
         self.observations = observations;
         let report = result?;
         let done = Instant::now();
@@ -353,58 +354,54 @@ impl SlidingWindowOdometry {
         self.output(timestamp_sec, &report)
     }
 
-    /// The IMU interval from the newest frame to `timestamp_sec` at its
-    /// bias; `None` before the first frame and without an IMU. Its `dt` is 0
-    /// when samples of the interval were pruned or none arrived after the
-    /// newest frame (`from_measurements` would hold the stale one over the
-    /// interval).
-    fn preintegrate(&mut self, timestamp_sec: f64) -> Option<PreintegratedImu> {
+    /// The IMU from the newest frame to `timestamp_sec`; `None` before the
+    /// first frame and without an IMU. The window coasts over an interval that
+    /// the samples do not cover (`from_measurements` would hold the last one).
+    fn preintegrate(&mut self, timestamp_sec: f64) -> Option<ImuInterval> {
         let (Some(t0), Some(state)) = (self.last, self.window.newest_state()) else {
             return None;
         };
         let bias = state.value().bias;
-        let arrived = self
-            .imu
-            .iter()
-            .any(|s| s.timestamp > t0 && s.timestamp <= timestamp_sec);
-        if self.imu_pruned_to > t0 || !arrived {
-            return Some(PreintegratedImu::new(bias, self.noise));
+        if longest_hold(&self.imu, t0, timestamp_sec) > MAX_HOLD_SEC {
+            let pim = coast(&self.window, timestamp_sec - t0, self.noise)?;
+            self.counters.imu_gaps += 1;
+            return Some(ImuInterval {
+                pim,
+                measured: false,
+            });
         }
-        Some(PreintegratedImu::from_measurements(
+        let pim = PreintegratedImu::from_measurements(
             bias,
             self.noise,
             self.imu.make_contiguous(),
             t0,
             timestamp_sec,
-        ))
+        );
+        Some(ImuInterval {
+            pim,
+            measured: true,
+        })
     }
 
-    /// Adds a frame's observations with its IMU interval `pim` (`None` for
+    /// Adds a frame's observations with the IMU since the last one (`None` for
     /// the first frame and without an IMU), restarting the window at this
     /// frame whenever the window refuses it. A failed restart empties the
     /// window.
     fn add_frame(
         &mut self,
         timestamp_sec: f64,
-        pim: Option<PreintegratedImu>,
+        imu: Option<ImuInterval>,
         observations: &[Observation],
     ) -> Result<FrameReport, OdometryError> {
         let id = (timestamp_sec * 1e9).round() as FrameId;
-        let result = match pim {
-            Some(pim) if pim.dt > 0.0 => self.window.add_frame(FrameInput {
+        let result = if imu.is_some() || (self.t_bc.is_none() && self.last.is_some()) {
+            self.window.add_frame(FrameInput {
                 id,
-                imu: Some(pim),
+                imu,
                 observations,
-            }),
-            Some(_) => Err(OdometryError::ImuGap),
-            None if self.t_bc.is_none() && self.last.is_some() => {
-                self.window.add_frame(FrameInput {
-                    id,
-                    imu: None,
-                    observations,
-                })
-            }
-            None => self.start(id, timestamp_sec, observations),
+            })
+        } else {
+            self.start(id, timestamp_sec, observations)
         };
         let result = match result {
             Err(_) if self.last.is_some() => {
@@ -456,8 +453,7 @@ impl SlidingWindowOdometry {
 
     /// Drops the samples stamped before `cutoff`.
     fn prune_imu(&mut self, cutoff: f64) {
-        while let Some(sample) = self.imu.front().filter(|s| s.timestamp < cutoff) {
-            self.imu_pruned_to = self.imu_pruned_to.max(sample.timestamp);
+        while self.imu.front().is_some_and(|s| s.timestamp < cutoff) {
             self.imu.pop_front();
         }
     }
@@ -524,4 +520,14 @@ impl SlidingWindowOdometry {
             rows: report.solve.map_or([0; 2], |s| s.rows),
         })
     }
+}
+
+/// The longest time in `[t0, t1]` that one sample would stand for, s.
+fn longest_hold(samples: &VecDeque<ImuMeasurement>, t0: f64, t1: f64) -> f64 {
+    let (last, hold) = samples
+        .iter()
+        .map(|s| s.timestamp)
+        .filter(|t| *t > t0 && *t <= t1)
+        .fold((t0, 0.0f64), |(last, hold), t| (t, hold.max(t - last)));
+    hold.max(t1 - last)
 }

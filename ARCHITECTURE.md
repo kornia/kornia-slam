@@ -115,6 +115,8 @@ flowchart LR
 - The window needs a rectified stereo pair. Without an IMU each frame is a pose, tied to the last one
   by a constant-velocity edge, and the trajectory is the left camera's. Raw fisheye rigs and lens-model window
   cameras are planned ([#290](https://github.com/kornia/kornia-slam/issues/290), [#325](https://github.com/kornia/kornia-slam/issues/325)).
+- An interval without IMU samples does not restart the window: it goes on at its last speed and turn
+  rate, and the images hold the pose.
 - On `main` the window restarts from the origin after a failure. Each restart starts a new
   segment. A tracker that never resets is [#290](https://github.com/kornia/kornia-slam/issues/290).
 - The patch tracker ([#299](https://github.com/kornia/kornia-slam/issues/299)) replaces the KLT step inside the flow frontend. It is not on `main`.

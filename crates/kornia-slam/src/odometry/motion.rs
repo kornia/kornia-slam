@@ -1,17 +1,20 @@
-//! The edge between consecutive frames of a window without an IMU: the motion
-//! goes on at constant velocity, as loosely as the acceleration it leaves out.
-//! It stands where the IMU edge does, so every pose the prior takes in is
-//! observed in all six directions and a frame that sees few landmarks is held.
+//! Constant velocity between consecutive frames, as loosely as the acceleration
+//! it leaves out. Without an IMU it is an edge of its own, where the IMU edge
+//! would be, so every pose the prior takes in is observed in all six directions
+//! and a frame that sees few landmarks is held. Over a gap in the IMU it is what
+//! the IMU edge is integrated from.
 
 use kornia_3d::pose::Pose3d;
-use kornia_algebra::{Mat6F64, SE3F64, SO3F64, Vec6F64};
+use kornia_algebra::{Mat6F64, SE3F64, SO3F64, Vec3F64, Vec6F64};
+use kornia_factors::inertial::preintegration::body_frame;
 use kornia_factors::relative_pose;
 use kornia_factors::reprojection::anchored_residual_and_jacobians;
+use kornia_sensors::imu::{ImuMeasurement, ImuNoise, PreintegratedImu};
 
 use super::config::VioTuning;
 use super::linearize::MIN_DEPTH_M;
 use super::state::FrameId;
-use super::window::Window;
+use super::window::{Window, seconds};
 use crate::solver::landmark_schur::huber;
 
 /// Before a window's first motion the speed is unknown: what an acceleration
@@ -20,6 +23,46 @@ const UNKNOWN_SPEED_SEC: f64 = 1.0;
 
 /// Gauss-Newton steps of [`align_newest`], as Basalt takes.
 const ALIGN_STEPS: usize = 2;
+
+/// Steps that [`coast`] integrates: one would tie the position to the velocity
+/// exactly and leave the covariance singular.
+const COAST_STEPS: usize = 4;
+
+/// Stands in for the IMU over `dt` seconds without samples after the newest
+/// state: its speed and turn rate go on, and the bias walks by `noise`. `None`
+/// in a window without an IMU.
+pub(crate) fn coast(window: &Window, dt: f64, noise: ImuNoise) -> Option<PreintegratedImu> {
+    let newest = window.newest()?;
+    let state = window.newest_state()?.value();
+    let (r_bw, _) = body_frame(&state.pose_cw, Some(&window.t_bc));
+    let rate = window
+        .states
+        .range(..newest)
+        .next_back()
+        .map_or(Vec3F64::ZERO, |(&id, before)| {
+            let (r_before, _) = body_frame(&before.value().pose_cw, Some(&window.t_bc));
+            SO3F64::from_matrix(&(r_before * r_bw.transpose())).log() * (1.0 / seconds(id, newest))
+        });
+    let tuning = &window.tuning;
+    let still = ImuMeasurement {
+        timestamp: 0.0,
+        gyro: state.bias.gyro + rate,
+        accel: state.bias.accel - r_bw * window.gravity,
+    };
+    // White noise that adds up to the constant acceleration over `dt`.
+    let mut pim = PreintegratedImu::new(
+        state.bias,
+        ImuNoise {
+            gyro_noise: tuning.motion_angular_accel_sigma * dt * dt.sqrt(),
+            accel_noise: tuning.motion_accel_sigma * dt.sqrt(),
+            ..noise
+        },
+    );
+    for _ in 0..COAST_STEPS {
+        pim.integrate(&still, dt / COAST_STEPS as f64);
+    }
+    Some(pim)
+}
 
 /// A constant-velocity constraint from one frame to the next, `to`.
 pub(crate) struct MotionEdge {

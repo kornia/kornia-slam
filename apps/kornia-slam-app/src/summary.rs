@@ -299,7 +299,7 @@ pub fn format_vio(c: &OdometryCounters, errors: usize) -> String {
     let timing = |t: &TimingStats| format!("mean={:.1} max={:.1}", t.mean_ms(), t.max_ms);
     format!(
         "[summary] vio frames={} poses={} keyframes={} solves={} solve_failures={} resets={} \
-         errors={errors} iterations_mean={:.3} rejected_steps={} landmarks_mean={:.1} \
+         imu_gaps={} errors={errors} iterations_mean={:.3} rejected_steps={} landmarks_mean={:.1} \
          rows_left_mean={:.1} rows_right_mean={:.1} stereo_links={} fb_rejects={} \
          row_gate_rejects={} movement_rejects={} landmarks_fixed={} marg_pinv={} \
          marg_indefinite={} imu_chi2_nav={:.4} imu_chi2_marg={:.4} bias_walk_chi2={:.4} \
@@ -313,6 +313,7 @@ pub fn format_vio(c: &OdometryCounters, errors: usize) -> String {
         c.solves,
         c.solve_failures,
         c.resets,
+        c.imu_gaps,
         c.iterations_mean(),
         c.rejected_steps,
         c.landmarks_mean(),

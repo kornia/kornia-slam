@@ -16,7 +16,7 @@ use crate::odometry::keyframes::{KeyframeCounts, MargPlan, is_keyframe, plan_mar
 use crate::odometry::linearize::{VarKind, cost};
 use crate::odometry::state::{FrameId, PoseWithLin, StateWithLin};
 use crate::odometry::synthetic::{StereoWalk, camera_to_body, gravity, stereo_views};
-use crate::odometry::window::{FrameInput, FrameReport, Observation, Window};
+use crate::odometry::window::{FrameInput, FrameReport, ImuInterval, Observation, Window};
 
 fn biased() -> ImuBias {
     ImuBias {
@@ -71,7 +71,10 @@ fn drive(
         let report = window
             .add_frame(FrameInput {
                 id,
-                imu,
+                imu: imu.map(|pim| ImuInterval {
+                    pim,
+                    measured: true,
+                }),
                 observations: &observations,
             })
             .unwrap();
