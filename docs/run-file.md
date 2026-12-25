@@ -6,7 +6,7 @@ Where the code says it, this page follows the types in [`crates/kornia-slam/src/
 
 ## Reading this page
 
-- **Pipeline**: `Vio` is the sliding-window stereo-inertial odometry (`pipeline: Vio(..)`). `OrbSlam` is the ORB-SLAM-style runtime (`pipeline: OrbSlam(..)`, the default). `both` means the key is read whichever pipeline runs. `offline-ba` marks keys that only the `offline-ba` subcommand reads.
+- **Pipeline**: `Vio` is the sliding-window stereo odometry, with or without an IMU (`pipeline: Vio(..)`). `OrbSlam` is the ORB-SLAM-style runtime (`pipeline: OrbSlam(..)`, the default). `both` means the key is read whichever pipeline runs. `offline-ba` marks keys that only the `offline-ba` subcommand reads.
 - **Default**: what the key takes when you omit it. Every omitted key takes its default, except the ones marked **required**.
 - **Set by**: the `configs/*.ron` files that write the key. A dash means no shipped config sets it.
 - Unknown keys are an error (`deny_unknown_fields`), and so is an invalid value. Both are reported before any data is read.
@@ -140,11 +140,11 @@ A live UVC camera. Monocular, no IMU. Needs `--features uvc`. Set by `uvc.ron`.
 
 ### `pipeline: Vio(..)`
 
-The sliding-window visual-inertial odometry (`VioPipeline`). There is no map and no loop closing. The estimator's other constants (`VioTuning`, Basalt's EuRoC values) are set from Rust only. No test pins the `Vio` defaults against an earlier build.
+The sliding-window odometry (`VioPipeline`). It needs `cameras: Stereo`; the IMU is optional. There is no map and no loop closing. The estimator's other constants (`VioTuning`, Basalt's EuRoC values) are set from Rust only. No test pins the `Vio` defaults against an earlier build.
 
 | Key | Type | Default | What it does | Pipeline | Set by |
 | --- | --- | --- | --- | --- | --- |
-| `imu_noise` | `Rig` or `Explicit(..)` | `Rig` | The IMU noise densities the estimator preintegrates with. `Rig` uses the rig's datasheet values. `Explicit((gyro_noise: .., accel_noise: .., gyro_bias_noise: .., accel_bias_noise: ..))` sets them (rad/s/√Hz, m/s²/√Hz, rad/s²/√Hz, m/s³/√Hz). All four values are required and must be positive. | Vio | - (`Vio(())`) |
+| `imu_noise` | `Rig` or `Explicit(..)` | `Rig` | The IMU noise densities the estimator preintegrates with. `Rig` uses the rig's datasheet values. `Explicit((gyro_noise: .., accel_noise: .., gyro_bias_noise: .., accel_bias_noise: ..))` sets them (rad/s/√Hz, m/s²/√Hz, rad/s²/√Hz, m/s³/√Hz). All four values are required and must be positive. `Explicit` needs the IMU. | Vio | - (`Vio(())`) |
 | `visual_jacobians` | `FirstEstimate`, `Current` or `BasaltHybrid` | `FirstEstimate` | Where the visual rows' Jacobians are evaluated. `FirstEstimate`: each pose at its first estimate once it is in the prior. `Current`: at its current value. `BasaltHybrid`: Basalt's split, the projection at the current state and the absolute-pose chain at the first estimate. | Vio | - (`Vio(())`) |
 
 ### `pipeline: OrbSlam(..)`

@@ -70,8 +70,8 @@ flowchart LR
 
 ## 2. `pipeline: Vio` data flow
 
-Sliding-window stereo-inertial odometry, a Basalt-style fixed-lag smoother. It builds no map and
-closes no loops. It carries the EuRoC goal.
+Sliding-window stereo odometry, a Basalt-style fixed-lag smoother. The IMU is optional. It builds no
+map and closes no loops. It carries the EuRoC goal.
 
 ```mermaid
 flowchart LR
@@ -82,11 +82,12 @@ flowchart LR
     fe -->|"observations"| win["Window: predict, add observations"]
     imuq --> pre["IMU preintegration"]
     pre --> win
+    mot["Constant-velocity edge (no IMU)"] --> win
     win --> kf["Keyframes and landmarks"]
-    kf --> lin["Linearize: IMU edges, landmark Schur blocks"]
+    kf --> lin["Linearize: IMU or motion edges, landmark Schur blocks"]
     lin --> lm["LM solve, dense Cholesky"]
     lm --> marg["Marginalize oldest states into the prior"]
-    marg --> out["Pose, velocity, biases"]
+    marg --> out["Pose; velocity and biases with an IMU"]
     out --> traj["--trajectory-out, --vio-states"]
     patch["Patch tracker (planned, #299)"] -.-> fe
 ```
@@ -100,17 +101,19 @@ flowchart LR
 | `VioSystem` | [crates/kornia-slam/src/odometry/system.rs](crates/kornia-slam/src/odometry/system.rs) | the rig, last pair stamp, last output; validates input | main |
 | `SlidingWindowOdometry` | [crates/kornia-slam/src/odometry/mod.rs](crates/kornia-slam/src/odometry/mod.rs) | IMU queue, segment count, counters; restarts the window | main |
 | flow frontend | [crates/kornia-slam/src/odometry/frontend.rs](crates/kornia-slam/src/odometry/frontend.rs), on [tracking/flow_tracker.rs](crates/kornia-slam/src/tracking/flow_tracker.rs) and [tracking/optical_flow.rs](crates/kornia-slam/src/tracking/optical_flow.rs) | track set, left-right partners, per-track templates | main (flow on 1 thread) |
-| window | [crates/kornia-slam/src/odometry/window.rs](crates/kornia-slam/src/odometry/window.rs) | states, poses, IMU edges, keyframe set, observations | main |
-| first state | [crates/kornia-slam/src/odometry/init.rs](crates/kornia-slam/src/odometry/init.rs) | attitude from the first accelerometer sample, at rest | main |
+| window | [crates/kornia-slam/src/odometry/window.rs](crates/kornia-slam/src/odometry/window.rs) | states, poses, IMU and motion edges, keyframe set, observations | main |
+| first state | [crates/kornia-slam/src/odometry/init.rs](crates/kornia-slam/src/odometry/init.rs) | attitude from the first accelerometer sample, at rest; without an IMU the first camera is the world | main |
 | keyframes, landmarks | [crates/kornia-slam/src/odometry/keyframes.rs](crates/kornia-slam/src/odometry/keyframes.rs), [odometry/landmarks.rs](crates/kornia-slam/src/odometry/landmarks.rs) | keyframe rule; host-anchored landmarks, never shared with a map | main |
-| linearize | [crates/kornia-slam/src/odometry/linearize.rs](crates/kornia-slam/src/odometry/linearize.rs) | variable order, IMU and landmark rows | main |
+| linearize | [crates/kornia-slam/src/odometry/linearize.rs](crates/kornia-slam/src/odometry/linearize.rs) | variable order, IMU, motion and landmark rows | main |
 | LM solve | [crates/kornia-slam/src/odometry/solve.rs](crates/kornia-slam/src/odometry/solve.rs) | damping; reduced system | main |
 | marginalization | [crates/kornia-slam/src/odometry/marginalize.rs](crates/kornia-slam/src/odometry/marginalize.rs) | dense marginal prior at first-estimate Jacobians | main |
 | IMU preintegration | [crates/kornia-sensors/src/imu.rs](crates/kornia-sensors/src/imu.rs) (`PreintegratedImu`), residuals in [crates/kornia-factors/src/inertial/preintegration.rs](crates/kornia-factors/src/inertial/preintegration.rs) | delta and covariance per edge | main |
+| motion edge | [crates/kornia-slam/src/odometry/motion.rs](crates/kornia-slam/src/odometry/motion.rs) | none; without an IMU it predicts the next pose and ties it to the last one | main |
 | settings | [crates/kornia-slam/src/odometry/config.rs](crates/kornia-slam/src/odometry/config.rs) (`VioPipeline`, `VioTuning`) | IMU noise source, visual Jacobian mode; tuning is Rust-only | none |
 | trajectory file | [apps/kornia-slam-app/src/trajectory.rs](apps/kornia-slam-app/src/trajectory.rs) | `# segment N` line at each restart | main |
 
-- The window needs a rectified stereo pair and an IMU. Raw fisheye rigs and lens-model window
+- The window needs a rectified stereo pair. Without an IMU each frame is a pose, tied to the last one
+  by a constant-velocity edge, and the trajectory is the left camera's. Raw fisheye rigs and lens-model window
   cameras are planned ([#290](https://github.com/kornia/kornia-slam/issues/290), [#325](https://github.com/kornia/kornia-slam/issues/325)).
 - On `main` the window restarts from the origin after a failure. Each restart starts a new
   segment. A tracker that never resets is [#290](https://github.com/kornia/kornia-slam/issues/290).
