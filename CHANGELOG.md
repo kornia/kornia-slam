@@ -21,8 +21,8 @@ keyframe and that keyframe's parent, copied before the mapper can correct them. 
 `KeyframeAnchoredTrajectory::record_anchor` and read `final_poses` at the end, as `--trajectory-smoothed` does. A caller
 that culls keyframes passes the removed ones to `KeyframeAnchoredTrajectory::record_cull`, with the poses read just
 before the cull, so their frames follow every correction up to it, through the nearest ancestor still in the map. A
-removed keyframe without one, such as the first keyframe after `evict_oldest_keyframes`, keeps no link: its frames
-keep the pose they were tracked with, and `final_poses` counts them.
+removed keyframe without one, such as the first keyframe after `evict_oldest_keyframes`, keeps its link as recorded,
+or none if it had none; its frames then keep the pose they were tracked with, and `final_poses` counts them.
 
 **Corrected first visual-inertial pose.** The frame on which inertial initialization succeeds is now returned, and
 written to the trajectory, in the aligned world; before, its pose was still in the world from before the alignment.
