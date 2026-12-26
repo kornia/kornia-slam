@@ -530,6 +530,7 @@ mod tests {
             u_right: Vec::new(),
             depth: Vec::new(),
             keypoints_undist: Vec::new(),
+            keypoints_raw: Vec::new(),
             rig: Default::default(),
         }
     }
@@ -568,6 +569,7 @@ mod tests {
             u_right: Vec::new(),
             depth: Vec::new(),
             keypoints_undist: Vec::new(),
+            keypoints_raw: Vec::new(),
             rig: Default::default(),
         }
     }
