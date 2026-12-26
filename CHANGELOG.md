@@ -28,7 +28,7 @@ fields. The `--vio-states` columns of the velocity and the biases are `NaN` with
 sample would stand for more than 25 ms), the window goes on at its last speed and turn rate, with the noise of a
 constant-velocity edge and the random walk of the bias, and the images hold the pose. With fewer than 3 landmarks in
 view for 0.5 s it restarts as before. `OdometryCounters::imu_gaps` and the `vio` summary line count these intervals. A
-start or a restart needs an accelerometer sample at most 25 ms old.
+start or a restart needs an accelerometer sample within 25 ms of its frame.
 
 **Wheel and lidar calibration.** `calibration` solves lidar yaw, wheel scale, track width and clock offset from a
 drive, offline or in bounded steps; a value the drive did not show stays, with the reason.

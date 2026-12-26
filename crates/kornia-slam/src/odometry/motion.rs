@@ -45,11 +45,7 @@ pub(crate) fn coast(window: &Window, dt: f64, noise: ImuNoise) -> Option<Preinte
             SO3F64::from_matrix(&(r_before * r_bw.transpose())).log() * (1.0 / since)
         });
     let tuning = &window.tuning;
-    let still = ImuMeasurement {
-        timestamp: 0.0,
-        gyro: state.bias.gyro + rate,
-        accel: state.bias.accel - r_bw * window.gravity,
-    };
+    let support = r_bw * window.gravity * -1.0;
     // White noise that adds up to the constant acceleration over `dt`.
     let mut pim = PreintegratedImu::new(
         state.bias,
@@ -60,7 +56,13 @@ pub(crate) fn coast(window: &Window, dt: f64, noise: ImuNoise) -> Option<Preinte
         },
     );
     for _ in 0..COAST_STEPS {
-        pim.integrate(&still, dt / COAST_STEPS as f64);
+        // Gravity turns in the body frame as the body does.
+        let steady = ImuMeasurement {
+            timestamp: 0.0,
+            gyro: state.bias.gyro + rate,
+            accel: state.bias.accel + pim.delta_rotation.transpose() * support,
+        };
+        pim.integrate(&steady, dt / COAST_STEPS as f64);
     }
     Some(pim)
 }

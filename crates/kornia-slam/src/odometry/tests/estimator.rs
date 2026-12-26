@@ -4,7 +4,8 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 
 use kornia_3d::pose::Pose3d;
-use kornia_algebra::Vec3F64;
+use kornia_algebra::{SO3F64, Vec3F64};
+use kornia_factors::inertial::preintegration::body_frame;
 use kornia_image::{Image, ImageSize};
 use kornia_sensors::imu::{ImuBias, ImuMeasurement, PreintegratedImu};
 
@@ -16,7 +17,8 @@ use crate::odometry::corners_per_frame;
 use crate::odometry::keyframes::{KeyframeCounts, plan_marginalization};
 use crate::odometry::linearize::{Order, VarKind};
 use crate::odometry::marginalize::{Fate, marginalize_system};
-use crate::odometry::state::FrameId;
+use crate::odometry::motion::coast;
+use crate::odometry::state::{FrameId, StateWithLin};
 use crate::odometry::synthetic::{
     BASELINE_M, HEIGHT, StereoWalk, WIDTH, camera_to_body, gravity, stereo_views,
 };
@@ -246,16 +248,75 @@ fn a_blind_gap_in_the_imu_restarts_the_window() {
     assert_eq!(odo.counters.resets, 1);
 }
 
+/// While the images are blind, a turning body keeps its velocity: gravity turns
+/// in the body frame as the body does.
 #[test]
-fn the_longest_hold_counts_both_ends_of_the_interval() {
-    let at = |timestamp| ImuMeasurement {
+fn coasting_through_a_turn_keeps_the_velocity() {
+    let walk = StereoWalk::new(1.0, ImuBias::default(), None);
+    let mut odo = estimator(&VioTuning::default());
+    odo.push_imu(&walk.readings);
+    feed(&mut odo, &walk, 0).unwrap();
+    feed(&mut odo, &walk, 1).unwrap();
+    let mut before = walk.truth(1);
+    before.velocity = Vec3F64::new(0.4, -0.3, 0.2);
+    let mut newest = before;
+    let turn = SO3F64::exp(Vec3F64::new(0.1, 0.05, -0.02)).matrix();
+    newest.pose_cw.rotation = turn * newest.pose_cw.rotation;
+    for (k, state) in [(0, before), (1, newest)] {
+        let id = StereoWalk::id(k);
+        odo.window.states.insert(id, StateWithLin::new(state));
+    }
+    let pim = coast(&odo.window, 0.05, datasheet()).unwrap();
+    let (r_bw, t_wb) = body_frame(&newest.pose_cw, Some(&camera_to_body()));
+    let (_, velocity, position) =
+        pim.predict(&r_bw.transpose(), &newest.velocity, &t_wb, &gravity());
+    let gained = (velocity - newest.velocity).length();
+    let off = (position - t_wb - newest.velocity * 0.05).length();
+    assert!(gained < 1e-9 && off < 1e-9, "{gained} m/s, {off} m");
+}
+
+/// Frames that come faster than the IMU: the last sample stands for an interval
+/// without one of its own as long as it is fresh, then the window coasts.
+#[test]
+fn a_fresh_sample_covers_a_short_interval_without_one() {
+    let walk = StereoWalk::new(1.0, ImuBias::default(), None);
+    let mut odo = estimator(&VioTuning::default());
+    odo.push_imu(walk.samples(0.0, 0.05));
+    feed(&mut odo, &walk, 1).unwrap();
+    for (t, measured) in [(0.066, true), (0.082, false)] {
+        let imu = odo.preintegrate(t).unwrap();
+        assert_eq!(imu.measured, measured, "{t} s");
+        assert!((imu.pim.dt - 0.016).abs() < 1e-9, "{} s", imu.pim.dt);
+        odo.add_frame(t, Some(imu), &[]).unwrap();
+    }
+    assert_eq!((odo.counters.resets, odo.counters.imu_gaps), (0, 1));
+}
+
+/// A window starts only from a reading near its first frame.
+#[test]
+fn gravity_comes_from_a_reading_near_the_frame() {
+    let mut odo = estimator(&VioTuning::default());
+    odo.push_imu(&[reading(1.0)]);
+    for (t, found) in [(0.9, false), (0.98, true), (1.02, true), (1.1, false)] {
+        assert_eq!(odo.accel_at(t).is_some(), found, "{t} s");
+    }
+}
+
+fn reading(timestamp: f64) -> ImuMeasurement {
+    ImuMeasurement {
         timestamp,
         gyro: Vec3F64::ZERO,
         accel: Vec3F64::ZERO,
-    };
-    let hold = |times: &[f64]| longest_hold(&times.iter().map(|&t| at(t)).collect(), 1.0, 2.0);
-    assert_eq!(hold(&[]), 1.0);
+    }
+}
+
+#[test]
+fn the_longest_hold_counts_both_ends_of_the_interval() {
+    let hold = |times: &[f64]| longest_hold(&times.iter().map(|&t| reading(t)).collect(), 1.0, 2.0);
+    assert_eq!(hold(&[]), f64::INFINITY);
+    assert_eq!(hold(&[2.5]), f64::INFINITY);
     assert_eq!(hold(&[0.5, 1.0, 2.5]), 1.0);
+    assert_eq!(hold(&[0.5, 2.5]), 1.5);
     assert_eq!(hold(&[1.5, 2.0]), 0.5);
     assert_eq!(hold(&[1.25, 1.5]), 0.5);
     assert_eq!(hold(&[1.75, 2.0]), 0.75);

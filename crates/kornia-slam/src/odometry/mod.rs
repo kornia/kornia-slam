@@ -307,14 +307,14 @@ impl SlidingWindowOdometry {
         &self.counters
     }
 
-    /// The first accelerometer reading at or after `t`, else the latest if it
-    /// still stands for `t`.
-    fn accel_at(&mut self, t: f64) -> Option<Vec3F64> {
-        let samples = self.imu.make_contiguous();
-        samples
-            .iter()
-            .find(|s| s.timestamp >= t)
-            .or_else(|| samples.last().filter(|s| t - s.timestamp <= MAX_HOLD_SEC))
+    /// The first accelerometer reading at or after `t`, else the newest before
+    /// it, if near enough to stand for `t`.
+    fn accel_at(&self, t: f64) -> Option<Vec3F64> {
+        let after = self.imu.iter().find(|s| s.timestamp >= t);
+        after
+            .into_iter()
+            .chain(newest_sample(&self.imu, t))
+            .find(|s| (s.timestamp - t).abs() <= MAX_HOLD_SEC)
             .map(|s| s.accel)
     }
 
@@ -370,13 +370,20 @@ impl SlidingWindowOdometry {
                 measured: false,
             });
         }
-        let pim = PreintegratedImu::from_measurements(
+        let mut pim = PreintegratedImu::from_measurements(
             bias,
             self.noise,
             self.imu.make_contiguous(),
             t0,
             timestamp_sec,
         );
+        // An interval without a sample of its own: the last one stands for it.
+        if pim.dt == 0.0
+            && timestamp_sec > t0
+            && let Some(held) = newest_sample(&self.imu, t0)
+        {
+            pim.integrate(held, timestamp_sec - t0);
+        }
         Some(ImuInterval {
             pim,
             measured: true,
@@ -522,12 +529,19 @@ impl SlidingWindowOdometry {
     }
 }
 
-/// The longest time in `[t0, t1]` that one sample would stand for, s.
+/// The newest sample at or before `t`.
+fn newest_sample(samples: &VecDeque<ImuMeasurement>, t: f64) -> Option<&ImuMeasurement> {
+    samples.iter().rev().find(|s| s.timestamp <= t)
+}
+
+/// The longest time that one sample would stand for to cover `(t0, t1]`, s:
+/// each sample inside for the time since the one before it or `t0`, the newest one
+/// also up to `t1`, even when it is older than `t0`. Infinite without a sample.
 fn longest_hold(samples: &VecDeque<ImuMeasurement>, t0: f64, t1: f64) -> f64 {
-    let (last, hold) = samples
+    let (_, hold) = samples
         .iter()
         .map(|s| s.timestamp)
         .filter(|t| *t > t0 && *t <= t1)
         .fold((t0, 0.0f64), |(last, hold), t| (t, hold.max(t - last)));
-    hold.max(t1 - last)
+    newest_sample(samples, t1).map_or(f64::INFINITY, |s| hold.max(t1 - s.timestamp))
 }
