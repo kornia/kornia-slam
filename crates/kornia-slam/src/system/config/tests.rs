@@ -172,22 +172,18 @@ fn vio(sensors: SensorSelection, vio: VioPipeline) -> SystemConfig {
 }
 
 #[test]
-fn a_vio_pipeline_needs_the_imu_and_a_rectified_pair() {
+fn a_vio_pipeline_needs_a_rectified_pair_and_takes_an_optional_imu() {
     let stereo_imu = sensors(CameraSelection::Stereo, true);
     assert!(vio(stereo_imu, VioPipeline::default()).validate().is_ok());
-    assert!(matches!(
-        vio(
-            sensors(CameraSelection::Stereo, false),
-            VioPipeline::default()
-        )
-        .validate(),
-        Err(ConfigError::InertialKnobWithoutImu(_))
-    ));
+    let stereo = sensors(CameraSelection::Stereo, false);
+    assert!(vio(stereo, VioPipeline::default()).validate().is_ok());
     for cameras in [CameraSelection::Mono, CameraSelection::Rig] {
-        assert!(matches!(
-            vio(sensors(cameras, true), VioPipeline::default()).validate(),
-            Err(ConfigError::PipelineNeeds { .. })
-        ));
+        for imu in [true, false] {
+            assert!(matches!(
+                vio(sensors(cameras, imu), VioPipeline::default()).validate(),
+                Err(ConfigError::PipelineNeeds { .. })
+            ));
+        }
     }
     let explicit = VioPipeline {
         imu_noise: OdometryImuNoise::Explicit(kornia_sensors::imu::ImuNoise {
@@ -202,6 +198,10 @@ fn a_vio_pipeline_needs_the_imu_and_a_rectified_pair() {
         vio(stereo_imu, explicit).validate(),
         Err(ConfigError::InvalidSetting { .. })
     ));
+    assert!(matches!(
+        vio(stereo, explicit).validate(),
+        Err(ConfigError::InertialKnobWithoutImu(_))
+    ));
 }
 
 #[test]
@@ -215,6 +215,17 @@ fn a_vio_pipeline_names_itself_in_the_header() {
         text,
         "Vio pipeline (config version 1)
   sliding window: rectified stereo pair and IMU, visual Jacobians FirstEstimate, IMU noise from the rig
+"
+    );
+    let text = vio(
+        sensors(CameraSelection::Stereo, false),
+        VioPipeline::default(),
+    )
+    .to_string();
+    assert_eq!(
+        text,
+        "Vio pipeline (config version 1)
+  sliding window: rectified stereo pair, no IMU, visual Jacobians FirstEstimate
 "
     );
 }

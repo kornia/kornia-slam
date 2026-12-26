@@ -7,9 +7,9 @@ use faer::Mat;
 use kornia_3d::linalg::schur::{SchurError, schur_complement};
 
 use super::linearize::{Order, VarKind};
+use super::state::FrameId;
 #[cfg(test)]
 use super::state::POSE_DOF;
-use super::state::{FrameId, STATE_DOF};
 use crate::solver::dense_system::DenseSystem;
 
 /// One variable of the prior: a frame's pose or state, at `offset`.
@@ -30,17 +30,27 @@ pub(crate) struct MargPrior {
 }
 
 impl MargPrior {
-    /// A zero prior on the 15-DOF state `id`.
-    pub(crate) fn zero(id: FrameId) -> Self {
+    /// A zero prior on the variable `id`.
+    pub(crate) fn zero(id: FrameId, kind: VarKind) -> Self {
         Self {
             order: vec![PriorEntry {
                 id,
-                kind: VarKind::State,
+                kind,
                 offset: 0,
             }],
-            h: Mat::zeros(STATE_DOF, STATE_DOF),
-            b: vec![0.0; STATE_DOF],
+            h: Mat::zeros(kind.dim(), kind.dim()),
+            b: vec![0.0; kind.dim()],
         }
+    }
+
+    /// The first pose's prior in a window without an IMU: `weight` on all
+    /// six numbers, since no gravity observes roll and pitch.
+    pub(crate) fn initial_pose(id: FrameId, weight: f64) -> Self {
+        let mut prior = Self::zero(id, VarKind::Pose);
+        for d in 0..prior.dim() {
+            prior.h[(d, d)] = weight;
+        }
+        prior
     }
 
     /// The first state's prior (`sqrt_keypoint_vio.cpp:76-110`): `weight`
@@ -54,7 +64,7 @@ impl MargPrior {
         gyro_bias_sigma: f64,
         accel_bias_sigma: f64,
     ) -> Self {
-        let mut prior = Self::zero(id);
+        let mut prior = Self::zero(id, VarKind::State);
         for d in 0..3 {
             prior.h[(d, d)] = weight;
             prior.h[(9 + d, 9 + d)] = gyro_bias_sigma.powi(-2);

@@ -92,7 +92,7 @@ fn a_run_file_selects_the_vio_pipeline() {
     );
     assert!(matches!(
         parse(r#"(source: Euroc((data: "d")), system: (version: 1, pipeline: Vio(())))"#).err(),
-        Some(Invalid::System(ConfigError::InertialKnobWithoutImu(_)))
+        Some(Invalid::System(ConfigError::PipelineNeeds { .. }))
     ));
 }
 

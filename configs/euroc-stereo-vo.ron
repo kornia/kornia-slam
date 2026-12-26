@@ -1,0 +1,11 @@
+// EuRoC stereo visual odometry without the IMU: the sliding-window pipeline
+// from the images alone. The trajectory is the left camera's.
+(
+    source: Euroc(( data: "../data/euroc/MH_01_easy" )),
+    system: (
+        version: 1,
+        sensors: ( cameras: Stereo, imu: false ),
+        pipeline: Vio(()),
+    ),
+    rectification: FixedPoint,
+)

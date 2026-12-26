@@ -6,14 +6,16 @@ mod linearize;
 mod marginalize;
 mod system;
 mod window;
+mod without_imu;
 
 use std::collections::BTreeMap;
 
 use faer::Mat;
-use kornia_algebra::{Mat15F64, SMatF64, SVecF64, Vec15F64};
+use kornia_algebra::{Mat6F64, Mat15F64, SMatF64, SVecF64, Vec6F64, Vec15F64};
 
 use super::linearize::Order;
 use super::marginalize::MargPrior;
+use super::motion::MotionEdge;
 use super::state::{FrameId, STATE_DOF};
 use super::window::{ImuEdge, Window};
 use crate::solver::landmark_schur::LandmarkBlock;
@@ -47,7 +49,7 @@ impl Ledger {
     pub(crate) fn start(&mut self, id: FrameId, prior: &MargPrior) {
         self.entries.clear();
         self.entries.push(LedgerEntry {
-            vars: vec![(LedgerVar::Frame(id), STATE_DOF)],
+            vars: vec![(LedgerVar::Frame(id), prior.dim())],
             h: prior.h.clone(),
             g: prior.b.clone(),
         });
@@ -82,13 +84,15 @@ impl Ledger {
         }
         let mut index: BTreeMap<LedgerVar, usize> = BTreeMap::new();
         let mut n = 0;
-        for entry in &self.entries {
-            for (var, _) in &entry.vars {
-                if !index.contains_key(var) {
-                    index.insert(*var, n);
-                    n += var_dim(var);
-                }
-            }
+        // A pose no absorbed factor touches is in the prior with a zero block.
+        let in_prior = prior.order.iter().map(|e| LedgerVar::Frame(e.id));
+        let in_entries = self.entries.iter().flat_map(|e| &e.vars).map(|(v, _)| *v);
+        for var in in_entries.chain(in_prior) {
+            index.entry(var).or_insert_with(|| {
+                let offset = n;
+                n += var_dim(&var);
+                offset
+            });
         }
         let mut h = Mat::<f64>::zeros(n, n);
         let mut b = vec![0.0; n];
@@ -114,7 +118,21 @@ impl Ledger {
             .flat_map(|e| (0..e.kind.dim()).map(move |d| (e.id, d)))
             .map(|(id, d)| index[&LedgerVar::Frame(id)] + d)
             .collect();
-        let marg: Vec<usize> = (0..n).filter(|i| !keep.contains(i)).collect();
+        // Variables no factor reaches leave; the rest are scaled to a unit
+        // diagonal, which leaves the complement and conditions its inverse.
+        let marg: Vec<usize> = (0..n)
+            .filter(|&i| !keep.contains(&i) && h[(i, i)] > 0.0)
+            .collect();
+        for &i in &marg {
+            let scale = h[(i, i)].sqrt().recip();
+            b[i] *= scale;
+            for k in 0..n {
+                h[(i, k)] *= scale;
+            }
+            for k in 0..n {
+                h[(k, i)] *= scale;
+            }
+        }
         let Ok(schur) = kornia_3d::linalg::schur::schur_complement(&h, &b, &keep, &marg) else {
             return (f64::INFINITY, f64::INFINITY);
         };
@@ -188,6 +206,33 @@ impl Window {
             g: g.iter().copied().collect(),
         };
         Some(entry)
+    }
+
+    pub(crate) fn ledger_motion(
+        &self,
+        from: FrameId,
+        edge: &MotionEdge,
+        residual: &Vec6F64,
+        j_from: &Mat6F64,
+    ) -> Option<LedgerEntry> {
+        self.ledger.as_ref()?;
+        let mut j = SMatF64::<6, 12>::zeros();
+        j.fixed_view_mut::<6, 6>(0, 0).copy_from(j_from);
+        j.fixed_view_mut::<6, 6>(0, 6).copy_from(&-j_from);
+        let mut delta = SVecF64::<12>::zeros();
+        for (at, id) in [(0, from), (6, edge.to)] {
+            delta
+                .fixed_rows_mut::<6>(at)
+                .copy_from(&self.ledger_delta(id).fixed_rows::<6>(0));
+        }
+        let jt_omega = j.transpose() * edge.omega();
+        let h = jt_omega * j;
+        let g = jt_omega * (residual - j * delta);
+        Some(LedgerEntry {
+            vars: vec![(LedgerVar::Frame(from), 6), (LedgerVar::Frame(edge.to), 6)],
+            h: Mat::from_fn(12, 12, |r, c| h[(r, c)]),
+            g: g.iter().copied().collect(),
+        })
     }
 
     pub(crate) fn ledger_landmark(

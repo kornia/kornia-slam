@@ -13,13 +13,14 @@ use kornia_factors::reprojection::{
 use super::config::VisualJacobians;
 use super::landmarks::{Landmark, LandmarkId, ObservationKey};
 use super::marginalize::MissingVariable;
+use super::motion::motion_edge;
 use super::state::{FrameId, POSE_DOF, STATE_DOF};
 use super::window::{ImuEdge, Window};
 use crate::solver::dense_system::DenseSystem;
 use crate::solver::landmark_schur::{LandmarkBlock, huber};
 
 /// Rows of points closer than this to the target camera are skipped, m.
-const MIN_DEPTH_M: f64 = 1e-3;
+pub(super) const MIN_DEPTH_M: f64 = 1e-3;
 
 /// What a frame contributes to the order: its 6-DOF pose or its 15-DOF state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +92,7 @@ impl Order {
 pub(crate) struct Cost {
     pub vision: f64,
     pub imu: f64,
+    pub motion: f64,
     pub prior: f64,
     /// Visual rows used, per camera, and rows skipped for cheirality.
     pub rows: [usize; 2],
@@ -99,7 +101,7 @@ pub(crate) struct Cost {
 
 impl Cost {
     pub(crate) fn total(&self) -> f64 {
-        self.vision + self.imu + self.prior
+        self.vision + self.imu + self.motion + self.prior
     }
 }
 
@@ -360,6 +362,18 @@ pub(crate) fn linearize(window: &Window, lin: &mut Linearization) -> Result<(), 
         lin.base
             .add_pair(Some((oi, &j_i)), Some((oj, &j_j)), &edge.omega, &residual);
     }
+    for (&from, edge) in &window.motions {
+        let (Some((cost, residual, j)), Some(oi), Some(oj)) = (
+            motion_edge(window, from, edge),
+            lin.order.pose_offset(from),
+            lin.order.pose_offset(edge.to),
+        ) else {
+            continue;
+        };
+        lin.cost.motion += cost;
+        lin.base
+            .add_pair(Some((oi, &j)), Some((oj, &-j)), edge.omega(), &residual);
+    }
     for (&id, lm) in window.landmarks.iter() {
         if lin.used_blocks == lin.blocks.len() {
             lin.blocks.push((id, LandmarkBlock::default()));
@@ -423,6 +437,11 @@ pub(crate) fn trial_cost(window: &Window, lin: &Linearization, delta: &mut Vec<f
             cost.imu += c;
         }
     }
+    for (&from, edge) in &window.motions {
+        if let Some((c, ..)) = motion_edge(window, from, edge) {
+            cost.motion += c;
+        }
+    }
     let tuning = &window.tuning;
     for ((id, _), keys) in lin.blocks[..lin.used_blocks].iter().zip(&lin.row_keys) {
         let (Some(lm), true) = (window.landmarks.get(*id), !keys.is_empty()) else {
@@ -466,6 +485,11 @@ pub(crate) fn cost_with(window: &Window, delta: &mut Vec<f64>) -> Cost {
     for (&from, edge) in &window.imu {
         if let Some((c, ..)) = imu_edge(window, from, edge) {
             cost.imu += c;
+        }
+    }
+    for (&from, edge) in &window.motions {
+        if let Some((c, ..)) = motion_edge(window, from, edge) {
+            cost.motion += c;
         }
     }
     for (_, lm) in window.landmarks.iter() {

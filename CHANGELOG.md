@@ -17,6 +17,13 @@ rises from 68.1 to 79.2. A solve takes longer. The defaults of the binary do not
 
 **Rust 1.95.** The crates and the app need Rust 1.95 or newer, set by kornia-rs.
 
+**`pipeline: Vio` without an IMU.** With `sensors: ( cameras: Stereo, imu: false )` the sliding window runs on the
+images alone; before, such a run file was refused. Each frame is then a pose, tied to the last one by a
+constant-velocity edge, which also carries the pose for up to 0.5 s when too few landmarks are in view. The trajectory
+is the left camera's. The new preset is `configs/euroc-stereo-vo.ron`. Runs with an IMU are unchanged. Breaking:
+`OdometryOutput::velocity_world` and `bias` are now `Option`, `None` without an IMU, and `VioTuning` has three new
+fields. The `--vio-states` columns of the velocity and the biases are `NaN` without an IMU.
+
 **Wheel and lidar calibration.** `calibration` solves lidar yaw, wheel scale, track width and clock offset from a
 drive, offline or in bounded steps; a value the drive did not show stays, with the reason.
 

@@ -2,13 +2,13 @@
 
 use std::collections::BTreeSet;
 
+use kornia_3d::pose::Pose3d;
 use kornia_algebra::Vec3F64;
 use kornia_image::{Image, ImageSize};
 use kornia_sensors::imu::{ImuBias, ImuMeasurement, PreintegratedImu};
 
 use super::frontend::image;
 use super::window::datasheet;
-use crate::odometry::SlidingWindowOdometry;
 use crate::odometry::config::VioTuning;
 use crate::odometry::corners_per_frame;
 use crate::odometry::keyframes::{KeyframeCounts, plan_marginalization};
@@ -19,22 +19,20 @@ use crate::odometry::synthetic::{
     BASELINE_M, HEIGHT, StereoWalk, WIDTH, camera_to_body, gravity, stereo_views,
 };
 use crate::odometry::window::{FrameInput, Window};
+use crate::odometry::{OdometryError, SlidingWindowOdometry};
 use crate::solver::dense_system::DenseSystem;
 
 fn estimator(tuning: &VioTuning) -> SlidingWindowOdometry {
+    estimator_on(tuning, Some(camera_to_body()))
+}
+
+fn estimator_on(tuning: &VioTuning, t_bc: Option<Pose3d>) -> SlidingWindowOdometry {
     let size = kornia_image::ImageSize {
         width: WIDTH as usize,
         height: HEIGHT as usize,
     };
     let corners = corners_per_frame(size, tuning.detection_grid_px);
-    SlidingWindowOdometry::from_views(
-        tuning,
-        stereo_views(),
-        camera_to_body(),
-        datasheet(),
-        corners,
-    )
-    .unwrap()
+    SlidingWindowOdometry::from_views(tuning, stereo_views(), t_bc, datasheet(), corners).unwrap()
 }
 
 /// A plane moves two pixels left per frame at 12 px stereo disparity.
@@ -82,6 +80,67 @@ fn process_pair_tracks_a_moving_stereo_stream() {
         (motion.translation - expected).length() < BASELINE_M / 12.0,
         "{motion:?}"
     );
+}
+
+/// The same stream without an IMU: the images alone give the motion, no speed
+/// or bias is reported, and pushed samples change nothing.
+#[test]
+fn process_pair_tracks_a_moving_stereo_stream_without_an_imu() {
+    let mut odo = estimator_on(&VioTuning::default(), None);
+    let mut last = None;
+    for k in 0..7 {
+        odo.push_imu(&[ImuMeasurement {
+            timestamp: k as f64 / 20.0,
+            gyro: Vec3F64::new(1.0, 1.0, 1.0),
+            accel: Vec3F64::ZERO,
+        }]);
+        let dx = -2.0 * k as f64;
+        let left = image(dx, 0.0, None);
+        let right = image(dx - 12.0, 0.0, None);
+        let frame = odo.process_pair(k as f64 / 20.0, &left, &right).unwrap();
+        assert_eq!(frame.optimized, k > 0, "frame {k}");
+        assert!(frame.velocity_world.is_none() && frame.bias.is_none());
+        last = Some(frame);
+    }
+    assert!(odo.imu.is_empty());
+    assert_eq!((odo.counters().poses, odo.counters().resets), (7, 0));
+    // The world is the first left camera.
+    let pose = last.unwrap().pose_world_to_cam;
+    let expected = Vec3F64::new(-BASELINE_M, 0.0, 0.0);
+    assert!(
+        (pose.translation - expected).length() < BASELINE_M / 12.0,
+        "{pose:?}"
+    );
+}
+
+/// Without an IMU, the last motion carries the pose over a short blind
+/// stretch; a longer one ends the segment, and the window starts again at the
+/// next frame that sees landmarks.
+#[test]
+fn without_an_imu_a_long_blind_stretch_ends_the_segment() {
+    let walk = StereoWalk::new(2.0, ImuBias::default(), None);
+    let tuning = VioTuning::default();
+    let mut odo = estimator_on(&tuning, None);
+    for k in 0..4 {
+        feed(&mut odo, &walk, k).unwrap();
+    }
+    let blind = |k| StereoWalk::time(k) - StereoWalk::time(3) <= tuning.max_coast_sec + 1e-6;
+    let mut k = 4;
+    while blind(k) {
+        odo.add_frame(StereoWalk::time(k), None, &[]).unwrap();
+        k += 1;
+    }
+    assert!(k > 5, "no frame was carried");
+    assert_eq!((odo.counters.resets, odo.segment), (0, 0));
+    assert!(matches!(
+        odo.add_frame(StereoWalk::time(k), None, &[]),
+        Err(OdometryError::TooFewLandmarks)
+    ));
+    assert_eq!((odo.counters.resets, odo.segment), (1, 0));
+    assert!(odo.window.newest().is_none());
+    feed(&mut odo, &walk, k + 1).unwrap();
+    feed(&mut odo, &walk, k + 2).unwrap();
+    assert_eq!((odo.counters.resets, odo.segment), (1, 1));
 }
 
 /// Frame `k` of `walk` through the estimator's window step.

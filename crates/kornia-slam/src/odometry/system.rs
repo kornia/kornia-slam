@@ -22,7 +22,8 @@ pub enum VioError {
 }
 
 /// The sliding-window odometry a `pipeline: Vio(..)` configuration
-/// describes, on the rectified stereo pair and IMU of the source's rig.
+/// describes, on the rectified stereo pair of the source's rig and its IMU
+/// when `sensors.imu` selects it.
 pub struct VioSystem {
     rig: SensorRig,
     odometry: SlidingWindowOdometry,
@@ -40,9 +41,8 @@ impl VioSystem {
         };
         config.validate()?;
         let rig = config.sensors.select_rig(rig)?;
-        let odometry = SlidingWindowOdometry::new(vio, &rig)?.ok_or(ConfigError::MissingSensor(
-            "a rectified stereo pair with the camera-to-body extrinsic",
-        ))?;
+        let odometry = SlidingWindowOdometry::new(vio, &rig)?
+            .ok_or(ConfigError::MissingSensor("a rectified stereo pair"))?;
         Ok(Self {
             rig,
             odometry,

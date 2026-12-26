@@ -26,7 +26,7 @@ keypoints, and a follow view.</sub>
 
 ## Features
 
-- Two pipelines: `Vio`, a sliding-window stereo-inertial odometry (the goal pipeline), and `OrbSlam`, a monocular, stereo or visual-inertial ORB SLAM with a persistent map
+- Two pipelines: `Vio`, a sliding-window stereo odometry with or without an IMU (the goal pipeline), and `OrbSlam`, a monocular, stereo or visual-inertial ORB SLAM with a persistent map
 - Local bundle adjustment, including visual-inertial BA
 - Place recognition (DBoW2) and loop closure with pose-graph optimization
 - Offline refiner subcommands: `session-build`, `offline-ba` (global visual-inertial BA) and `densify`
@@ -96,6 +96,9 @@ cargo run --release -p kornia-slam-app -- --config configs/euroc-stereo-imu-vio.
 pip install -r scripts/eval/requirements.txt   # once: evo and its dependencies
 python scripts/eval/evaluate.py /path/to/MH_01_easy traj.txt
 
+# the same window from the images alone, no IMU
+cargo run --release -p kornia-slam-app -- --config configs/euroc-stereo-vo.ron --trajectory-out traj.txt
+
 # stereo + IMU ORB SLAM with loop closing
 cargo run --release -p kornia-slam-app -- --config configs/euroc-stereo-imu-loop.ron --trajectory-out traj.txt
 ```
@@ -142,12 +145,13 @@ for (idx, frame) in frames.enumerate() {
 ```
 
 `Vio`, through `VioSystem` (`kornia_slam::odometry`). Pick it with `pipeline: Vio(..)`; it needs
-a rectified stereo pair and the IMU:
+a rectified stereo pair. The IMU is optional: without one (`imu: false`) `process_imu` does nothing,
+and the output has no velocity and no bias:
 
 ```rust,ignore
 use kornia_slam::odometry::VioSystem;
 
-// config.pipeline is PipelineDefinition::Vio(..), sensors Stereo + IMU
+// config.pipeline is PipelineDefinition::Vio(..), sensors Stereo, with or without the IMU
 let mut vio = VioSystem::build(config, rig)?;
 for frame in frames {
     vio.process_imu(&frame.imu);

@@ -186,7 +186,7 @@ fn imu_into(
         return Ok(None);
     }
     let t0 = StereoWalk::time(k - 1);
-    let (_, newest) = window.newest().ok_or(OdometryError::NotInitialized)?;
+    let newest = window.newest_state().ok_or(OdometryError::NotInitialized)?;
     Ok(Some(PreintegratedImu::from_measurements(
         newest.value().bias,
         datasheet(),

@@ -1,6 +1,6 @@
 # kornia-slam-app
 
-This package is the composition root for the `kornia-slam` executable. It wires one of two pipelines to seven interchangeable frame sources. The pipelines are the ORB-SLAM-style `OrbSlam` runtime (`kornia_slam::SlamSystem`, the default) and the sliding-window stereo-inertial odometry `Vio` (`kornia_slam::odometry::VioSystem`). The sources are offline EuRoC MAV image sequences, LaMAria (Aria SLAM cameras and IMU), extracted Hilti-Trimble challenge sequences (raw fisheye), TUM-VI sequences (raw fisheye), offline MCAP recordings (e.g. bubbaloop captures), a live OAK-D camera, and any UVC-class camera (laptop webcams, USB cams, CSI-to-UVC adapters on a Pi…). All feed the same frame loop, and the TUI / Rerun visualizers work for any of them on the `OrbSlam` pipeline. Sources supply calibrated, synchronized images and IMU samples (rectified for stereo); feature extraction, stereo matching and fisheye keypoint mapping happen in the library. EuRoC, MCAP, and OAK-D support a **stereo mode** (see below) that yields metric depth; LaMAria supports a two-camera **rig**; Hilti, TUM-VI and UVC are monocular only. `pipeline: Vio` needs `sensors: (cameras: Stereo, imu: true)`; `configs/euroc-stereo-imu-vio.ron` is the shipped example.
+This package is the composition root for the `kornia-slam` executable. It wires one of two pipelines to seven interchangeable frame sources. The pipelines are the ORB-SLAM-style `OrbSlam` runtime (`kornia_slam::SlamSystem`, the default) and the sliding-window stereo odometry `Vio`, with or without an IMU (`kornia_slam::odometry::VioSystem`). The sources are offline EuRoC MAV image sequences, LaMAria (Aria SLAM cameras and IMU), extracted Hilti-Trimble challenge sequences (raw fisheye), TUM-VI sequences (raw fisheye), offline MCAP recordings (e.g. bubbaloop captures), a live OAK-D camera, and any UVC-class camera (laptop webcams, USB cams, CSI-to-UVC adapters on a Pi…). All feed the same frame loop, and the TUI / Rerun visualizers work for any of them on the `OrbSlam` pipeline. Sources supply calibrated, synchronized images and IMU samples (rectified for stereo); feature extraction, stereo matching and fisheye keypoint mapping happen in the library. EuRoC, MCAP, and OAK-D support a **stereo mode** (see below) that yields metric depth; LaMAria supports a two-camera **rig**; Hilti, TUM-VI and UVC are monocular only. `pipeline: Vio` needs `cameras: Stereo` and runs with the IMU (`configs/euroc-stereo-imu-vio.ron`) or without it (`configs/euroc-stereo-vo.ron`).
 
 ## Run files
 
@@ -33,6 +33,7 @@ Every key, with its type, default and the configs that set it, is in the run-fil
 | `euroc.ron` | EuRoC, monocular; lists the common `OrbSlam` settings (keypoints, keyframe gaps, mapping execution, loop closing) at their defaults |
 | `euroc-stereo-imu-loop.ron` | EuRoC, stereo + IMU with loop closing |
 | `euroc-stereo-imu-vio.ron` | EuRoC, stereo + IMU sliding-window odometry (`pipeline: Vio`); the goal pipeline, with `rectification: FixedPoint` |
+| `euroc-stereo-vo.ron` | EuRoC, stereo sliding-window odometry without the IMU (`pipeline: Vio`, `imu: false`) |
 | `euroc-rig-imu-loop.ron` | EuRoC raw cam0 + cam1 as a two-camera rig, IMU, loop closing |
 | `lamaria-mono-imu.ron` | LaMAria pinhole export, left SLAM camera + IMU |
 | `lamaria-rig-imu.ron` | LaMAria pinhole export, both SLAM cameras as a rig + IMU |
@@ -74,7 +75,7 @@ kornia-slam [--config FILE] [options] [SUBCOMMAND ...]
 | `--trajectory-out FILE` | One line per scored frame, `timestamp_ns tx ty tz qx qy qz qw`: the body (IMU) pose in the world when the rig has an IMU, else the camera pose. Scored frames are the tracked ones, the trusted frames coasted on the IMU and the re-seed frames carried on it. | yes | yes |
 | `--trajectory-exclude-coasted` | Leave the inertial coasts and re-seed frames out of `--trajectory-out` and `--trajectory-smoothed`. | yes | refused |
 | `--trajectory-smoothed FILE` | Like `--trajectory-out`, written at shutdown with each frame re-anchored to its reference keyframe's final pose (ORB-SLAM3's `SaveTrajectoryEuRoC`). | yes | refused |
-| `--vio-states FILE` | Like `--trajectory-out`, each line followed by `vx vy vz bgx bgy bgz bax bay baz landmarks obs_left obs_right rows_left rows_right keyframe segment`. | refused | yes |
+| `--vio-states FILE` | Like `--trajectory-out`, each line followed by `vx vy vz bgx bgy bgz bax bay baz landmarks obs_left obs_right rows_left rows_right keyframe segment`. Without an IMU the velocity and bias columns are `NaN`. | refused | yes |
 | `--session-out FILE` | Records the session (keyframes, landmarks, IMU samples) for `offline-ba`; see below. | yes | refused |
 | `--trace-out FILE` | One `key=value` line per processed frame; see below. | yes | refused |
 | `--trace-frames RANGE` | Trace only some source frames; needs `--trace-out`. | yes | refused |

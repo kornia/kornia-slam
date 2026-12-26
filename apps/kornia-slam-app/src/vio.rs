@@ -1,8 +1,10 @@
-//! The `pipeline: Vio(..)` run: the source's stereo pairs and IMU through
-//! [`VioSystem`], its poses to `--trajectory-out` and `--vio-states`.
+//! The `pipeline: Vio(..)` run: the source's stereo pairs, and its IMU when
+//! selected, through [`VioSystem`], its poses to `--trajectory-out` and
+//! `--vio-states`.
 
 use std::time::{Duration, Instant};
 
+use kornia_algebra::Vec3F64;
 use kornia_sensors::SensorRig;
 use kornia_slam::odometry::{OdometryOutput, VioError, VioSystem};
 use kornia_slam::{ProcessError, SystemConfig};
@@ -16,7 +18,8 @@ type Error = Box<dyn std::error::Error>;
 
 /// Where a Vio run's estimates go.
 struct VioOutputs {
-    /// `--trajectory-out`: the body pose of every estimated frame.
+    /// `--trajectory-out`: the body pose of every estimated frame, the left
+    /// camera's without an IMU.
     trajectory: Option<TrajectoryWriter>,
     /// `--vio-states`: the same rows, each followed by [`state_columns`].
     states: Option<TrajectoryWriter>,
@@ -46,9 +49,10 @@ struct VioReport {
 /// Status lines go to stderr; the flags that read OrbSlam state were refused
 /// by the binary before any output was opened.
 ///
-/// `trajectory_out` takes the body pose of every estimated frame and
-/// `vio_states` the same rows with the state appended; `pace_timestamps`
-/// processes each frame no earlier than its source timestamp.
+/// `trajectory_out` takes the pose of every estimated frame (the body, or the
+/// left camera without an IMU) and `vio_states` the same rows with the state
+/// appended; `pace_timestamps` processes each frame no earlier than its source
+/// timestamp.
 ///
 /// # Errors
 ///
@@ -265,9 +269,12 @@ fn finish(system: &VioSystem, outputs: VioOutputs, report: &VioReport) -> Result
 
 /// The `--vio-states` columns after the pose: `vx vy vz bgx bgy bgz bax bay
 /// baz landmarks obs_left obs_right rows_left rows_right keyframe segment`,
-/// velocity in the world frame (m/s), biases in rad/s and m/s².
+/// velocity in the world frame (m/s), biases in rad/s and m/s²; velocity and
+/// biases are NaN without an IMU.
 fn state_columns(vio: &OdometryOutput) -> String {
-    let (v, g, a) = (vio.velocity_world, vio.bias.gyro, vio.bias.accel);
+    let unknown = Vec3F64::new(f64::NAN, f64::NAN, f64::NAN);
+    let v = vio.velocity_world.unwrap_or(unknown);
+    let (g, a) = vio.bias.map_or((unknown, unknown), |b| (b.gyro, b.accel));
     format!(
         " {:.6} {:.6} {:.6} {:.7} {:.7} {:.7} {:.6} {:.6} {:.6} {} {} {} {} {} {} {}",
         v.x,
@@ -295,7 +302,6 @@ mod tests {
 
     use kornia_3d::camera::PinholeCamera;
     use kornia_3d::pose::Pose3d;
-    use kornia_algebra::Vec3F64;
     use kornia_image::{Image, ImageSize};
     use kornia_sensors::imu::{ImuBias, ImuMeasurement};
     use kornia_slam::odometry::VioPipeline;
@@ -445,8 +451,8 @@ mod tests {
         let output = OdometryOutput {
             timestamp_sec: 1.0,
             pose_world_to_cam: Pose3d::IDENTITY,
-            velocity_world: Vec3F64::new(1.0, 0.0, 0.0),
-            bias: ImuBias::default(),
+            velocity_world: Some(Vec3F64::new(1.0, 0.0, 0.0)),
+            bias: Some(ImuBias::default()),
             keyframe: true,
             optimized: true,
             segment: 2,
@@ -458,6 +464,15 @@ mod tests {
             state_columns(&output),
             " 1.000000 0.000000 0.000000 0.0000000 0.0000000 0.0000000 \
              0.000000 0.000000 0.000000 40 50 30 80 60 1 2"
+        );
+        let without_imu = OdometryOutput {
+            velocity_world: None,
+            bias: None,
+            ..output
+        };
+        assert_eq!(
+            state_columns(&without_imu),
+            format!("{} 40 50 30 80 60 1 2", " NaN".repeat(9))
         );
     }
 }

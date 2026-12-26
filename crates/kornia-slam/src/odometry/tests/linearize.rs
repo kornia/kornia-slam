@@ -447,7 +447,7 @@ fn current_jacobians_follow_the_first_estimate_tangent() {
     let mut window = two_state_window();
     window.tuning.visual_jacobians = VisualJacobians::Current;
     window.imu.clear();
-    window.prior = crate::odometry::marginalize::MargPrior::zero(0);
+    window.prior = crate::odometry::marginalize::MargPrior::zero(0, VarKind::State);
     let axis = Vec3F64::new(1.0, -2.0, 0.5) * (0.3 / Vec3F64::new(1.0, -2.0, 0.5).length());
     let delta = SVecF64::<STATE_DOF>::from_fn(|r, _| match r {
         0..3 => 0.05 * (r as f64 - 1.0),
@@ -465,7 +465,7 @@ fn current_jacobians_follow_the_first_estimate_tangent() {
             let mut moved = two_state_window();
             moved.tuning.visual_jacobians = VisualJacobians::Current;
             moved.imu.clear();
-            moved.prior = crate::odometry::marginalize::MargPrior::zero(0);
+            moved.prior = crate::odometry::marginalize::MargPrior::zero(0, VarKind::State);
             let state = moved.states.get_mut(&0).unwrap();
             state.apply_increment(&delta);
             let mut inc = SVecF64::<STATE_DOF>::zeros();
