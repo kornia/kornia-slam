@@ -114,12 +114,14 @@ class ReproduceTest(unittest.TestCase):
         subcommands = ('session-build', 'offline-ba', 'densify')
         steps = [next(w for w in c.split() if w in subcommands) if c.startswith('bin') else c.split()[0]
                  for c in self.calls()]
-        self.assertEqual(steps, ['frontend.py', 'revisit.py', 'pgo.py', 'npz_extra_tracks.py',
-                                 'session-build', 'offline-ba', 'densify', 'check'])
+        self.assertEqual(steps, ['frontend.py', 'revisit.py', 'pgo.py', 'session-build', 'offline-ba',
+                                 'densify', 'check'])
         o = os.path.join(self.out, 'seq_a')
         session = next(c for c in self.calls() if 'session-build' in c)
         self.assertIn(f'--revisit {o}/revisit.npz', session)
         self.assertIn(f'--poses {o}/pgo.kf.txt', session)
+        self.assertIn('--no-orb --sift-tracks ', session)
+        self.assertNotIn('--extra-tracks', session)
         densify = next(c for c in self.calls() if ' densify ' in c)
         self.assertIn(f'--frames {self.seed}', densify)
         self.assertIn(f'traj={o}/traj.txt', self.calls()[-1])
@@ -212,7 +214,7 @@ class ReproduceTest(unittest.TestCase):
         r = self.run_sh()
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(len([c for c in self.calls() if not c.startswith('check')]), 0)
-        self.assertEqual(r.stdout.count('skipped'), 7)
+        self.assertEqual(r.stdout.count('skipped'), 6)
 
     def test_a_second_run_leaves_the_raw_mode_alone(self):
         self.assertEqual(self.run_sh().returncode, 0)
@@ -265,8 +267,7 @@ class ReproduceTest(unittest.TestCase):
 
     def test_an_interrupted_stage_is_rerun(self):
         products = {'frontend.py': 'front.tracks.npz', 'revisit.py': 'revisit.npz', 'pgo.py': 'pgo.kf.txt',
-                    'npz_extra_tracks.py': 'tracks.txt', 'session-build': 'session.cbor', 'offline-ba': 'kf.txt',
-                    'densify': 'traj.txt'}
+                    'session-build': 'session.cbor', 'offline-ba': 'kf.txt', 'densify': 'traj.txt'}
         for stage, product in products.items():
             with self.subTest(stage):
                 out = tempfile.mkdtemp(dir=self.tmp.name)
@@ -293,7 +294,7 @@ class ReproduceTest(unittest.TestCase):
     def test_leftovers_of_a_killed_stage_do_not_replace_finished_files(self):
         self.assertEqual(self.run_sh().returncode, 0)
         o = os.path.join(self.out, 'seq_a')
-        for final, part in (('tracks.txt', 'tracks.txt.part'), ('front.tracks.npz', 'front.part.tracks.npz')):
+        for final, part in (('session.cbor', 'session.cbor.part'), ('front.tracks.npz', 'front.part.tracks.npz')):
             with open(os.path.join(o, part), 'w') as f:
                 f.write('partial')
             self.assertEqual(self.run_sh().returncode, 0)

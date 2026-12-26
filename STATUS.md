@@ -164,6 +164,9 @@ made by main yet: they come with the pose-graph inputs in the
 [`lamaria-seeds-2026-12-14`](https://github.com/kornia/kornia-slam/releases/tag/lamaria-seeds-2026-12-14)
 release (sequence_1_19 has none).
 
+`reproduce.sh` now takes the tracks on the crops from `session-build --sift-tracks`. The VI-BA rows below
+were measured with the tracks of `frontend.py`, so a run of the script can differ from them.
+
 | sequence | VI-BA (main, arm FE) | before | reference `ba.py` |
 |---|---:|---:|---:|
 | R_11_5cp | 93.06 | 87.34 | 88.9 |

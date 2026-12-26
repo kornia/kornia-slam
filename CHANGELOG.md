@@ -88,6 +88,7 @@ clock offsets with the rectification.
 `session-build --sift-tracks` (off by default) matches SIFT between the cameras and across the keyframe lags,
 with the settings of `scripts/lamaria/sd_ref/frontend.py`, so the tracks no longer need Python and OpenCV. As in
 that script, SIFT first doubles the images; this takes longer than a start at the native size.
+`scripts/lamaria/reproduce.sh` now uses it for the tracks on the crops; `RAW=1` runs still read the Python tracks.
 
 **Outlier rounds in the offline VI-BA.** The solve drops observations by their error at its start poses, so a
 poor start drops good ones for good. With `offline_ba.outlier_rounds` above 1 (default `1`, unchanged

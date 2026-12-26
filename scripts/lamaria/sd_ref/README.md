@@ -14,7 +14,8 @@ front end also reads the raw fisheye images (`--raw`), for our refiner only.
 | all | `batch.sh` | front end to BA, then densify and the official CP score, one sequence from a given seed |
 
 `npz_extra_tracks.py` writes a front end's tracks in the `session-build --extra-tracks` format,
-so our refiner can be fed the same observations.
+so our refiner can be fed the same observations. `../reproduce.sh` does that only with `RAW=1`; on
+the crops, `session-build --sift-tracks` matches its own tracks.
 
 Raw fisheye tracks (`RAW=1 ../reproduce.sh <seq>`) need the raw images at the keyframes. Download
 the recording's `.vrs`, then `raw_keyframes.py DATA SEQ VRS STAMPS` with the stamps of a crop run's
