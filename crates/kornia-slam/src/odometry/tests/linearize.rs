@@ -17,6 +17,7 @@ use crate::odometry::linearize::{
 };
 use crate::odometry::solve::{SolveScratch, apply_landmark_step, optimize};
 use crate::odometry::state::{STATE_DOF, StateWithLin};
+use crate::odometry::synthetic::IMAGE_SIZE;
 use crate::odometry::window::{ImuEdge, StereoView, Window};
 use crate::solver::landmark_schur::{LandmarkBlock, huber};
 use crate::solver::lm::{lambda_after_accept, lambda_after_reject};
@@ -41,10 +42,12 @@ fn views() -> [StereoView; 2] {
     [
         StereoView {
             camera: camera(),
+            size: IMAGE_SIZE,
             camera_from_primary: Pose3d::IDENTITY,
         },
         StereoView {
             camera: camera(),
+            size: IMAGE_SIZE,
             camera_from_primary: Pose3d::new(Mat3F64::IDENTITY, Vec3F64::new(-BASELINE, 0.0, 0.0)),
         },
     ]
@@ -519,6 +522,73 @@ fn a_point_behind_the_target_camera_has_no_row() {
     assert_eq!(c.skipped, 1);
     assert_eq!(block.rows(), 1);
     assert_eq!(c.rows, [1, 0]);
+}
+
+/// The second frame passes 1 m beside a point that its first estimate, 1.5 m
+/// further along the view, puts 3 mm in front of its image plane.
+fn window_past_a_point(jacobians: VisualJacobians) -> Window {
+    const FIRST_ESTIMATE_DEPTH_M: f64 = 3e-3;
+    let id1 = 100_000_000;
+    let mut window = two_state_window();
+    window.tuning.visual_jacobians = jacobians;
+    let point_h = Vec3F64::new(1.0, 0.5, 8.0);
+    let pose0 = window.frame_pose(0).unwrap();
+    let point_w = pose0.inverse().transform_point(&point_h);
+
+    let mut state = window.states[&id1].value();
+    let depth = state.pose_cw.transform_point(&point_w).z;
+    state.pose_cw.translation.z += FIRST_ESTIMATE_DEPTH_M - depth;
+    let mut state = StateWithLin::new(state);
+    state.set_linearized();
+    let back = state.value().pose_cw.rotation.transpose() * Vec3F64::new(0.0, 0.0, 1.5);
+    let mut step = SVecF64::<STATE_DOF>::zeros();
+    for (i, value) in back.to_array().into_iter().enumerate() {
+        step[i] = value;
+    }
+    state.apply_increment(&step);
+    let pose1 = state.value().pose_cw;
+    assert!((pose1.transform_point(&point_w).z - 1.5).abs() < 0.01);
+    window.states.insert(id1, state);
+
+    let mut observations = BTreeMap::new();
+    for camera in [0u8, 1] {
+        let view = &views()[usize::from(camera)];
+        observations.insert((0, camera), project(view, &pose0, &point_w));
+        observations.insert((id1, camera), project(view, &pose1, &point_w));
+    }
+    window.landmarks.insert(
+        50,
+        Landmark {
+            host: 0,
+            value: AnchoredLandmark::from_host_point(&point_h).unwrap(),
+            observations,
+        },
+    );
+    window
+}
+
+/// A row whose derivative is taken where the camera could not have seen the
+/// point is skipped: near the image plane the projection's derivative has no
+/// bound. Taken at the current pose, which sees the point, the row stays.
+#[test]
+fn a_point_its_first_estimate_cannot_see_has_no_row() {
+    for (jacobians, skipped) in [
+        (VisualJacobians::FirstEstimate, 2),
+        (VisualJacobians::BasaltHybrid, 0),
+        (VisualJacobians::Current, 0),
+    ] {
+        let window = window_past_a_point(jacobians);
+        let mut order = Order::default();
+        window.order(&mut order);
+        let lm = window.landmarks.get(50).unwrap();
+        let (mut block, mut c) = (LandmarkBlock::default(), Cost::default());
+        landmark_rows(&window, lm, &order, Rows::All, &mut block, &mut c).unwrap();
+        assert_eq!(
+            (c.skipped, block.rows()),
+            (skipped, 4 - skipped),
+            "{jacobians:?}"
+        );
+    }
 }
 
 /// One landmark whose Gauss-Newton step overshoots (a 10 m point seen

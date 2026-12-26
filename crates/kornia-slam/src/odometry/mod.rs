@@ -243,6 +243,7 @@ impl SlidingWindowOdometry {
         };
         let view = |c: &kornia_sensors::RigCamera| StereoView {
             camera: c.pinhole(),
+            size: c.size,
             camera_from_primary: c.primary_from_camera.inverse(),
         };
         let noise = match config.imu_noise {
