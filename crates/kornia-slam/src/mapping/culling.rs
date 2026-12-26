@@ -150,7 +150,8 @@ impl Default for KeyframeCullingConfig {
 pub struct KeyframeCullReport {
     /// Removed keyframes (`Frame::idx`), in removal order. Anything outside
     /// the map that holds keyframe ids — a place-recognition database, the
-    /// tracker's last keyframe — must drop these.
+    /// tracker's last keyframe — must drop these. A smoothed trajectory takes
+    /// them in [`KeyframeAnchoredTrajectory::record_cull`](crate::trajectory::KeyframeAnchoredTrajectory::record_cull).
     pub removed: Vec<usize>,
     pub imu_edges_merged: usize,
     pub wheel_edges_merged: usize,

@@ -15,6 +15,18 @@ rounds, weights the images by their measured noise in the last one, scales the r
 state, and holds the accelerometer bias walk at a tenth of the calibration. The mean score of nine local sequences
 rises from 68.1 to 79.2. A solve takes longer. The defaults of the binary do not change.
 
+**Smoothed trajectory for library callers.** `SlamSystem::process_with_trajectory` takes a `Capture` (mono, stereo
+or rig) and returns, with the tracking result, a `TrajectoryAnchor`: the frame's pose and those of its reference
+keyframe and that keyframe's parent, copied before the mapper can correct them. Pass it to
+`KeyframeAnchoredTrajectory::record_anchor` and read `final_poses` at the end, as `--trajectory-smoothed` does. A caller
+that culls keyframes passes the removed ones to `KeyframeAnchoredTrajectory::record_cull`, with the poses read just
+before the cull, so their frames follow every correction up to it, through the nearest ancestor still in the map. A
+removed keyframe without one, such as the first keyframe after `evict_oldest_keyframes`, keeps its link as recorded,
+or none if it had none; its frames then keep the pose they were tracked with, and `final_poses` counts them.
+
+**Corrected first visual-inertial pose.** The frame on which inertial initialization succeeds is now returned, and
+written to the trajectory, in the aligned world; before, its pose was still in the world from before the alignment.
+
 **Rust 1.95.** The crates and the app need Rust 1.95 or newer, set by kornia-rs.
 
 **`pipeline: Vio` without an IMU.** With `sensors: ( cameras: Stereo, imu: false )` the sliding window runs on the

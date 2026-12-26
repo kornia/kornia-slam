@@ -46,10 +46,11 @@ pub struct TrajectoryAnchor {
 /// stands in through its parent, the reference keyframe it replaced, as
 /// ORB-SLAM3 walks `GetParent`. Poses are `T_cw` (world to camera).
 ///
-/// A parent link is re-read while its keyframe is the reference. ORB-SLAM3
-/// fixes it at cull time instead, so a correction that moves a keyframe and
-/// its parent differently after the keyframe stops being the reference, and
-/// before it is culled, is not in the link here.
+/// A parent link is re-read while its keyframe is the reference, and once more
+/// when it is culled, by [`Self::record_cull`]: from there on it is fixed, as
+/// ORB-SLAM3 fixes `mTcp` in `KeyFrame::SetBadFlag`. A caller that removes
+/// keyframes without calling it keeps the link from the keyframe's last frame
+/// as the reference, which misses any later correction.
 #[derive(Debug, Default)]
 pub struct KeyframeAnchoredTrajectory {
     frames: Vec<AnchoredFrame>,
@@ -171,6 +172,36 @@ impl KeyframeAnchoredTrajectory {
         });
     }
 
+    /// Fixes the parent links of the keyframes in `culled` (such as
+    /// [`KeyframeCullReport::removed`](crate::mapping::culling::KeyframeCullReport::removed))
+    /// at `before`, every keyframe's pose read under the map lock that removed
+    /// them, before the removal. A keyframe whose parent was culled earlier is
+    /// linked to the nearest ancestor `before` holds, as ORB-SLAM3 gives the
+    /// children of a culled keyframe another parent; without one its link
+    /// stays as recorded. Record pending anchors first: one captured before
+    /// the cull would overwrite the link with older poses.
+    pub fn record_cull(&mut self, culled: &[usize], before: &KeyframePoses) {
+        for &kf in culled {
+            if let Some(link) = self.link_at(kf, before) {
+                self.parents.insert(kf, link);
+            }
+        }
+    }
+
+    /// `kf` linked to its nearest ancestor in `poses`, at those poses.
+    fn link_at(&self, kf: usize, poses: &KeyframePoses) -> Option<ParentLink> {
+        let pose = poses.get(kf)?;
+        let recorded = self.parents.get(&kf)?.parent;
+        // A looping chain can lead back to `kf`, which cannot stand in for itself.
+        let live = |id| poses.get(id).filter(|_| id != kf).map(|pose| (id, pose));
+        let ((parent, parent_pose), _) = self.walk_parents(recorded, poses.world_scale(), live)?;
+        Some(ParentLink {
+            parent,
+            kf_from_parent: Pose3d::between(&parent_pose, &pose),
+            world_scale: poses.world_scale(),
+        })
+    }
+
     /// The reference keyframe of the last frame recorded against one.
     pub fn last_reference(&self) -> Option<usize> {
         self.last_reference
@@ -222,7 +253,9 @@ impl KeyframeAnchoredTrajectory {
     /// Every recorded frame as `(timestamp_ns, keyframe, T_frame_from_kf)`
     /// against the nearest keyframe of its parent chain that `kept` holds,
     /// at the world scale it was recorded at; a frame with no such keyframe
-    /// is left out.
+    /// is left out. After [`Self::record_cull`], `kept` should hold only
+    /// keyframes the map still holds: the chain of a keyframe culled later
+    /// can skip one culled before it.
     pub fn anchored_frames<'a>(
         &'a self,
         kept: impl Fn(usize) -> bool + 'a,
@@ -375,6 +408,93 @@ mod tests {
 
         let (written, _) = trajectory.final_poses(&poses(&[(10, 1.0)]));
         assert!(near(written[2].1.translation.x, 3.5), "{written:?}");
+    }
+
+    /// Keyframe 20 stops being the reference at 2 m from the origin, a
+    /// correction then turns it by 0.3 rad and moves it to 3 m while its
+    /// parent 10 moves by 0.2 m, and it is culled. Its frame follows the
+    /// relative pose of that cull through a later move of 10 and a doubling of
+    /// the world, not the one from when 20 was the reference.
+    #[test]
+    fn a_parent_link_is_fixed_at_the_cull() {
+        let turned = |angle: f64, x: f64| {
+            let (sin, cos) = angle.sin_cos();
+            Pose3d::new(
+                Mat3F64::from_cols(
+                    Vec3F64::new(cos, sin, 0.0),
+                    Vec3F64::new(-sin, cos, 0.0),
+                    Vec3F64::new(0.0, 0.0, 1.0),
+                ),
+                Vec3F64::new(x, 0.5, 0.0),
+            )
+        };
+        let mut trajectory = KeyframeAnchoredTrajectory::default();
+        let frame = turned(0.1, 2.5);
+        let recorded = [
+            (10, turned(0.0, 1.0)),
+            (20, turned(0.0, 2.0)),
+            (30, turned(0.0, 3.0)),
+        ];
+        let all = KeyframePoses::new(recorded, 1.0);
+        trajectory.record(0, &recorded[0].1, Some(10), &all);
+        trajectory.record(1, &frame, Some(20), &all);
+        trajectory.record(2, &recorded[2].1, Some(30), &all);
+
+        let (parent, culled) = (turned(0.0, 1.2), turned(0.3, 3.0));
+        let before = KeyframePoses::new([(10, parent), (20, culled), recorded[2]], 1.0);
+        trajectory.record_cull(&[20], &before);
+
+        let last = turned(-0.2, 5.0);
+        let kept = KeyframePoses::new([(10, last), recorded[2]], 2.0);
+        let (written, unanchored) = trajectory.final_poses(&kept);
+        assert_eq!(unanchored, 0);
+        // ORB-SLAM3's `Trw * mTcp * Tpw`, the relative translations doubled.
+        let frame_from_kf = frame.compose(&recorded[1].1.inverse());
+        let kf_from_parent = culled.compose(&parent.inverse());
+        let expected = rescaled(&frame_from_kf, 2.0)
+            .compose(&rescaled(&kf_from_parent, 2.0))
+            .compose(&last);
+        let error = written[1].1.compose(&expected.inverse());
+        assert!(error.translation.length() < 1e-12, "{written:?}");
+        assert!((error.rotation.x_axis.x - 1.0).abs() < 1e-12);
+
+        // `anchored_frames` reads the same link, at the recorded scale.
+        let (_, kf, frame_from_10) = trajectory.anchored_frames(|kf| kf == 10).nth(1).unwrap();
+        let expected = frame_from_kf.compose(&kf_from_parent);
+        assert_eq!(kf, 10);
+        assert!((frame_from_10.translation - expected.translation).length() < 1e-12);
+    }
+
+    /// Keyframe 20, the parent of 30, is culled first; 30 then moves by 0.5 m
+    /// and 10 by 0.1 m before 30 is culled too. 30 links straight to 10.
+    #[test]
+    fn a_culled_keyframe_links_past_a_parent_culled_before_it() {
+        let mut trajectory = KeyframeAnchoredTrajectory::default();
+        for (t, kf) in [(0, 10), (1, 20), (2, 30)] {
+            record(&mut trajectory, t, kf as f64 / 10.0 + 0.5, kf);
+        }
+        trajectory.record_cull(&[20], &poses(&[(10, 1.0), (20, 2.2), (30, 3.0)]));
+        trajectory.record_cull(&[30], &poses(&[(10, 1.1), (30, 3.5)]));
+        assert_eq!(trajectory.parents[&30].parent, 10);
+
+        let (written, _) = trajectory.final_poses(&poses(&[(10, 2.0)]));
+        // 2 m + (2.2 - 1.0) + 0.5, and 2 m + (3.5 - 1.1) + 0.5.
+        assert!(near(written[1].1.translation.x, 3.7), "{written:?}");
+        assert!(near(written[2].1.translation.x, 4.9), "{written:?}");
+    }
+
+    /// Reference sequence 10, 20, 10: with 20 gone, the chain of 10 leads only
+    /// back to 10. A keyframe never becomes its own parent; its link stays.
+    #[test]
+    fn a_cull_with_no_live_ancestor_keeps_the_link() {
+        let mut trajectory = KeyframeAnchoredTrajectory::default();
+        for (t, kf) in [(0, 10), (1, 20), (2, 10)] {
+            record(&mut trajectory, t, 1.5, kf);
+        }
+        trajectory.record_cull(&[10, 99], &poses(&[(10, 4.0)]));
+        let link = trajectory.parents[&10];
+        assert_eq!((link.parent, link.kf_from_parent.translation.x), (20, -1.0));
+        assert!(!trajectory.parents.contains_key(&99));
     }
 
     /// An inertial alignment doubles the world after a frame is recorded
