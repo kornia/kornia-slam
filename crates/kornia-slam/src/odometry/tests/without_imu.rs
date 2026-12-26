@@ -284,16 +284,27 @@ fn a_two_frame_window_keeps_its_speed() {
     let last = 40;
     let mut window = drive(&walk, &tuning, 0..=last, None, false, |_, _, _| {});
     assert_eq!(window.recent.len(), 1);
-    let before = window.frame_pose(window.newest().unwrap()).unwrap();
+    let position = |w: &Window| {
+        let pose = w.frame_pose(w.newest().unwrap()).unwrap();
+        pose.inverse().translation
+    };
+    let before = position(&window);
     let blind = FrameInput {
         id: StereoWalk::id(last + 1),
         imu: None,
         observations: &[],
     };
     window.add_frame(blind).unwrap();
-    let carried = window.frame_pose(window.newest().unwrap()).unwrap();
-    let moved = carried.compose(&before.inverse()).translation.length();
-    assert!(moved > 1e-3, "{moved} m");
+    let step = position(&window) - before;
+    let to_first = walk.truth(0).pose_cw;
+    let truth = |k| {
+        to_first
+            .compose(&walk.truth(k).pose_cw.inverse())
+            .translation
+    };
+    let true_step = truth(last + 1) - truth(last);
+    let off = (step - true_step).length() / true_step.length();
+    assert!(off < 0.3, "off by {off} of the true step");
 }
 
 #[test]
