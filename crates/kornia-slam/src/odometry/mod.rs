@@ -48,7 +48,7 @@ use window::{FrameInput, FrameReport, ImuInterval, Observation, StereoView, Wind
 /// IMU samples kept behind the latest frame, s.
 const IMU_KEEP_SEC: f64 = 1.0;
 
-/// Longest time one IMU sample may stand for, s: a longer hole is a gap.
+/// Farthest an IMU sample may be from a time it stands for, s: beyond is a gap.
 const MAX_HOLD_SEC: f64 = 0.025;
 /// Most IMU samples queued: 20 s at 1 kHz, so a stream without frames or
 /// one far ahead of them stays bounded.
@@ -534,9 +534,9 @@ fn newest_sample(samples: &VecDeque<ImuMeasurement>, t: f64) -> Option<&ImuMeasu
     samples.iter().rev().find(|s| s.timestamp <= t)
 }
 
-/// The longest time that one sample would stand for to cover `(t0, t1]`, s:
-/// each sample inside for the time since the one before it or `t0`, the newest one
-/// also up to `t1`, even when it is older than `t0`. Infinite without a sample.
+/// How far the samples are at most from the times they stand for in `(t0, t1]`, s:
+/// each sample inside back to the one before it or `t0`, the newest one also on to
+/// `t1`, even when it is older than `t0`. Infinite without a sample.
 fn longest_hold(samples: &VecDeque<ImuMeasurement>, t0: f64, t1: f64) -> f64 {
     let (_, hold) = samples
         .iter()

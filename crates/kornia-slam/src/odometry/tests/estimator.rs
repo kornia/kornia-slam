@@ -23,7 +23,7 @@ use crate::odometry::synthetic::{
     BASELINE_M, HEIGHT, StereoWalk, WIDTH, camera_to_body, gravity, stereo_views,
 };
 use crate::odometry::window::{FrameInput, ImuInterval, Window};
-use crate::odometry::{OdometryError, SlidingWindowOdometry, longest_hold};
+use crate::odometry::{MAX_HOLD_SEC, OdometryError, SlidingWindowOdometry, longest_hold};
 use crate::solver::dense_system::DenseSystem;
 
 fn estimator(tuning: &VioTuning) -> SlidingWindowOdometry {
@@ -320,6 +320,21 @@ fn the_longest_hold_counts_both_ends_of_the_interval() {
     assert_eq!(hold(&[1.5, 2.0]), 0.5);
     assert_eq!(hold(&[1.25, 1.5]), 0.5);
     assert_eq!(hold(&[1.75, 2.0]), 0.75);
+}
+
+/// The last sample stands for the time on both sides of it, up to 40 ms at
+/// 50 Hz, and is never farther than 20 ms from any of it.
+#[test]
+fn a_steady_50_hz_imu_has_no_gap_at_any_offset() {
+    for offset_ms in 0..20 {
+        let samples = (0..100)
+            .map(|k| reading(f64::from(20 * k + offset_ms) * 1e-3))
+            .collect();
+        for frame in 1..30 {
+            let t0 = f64::from(frame) * 0.05;
+            assert!(longest_hold(&samples, t0, t0 + 0.05) <= MAX_HOLD_SEC);
+        }
+    }
 }
 
 /// A restart that fails (no accelerometer sample) empties the window; the
