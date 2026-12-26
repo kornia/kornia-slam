@@ -23,8 +23,8 @@ use super::{CameraLens, MAX_KEYFRAMES, MAX_SYSTEM_ENTRIES, OfflineBaError};
 use crate::features::ScalePyramid;
 use crate::mapping::ba::calibration_states::{Calibration, Layout};
 use crate::mapping::ba::schur::{ViBaParams, visual_huber};
+use crate::mapping::ba::stereo_depth_sigma::StereoDepthSigma;
 use crate::mapping::ba::visual_information::VisualInformation;
-use crate::mapping::ba::{STEREO_DEPTH_MIN_SIGMA, STEREO_DEPTH_REL_SIGMA};
 use crate::mapping::session::{
     ImuSample, SESSION_DUMP_VERSION, SessionDump, SessionKeyframe, SessionPose,
 };
@@ -404,6 +404,7 @@ impl<'a> Problem<'a> {
     pub(super) fn new(
         session: &'a SessionDump,
         visual: VisualInformation,
+        stereo_depth: StereoDepthSigma,
         layout: &Layout,
     ) -> Result<(Self, State), OfflineBaError> {
         let body_from_primary = session
@@ -421,8 +422,13 @@ impl<'a> Problem<'a> {
             .collect();
         let timestamps: Vec<f64> = keyframes.iter().map(|kf| kf.timestamp_sec).collect();
         let slices = time_slices(&timestamps, layout.slices());
-        let (observations, by_landmark) =
-            observations(session, &keyframes, cameras.len(), visual, layout)?;
+        let (observations, by_landmark) = observations(
+            session,
+            &keyframes,
+            cameras.len(),
+            (visual, stereo_depth),
+            layout,
+        )?;
         // A segment without IMU initialisation has no IMU edge, so its
         // velocity and bias enter no residual; inside an initialised one a
         // zero velocity is the estimate (a re-seed held at rest).
@@ -900,9 +906,12 @@ fn observations(
     session: &SessionDump,
     keyframes: &[&SessionKeyframe],
     cameras: usize,
-    visual: VisualInformation,
+    (visual, stereo_depth): (VisualInformation, StereoDepthSigma),
     layout: &Layout,
 ) -> Result<(Vec<Observation>, Vec<Vec<usize>>), OfflineBaError> {
+    // Focal × baseline (px·m), only for a rectified pair: `Disparity` falls
+    // back to `Fixed` on any other rig, as on the local path.
+    let bf = session.rig.stereo_bf().map(|bf| bf as f32);
     let landmark_slot = landmark_slots(session)?;
     let pyramid = ScalePyramid {
         factor: session.scale_factor,
@@ -936,7 +945,7 @@ fn observations(
                 .depth
                 .filter(|&z| camera == 0 && !layout.focal_states() && z > 0.0)
                 .map(|z| {
-                    let sigma = (STEREO_DEPTH_REL_SIGMA * z).max(STEREO_DEPTH_MIN_SIGMA);
+                    let sigma = stereo_depth.sigma_m(z, bf);
                     (f64::from(z), 1.0 / f64::from(sigma))
                 });
             if let Some(list) = by_landmark.get_mut(landmark) {

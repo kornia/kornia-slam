@@ -21,6 +21,7 @@ use crate::mapping::ba::LargeWindow;
 use crate::mapping::ba::marginalization::BoundaryPrior;
 use crate::mapping::ba::online_calibration::OnlineCalibrationConfig;
 use crate::mapping::ba::outlier_erase::OutlierErase;
+use crate::mapping::ba::stereo_depth_sigma::StereoDepthSigma;
 use crate::mapping::global_vi_ba::{
     CHUNK_TIE, CameraLens, ImuEdgeModel, LAMBDA_START, OfflineBaConfig, OfflineCalibrationConfig,
     RevisitEdgeConfig,
@@ -502,7 +503,20 @@ fn validate_local_ba(config: &LocalBaConfig) -> Result<(), ConfigError> {
         check(at("outlier_erase"), rule.close_factor, AT_LEAST_ONE)?;
         check(at("outlier_erase"), rule.close_range_m, NON_NEGATIVE)?;
     }
+    validate_stereo_depth_sigma(at("stereo_depth_sigma"), config.stereo_depth_sigma)?;
     validate_online_calibration(&config.online_calibration)
+}
+
+/// `Disparity` needs a finite, positive pixel noise: anything else would
+/// silently weight every depth row at the 0.02 m floor.
+fn validate_stereo_depth_sigma(
+    setting: String,
+    model: StereoDepthSigma,
+) -> Result<(), ConfigError> {
+    match model {
+        StereoDepthSigma::Fixed => Ok(()),
+        StereoDepthSigma::Disparity { sigma_px } => check(setting, f64::from(sigma_px), POSITIVE),
+    }
 }
 
 /// Every online calibration sigma: each is the divisor of a prior row, and
@@ -1065,6 +1079,7 @@ impl OfflineBaConfig {
         if let Some(weights) = &self.revisit_edges {
             validate_revisit_edges(weights)?;
         }
+        validate_stereo_depth_sigma(at("stereo_depth_sigma"), self.stereo_depth_sigma)?;
         validate_offline_calibration(&self.calibration)
     }
 }
