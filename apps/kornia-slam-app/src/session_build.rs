@@ -24,6 +24,7 @@ use kornia_slam::system::FrontendConfig;
 use crate::config::RunConfig;
 use crate::datasets::lamaria::LamariaDataset;
 use crate::npz::{self, NpyArray};
+use crate::sift_tracks::{Keypoint, SiftMatcher};
 use crate::source::SourceConfig;
 use crate::source::lamaria::{LamariaImages, read_gray};
 
@@ -46,7 +47,13 @@ pub struct SessionBuildArgs {
     #[argh(option)]
     pub extra_tracks: Option<String>,
 
-    /// skip the ORB matching, so only `--extra-tracks` become landmarks
+    /// match SIFT between the cameras and across the keyframe lags, without
+    /// reading the poses; the tracks join the ORB ones like `--extra-tracks`
+    #[argh(switch)]
+    pub sift_tracks: bool,
+
+    /// skip the ORB matching, so only `--extra-tracks` and `--sift-tracks`
+    /// become landmarks
     #[argh(switch)]
     pub no_orb: bool,
 
@@ -61,19 +68,19 @@ pub struct SessionBuildArgs {
 }
 
 /// Keyframe lags matched within each camera.
-const LAGS: [usize; 6] = [1, 2, 4, 8, 16, 32];
+pub(crate) const LAGS: [usize; 6] = [1, 2, 4, 8, 16, 32];
 /// Largest distance (px) of a match from its epipolar line.
 const MAX_EPIPOLAR_PX: f64 = 2.0;
 /// Lowe's ratio of the best to the second-best gated candidate distance.
 const RATIO: f64 = 0.8;
 /// A pose names the image within this (ns): the evaluator's association.
 const STAMP_TOLERANCE_NS: i64 = 1_000_000;
-const CAMERAS: usize = 2;
+pub(crate) const CAMERAS: usize = 2;
 /// Seed reprojection error (px) reported as the share within it.
 const REPORT_PX: f64 = 3.0;
 /// Tracks over at least this many keyframes are reported as a share.
 const LONG_TRACK_KEYFRAMES: usize = 5;
-/// `--extra-tracks` landmarks spanning at least this long (s) are counted:
+/// `--extra-tracks` and `--sift-tracks` landmarks spanning at least this long (s) are counted:
 /// longer than the online tracker's local window.
 const EXTRA_SPAN_S: f64 = 3.0;
 
@@ -85,10 +92,22 @@ struct View {
     pose_cw: Pose3d,
 }
 
+impl View {
+    /// Appends a keypoint that has no ORB descriptor; returns its index.
+    fn push_keypoint(&mut self, pixel: Vec2F64, octave: u8) -> usize {
+        self.features
+            .keypoints_xy
+            .push([pixel.x as f32, pixel.y as f32]);
+        self.features.octaves.push(octave);
+        self.pixels.push(pixel);
+        self.pixels.len() - 1
+    }
+}
+
 /// A keypoint: `(image, index)`, with image `CAMERAS · keyframe + camera`.
-type Node = (usize, usize);
+pub(crate) type Node = (usize, usize);
 /// Two matched keypoints and their descriptor distance.
-type Match = (Node, Node, u32);
+pub(crate) type Match = (Node, Node, u32);
 
 /// `session-build`: extracts, matches, chains and triangulates, then writes
 /// the session.
@@ -149,6 +168,10 @@ pub fn run(run: &RunConfig, args: &SessionBuildArgs) -> Result<(), Error> {
         tracks.extend(extra_tracks(&keyframe_stamps, &mut views, Path::new(path))?);
         timer.lap("extra");
     }
+    if args.sift_tracks {
+        tracks.extend(sift_tracks(&dataset, &keyframes, &mut views)?);
+        timer.lap("sift");
+    }
     let landmarks: Vec<(Vec<Node>, Vec3F64)> = tracks
         .into_iter()
         .filter_map(|track| triangulate(&views, &track).map(|x| (track, x)))
@@ -189,13 +212,14 @@ fn pinhole_only(images: &LamariaImages) -> Result<(), Error> {
 struct Built<'a> {
     keyframes: &'a [(usize, Pose3d)],
     views: &'a [View],
-    /// ORB keypoints per view; `--extra-tracks` keypoints sit past them.
+    /// ORB keypoints per view; the other tracks' keypoints sit past them.
     sizes: &'a [usize],
     landmarks: &'a [(Vec<Node>, Vec3F64)],
 }
 
 impl Built<'_> {
-    /// The summary line, and with `--extra-tracks` one on the extra landmarks.
+    /// The summary line, and with `--extra-tracks` or `--sift-tracks` one on
+    /// their landmarks.
     fn report(
         &self,
         dataset: &LamariaDataset,
@@ -223,7 +247,7 @@ impl Built<'_> {
             dump.imu.len(),
             args.out
         );
-        if args.extra_tracks.is_none() {
+        if args.extra_tracks.is_none() && !args.sift_tracks {
             return;
         }
         let extra: Vec<(Vec<Node>, Vec3F64)> = landmarks
@@ -338,15 +362,11 @@ fn extra_tracks(stamps: &[i64], views: &mut [View], path: &Path) -> Result<Vec<V
         let image = CAMERAS * k + camera;
         let view = &mut views[image];
         let pixel = Vec2F64::new(u.parse()?, v.parse()?);
-        view.features
-            .keypoints_xy
-            .push([pixel.x as f32, pixel.y as f32]);
-        view.features.octaves.push(octave.parse()?);
-        view.pixels.push(pixel);
+        let keypoint = view.push_keypoint(pixel, octave.parse()?);
         tracks
             .entry(track.parse()?)
             .or_default()
-            .push((image, view.pixels.len() - 1));
+            .push((image, keypoint));
     }
     Ok(tracks
         .into_values()
@@ -356,6 +376,36 @@ fn extra_tracks(stamps: &[i64], views: &mut [View], path: &Path) -> Result<Vec<V
         })
         .filter(|track| track.len() >= 2 && track.windows(2).all(|w| w[0].0 != w[1].0))
         .collect())
+}
+
+/// SIFT tracks of the keyframes' images, their keypoints appended to the views
+/// like those of [`extra_tracks`].
+fn sift_tracks(
+    dataset: &LamariaDataset,
+    keyframes: &[(usize, Pose3d)],
+    views: &mut [View],
+) -> Result<Vec<Vec<Node>>, Error> {
+    let mut matcher = SiftMatcher::default();
+    let mut keypoints = Vec::with_capacity(views.len());
+    for (&(frame, _), pair) in keyframes.iter().zip(views.as_chunks::<CAMERAS>().0) {
+        let image = |camera: usize| read_gray(&dataset.cameras[camera][frame].image_path);
+        let cameras = [pair[0].camera.clone(), pair[1].camera.clone()];
+        keypoints.extend(matcher.push(&[image(0)?, image(1)?], &cameras)?);
+    }
+    let sizes: Vec<usize> = keypoints.iter().map(Vec::len).collect();
+    let matches = matcher.into_matches();
+    let (mut tracks, conflicted) = chain_tracks(&sizes, &matches);
+    for (image, i) in tracks.iter_mut().flatten() {
+        let Keypoint { pixel, octave } = keypoints[*image][*i];
+        *i = views[*image].push_keypoint(pixel, octave);
+    }
+    eprintln!(
+        "[session_build] sift keypoints={} matches={} tracks={} tracks_conflicted={conflicted}",
+        sizes.iter().sum::<usize>(),
+        matches.len(),
+        tracks.len()
+    );
+    Ok(tracks)
 }
 
 /// Wall time of each build stage, for the refiner budget.
@@ -749,7 +799,15 @@ fn session(
 
 #[cfg(test)]
 mod tests {
+    use kornia_3d::camera::Camera;
+    use kornia_image::Image;
+    use kornia_io::png::write_image_png_rgb8;
+    use kornia_sensors::imu::ImuNoise;
+
     use super::*;
+    use crate::datasets::euroc::DatasetSample;
+    use crate::datasets::lamaria::{LamariaCalibration, LamariaCamera};
+    use crate::sift_tracks::tests::blobs;
 
     /// Matches chain across images into one track; a track that reaches two
     /// keypoints of one image is dropped, and a lone keypoint is no track.
@@ -862,6 +920,82 @@ mod tests {
         std::fs::write(&path, "1 3500000 0 1 1 0\n").unwrap();
         assert!(extra_tracks(&stamps, &mut views, &path).is_err());
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// `--sift-tracks` keypoints sit past the ORB ones of each view, and the tracks name them
+    /// there: the right image shows the left one moved by 8 px, so a track's two pixels do too.
+    #[test]
+    fn sift_tracks_point_past_the_orb_keypoints() {
+        let shift = -8.0;
+        let folder = std::env::temp_dir().join(format!("sift-tracks-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let samples = [0.0, shift].map(|x| {
+            let image_path = folder.join(format!("{x}.png"));
+            let gray = blobs([x, 0.0]);
+            let rgb = gray.as_slice().iter().flat_map(|&v| [v; 3]).collect();
+            let rgb = Image::<u8, 3>::new(gray.size(), rgb).unwrap();
+            write_image_png_rgb8(&image_path, &rgb).unwrap();
+            vec![DatasetSample {
+                timestamp_sec: 0.0,
+                timestamp_ns: 0,
+                image_path,
+            }]
+        });
+        let camera = || LamariaCamera {
+            model: Camera::Pinhole(view(Pose3d::IDENTITY, &[], &[]).camera),
+            width: 320,
+            height: 240,
+            camera_to_body: Pose3d::IDENTITY,
+        };
+        let dataset = LamariaDataset {
+            calibration: LamariaCalibration {
+                cameras: [camera(), camera()],
+                imu_noise: ImuNoise {
+                    gyro_noise: 0.0,
+                    accel_noise: 0.0,
+                    gyro_bias_noise: 0.0,
+                    accel_bias_noise: 0.0,
+                },
+            },
+            cameras: samples,
+            imu_samples: Vec::new(),
+            imu_rectified: true,
+        };
+        // Two ORB keypoints on the left and three on the right, so the two shifts differ.
+        let points = [0.0, 0.5, 1.0].map(|x| Vec3F64::new(x, -0.2, 4.0));
+        let orb = [2, 3];
+        let mut views: Vec<View> = orb
+            .iter()
+            .map(|&n| view(Pose3d::IDENTITY, &points[..n], &[0x0f, 0xf0, 0xff][..n]))
+            .collect();
+        let before: Vec<Vec<Vec2F64>> = views.iter().map(|v| v.pixels.clone()).collect();
+
+        let tracks = sift_tracks(&dataset, &[(0, Pose3d::IDENTITY)], &mut views).unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+
+        assert!(tracks.len() >= 100, "{}", tracks.len());
+        for (t, track) in tracks.iter().enumerate() {
+            assert_eq!(*track, [(0, orb[0] + t), (1, orb[1] + t)]);
+        }
+        for ((view, before), n) in views.iter().zip(&before).zip(orb) {
+            assert_eq!(view.pixels[..n], before[..]);
+            assert_eq!(view.pixels.len(), n + tracks.len());
+            assert_eq!(view.features.keypoints_xy.len(), view.pixels.len());
+            assert_eq!(view.features.octaves.len(), view.pixels.len());
+        }
+        // The RANSAC cannot see a wrong match along the epipolar line, so a few may stay.
+        let moved = tracks
+            .iter()
+            .filter(|track| {
+                let [p, q] = [track[0], track[1]].map(|(image, i)| views[image].pixels[i]);
+                (q.x - p.x - shift).hypot(q.y - p.y) < 0.5
+            })
+            .count();
+        assert!(
+            moved * 100 >= tracks.len() * 95,
+            "{moved} of {}",
+            tracks.len()
+        );
     }
 
     #[test]

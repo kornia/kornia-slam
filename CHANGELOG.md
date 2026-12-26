@@ -58,6 +58,9 @@ results; must lie in (0, 1e-3]). A floor near `1e-16`, Ceres' bound, lets the so
 low-curvature modes. `raw_fisheye_noise` (default `false`) reads sigmas and outlier thresholds in raw image
 pixels, for tracks measured on an equidistant fisheye image. Aria recordings now apply the factory IMU
 clock offsets with the rectification.
+`session-build --sift-tracks` (off by default) matches SIFT between the cameras and across the keyframe lags,
+with the settings of `scripts/lamaria/sd_ref/frontend.py` but without doubling the images first, so the tracks no
+longer need Python and OpenCV.
 
 **Outlier rounds in the offline VI-BA.** The solve drops observations by their error at its start poses, so a
 poor start drops good ones for good. With `offline_ba.outlier_rounds` above 1 (default `1`, unchanged

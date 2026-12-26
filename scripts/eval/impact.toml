@@ -98,7 +98,8 @@ pipelines = ["vio", "slam", "lamaria-offline"]
 name = "offline chain"
 paths = ["crates/kornia-slam/src/mapping/global_vi_ba/**", "crates/kornia-slam/src/mapping/session.rs",
          "apps/kornia-slam-app/src/session.rs", "apps/kornia-slam-app/src/session_build.rs",
-         "apps/kornia-slam-app/src/densify.rs", "apps/kornia-slam-app/src/npz.rs", "scripts/lamaria/**"]
+         "apps/kornia-slam-app/src/sift_tracks.rs", "apps/kornia-slam-app/src/densify.rs",
+         "apps/kornia-slam-app/src/npz.rs", "scripts/lamaria/**"]
 pipelines = ["lamaria-offline"]
 
 [[rule]]
