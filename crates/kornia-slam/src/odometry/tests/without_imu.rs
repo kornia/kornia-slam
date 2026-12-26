@@ -2,14 +2,14 @@
 
 use faer::Mat;
 use kornia_3d::pose::Pose3d;
-use kornia_algebra::{SO3F64, Vec3F64, Vec6F64};
+use kornia_algebra::{Mat3F64, SO3F64, Vec3F64, Vec6F64};
 use kornia_sensors::imu::ImuBias;
 
 use super::super::synthetic::Gauss;
 use super::Ledger;
 use crate::odometry::config::{VioTuning, VisualJacobians};
 use crate::odometry::linearize::VarKind;
-use crate::odometry::motion::{MotionEdge, align_newest, scaled_motion};
+use crate::odometry::motion::{MotionEdge, align_newest, landmarks_holding, scaled_motion};
 use crate::odometry::state::PoseWithLin;
 use crate::odometry::synthetic::{StereoWalk, gravity, stereo_views};
 use crate::odometry::window::{FrameInput, FrameReport, Window};
@@ -253,6 +253,58 @@ fn a_new_pose_aligns_with_the_landmarks_it_sees() {
     align_newest(&mut window, StereoWalk::id(last - 1));
     let (position, turn) = error_at(&window, &walk, last);
     assert!(position < 1e-3 && turn < 0.02, "{position} m, {turn} deg");
+}
+
+/// Tracks go on when the pose is predicted past their landmarks, but they do
+/// not hold it.
+#[test]
+fn landmarks_behind_the_camera_do_not_hold_a_pose() {
+    let walk = StereoWalk::new(1.0, ImuBias::default(), None);
+    let tuning = VioTuning::default();
+    let mut window = drive(&walk, &tuning, 0..10, None, false, |_, _, _| {});
+    let newest = window.newest().unwrap();
+    let connected: usize = window.counts.connected.values().sum();
+    assert_eq!(landmarks_holding(&window, newest), connected);
+    assert!(connected > 10);
+    let past = Pose3d::new(Mat3F64::IDENTITY, Vec3F64::new(0.0, 0.0, -1e3));
+    let pose = past.compose(&window.frame_pose(newest).unwrap());
+    window.poses.insert(newest, PoseWithLin::new(pose));
+    assert_eq!(landmarks_holding(&window, newest), 0);
+}
+
+/// The shortest window drops the frame before the newest one, but not the
+/// speed: a keyframe it keeps gives that.
+#[test]
+fn a_two_frame_window_keeps_its_speed() {
+    let walk = StereoWalk::new(3.0, ImuBias::default(), None);
+    let tuning = VioTuning {
+        max_states: 2,
+        ..VioTuning::default()
+    };
+    let last = 40;
+    let mut window = drive(&walk, &tuning, 0..=last, None, false, |_, _, _| {});
+    assert_eq!(window.recent.len(), 1);
+    let position = |w: &Window| {
+        let pose = w.frame_pose(w.newest().unwrap()).unwrap();
+        pose.inverse().translation
+    };
+    let before = position(&window);
+    let blind = FrameInput {
+        id: StereoWalk::id(last + 1),
+        imu: None,
+        observations: &[],
+    };
+    window.add_frame(blind).unwrap();
+    let step = position(&window) - before;
+    let to_first = walk.truth(0).pose_cw;
+    let truth = |k| {
+        to_first
+            .compose(&walk.truth(k).pose_cw.inverse())
+            .translation
+    };
+    let true_step = truth(last + 1) - truth(last);
+    let off = (step - true_step).length() / true_step.length();
+    assert!(off < 0.3, "off by {off} of the true step");
 }
 
 #[test]

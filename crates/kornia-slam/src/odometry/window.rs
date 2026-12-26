@@ -19,7 +19,7 @@ use super::linearize::{Cost, Order, Rows, VarKind, imu_edge, landmark_rows_keyed
 #[cfg(test)]
 use super::marginalize::nullspace_residual;
 use super::marginalize::{Fate, MargPrior, MarginalizeError, PriorEntry, marginalize_system};
-use super::motion::{MotionEdge, align_newest, motion_edge};
+use super::motion::{MotionEdge, align_newest, landmarks_holding, motion_edge};
 use super::solve::{SolveReport, SolveScratch, optimize};
 use super::state::{FrameId, POSE_DOF, PoseWithLin, StateWithLin};
 use crate::inertial::nav_state::FrameNavState;
@@ -306,12 +306,12 @@ impl Window {
         if measured || (first && inertial.is_some()) {
             self.last_held = input.id;
         } else {
-            let in_view = if first {
+            let holding = if first {
                 report.landmarks_created
             } else {
-                self.counts.connected.values().sum()
+                landmarks_holding(self, input.id)
             };
-            self.check_held(input.id, first, in_view)?;
+            self.check_held(input.id, first, holding)?;
         }
         self.lost = self.landmarks.lost_in(input.id);
 
@@ -374,9 +374,9 @@ impl Window {
         &mut self,
         id: FrameId,
         first: bool,
-        in_view: usize,
+        holding: usize,
     ) -> Result<(), OdometryError> {
-        if in_view >= MIN_POSE_LANDMARKS {
+        if holding >= MIN_POSE_LANDMARKS {
             self.last_held = id;
         } else if first || seconds(self.last_held, id) > self.tuning.max_coast_sec {
             return Err(OdometryError::TooFewLandmarks);
@@ -387,16 +387,20 @@ impl Window {
     /// The new pose at the velocity that led to the newest one, `from`.
     fn predict_pose(&mut self, from: FrameId, to: FrameId) -> Result<(), OdometryError> {
         let pose = self.frame_pose(from).ok_or(OdometryError::NotInitialized)?;
-        let before = self
-            .recent
-            .range(..from)
-            .next_back()
-            .and_then(|&id| Some((self.frame_pose(id)?, seconds(id, from))));
+        let before = self.pose_before(from);
         let (edge, next) = MotionEdge::predict(&pose, before, to, seconds(from, to), &self.tuning);
         self.recent.insert(to);
         self.poses.insert(to, PoseWithLin::new(next));
         self.motions.insert(from, edge);
         Ok(())
+    }
+
+    /// The window's last pose before frame `id`, and the seconds between them.
+    pub(super) fn pose_before(&self, id: FrameId) -> Option<(Pose3d, f64)> {
+        let state = self.states.range(..id).next_back().map(|(&id, _)| id);
+        let pose = self.poses.range(..id).next_back().map(|(&id, _)| id);
+        let before = state.max(pose)?;
+        Some((self.frame_pose(before)?, seconds(before, id)))
     }
 
     /// Stores the frame's observations and adds those of existing landmarks;
@@ -830,6 +834,6 @@ impl Window {
     }
 }
 
-pub(super) fn seconds(from: FrameId, to: FrameId) -> f64 {
+fn seconds(from: FrameId, to: FrameId) -> f64 {
     (to - from) as f64 * 1e-9
 }

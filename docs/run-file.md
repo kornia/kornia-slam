@@ -133,10 +133,10 @@ A live UVC camera. Monocular, no IMU. Needs `--features uvc`. Set by `uvc.ron`.
 | `version` | u32 | **required** | Schema version. This build reads `1`. A run file for another version is reported as such. | both | all but `uvc.ron` |
 | `sensors` | struct | `(cameras: Mono, imu: false)` | The sensors the pipeline consumes. The source supplies their data and calibration. | both | all but `hilti.ron`, `uvc.ron` |
 | `sensors.cameras` | `Mono`, `Stereo` or `Rig` | `Mono` | `Mono`: the primary camera. `Stereo`: a rectified pair; the right image adds depth. `Rig`: every camera of the source's rig, each with its own model and extrinsic (ORB-SLAM3's non-rectified stereo). | both (`Vio` needs `Stereo`) | `Mono`: `euroc.ron`, `lamaria-mono-imu.ron`, `tumvi-imu.ron`. `Stereo`: `euroc-stereo-imu-*.ron`, `mcap-stereo.ron`, `oakd-*.ron`. `Rig`: `euroc-rig-imu-loop.ron`, `lamaria-rig-imu.ron` |
-| `sensors.imu` | bool | `false` | Use the IMU. The source must provide one. | both (`Vio` needs `true`) | `true`: `euroc-stereo-imu-*.ron`, `euroc-rig-imu-loop.ron`, `lamaria-*.ron`, `tumvi-imu.ron`, `oakd-stereo-imu.ron`. `false`: `euroc.ron` |
-| `pipeline` | `OrbSlam(..)` or `Vio(..)` | `OrbSlam(())` | The graph family and its settings. | both | `OrbSlam`: `euroc.ron`, `euroc-*-loop.ron`, `lamaria-*.ron`, `hilti.ron`. `Vio`: `euroc-stereo-imu-vio.ron` |
+| `sensors.imu` | bool | `false` | Use the IMU. The source must provide one. | both | `true`: `euroc-stereo-imu-*.ron`, `euroc-rig-imu-loop.ron`, `lamaria-*.ron`, `tumvi-imu.ron`, `oakd-stereo-imu.ron`. `false`: `euroc.ron`, `euroc-stereo-vo.ron` |
+| `pipeline` | `OrbSlam(..)` or `Vio(..)` | `OrbSlam(())` | The graph family and its settings. | both | `OrbSlam`: `euroc.ron`, `euroc-*-loop.ron`, `lamaria-*.ron`, `hilti.ron`. `Vio`: `euroc-stereo-imu-vio.ron`, `euroc-stereo-vo.ron` |
 
-`pipeline: Vio` needs `sensors: (cameras: Stereo, imu: true)`. `pipeline: OrbSlam` with loop closing needs stereo or the IMU.
+`pipeline: Vio` needs `cameras: Stereo` and runs with or without the IMU. `pipeline: OrbSlam` with loop closing needs stereo or the IMU.
 
 ### `pipeline: Vio(..)`
 
