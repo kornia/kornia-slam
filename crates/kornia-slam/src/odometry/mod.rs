@@ -386,22 +386,9 @@ impl SlidingWindowOdometry {
                 measured: false,
             });
         }
-        let mut pim = PreintegratedImu::from_measurements(
-            bias,
-            self.noise,
-            self.imu.make_contiguous(),
-            t0,
-            timestamp_sec,
-        );
-        // An interval without a sample of its own: the last one stands for it.
-        if pim.dt == 0.0
-            && timestamp_sec > t0
-            && let Some(held) = newest_sample(&self.imu, t0)
-        {
-            pim.integrate(held, timestamp_sec - t0);
-        }
+        let samples = self.imu.make_contiguous();
         Some(ImuInterval {
-            pim,
+            pim: integrate(samples, bias, self.noise, t0, timestamp_sec),
             measured: true,
         })
     }
@@ -543,6 +530,25 @@ impl SlidingWindowOdometry {
             rows: report.solve.map_or([0; 2], |s| s.rows),
         })
     }
+}
+
+/// The samples' motion over `[t0, t1]` at `bias`; the newest sample before an
+/// interval without one of its own stands for it.
+fn integrate(
+    samples: &[ImuMeasurement],
+    bias: ImuBias,
+    noise: ImuNoise,
+    t0: f64,
+    t1: f64,
+) -> PreintegratedImu {
+    let mut pim = PreintegratedImu::from_measurements(bias, noise, samples, t0, t1);
+    if pim.dt == 0.0
+        && t1 > t0
+        && let Some(held) = samples.iter().rev().find(|s| s.timestamp <= t0)
+    {
+        pim.integrate(held, t1 - t0);
+    }
+    pim
 }
 
 /// The newest sample at or before `t`.
