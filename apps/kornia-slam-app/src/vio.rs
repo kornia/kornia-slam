@@ -397,15 +397,16 @@ mod tests {
         assert_eq!(percentiles("x", &[]), "x_p50=0.0 x_p99=0.0 x_max=0.0");
     }
 
-    /// The third pair has no IMU interval, so the window restarts and the
-    /// trajectory marks the new segment before its row.
+    /// The third pair comes after a long hole in the IMU and its images show
+    /// nothing, so the window restarts and the trajectory marks the new segment
+    /// before its row.
     #[test]
     fn a_restart_in_the_stream_writes_a_segment_line() {
         let path = temp_file("segment");
         let mut stream = Stream(VecDeque::from([
             Ok(pair(0, 1.0, 0.9..1.0)),
             Ok(pair(1, 1.05, 1.0..1.05)),
-            Ok(pair(2, 1.10, 1.10..1.10)),
+            Ok(pair(2, 1.70, 1.60..1.70)),
         ]));
         let mut system = system();
         let mut outputs = VioOutputs {
@@ -422,7 +423,7 @@ mod tests {
         let firsts: Vec<&str> = text.lines().map(|l| l.split(' ').next().unwrap()).collect();
         assert_eq!(
             firsts,
-            ["1000000000", "1050000000", "#", "1100000000"],
+            ["1000000000", "1050000000", "#", "1700000000"],
             "{text}"
         );
         assert!(text.contains("# segment 1\n"), "{text}");

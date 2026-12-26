@@ -156,7 +156,7 @@ The groups a run file turns on are the counter fields that `--trace-out` rows ca
 | `vio_run` | `processed`: pairs that gave a pose. |
 | `vio_frame` | `frame_ms_p50`, `frame_ms_p99`, `frame_ms_max`: wall time of each pair handed to the system, in ms. |
 | `pacing_latency` | `latency_ms_p50`, `latency_ms_p99`, `latency_ms_max`, `late_frames`. Only with `--pace-timestamps`. The latency of a pose is the instant it is output minus the pair's scheduled arrival; a pair that gives no pose adds no sample; `late_frames` is the number of dropped frames. |
-| `vio` | `frames`, `poses`, `keyframes`, `solves`, `solve_failures`, `resets`, `errors` (pairs the estimator saw and gave no estimate for), `iterations_mean`, `rejected_steps`, `landmarks_mean`, `rows_left_mean`, `rows_right_mean`, `stereo_links`, `fb_rejects`, `row_gate_rejects`, `movement_rejects`, `landmarks_fixed`, `marg_pinv`, `marg_indefinite`, and the chi-square means `imu_chi2_nav`, `imu_chi2_marg`, `bias_walk_chi2`, `visual_chi2`. |
+| `vio` | `frames`, `poses`, `keyframes`, `solves`, `solve_failures`, `resets`, `imu_gaps` (frame intervals that the IMU samples do not cover), `errors` (pairs the estimator saw and gave no estimate for), `iterations_mean`, `rejected_steps`, `landmarks_mean`, `rows_left_mean`, `rows_right_mean`, `stereo_links`, `fb_rejects`, `row_gate_rejects`, `movement_rejects`, `landmarks_fixed`, `marg_pinv`, `marg_indefinite`, and the chi-square means `imu_chi2_nav`, `imu_chi2_marg`, `bias_walk_chi2`, `visual_chi2`. |
 | `vio_ms`, `vio_flow_ms`, `vio_solve_ms` | `mean`, `max` in ms: per-pair total, flow step and solve. |
 | `vio` (second line) | `segments`: estimates carry a segment number; each window restart starts a new one. |
 
