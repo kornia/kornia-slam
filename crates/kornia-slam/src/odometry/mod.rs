@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 
 use kornia_3d::pose::Pose3d;
 use kornia_algebra::Vec3F64;
-use kornia_image::Image;
+use kornia_image::{Image, ImageSize};
 use kornia_sensors::SensorRig;
 use kornia_sensors::imu::{GRAVITY_MAGNITUDE, ImuBias, ImuMeasurement, ImuNoise, PreintegratedImu};
 
@@ -60,6 +60,14 @@ const MAX_IMU_SAMPLES: usize = 20_000;
 pub enum OdometryError {
     #[error("the frame timestamp is not finite")]
     NonFiniteTimestamp,
+    #[error(
+        "image is {}x{}, its calibration is {}x{}",
+        image.width, image.height, calibrated.width, calibrated.height
+    )]
+    ImageSize {
+        image: ImageSize,
+        calibrated: ImageSize,
+    },
     #[error("the window is not initialized")]
     NotInitialized,
     #[error("no finite accelerometer sample to start from")]
@@ -330,6 +338,12 @@ impl SlidingWindowOdometry {
     ) -> Result<OdometryOutput, OdometryError> {
         if !timestamp_sec.is_finite() {
             return Err(OdometryError::NonFiniteTimestamp);
+        }
+        let calibrated = self.window.cameras[0].size;
+        for image in [left.size(), right.size()] {
+            if image != calibrated {
+                return Err(OdometryError::ImageSize { image, calibrated });
+            }
         }
         let started = Instant::now();
         self.counters.frames += 1;
