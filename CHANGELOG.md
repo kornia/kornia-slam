@@ -42,6 +42,11 @@ constant-velocity edge and the random walk of the bias, and the images hold the 
 view for 0.5 s it restarts as before. `OdometryCounters::imu_gaps` and the `vio` summary line count these intervals. A
 start or a restart needs an accelerometer sample within 25 ms of its frame.
 
+**The `Vio` window no longer restarts because of one badly placed landmark.** A visual measurement takes its
+derivatives at the first estimate of its poses. When that estimate put the point near the camera's image plane, this
+one measurement could make the marginalized block indefinite, and the window restarted while moving. A measurement
+whose first estimate puts the point farther from its pixel than the image diagonal is now left out.
+
 **Wheel and lidar calibration.** `calibration` solves lidar yaw, wheel scale, track width and clock offset from a
 drive, offline or in bounded steps; a value the drive did not show stays, with the reason.
 

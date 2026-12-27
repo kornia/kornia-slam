@@ -8,6 +8,7 @@ use kornia_3d::camera::PinholeCamera;
 use kornia_3d::pose::Pose3d;
 use kornia_algebra::{Mat15F64, SVecF64, Vec3F64};
 use kornia_factors::inertial::preintegration::information;
+use kornia_image::ImageSize;
 use kornia_sensors::imu::PreintegratedImu;
 
 use super::OdometryError;
@@ -27,10 +28,11 @@ use crate::solver::dense_system::DenseSystem;
 use crate::solver::landmark_schur::LandmarkBlock;
 use crate::solver::triangulation::triangulate_from_host;
 
-/// One camera of the rectified pair: intrinsics and `T_c,c0`.
+/// One camera of the rectified pair: intrinsics, image size and `T_c,c0`.
 #[derive(Debug, Clone)]
 pub(crate) struct StereoView {
     pub camera: PinholeCamera,
+    pub size: ImageSize,
     pub camera_from_primary: Pose3d,
 }
 

@@ -5,6 +5,7 @@
 use kornia_3d::camera::PinholeCamera;
 use kornia_3d::pose::Pose3d;
 use kornia_algebra::{Mat3F64, SO3F64, Vec3F64};
+use kornia_image::ImageSize;
 use kornia_sensors::imu::{GRAVITY_MAGNITUDE, ImuBias, ImuMeasurement, ImuNoise};
 
 use super::state::FrameId;
@@ -33,15 +34,23 @@ pub(crate) fn camera() -> PinholeCamera {
     }
 }
 
+/// The size of the images of [`camera`].
+pub(crate) const IMAGE_SIZE: ImageSize = ImageSize {
+    width: WIDTH as usize,
+    height: HEIGHT as usize,
+};
+
 /// The left and right views of the rectified pair.
 pub(crate) fn stereo_views() -> [StereoView; 2] {
     [
         StereoView {
             camera: camera(),
+            size: IMAGE_SIZE,
             camera_from_primary: Pose3d::IDENTITY,
         },
         StereoView {
             camera: camera(),
+            size: IMAGE_SIZE,
             camera_from_primary: Pose3d::new(
                 Mat3F64::IDENTITY,
                 Vec3F64::new(-BASELINE_M, 0.0, 0.0),

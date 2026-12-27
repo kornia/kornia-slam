@@ -402,6 +402,26 @@ fn a_non_finite_timestamp_is_refused() {
     assert!(odo.last.is_none());
 }
 
+/// An image that is not of the calibrated size, left or right, is refused
+/// before anything changes.
+#[test]
+fn an_image_of_another_size_is_refused() {
+    let mut odo = estimator(&VioTuning::default());
+    let image = |width, height| {
+        Image::<u8, 1>::new(ImageSize { width, height }, vec![0; width * height]).unwrap()
+    };
+    let calibrated = image(WIDTH as usize, HEIGHT as usize);
+    let other = image(64, 48);
+    for (left, right) in [(&calibrated, &other), (&other, &calibrated)] {
+        assert!(matches!(
+            odo.process_pair(0.0, left, right),
+            Err(crate::odometry::OdometryError::ImageSize { image, .. }) if image == other.size()
+        ));
+    }
+    assert_eq!(odo.counters.frames, 0);
+    assert!(odo.last.is_none());
+}
+
 /// A frame with the newest frame's id and an IMU interval is refused, not
 /// added without its interval.
 #[test]

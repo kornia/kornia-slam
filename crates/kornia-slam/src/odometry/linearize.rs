@@ -3,12 +3,13 @@
 
 use kornia_3d::camera::PinholeCamera;
 use kornia_3d::pose::Pose3d;
-use kornia_algebra::{Mat15F64, SE3F64, SMatF64, Vec3F64, Vec15F64};
+use kornia_algebra::{Mat15F64, SE3F64, SMatF64, SVecF64, Vec3F64, Vec15F64};
 use kornia_factors::inertial::preintegration::residual_and_jacobians;
 use kornia_factors::reprojection::{
     AnchoredLandmark, AnchoredRow, anchored_residual, anchored_residual_and_jacobians,
     anchored_residual_and_jacobians_split,
 };
+use kornia_image::ImageSize;
 
 use super::config::VisualJacobians;
 use super::landmarks::{Landmark, LandmarkId, ObservationKey};
@@ -94,7 +95,8 @@ pub(crate) struct Cost {
     pub imu: f64,
     pub motion: f64,
     pub prior: f64,
-    /// Visual rows used, per camera, and rows skipped for cheirality.
+    /// Visual rows used, per camera, and rows skipped: the point behind the
+    /// camera, or out of view where the Jacobians are taken.
     pub rows: [usize; 2],
     pub skipped: usize,
 }
@@ -187,7 +189,8 @@ pub(crate) fn landmark_rows_keyed(
             pixel,
             &view.camera,
         );
-        let (Some(residual), Some(row)) = (residual, jacobians) else {
+        let in_view = |row: &AnchoredRow| within_image(&row.residual, view.size);
+        let (Some(residual), Some(row)) = (residual, jacobians.filter(in_view)) else {
             cost.skipped += 1;
             continue;
         };
@@ -218,6 +221,15 @@ pub(crate) fn landmark_rows_keyed(
         );
     }
     Some(())
+}
+
+/// Whether a point `residual` px from its observation can be in the image:
+/// two points of one image are at most its diagonal apart. Rows with their
+/// Jacobians taken where the camera could not see the point are left out,
+/// because near the image plane the projection's derivative has no bound.
+fn within_image(residual: &SVecF64<2>, size: ImageSize) -> bool {
+    let (width, height) = (size.width as f64, size.height as f64);
+    residual.norm_squared() <= width * width + height * height
 }
 
 /// One row's Jacobians under `arm`, from the current and first-estimate

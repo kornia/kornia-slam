@@ -57,13 +57,19 @@ pub(super) fn image(dx: f64, dy: f64, occluded: Option<(usize, usize, usize)>) -
 
 fn views() -> [StereoView; 2] {
     let camera = crate::odometry::synthetic::camera();
+    let size = ImageSize {
+        width: W,
+        height: H,
+    };
     [
         StereoView {
             camera: camera.clone(),
+            size,
             camera_from_primary: Pose3d::IDENTITY,
         },
         StereoView {
             camera,
+            size,
             camera_from_primary: Pose3d::new(Mat3F64::IDENTITY, Vec3F64::new(-0.11, 0.0, 0.0)),
         },
     ]
