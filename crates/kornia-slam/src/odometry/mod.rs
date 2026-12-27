@@ -160,8 +160,8 @@ pub struct OdometryCounters {
     pub movement_rejects: u64,
     pub landmarks_fixed: u64,
     pub marg_pinv: u64,
-    /// Marginalizations refused because the marginalized block was
-    /// indefinite.
+    /// Marginalizations whose landmarks were left out because they made the
+    /// marginalized block indefinite.
     pub marg_indefinite: u64,
     pub imu_chi2_nav_sum: f64,
     pub bias_walk_chi2_sum: f64,

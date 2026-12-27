@@ -250,7 +250,7 @@ impl Window {
         self.landmarks.len()
     }
 
-    /// Marginalizations refused for an indefinite block, since creation.
+    /// Marginalizations with an indefinite block, since creation.
     pub(crate) fn indefinite_marginals(&self) -> u64 {
         self.indefinite_marginals
     }
@@ -634,23 +634,30 @@ impl Window {
     }
 }
 
+/// What [`Window::marginal_system`] builds.
+struct MarginalSystem {
+    joint: DenseSystem,
+    /// The landmark observations in it.
+    absorbed: Vec<(LandmarkId, FrameId, u8)>,
+    /// Each IMU edge's chi² of rotation, velocity and position, over 9.
+    imu_chi2: Vec<f64>,
+    /// For the twin, the nullspace check.
+    #[cfg(test)]
+    without_prior: DenseSystem,
+    #[cfg(test)]
+    ledger: Vec<super::tests::LedgerEntry>,
+}
+
 impl Window {
-    /// Applies `plan`: the joint of the prior, the IMU edges inside
-    /// the order and the rows of the landmarks that leave, Schur-complemented
-    /// into the new prior; then the bookkeeping.
-    fn marginalize(
-        &mut self,
-        plan: &MargPlan,
-        report: &mut FrameReport,
-    ) -> Result<(), OdometryError> {
-        let lsm = plan.last_state_to_marg;
-        let mut order = Order::default();
-        for &id in self.poses.keys().take_while(|&&id| id <= lsm) {
-            order.push(id, VarKind::Pose);
-        }
-        for &id in self.states.keys().take_while(|&&id| id <= lsm) {
-            order.push(id, VarKind::State);
-        }
+    /// The joint over `order` that a marginalization reduces: the prior, the
+    /// edges inside `order` and the rows of `leaving`, each landmark
+    /// eliminated.
+    fn marginal_system(
+        &self,
+        order: &Order,
+        leaving: &BTreeSet<LandmarkId>,
+    ) -> Result<MarginalSystem, OdometryError> {
+        let mut imu_chi2 = Vec::new();
         let mut factors = DenseSystem::default();
         factors.reset(order.dim());
         #[cfg(test)]
@@ -664,9 +671,7 @@ impl Window {
             };
             factors.add_pair(Some((oi, &j_i)), Some((oj, &j_j)), &edge.omega, &residual);
             let nav = residual.fixed_rows::<9>(0);
-            report
-                .imu_chi2_marg
-                .push(nav.dot(&(edge.omega.fixed_view::<9, 9>(0, 0) * nav)) / 9.0);
+            imu_chi2.push(nav.dot(&(edge.omega.fixed_view::<9, 9>(0, 0) * nav)) / 9.0);
             #[cfg(test)]
             ledger.extend(self.ledger_imu(from, edge, &residual, &j_i, &j_j));
         }
@@ -681,18 +686,11 @@ impl Window {
             #[cfg(test)]
             ledger.extend(self.ledger_motion(from, edge, &residual, &j));
         }
-        let leaving: BTreeSet<LandmarkId> = self
-            .landmarks
-            .iter()
-            .filter(|(_, lm)| plan.keyframes_to_marg.contains(&lm.host))
-            .map(|(id, _)| *id)
-            .chain(self.lost.iter().copied())
-            .collect();
         let mut block = LandmarkBlock::default();
         let mut scratch_cost = Cost::default();
         let mut keys = Vec::new();
         let mut absorbed: Vec<(LandmarkId, FrameId, u8)> = Vec::new();
-        for id in &leaving {
+        for id in leaving {
             let Some(lm) = self.landmarks.get(*id) else {
                 continue;
             };
@@ -700,8 +698,8 @@ impl Window {
             if landmark_rows_keyed(
                 self,
                 lm,
-                &order,
-                Rows::In(&order),
+                order,
+                Rows::In(order),
                 &mut block,
                 &mut scratch_cost,
                 Some(&mut keys),
@@ -712,14 +710,54 @@ impl Window {
             }
             if block.eliminate_reduced_into(&mut factors) {
                 #[cfg(test)]
-                ledger.extend(self.ledger_landmark(&order, &block));
+                ledger.extend(self.ledger_landmark(order, &block));
                 absorbed.extend(keys.iter().map(|&(frame, camera)| (*id, frame, camera)));
             }
         }
         #[cfg(test)]
-        if let Some(l) = self.ledger.as_mut() {
-            l.extend(ledger);
+        let without_prior = factors.clone();
+        self.prior
+            .accumulate(
+                &self.prior_delta(&self.prior),
+                order,
+                &mut factors,
+                &mut Vec::new(),
+            )
+            .map_err(|_| OdometryError::PriorOutsideWindow)?;
+        Ok(MarginalSystem {
+            joint: factors,
+            absorbed,
+            imu_chi2,
+            #[cfg(test)]
+            without_prior,
+            #[cfg(test)]
+            ledger,
+        })
+    }
+
+    /// Applies `plan`: the joint of the prior, the IMU edges inside
+    /// the order and the rows of the landmarks that leave, Schur-complemented
+    /// into the new prior; then the bookkeeping.
+    pub(super) fn marginalize(
+        &mut self,
+        plan: &MargPlan,
+        report: &mut FrameReport,
+    ) -> Result<(), OdometryError> {
+        let lsm = plan.last_state_to_marg;
+        let mut order = Order::default();
+        for &id in self.poses.keys().take_while(|&&id| id <= lsm) {
+            order.push(id, VarKind::Pose);
         }
+        for &id in self.states.keys().take_while(|&&id| id <= lsm) {
+            order.push(id, VarKind::State);
+        }
+        let leaving: BTreeSet<LandmarkId> = self
+            .landmarks
+            .iter()
+            .filter(|(_, lm)| plan.keyframes_to_marg.contains(&lm.host))
+            .map(|(id, _)| *id)
+            .chain(self.lost.iter().copied())
+            .collect();
         let fate = |id: FrameId| {
             if plan.states_all.contains(&id) || plan.keyframes_to_marg.contains(&id) {
                 Fate::Drop
@@ -729,37 +767,33 @@ impl Window {
                 Fate::Keep
             }
         };
-        // The twin, a test-only nullspace check, takes the factors without
-        // the prior; production marginalizes them in place.
+        let mut system = self.marginal_system(&order, &leaving)?;
+        let mut reduced = marginalize_system(&system.joint, &order, fate);
+        if let Err(MarginalizeError::Indefinite) = reduced {
+            // The prior and the edges are sums of semidefinite terms: only a
+            // badly conditioned landmark breaks the block, and these leave
+            // the window in any case.
+            self.indefinite_marginals += 1;
+            system = self.marginal_system(&order, &BTreeSet::new())?;
+            reduced = marginalize_system(&system.joint, &order, fate);
+        }
+        let (mut prior, pseudo_inverse) = reduced.map_err(|_| OdometryError::Marginalization)?;
+        report.imu_chi2_marg = system.imu_chi2;
         #[cfg(test)]
-        let mut twin_factors = factors.clone();
-        let mut joint = factors;
-        self.prior
-            .accumulate(
-                &self.prior_delta(&self.prior),
-                &order,
-                &mut joint,
-                &mut Vec::new(),
-            )
-            .map_err(|_| OdometryError::PriorOutsideWindow)?;
-        let (mut prior, pseudo_inverse) =
-            marginalize_system(&joint, &order, fate).map_err(|error| {
-                if error == MarginalizeError::Indefinite {
-                    self.indefinite_marginals += 1;
-                }
-                OdometryError::Marginalization
-            })?;
+        if let Some(ledger) = self.ledger.as_mut() {
+            ledger.extend(system.ledger);
+        }
         #[cfg(test)]
         let mut twin = {
             self.twin
                 .accumulate(
                     &self.prior_delta(&self.twin),
                     &order,
-                    &mut twin_factors,
+                    &mut system.without_prior,
                     &mut Vec::new(),
                 )
                 .map_err(|_| OdometryError::PriorOutsideWindow)?;
-            marginalize_system(&twin_factors, &order, fate)
+            marginalize_system(&system.without_prior, &order, fate)
                 .map_err(|_| OdometryError::Marginalization)?
                 .0
         };
@@ -820,7 +854,7 @@ impl Window {
         }
         // An absorbed observation is in the prior now: a track that lives on
         // must not bring it into a new landmark's factors as well.
-        for &(landmark, frame, camera) in &absorbed {
+        for &(landmark, frame, camera) in &system.absorbed {
             if let Some(list) = self.frame_observations.get_mut(&frame)
                 && let Ok(k) =
                     list.binary_search_by(|o| (o.camera, o.landmark).cmp(&(camera, landmark)))
@@ -830,7 +864,7 @@ impl Window {
         }
         #[cfg(test)]
         {
-            report.absorbed = absorbed;
+            report.absorbed = system.absorbed;
         }
         Ok(())
     }
