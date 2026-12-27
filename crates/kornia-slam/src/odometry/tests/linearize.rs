@@ -11,6 +11,7 @@ use kornia_sensors::imu::{ImuBias, ImuMeasurement, ImuNoise, PreintegratedImu};
 
 use crate::inertial::nav_state::FrameNavState;
 use crate::odometry::config::{VioTuning, VisualJacobians};
+use crate::odometry::keyframes::MargPlan;
 use crate::odometry::landmarks::{Landmark, LandmarkStore};
 use crate::odometry::linearize::{
     Cost, Linearization, Order, Rows, VarKind, cost, landmark_rows, linearize, trial_cost,
@@ -18,7 +19,7 @@ use crate::odometry::linearize::{
 use crate::odometry::solve::{SolveScratch, apply_landmark_step, optimize};
 use crate::odometry::state::{STATE_DOF, StateWithLin};
 use crate::odometry::synthetic::IMAGE_SIZE;
-use crate::odometry::window::{ImuEdge, StereoView, Window};
+use crate::odometry::window::{FrameReport, ImuEdge, StereoView, Window};
 use crate::solver::landmark_schur::{LandmarkBlock, huber};
 use crate::solver::lm::{lambda_after_accept, lambda_after_reject};
 use crate::solver::triangulation::triangulate_from_host;
@@ -525,9 +526,9 @@ fn a_point_behind_the_target_camera_has_no_row() {
 }
 
 /// The second frame passes 1 m beside a point that its first estimate, 1.5 m
-/// further along the view, puts 3 mm in front of its image plane.
-fn window_past_a_point(jacobians: VisualJacobians) -> Window {
-    const FIRST_ESTIMATE_DEPTH_M: f64 = 3e-3;
+/// further along the view, puts `first_estimate_depth` (m) in front of its
+/// image plane.
+fn window_past_a_point(jacobians: VisualJacobians, first_estimate_depth: f64) -> Window {
     let id1 = 100_000_000;
     let mut window = two_state_window();
     window.tuning.visual_jacobians = jacobians;
@@ -537,7 +538,7 @@ fn window_past_a_point(jacobians: VisualJacobians) -> Window {
 
     let mut state = window.states[&id1].value();
     let depth = state.pose_cw.transform_point(&point_w).z;
-    state.pose_cw.translation.z += FIRST_ESTIMATE_DEPTH_M - depth;
+    state.pose_cw.translation.z += first_estimate_depth - depth;
     let mut state = StateWithLin::new(state);
     state.set_linearized();
     let back = state.value().pose_cw.rotation.transpose() * Vec3F64::new(0.0, 0.0, 1.5);
@@ -577,7 +578,7 @@ fn a_point_its_first_estimate_cannot_see_has_no_row() {
         (VisualJacobians::BasaltHybrid, 0),
         (VisualJacobians::Current, 0),
     ] {
-        let window = window_past_a_point(jacobians);
+        let window = window_past_a_point(jacobians, 3e-3);
         let mut order = Order::default();
         window.order(&mut order);
         let lm = window.landmarks.get(50).unwrap();
@@ -589,6 +590,42 @@ fn a_point_its_first_estimate_cannot_see_has_no_row() {
             "{jacobians:?}"
         );
     }
+}
+
+/// A leaving landmark whose rows make the marginalized block indefinite is
+/// left out of the prior, and the window goes on.
+#[test]
+fn a_landmark_that_breaks_the_marginal_block_is_left_out() {
+    let id1 = 100_000_000;
+    let plan = MargPlan {
+        last_state_to_marg: id1,
+        states_vel_bias: Vec::new(),
+        states_all: vec![0],
+        keyframes_to_marg: vec![0],
+    };
+    let marginalized = |with_landmark: bool| {
+        let mut window = window_past_a_point(VisualJacobians::FirstEstimate, 3e-3);
+        // An image so large that the row stays, and pixels so exact that its
+        // rounding error exceeds the prior and the IMU.
+        window.tuning.pixel_sigma = 1e-6;
+        for view in &mut window.cameras {
+            view.size.width = 1 << 40;
+        }
+        if !with_landmark {
+            window.landmarks.remove(50);
+        }
+        window
+            .marginalize(&plan, &mut FrameReport::default())
+            .unwrap();
+        window
+    };
+    let (broken, clean) = (marginalized(true), marginalized(false));
+    assert_eq!(broken.indefinite_marginals(), 1);
+    assert_eq!(clean.indefinite_marginals(), 0);
+    assert_eq!(broken.prior.h, clean.prior.h);
+    assert_eq!(broken.prior.b, clean.prior.b);
+    assert!(!broken.landmarks.contains(50));
+    assert!(broken.states.contains_key(&id1));
 }
 
 /// One landmark whose Gauss-Newton step overshoots (a 10 m point seen

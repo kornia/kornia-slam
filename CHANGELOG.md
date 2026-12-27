@@ -47,6 +47,10 @@ derivatives at the first estimate of its poses. When that estimate put the point
 one measurement could make the marginalized block indefinite, and the window restarted while moving. A measurement
 whose first estimate puts the point farther from its pixel than the image diagonal is now left out.
 
+**The `Vio` window keeps going when a marginalized block is indefinite.** It computes the prior again without the
+landmarks that leave with that frame. Before, it restarted and lost its world, speed and biases.
+`OdometryCounters::marg_indefinite` counts these frames; `resets` no longer does.
+
 **Wheel and lidar calibration.** `calibration` solves lidar yaw, wheel scale, track width and clock offset from a
 drive, offline or in bounded steps; a value the drive did not show stays, with the reason.
 
