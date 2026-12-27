@@ -223,6 +223,43 @@ fn a_gap_in_the_imu_keeps_the_window() {
     assert!(speed < 0.01, "{speed} m/s");
 }
 
+/// A second without a single track does not restart the window: the IMU holds
+/// the pose, also when none of the old tracks comes back.
+#[test]
+fn a_blind_second_with_an_imu_keeps_the_window() {
+    let walk = StereoWalk::new(6.0, ImuBias::default(), None);
+    let run = |blind: Range<usize>| {
+        let mut odo = estimator(&VioTuning::default());
+        odo.push_imu(walk.samples(0.0, 6.0));
+        let states: Vec<_> = (0..walk.frames())
+            .map(|k| {
+                let mut observations = walk.observations(k, None);
+                if blind.contains(&k) {
+                    observations.clear();
+                } else if k >= blind.end {
+                    // The front end gives a point that it finds again a new id.
+                    observations.iter_mut().for_each(|o| o.landmark += 100_000);
+                }
+                let t = StereoWalk::time(k);
+                let imu = odo.preintegrate(t);
+                odo.add_frame(t, imu, &observations).unwrap();
+                odo.window.newest_state().unwrap().value()
+            })
+            .collect();
+        (states, odo)
+    };
+    let (whole, _) = run(0..0);
+    let (cut, odo) = run(60..80);
+    assert_eq!((odo.counters.resets, odo.segment), (0, 0));
+    let apart = |a: &FrameNavState, b: &FrameNavState| {
+        (a.pose_cw.camera_centre() - b.pose_cw.camera_centre()).length()
+    };
+    let worst = whole.iter().zip(&cut).map(|(a, b)| apart(a, b));
+    let worst = worst.fold(0.0, f64::max);
+    assert!(worst < 0.03, "{worst} m");
+    assert!(odo.window.landmark_count() > 0);
+}
+
 /// A gap that the images do not bridge either restarts the window.
 #[test]
 fn a_blind_gap_in_the_imu_restarts_the_window() {
