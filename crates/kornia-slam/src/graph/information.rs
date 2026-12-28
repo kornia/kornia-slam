@@ -114,7 +114,7 @@ pub(super) fn leading(m: &Mat6F64, dof: usize) -> Mat6F64 {
 /// its own indices, so that scaled entries compare across units. Neither falls
 /// below `RANK_TOLERANCE` of the other (per metre and radian): a unit holding
 /// only rounding stays small.
-fn unit_scales(information: &Mat6F64, is_turn: impl Fn(usize) -> bool) -> [f64; 6] {
+pub(super) fn unit_scales(information: &Mat6F64, is_turn: impl Fn(usize) -> bool) -> [f64; 6] {
     let largest = |turn: bool| {
         (0..6)
             .filter(|&index| is_turn(index) == turn)
@@ -130,17 +130,17 @@ fn unit_scales(information: &Mat6F64, is_turn: impl Fn(usize) -> bool) -> [f64; 
     })
 }
 
-fn scaled(m: &Mat6F64, scales: &[f64; 6]) -> Mat6F64 {
+pub(super) fn scaled(m: &Mat6F64, scales: &[f64; 6]) -> Mat6F64 {
     Mat6F64::from_fn(|i, j| m[(i, j)] / scales[i] / scales[j])
 }
 
-fn symmetric(m: &Mat6F64) -> Mat6F64 {
+pub(super) fn symmetric(m: &Mat6F64) -> Mat6F64 {
     (m + m.transpose()) * 0.5
 }
 
 /// Semidefinite `m` with `value` of each eigenvalue in its place, and zero for
 /// those that are rounding.
-fn on_range(m: &Mat6F64, value: impl Fn(f64) -> f64) -> Mat6F64 {
+pub(super) fn on_range(m: &Mat6F64, value: impl Fn(f64) -> f64) -> Mat6F64 {
     let eigen = m.symmetric_eigen();
     let mut out = Mat6F64::zeros();
     for (index, &eigenvalue) in eigen.eigenvalues.iter().enumerate() {

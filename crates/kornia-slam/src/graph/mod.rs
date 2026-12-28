@@ -36,6 +36,7 @@ pub(crate) mod camera;
 mod information;
 mod manifold;
 mod observability;
+mod removal;
 mod solve;
 pub(crate) mod sparse_pgo;
 mod system;
