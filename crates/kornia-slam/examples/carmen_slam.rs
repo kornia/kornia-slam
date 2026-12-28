@@ -1,13 +1,14 @@
 //! Planar lidar SLAM on a CARMEN log, scored against relations.
 //!
 //! `cargo run --release -p kornia-slam --example carmen_slam -- LOG [--relations FILE] [--out FILE]
-//! [--no-loops] [--buffer SCANS] [--verbose]`
+//! [--no-loops] [--retire] [--buffer SCANS] [--verbose]`
 //!
 //! `LOG` holds `FLASER` lines: a 180 degree scan and the pose of the wheels. The relations are those
 //! of Kümmerle et al., "On measuring the accuracy of SLAM algorithms" (2009): the error is the mean
-//! over them, with its standard deviation. `--out` gets one `time x y yaw` line per scan.
+//! over them, with its standard deviation. `--out` gets one `time x y yaw` line per scan. `--retire` takes old
+//! keyframes out where the log comes by again (`FusionConfig::retire_covered`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::f64::consts::PI;
 use std::fmt::Write;
@@ -17,7 +18,7 @@ use std::time::{Duration, Instant};
 use kornia_3d::pose::Pose3d;
 use kornia_algebra::{Mat3F64, Vec3F64};
 use kornia_sensors::wheel::PlanarMotion;
-use kornia_slam::fusion::{EdgeKind, FusionConfig, FusionRunner, KeyframeId};
+use kornia_slam::fusion::{EdgeKind, FusionConfig, FusionRunner, KeyframeId, Retired};
 use kornia_slam::planar::{LoopRefusal, LoopSearch, PlanarScan, PlanarStatus};
 
 type Res<T> = Result<T, Box<dyn Error>>;
@@ -37,6 +38,7 @@ struct Args {
     relations: Option<PathBuf>,
     out: Option<PathBuf>,
     loops: bool,
+    retire: bool,
     buffer: Option<usize>,
     verbose: bool,
 }
@@ -47,6 +49,7 @@ fn args() -> Res<Args> {
         relations: None,
         out: None,
         loops: true,
+        retire: false,
         buffer: None,
         verbose: false,
     };
@@ -58,6 +61,7 @@ fn args() -> Res<Args> {
             "--out" => out.out = Some(value()?.into()),
             "--buffer" => out.buffer = Some(value()?.parse()?),
             "--no-loops" => out.loops = false,
+            "--retire" => out.retire = true,
             "--verbose" => out.verbose = true,
             log if !log.starts_with("--") => out.log = log.into(),
             other => return Err(format!("unknown option {other}").into()),
@@ -179,6 +183,7 @@ fn print_fits(runner: &FusionRunner) -> Res<()> {
         // Wheels hold the height too.
         let name = match (edge.kind, edge.information[(2, 2)] > 0.0) {
             (EdgeKind::Loop, _) => "loops",
+            (EdgeKind::Condensed, _) => "condensed",
             (_, true) => "wheels",
             _ => "scans",
         };
@@ -237,6 +242,17 @@ impl Trajectory {
         };
         self.0.iter().filter_map(pose).collect()
     }
+
+    /// Hangs what hung on keyframes that are gone on the ones in their place.
+    fn rehang(&mut self, retired: &[Retired]) {
+        let heirs: HashMap<_, _> = retired.iter().map(|r| (r.keyframe, r)).collect();
+        for (_, keyframe, relative) in &mut self.0 {
+            if let Some(retired) = heirs.get(keyframe) {
+                *keyframe = retired.heir;
+                *relative = retired.heir_from_keyframe.compose(relative);
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -252,6 +268,7 @@ struct Counts {
 fn main() -> Res<()> {
     let args = args()?;
     let mut config = FusionConfig::default();
+    config.retire_covered = args.retire;
     if let Some(buffer) = args.buffer {
         config.planar.buffer_scans = buffer;
     }
@@ -310,6 +327,7 @@ fn main() -> Res<()> {
         if let Some(correction) = runner.apply(result)? {
             counts.closed += correction.closed;
             counts.dropped += correction.dropped;
+            trajectory.rehang(runner.retired());
             if args.verbose {
                 println!("{stamp:.2}: {correction:?}");
             }

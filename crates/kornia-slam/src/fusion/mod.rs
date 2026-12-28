@@ -19,6 +19,7 @@ use kornia_algebra::Mat6F64;
 
 pub use runner::{
     Correction, FusionConfig, FusionError, FusionRunner, FusionUpdate, LoopResult, LoopTask,
+    Retired,
 };
 
 /// Tells the front ends of one graph apart.

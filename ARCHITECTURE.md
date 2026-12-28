@@ -282,7 +282,10 @@ flowchart LR
   moves by a bounded step per keyframe. Nothing calls it from the planar front end yet.
 - Keyframes hold the scan in the laser frame, for loop closing and for a map rebuilt after a
   correction. `PlanarOdometry` holds them until its caller drops them with `forget_keyframes_before`.
-  `FusionRunner` holds those of the whole drive, so its memory grows with it.
+  `FusionRunner` holds those of the whole drive, so its memory grows with it. With `retire_covered` (off
+  by default) a loop takes the lidar's old keyframes around it out of the graph where newer ones cover them,
+  except the oldest at each place: their number then grows with the places seen. Keyframes of other front
+  ends stay, and grow with the drive.
 - A scan that matches nowhere doubles the search window, up to 1 m and 45 degrees. If that finds
   nothing, the health is `Lost` and no scan is added until a scan matches in one place only, or
   until `reset`. All places along a corridor look alike, so a front end that is lost there stays lost

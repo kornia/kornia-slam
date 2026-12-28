@@ -23,8 +23,8 @@ mod gyro_tests;
 pub(crate) mod information;
 #[cfg(test)]
 mod information_tests;
-mod odometry;
-mod recovery;
+pub(crate) mod odometry;
+pub(crate) mod recovery;
 #[cfg(test)]
 mod recovery_tests;
 #[cfg(test)]

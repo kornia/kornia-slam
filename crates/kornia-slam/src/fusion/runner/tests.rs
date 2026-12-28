@@ -59,10 +59,12 @@ impl Drive {
             .scan(self.truth.delta, self.time, 0.01, &mut self.noise);
         let wheels = std::mem::replace(&mut self.unseen, PlanarMotion::IDENTITY);
         self.last = Some(self.runner.process_scan(&scan, &wheels).unwrap());
-        if self.runner.scans().len() > self.keyframe_truths.len() {
+        let made = self.runner.scans().last();
+        let made = made.map_or(0, |scan| scan.id.index as usize + 1);
+        if made > self.keyframe_truths.len() {
             self.keyframe_truths.push(self.truth.delta_pose());
         }
-        assert_eq!(self.runner.scans().len(), self.keyframe_truths.len());
+        assert_eq!(made, self.keyframe_truths.len());
     }
 
     /// Distance of the worst accepted loop from the truth, never from the
@@ -324,6 +326,7 @@ fn a_result_that_cannot_be_applied_moves_nothing() {
             poses,
             closed: None,
             dropped: Vec::new(),
+            retired: Vec::new(),
             iterations: 1,
         }),
         state: Arc::clone(&drive.runner.state),
@@ -368,6 +371,7 @@ fn a_loop_that_a_solve_dropped_leaves_the_graph() {
             poses: drive.runner.keyframes().to_vec(),
             closed: None,
             dropped: vec![wrong],
+            retired: Vec::new(),
             iterations: 1,
         }),
         state: Arc::clone(&drive.runner.state),
@@ -820,4 +824,97 @@ fn a_loop_corrects_a_runner_that_starts_again() {
     assert!(off > 0.05, "the drift is only {off} m");
     assert!(on < 0.02, "{on}");
     assert!(drive.worst_loop() < 0.05, "{}", drive.worst_loop());
+}
+
+/// Round and round one room. Without it the runner keeps every keyframe; with
+/// it, those of about one round, and the pose is no worse.
+#[test]
+fn covered_keyframes_retire() {
+    let start = [2.5, -0.5, 0.0];
+    let run = |retire_covered, rounds: usize| {
+        let config = FusionConfig {
+            retire_covered,
+            ..Default::default()
+        };
+        let mut drive = Drive::new(two_rooms(7.0), start, config);
+        let mut sizes = Vec::new();
+        let mut errors = Vec::new();
+        let corners = tour_of(0.0)[1..].repeat(rounds);
+        let steps = steps_along(&[&tour_of(0.0)[..1], &corners].concat(), 0.25, 0.2);
+        for round in steps.chunks(steps.len().div_ceil(rounds)) {
+            for &step in round {
+                drive.scan(step);
+                drive.close_loops();
+                let runner = &drive.runner;
+                let ids = runner.scans().iter().map(|scan| scan.id);
+                assert!(ids.eq(runner.keyframes().iter().map(|&(id, _)| id)));
+                for retired in runner.retired() {
+                    assert!(runner.graph().pose(retired.heir).is_some());
+                    assert!(runner.graph().pose(retired.keyframe).is_none());
+                    assert!(retired.heir_from_keyframe.translation.length() < 0.2);
+                }
+            }
+            let start = motion(start, 0.0, 0.0).delta_pose();
+            let truth = start.inverse().compose(&drive.truth.delta_pose());
+            errors.push(drive.pose_error(&truth));
+            sizes.push((
+                drive.runner.scans().len(),
+                drive.runner.graph().edges().count(),
+            ));
+        }
+        println!("{retire_covered}: {errors:.4?} m, {sizes:?}");
+        let first = drive.runner.scans().iter();
+        let first = first.filter(|scan| scan.id.index < sizes[0].0 as u64);
+        assert!(
+            2 * first.count() > sizes[0].0,
+            "the first round holds the map"
+        );
+        (sizes, errors)
+    };
+    let ((all, before), (some, after)) = (run(false, 10), run(true, 30));
+    let one = all[0].0;
+    assert!(all[9].0 > 9 * one, "{all:?}");
+    assert!(
+        some.iter()
+            .all(|&(scans, edges)| scans < 3 * one && edges < 3 * scans),
+        "{some:?}"
+    );
+    assert!(after.iter().all(|&error| error < 0.015), "{after:?}");
+    assert!(before.iter().all(|&error| error < 0.015), "{before:?}");
+}
+
+/// The keyframes that came while the search ran are the ones to look at next,
+/// each against the same map as before, whatever left the list ahead of them.
+#[test]
+fn keyframes_that_come_during_a_search_keep_their_turn() {
+    let config = FusionConfig {
+        retire_covered: true,
+        loop_spacing: 0.0,
+        ..Default::default()
+    };
+    let mut drive = Drive::new(two_rooms(7.0), [2.5, -0.5, 0.0], config);
+    let waiting = |runner: &FusionRunner| {
+        let id = |at: usize| runner.scans[at].id;
+        let maps: Vec<_> = runner.held.iter().map(|&held| id(held)).collect();
+        let next: Vec<_> = (runner.searched..runner.scans.len()).map(id).collect();
+        (next, maps)
+    };
+    let mut late: Option<(LoopResult, usize)> = None;
+    let mut seen = 0;
+    for step in (0..8).flat_map(|_| steps_along(&tour_of(0.0), 0.25, 0.2)) {
+        drive.scan(step);
+        late = match late {
+            Some((result, 5)) => {
+                let before = waiting(&drive.runner);
+                let corrected = drive.runner.apply(result).unwrap().is_some();
+                assert_eq!(waiting(&drive.runner), before);
+                let shifted = corrected && !drive.runner.retired().is_empty();
+                seen += usize::from(shifted && !before.0.is_empty());
+                None
+            }
+            Some((result, waited)) => Some((result, waited + 1)),
+            None => drive.runner.loop_task().map(|t| (t.run().unwrap(), 0)),
+        };
+    }
+    assert!(seen >= 3, "only {seen}");
 }

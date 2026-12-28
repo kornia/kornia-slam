@@ -117,6 +117,12 @@ impl PlanarConfig {
         }
     }
 
+    /// Whether a laser that moved by `(x, y, yaw)` sees enough that is new for
+    /// another keyframe.
+    pub(crate) fn is_new_place(&self, [x, y, yaw]: [f64; 3]) -> bool {
+        x.hypot(y) >= self.min_travel || yaw.abs() >= self.min_turn
+    }
+
     /// Checks every field that the matcher does not check itself.
     fn validate(&self) -> Result<(), PlanarError> {
         let [linear, angular] = [self.recovery_linear_window, self.recovery_angular_window];
@@ -605,12 +611,11 @@ impl PlanarOdometry {
 
     /// Karto's travel gate, on the laser's motion since the last added scan.
     fn opens_gate(&self, travel: &PlanarMotion) -> bool {
-        let [x, y, yaw] = self
+        let laser = self
             .laser_from_base
             .compose(travel)
-            .compose(&self.base_from_laser)
-            .delta;
-        x.hypot(y) >= self.config.min_travel || yaw.abs() >= self.config.min_turn
+            .compose(&self.base_from_laser);
+        self.config.is_new_place(laser.delta)
     }
 
     /// Matches `scan` around `guess`, over a window as wide as the prior may
@@ -836,7 +841,7 @@ fn with_beam_count(params: &CorrelativeParams, scan: &PlanarScan) -> Correlative
     }
 }
 
-pub(super) fn exact_motion(delta: [f64; 3]) -> PlanarMotion {
+pub(crate) fn exact_motion(delta: [f64; 3]) -> PlanarMotion {
     PlanarMotion {
         delta,
         covariance: Mat3F64::ZERO,

@@ -133,7 +133,7 @@ pub(super) fn base_information(laser: &Mat3F64, laser_mount: [f64; 3], base_yaw:
 }
 
 /// Motion of the laser, on the base's axes, per small motion of the base.
-pub(super) fn laser_motion([x, y, _]: [f64; 3]) -> Mat3F64 {
+pub(crate) fn laser_motion([x, y, _]: [f64; 3]) -> Mat3F64 {
     Mat3F64::from_cols(
         Vec3F64::new(1.0, 0.0, 0.0),
         Vec3F64::new(0.0, 1.0, 0.0),

@@ -58,7 +58,9 @@ drive, offline or in bounded steps; a value the drive did not show stays, with t
 and those of any other front end in one pose graph with an edge from the wheels, and closes loops with
 `planar::LoopCloser`. The search and the solve are a `LoopTask` for a background thread; each correction
 reports its size. The `carmen_slam` example runs all of it on CARMEN logs and scores the relations of Kümmerle
-et al. (2009).
+et al. (2009). With `FusionConfig::retire_covered`, off by default, keyframes of the lidar that newer ones cover
+leave the graph after a loop, so that they grow with the places seen and not with the rounds driven;
+`FusionRunner::retired` names them. Keyframes of other front ends stay.
 
 **Planar lidar odometry.** `planar::PlanarOdometry` matches a 2D scan against the recent ones, from a motion
 prior such as the wheels'. It refines every match below the grid cell,
