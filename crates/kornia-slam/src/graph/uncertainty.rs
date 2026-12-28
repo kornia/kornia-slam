@@ -127,7 +127,7 @@ impl PoseGraph {
     }
 }
 
-fn variance(covariance: &Mat6F64) -> f64 {
+pub(super) fn variance(covariance: &Mat6F64) -> f64 {
     let trace = |from: usize| (from..from + 3).map(|i| covariance[(i, i)]).sum::<f64>();
     trace(0) + ARM.powi(2) * trace(3)
 }

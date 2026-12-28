@@ -72,6 +72,8 @@ f64. An edge may leave directions open, as a 2D lidar does, and carries a robust
 refuses to solve while a keyframe is free to move, and names it; `PoseGraph::uncertainty_of` gives the
 uncertainty of a keyframe relative to every other. `fusion` holds the types a front end reports in:
 `Keyframe`, `Edge`, `Health`, `FrontEndUpdate`. Nothing in the app uses it yet.
+`PoseGraph::remove_keyframes` takes keyframes out and leaves what their edges said in edges of the new kind
+`EdgeKind::Condensed`, at most one between two keyframes: at an optimum the others stay where they are.
 
 **Clouds from a depth camera.** `range3d::DepthToCloud` turns depth images into clouds without flying pixels,
 judged by the noise of the sensor. `range3d::level_mount` corrects roll, pitch and height of the camera's mount

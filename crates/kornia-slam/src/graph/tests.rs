@@ -692,3 +692,157 @@ fn uncertainty_adds_up_along_a_chain() {
         assert!((got / variance - 1.0).abs() < 1e-9, "{axis}: {got}");
     }
 }
+
+/// Rounds of a ring with noise, each keyframe tied to the one before it and, now
+/// and then, to that of the round before.
+fn rounds(rng: &mut Lcg, manifold: Manifold, per_round: usize, count: usize) -> PoseGraph {
+    let truth: Vec<Pose3d> = (0..per_round * count)
+        .map(|i| {
+            let angle = std::f64::consts::TAU * i as f64 / per_round as f64;
+            planar(4.0 * angle.cos(), 4.0 * angle.sin(), angle)
+        })
+        .collect();
+    let information = match manifold {
+        Manifold::Planar => lidar(),
+        _ => diagonal([1e4, 1e4, 1e4, 1e6, 1e6, 1e6]),
+    };
+    let mut graph = graph(manifold, &disturbed(rng, manifold, &truth, 0.01), &[]);
+    let mut tie = |from: usize, to: usize, kernel: EdgeKernel| {
+        let mut edge = between(from, to, &truth, information);
+        let noise = planar(0.02 * rng.next(), 0.02 * rng.next(), 2e-3 * rng.next());
+        edge.relative = edge.relative.compose(&noise);
+        graph.add_edge(edge, kernel).unwrap();
+    };
+    for to in 1..truth.len() {
+        tie(to - 1, to, EdgeKernel::LEAST_SQUARES);
+        tie(to - 1, to, EdgeKernel::new(RobustKernelKind::Huber, 3.0));
+        if to >= per_round && to % 5 == 0 {
+            tie(
+                to - per_round,
+                to,
+                EdgeKernel::new(RobustKernelKind::Cauchy, 3.0),
+            );
+        }
+    }
+    graph
+}
+
+fn farthest(from: &PoseGraph, to: &PoseGraph) -> f64 {
+    from.keyframes()
+        .iter()
+        .map(|&(id, pose)| (pose.translation - to.pose(id).unwrap().translation).length())
+        .fold(0.0, f64::max)
+}
+
+#[test]
+fn a_keyframe_between_two_others_leaves_all_it_said() {
+    let mut rng = Lcg(3);
+    for manifold in manifolds() {
+        let truth: Vec<Pose3d> = (0..3).map(|i| planar(f64::from(i), 0.1, 0.3)).collect();
+        let information = diagonal([1e4, 2e4, 1e4, 1e5, 1e5, 1e5]);
+        let edges = [0, 1].map(|i| {
+            let mut edge = between(i, i + 1, &truth, information);
+            edge.relative = edge
+                .relative
+                .compose(&planar(0.01, 0.02 * rng.next(), 1e-3));
+            edge
+        });
+        let mut whole = graph(manifold, &truth, &edges);
+        whole.solve(50).unwrap();
+        let mut less = whole.clone();
+        assert_eq!(less.remove_keyframes(&[id(1)]).unwrap(), [id(1)]);
+        assert_eq!(less.keyframes().len(), 2);
+        assert!(less.pose(id(1)).is_none());
+        let kinds: Vec<EdgeKind> = less.edges().map(|(_, edge)| edge.kind).collect();
+        assert_eq!(kinds, [EdgeKind::Condensed]);
+
+        let seen = |graph: &PoseGraph| graph.uncertainty_of(id(2)).unwrap()[0].unwrap();
+        let apart = (seen(&less) - seen(&whole)).abs().max() / seen(&whole).abs().max();
+        assert!(apart < 1e-4, "{manifold:?}: {apart}");
+        // A new edge between the ends bends both graphs alike.
+        let across = between(0, 2, &truth, information);
+        for graph in [&mut whole, &mut less] {
+            graph.add_edge(across, EdgeKernel::LEAST_SQUARES).unwrap();
+            graph.solve(50).unwrap();
+        }
+        let apart = farthest(&less, &whole);
+        println!("{manifold:?}: {apart:e} m apart");
+        // Of a bend of a centimetre: the rest is its square.
+        assert!(apart < 1e-5, "{manifold:?}: {apart} m");
+    }
+}
+
+#[test]
+fn keyframes_that_go_leave_the_others_where_they_are() {
+    let mut rng = Lcg(17);
+    for manifold in manifolds() {
+        let mut graph = rounds(&mut rng, manifold, 40, 4);
+        graph.solve(100).unwrap();
+        let before = graph.clone();
+        let old: Vec<KeyframeId> = (1..90).map(id).collect();
+        assert_eq!(graph.remove_keyframes(&old).unwrap(), old);
+        assert_eq!(graph.keyframes().len(), 160 - 89);
+        assert!(graph.edges().count() < before.edges().count() - 89);
+        let condensed = graph.edges().map(|(_, edge)| edge);
+        let mut pairs: Vec<_> = condensed
+            .filter(|edge| edge.kind == EdgeKind::Condensed)
+            .map(|edge| (edge.from.min(edge.to), edge.from.max(edge.to)))
+            .collect();
+        let all = pairs.len();
+        pairs.sort_unstable();
+        pairs.dedup();
+        assert_eq!(pairs.len(), all, "one edge for each pair");
+        assert_eq!(farthest(&graph, &before), 0.0);
+        graph.solve(100).unwrap();
+        let moved = farthest(&graph, &before);
+        println!("{manifold:?}: {moved:e} m");
+        assert!(moved < 1e-6, "{manifold:?}: {moved} m");
+    }
+}
+
+#[test]
+fn a_keyframe_that_holds_others_loosely_or_all_of_them_stays() {
+    let truth: Vec<Pose3d> = (0..3).map(|i| planar(f64::from(i), 0.0, 0.0)).collect();
+    // The way ahead is open, as in a corridor.
+    let corridor = diagonal([0.0, 1e4, 0.0, 0.0, 0.0, 1e6]);
+    let edges = [
+        between(0, 1, &truth, corridor),
+        between(1, 2, &truth, corridor),
+    ];
+    let mut open = graph(Manifold::Planar, &truth, &edges);
+    assert_eq!(open.remove_keyframes(&[id(0), id(1)]).unwrap(), []);
+    assert_eq!((open.keyframes().len(), open.edges().count()), (3, 2));
+    // The other neighbour is tied in full: what is left leaves the way ahead open too.
+    let tied = between(0, 1, &truth, lidar());
+    open.add_edge(tied, EdgeKernel::LEAST_SQUARES).unwrap();
+    assert_eq!(open.remove_keyframes(&[id(1)]).unwrap(), [id(1)]);
+    assert!(matches!(open.solve(10), Err(GraphError::Free { .. })));
+
+    let unknown = GraphError::UnknownKeyframe(id(7));
+    let refused = open.remove_keyframes(&[id(2), id(7)]);
+    assert_eq!(refused, Err(unknown));
+    assert_eq!(open.keyframes().len(), 2);
+}
+
+/// Seen from a keyframe turned against a corridor, the open way ahead is a sum
+/// that only rounding keeps from zero, on either side of it.
+#[test]
+fn a_way_that_stays_open_is_open_from_every_heading() {
+    let corridor = diagonal([0.0, 1e4, 0.0, 0.0, 0.0, 1e6]);
+    for turn in 0..64 {
+        let yaw = f64::from(turn) * 0.1;
+        let truth = [
+            planar(0.0, 0.0, yaw),
+            planar(yaw.cos(), yaw.sin(), yaw),
+            planar(2.0 * yaw.cos(), 2.0 * yaw.sin(), 1.3 * yaw + 0.2),
+        ];
+        let edges = [
+            between(0, 1, &truth, lidar()),
+            between(1, 2, &truth, corridor),
+        ];
+        let mut open = graph(Manifold::Planar, &truth, &edges);
+        let gone = open.remove_keyframes(&[id(1)]);
+        assert_eq!(gone, Ok(vec![id(1)]), "heading {yaw}");
+        assert_eq!(open.edges().count(), 1);
+    }
+}

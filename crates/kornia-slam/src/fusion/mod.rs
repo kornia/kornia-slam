@@ -44,6 +44,10 @@ pub enum EdgeKind {
     Odometry,
     /// A place seen again, by the same source or by another.
     Loop,
+    /// What the edges of a keyframe that is
+    /// [no longer in the graph](crate::graph::PoseGraph::remove_keyframes) said
+    /// of two others.
+    Condensed,
 }
 
 /// A measurement of the pose of one keyframe from another.

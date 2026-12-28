@@ -40,6 +40,15 @@ pub(super) struct Error {
 }
 
 impl Constraint {
+    /// The same, for the poses of its two ends alone.
+    pub(super) fn between(self) -> Self {
+        Self {
+            from: 0,
+            to: 1,
+            ..self
+        }
+    }
+
     pub(super) fn error(&self, poses: &[Pose3d]) -> Error {
         // In the frame of the body at `from`: the residual depends on the
         // relative pose alone, and world coordinates would only cost digits.
