@@ -48,11 +48,12 @@ pub enum VioInitialization {
     #[default]
     Rest,
     /// As `Rest`, but no pose is given until the first 10 to 30 pairs have
-    /// checked the start: velocity, gravity and biases are solved from them.
+    /// checked the start, or a gap in the IMU has ended the check sooner:
+    /// velocity, gravity and biases are solved from them.
     /// If the solved velocity is off the window's by more than 0.05 m/s and
     /// five times its uncertainty, the window starts again from the solved
     /// state and runs through the same pairs. Otherwise, and if the pairs
-    /// determine no state, it goes on as `Rest`.
+    /// determine no state or the IMU has a gap, it goes on as `Rest`.
     Inertial,
 }
 

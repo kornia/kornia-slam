@@ -14,7 +14,8 @@ written for users of the `kornia-slam` and `kornia-sensors` crates and the
 the velocity as zero, which is wrong on a recording that starts in motion. `Inertial` checks that start: it solves the first
 velocity, gravity direction and biases from the first 10 to 30 stereo pairs and the IMU over them, also when only the left
 image has tracks. A window that they refute starts again from the solved state; any other goes on with the same estimates as
-`Rest`. The first pose comes after that check, at the 10th pair at the earliest, at the start and after every restart.
+`Rest`. The first pose comes after that check, at the start and after every restart: at the 10th pair at the earliest,
+unless a gap in the IMU ends the check sooner.
 `OdometryCounters::last_start` and the app's status line say how the window started, and `inertial_starts` and
 `inertial_fallbacks` count both. Breaking change for exhaustive `VioPipeline` literals — add
 `initialization: VioInitialization::Rest`.
