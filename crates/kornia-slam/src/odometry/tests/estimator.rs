@@ -26,7 +26,7 @@ use crate::odometry::window::{FrameInput, ImuInterval, Window};
 use crate::odometry::{MAX_HOLD_SEC, OdometryError, SlidingWindowOdometry, longest_hold};
 use crate::solver::dense_system::DenseSystem;
 
-fn estimator(tuning: &VioTuning) -> SlidingWindowOdometry {
+pub(super) fn estimator(tuning: &VioTuning) -> SlidingWindowOdometry {
     estimator_on(tuning, Some(camera_to_body()))
 }
 
@@ -148,7 +148,7 @@ fn without_an_imu_a_long_blind_stretch_ends_the_segment() {
 }
 
 /// Frame `k` of `walk` through the estimator's window step.
-fn feed(
+pub(super) fn feed(
     odo: &mut SlidingWindowOdometry,
     walk: &StereoWalk,
     k: usize,

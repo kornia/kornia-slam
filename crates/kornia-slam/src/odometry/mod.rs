@@ -16,6 +16,7 @@ mod landmarks;
 mod linearize;
 mod marginalize;
 mod motion;
+mod moving_start;
 mod solve;
 mod state;
 #[cfg(any(test, feature = "bench"))]
@@ -26,7 +27,10 @@ mod system;
 mod tests;
 mod window;
 
-pub use config::{OdometryImuNoise, VioPipeline, VioTuning, VisualJacobians, corners_per_frame};
+pub use config::{
+    OdometryImuNoise, VioInitialization, VioPipeline, VioTuning, VisualJacobians, corners_per_frame,
+};
+pub use moving_start::StartError;
 pub use system::{VioError, VioSystem};
 
 use std::collections::VecDeque;
@@ -38,10 +42,12 @@ use kornia_image::{Image, ImageSize};
 use kornia_sensors::SensorRig;
 use kornia_sensors::imu::{GRAVITY_MAGNITUDE, ImuBias, ImuMeasurement, ImuNoise, PreintegratedImu};
 
+use crate::inertial::nav_state::FrameNavState;
 use crate::tracking::flow_pool::FlowPoolError;
 use crate::tracking::optical_flow::TrackSetError;
 use frontend::FlowFrontend;
 use motion::coast;
+use moving_start::{MovingStart, SolvedStart, StartFrame};
 use state::FrameId;
 use window::{FrameInput, FrameReport, ImuInterval, Observation, StereoView, Window};
 
@@ -72,6 +78,10 @@ pub enum OdometryError {
     NotInitialized,
     #[error("no finite accelerometer sample to start from")]
     NoGravity,
+    /// `initialization: Inertial` holds the estimates back until the frames
+    /// have checked the window's start.
+    #[error("{frames} frames do not determine the first state yet")]
+    Initializing { frames: usize },
     #[error("no IMU interval between the frames")]
     ImuGap,
     /// Without IMU samples, on the first frame or for longer than the motion
@@ -88,6 +98,20 @@ pub enum OdometryError {
     Flow(#[from] FlowPoolError),
     #[error(transparent)]
     Tracks(#[from] TrackSetError),
+}
+
+/// How `initialization: Inertial` started the window.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub enum WindowStart {
+    /// From the solved state. `velocity_sigma` is the standard deviation of
+    /// its velocity, m/s, conditional on the IMU and independent pixel
+    /// errors. Correlated tracks and integration errors can make it optimistic.
+    Inertial { velocity_sigma: f64 },
+    /// At rest, and the solved state agrees with where the window is by now.
+    Confirmed,
+    /// At rest, unchecked: the frames gave no state.
+    Rest(StartError),
 }
 
 /// The estimate after one frame: the newest state of the window.
@@ -148,6 +172,12 @@ pub struct OdometryCounters {
     pub resets: u64,
     /// Frame intervals that the IMU samples do not cover.
     pub imu_gaps: u64,
+    /// Windows `initialization: Inertial` started again from the solved state,
+    /// and those it left as they started, at rest.
+    pub inertial_starts: u64,
+    pub inertial_fallbacks: u64,
+    /// How the latest successful segment started under `initialization: Inertial`.
+    pub last_start: Option<WindowStart>,
     pub attempts: u64,
     pub rejected_steps: u64,
     pub landmarks_sum: u64,
@@ -228,6 +258,9 @@ pub struct SlidingWindowOdometry {
     imu: VecDeque<ImuMeasurement>,
     frontend: FlowFrontend,
     window: Window,
+    initialization: VioInitialization,
+    /// The window's frames so far while its start is unchecked, else empty.
+    waiting: Vec<StartFrame>,
     /// Timestamp (s) of the newest frame in the window.
     last: Option<f64>,
     /// Restarts of the window after its first start.
@@ -264,14 +297,15 @@ impl SlidingWindowOdometry {
             ..config.tuning
         };
         let corners = corners_per_frame(left.size, tuning.detection_grid_px);
-        Self::from_views(
+        let mut odometry = Self::from_views(
             &tuning,
             [view(left), view(right)],
             rig.camera_to_body(),
             noise,
             corners,
-        )
-        .map(Some)
+        )?;
+        odometry.initialization = config.initialization;
+        Ok(Some(odometry))
     }
 
     fn from_views(
@@ -288,6 +322,8 @@ impl SlidingWindowOdometry {
             imu: VecDeque::new(),
             frontend: FlowFrontend::new(tuning, &cameras, corners)?,
             window: Window::new(tuning, cameras, t_bc.unwrap_or(Pose3d::IDENTITY), gravity),
+            initialization: VioInitialization::default(),
+            waiting: Vec::new(),
             last: None,
             segment: 0,
             started: false,
@@ -297,7 +333,8 @@ impl SlidingWindowOdometry {
     }
 
     /// Queues IMU samples (body frame, timestamps in s, increasing). Keeps
-    /// one second behind the latest frame and at most 20 000 samples. Over an
+    /// one second behind the latest frame, or behind the first of those that
+    /// check the window's start, and at most 20 000 samples. Over an
     /// interval without samples the window goes on at its last speed and turn
     /// rate, held by the images. Samples for a rig without an IMU are ignored.
     pub fn push_imu(&mut self, samples: &[ImuMeasurement]) {
@@ -307,7 +344,7 @@ impl SlidingWindowOdometry {
         self.imu
             .extend(samples.iter().filter(|s| s.timestamp.is_finite()).copied());
         if let Some(last) = self.last {
-            self.prune_imu(last - IMU_KEEP_SEC);
+            self.prune_imu(last);
         }
         let surplus = self.imu.len().saturating_sub(MAX_IMU_SAMPLES);
         self.imu.drain(..surplus);
@@ -367,6 +404,10 @@ impl SlidingWindowOdometry {
         self.counters.solve.add(done - flow_done);
         self.counters.total.add(done - started);
         self.record(&report);
+        if !self.waiting.is_empty() {
+            let frames = self.waiting.len();
+            return Err(OdometryError::Initializing { frames });
+        }
         self.output(timestamp_sec, &report)
     }
 
@@ -374,10 +415,7 @@ impl SlidingWindowOdometry {
     /// first frame and without an IMU. The window coasts over an interval that
     /// the samples do not cover (`from_measurements` would hold the last one).
     fn preintegrate(&mut self, timestamp_sec: f64) -> Option<ImuInterval> {
-        let (Some(t0), Some(state)) = (self.last, self.window.newest_state()) else {
-            return None;
-        };
-        let bias = state.value().bias;
+        let (t0, bias) = (self.last?, self.window.newest_state()?.value().bias);
         if longest_hold(&self.imu, t0, timestamp_sec) > MAX_HOLD_SEC {
             let pim = coast(&self.window, timestamp_sec - t0, self.noise)?;
             self.counters.imu_gaps += 1;
@@ -405,11 +443,12 @@ impl SlidingWindowOdometry {
     ) -> Result<FrameReport, OdometryError> {
         let id = (timestamp_sec * 1e9).round() as FrameId;
         let result = if imu.is_some() || (self.t_bc.is_none() && self.last.is_some()) {
-            self.window.add_frame(FrameInput {
+            let added = self.window.add_frame(FrameInput {
                 id,
                 imu,
                 observations,
-            })
+            });
+            added.and_then(|report| self.check_start(id, timestamp_sec, observations, report))
         } else {
             self.start(id, timestamp_sec, observations)
         };
@@ -425,16 +464,18 @@ impl SlidingWindowOdometry {
             Ok(report) => report,
             Err(error) => {
                 self.window.clear();
+                self.waiting.clear();
                 self.last = None;
                 return Err(error);
             }
         };
         self.last = Some(timestamp_sec);
-        self.prune_imu(timestamp_sec - IMU_KEEP_SEC);
+        self.prune_imu(timestamp_sec);
         Ok(report)
     }
 
-    /// Starts the window at this frame (`sqrt_keypoint_vio.cpp:185-220`).
+    /// Starts the window at this frame, at rest (`sqrt_keypoint_vio.cpp:185-220`).
+    /// Under `Inertial` its estimates wait for [`Self::check_start`].
     fn start(
         &mut self,
         id: FrameId,
@@ -458,11 +499,117 @@ impl SlidingWindowOdometry {
             self.segment += 1;
         }
         self.started = true;
+        self.waiting.clear();
+        if self.initialization == VioInitialization::Inertial && self.t_bc.is_some() {
+            self.wait(id, timestamp_sec, observations);
+        }
         Ok(report)
     }
 
-    /// Drops the samples stamped before `cutoff`.
-    fn prune_imu(&mut self, cutoff: f64) {
+    fn wait(&mut self, id: FrameId, timestamp_sec: f64, observations: &[Observation]) {
+        self.waiting.push(StartFrame {
+            id,
+            timestamp_sec,
+            observations: observations.to_vec(),
+        });
+    }
+
+    /// Adds a frame to those that wait, if any do, and ends the wait once they
+    /// determine the first state or never will. A window that they refute
+    /// starts again from that state and runs through them; any other goes on
+    /// as it is.
+    fn check_start(
+        &mut self,
+        id: FrameId,
+        timestamp_sec: f64,
+        observations: &[Observation],
+        report: FrameReport,
+    ) -> Result<FrameReport, OdometryError> {
+        if self.waiting.is_empty() {
+            return Ok(report);
+        }
+        self.wait(id, timestamp_sec, observations);
+        let Some(solved) = self.solve_start() else {
+            return Ok(report);
+        };
+        let frames = std::mem::take(&mut self.waiting);
+        let (start, report) = match solved {
+            Ok(solved) if solved.refutes_window => (
+                WindowStart::Inertial {
+                    velocity_sigma: solved.velocity_sigma,
+                },
+                self.replay(&frames, solved.state)?,
+            ),
+            Ok(_) => (WindowStart::Confirmed, report),
+            Err(reason) => (WindowStart::Rest(reason), report),
+        };
+        match start {
+            WindowStart::Inertial { .. } => self.counters.inertial_starts += 1,
+            _ => self.counters.inertial_fallbacks += 1,
+        }
+        self.counters.last_start = Some(start);
+        Ok(report)
+    }
+
+    /// Starts the window from `state` at the first of `frames` and runs it
+    /// through them all.
+    fn replay(
+        &mut self,
+        frames: &[StartFrame],
+        state: FrameNavState,
+    ) -> Result<FrameReport, OdometryError> {
+        self.window.initialize_at(frames[0].id, state);
+        let mut report = self.window.add_frame(FrameInput {
+            id: frames[0].id,
+            imu: None,
+            observations: &frames[0].observations,
+        })?;
+        for pair in frames.windows(2) {
+            self.last = Some(pair[0].timestamp_sec);
+            let imu = self.preintegrate(pair[1].timestamp_sec);
+            report = self.window.add_frame(FrameInput {
+                id: pair[1].id,
+                imu,
+                observations: &pair[1].observations,
+            })?;
+        }
+        Ok(report)
+    }
+
+    /// The first state from the waiting frames, or why there is none once
+    /// more of them would not help; `None` to wait for the next one.
+    fn solve_start(&mut self) -> Option<Result<SolvedStart, StartError>> {
+        let (frames, t_bc) = (&self.waiting, self.t_bc?);
+        let window = self.window.newest_state()?.value();
+        let [least, most] = VioInitialization::START_FRAMES;
+        let gap = frames.windows(2).any(|pair| {
+            longest_hold(&self.imu, pair[0].timestamp_sec, pair[1].timestamp_sec) > MAX_HOLD_SEC
+        });
+        if gap {
+            return Some(Err(StartError::ImuGap));
+        }
+        if frames.len() < least {
+            return None;
+        }
+        let last = frames.len() >= most;
+        let solved = MovingStart {
+            frames,
+            imu: self.imu.make_contiguous(),
+            noise: self.noise,
+            cameras: &self.window.cameras,
+            t_bc,
+            tuning: &self.window.tuning,
+            window_velocity: t_bc.rotation * (window.pose_cw.rotation * window.velocity),
+        }
+        .solve(last);
+        (solved.is_ok() || last).then_some(solved)
+    }
+
+    /// Drops the samples that neither the frames after `newest` nor those that
+    /// wait need.
+    fn prune_imu(&mut self, newest: f64) {
+        let first = self.waiting.first().map_or(newest, |f| f.timestamp_sec);
+        let cutoff = first - IMU_KEEP_SEC;
         while self.imu.front().is_some_and(|s| s.timestamp < cutoff) {
             self.imu.pop_front();
         }

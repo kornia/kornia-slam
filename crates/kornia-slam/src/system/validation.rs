@@ -27,7 +27,7 @@ use crate::mapping::global_vi_ba::{
 };
 use crate::mapping::map::LocalBaMerge;
 use crate::mapping::{GrowthNeighbours, KeyframeGrowth};
-use crate::odometry::{OdometryImuNoise, VioPipeline};
+use crate::odometry::{OdometryImuNoise, VioInitialization, VioPipeline};
 use crate::tracking::pose_estimation::map_projection::ProjectionMatchConfig;
 use crate::tracking::relocalization::RelocalizationSolver;
 use crate::tracking::{KeyframePolicy, KeyframeRules, LocalMapRules};
@@ -170,13 +170,19 @@ impl SystemConfig {
     }
 }
 
-/// The sliding window tracks a rectified pair; the IMU noise needs the IMU.
+/// The sliding window tracks a rectified pair; the IMU noise and the inertial
+/// start need the IMU.
 fn validate_vio(vio: &VioPipeline, sensors: &SensorSelection) -> Result<(), ConfigError> {
     if sensors.cameras != CameraSelection::Stereo {
         return Err(ConfigError::PipelineNeeds {
             pipeline: "Vio",
             needs: "sensors.cameras: Stereo (a rectified pair)",
         });
+    }
+    if vio.initialization == VioInitialization::Inertial && !sensors.imu {
+        return Err(ConfigError::InertialKnobWithoutImu(
+            "pipeline.Vio.initialization",
+        ));
     }
     if let OdometryImuNoise::Explicit(noise) = vio.imu_noise {
         if !sensors.imu {

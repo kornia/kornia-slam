@@ -4,6 +4,7 @@ mod estimator;
 mod frontend;
 mod linearize;
 mod marginalize;
+mod moving_start;
 mod system;
 mod window;
 mod without_imu;

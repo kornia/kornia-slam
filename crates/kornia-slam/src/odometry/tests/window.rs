@@ -18,7 +18,7 @@ use crate::odometry::state::{FrameId, PoseWithLin, StateWithLin};
 use crate::odometry::synthetic::{StereoWalk, camera_to_body, gravity, stereo_views};
 use crate::odometry::window::{FrameInput, FrameReport, ImuInterval, Observation, Window};
 
-fn biased() -> ImuBias {
+pub(super) fn biased() -> ImuBias {
     ImuBias {
         gyro: Vec3F64::new(-0.002, 0.020, 0.077),
         accel: Vec3F64::new(-0.026, 0.137, 0.076),
@@ -83,7 +83,7 @@ fn drive(
     window
 }
 
-fn r_wb(state: &FrameNavState) -> Mat3F64 {
+pub(super) fn r_wb(state: &FrameNavState) -> Mat3F64 {
     camera_to_body()
         .compose(&state.pose_cw)
         .rotation
@@ -98,7 +98,7 @@ fn body_position(state: &FrameNavState) -> Vec3F64 {
 }
 
 /// Angle between the estimated and the true up direction in the body, deg.
-fn tilt_deg(estimate: &FrameNavState, truth: &FrameNavState) -> f64 {
+pub(super) fn tilt_deg(estimate: &FrameNavState, truth: &FrameNavState) -> f64 {
     let z = Vec3F64::new(0.0, 0.0, 1.0);
     let (a, b) = (r_wb(estimate).transpose() * z, r_wb(truth).transpose() * z);
     a.cross(b).length().atan2(a.dot(b)).to_degrees()

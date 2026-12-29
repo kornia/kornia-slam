@@ -11,6 +11,8 @@ pub struct VioPipeline {
     pub imu_noise: OdometryImuNoise,
     /// Where the visual rows' Jacobians are evaluated.
     pub visual_jacobians: VisualJacobians,
+    /// Where the window's first state comes from.
+    pub initialization: VioInitialization,
     #[cfg_attr(feature = "serde", serde(skip))]
     pub tuning: VioTuning,
 }
@@ -34,6 +36,28 @@ pub enum VisualJacobians {
     /// (`linearization_abs_qr.cpp:206-221`). The chain is the prior's, so
     /// the gauge nullspace holds as under `FirstEstimate`.
     BasaltHybrid,
+}
+
+/// Where the window's first state comes from, at the first frame and after
+/// every restart.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum VioInitialization {
+    /// One accelerometer sample, taken as gravity: the body at rest, biases
+    /// zero.
+    #[default]
+    Rest,
+    /// As `Rest`, but no pose is given until the first 10 to 30 pairs have
+    /// checked the start: velocity, gravity and biases are solved from them.
+    /// If the solved velocity is off the window's by more than 0.05 m/s and
+    /// five times its uncertainty, the window starts again from the solved
+    /// state and runs through the same pairs. Otherwise, and if the pairs
+    /// determine no state, it goes on as `Rest`.
+    Inertial,
+}
+
+impl VioInitialization {
+    pub(crate) const START_FRAMES: [usize; 2] = [10, 30];
 }
 
 /// The IMU noise densities the estimator preintegrates with.
