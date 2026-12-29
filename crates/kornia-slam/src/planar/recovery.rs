@@ -17,7 +17,7 @@ const WIDE_SMEAR: f64 = 2.0;
 
 /// Half-widths of a search: metres on each axis, and radians.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct Window {
+pub(crate) struct Window {
     pub linear: f64,
     pub angular: f64,
 }

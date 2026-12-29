@@ -1,6 +1,6 @@
 //! The multi-sensor runner: front ends in, one corrected trajectory out.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use kornia_3d::pose::Pose3d;
@@ -10,8 +10,11 @@ use kornia_factors::wheel_odometry::WheelOdomMeasurement;
 use kornia_sensors::wheel::PlanarMotion;
 use thiserror::Error;
 
+mod retire;
 #[cfg(test)]
 mod tests;
+
+pub use retire::Retired;
 
 use super::{Edge, EdgeKind, FrontEndUpdate, Keyframe, KeyframeId, SourceId};
 use crate::config_check::{check_fields, is_not_negative, is_positive};
@@ -67,6 +70,14 @@ pub struct FusionConfig {
     /// A loop whose squared error in sigmas is above this after a solve is
     /// contradicted by the others, and is taken out.
     pub max_loop_error: f64,
+    /// Takes an old keyframe of the lidar out of the graph, and its scan out of
+    /// [`FusionRunner::scans`], once a loop ties it to a newer one at the same
+    /// place, by the travel and the turn that make a keyframe. The oldest at a
+    /// place stays, so that the map keeps its place. The lidar's keyframes
+    /// then grow with the places seen and not with the way driven; those of
+    /// other sources stay. A loop through a keyframe that is gone can no longer
+    /// be taken out.
+    pub retire_covered: bool,
     /// Of one solve.
     pub max_iterations: usize,
 }
@@ -80,6 +91,7 @@ impl Default for FusionConfig {
             wheel_kernel: EdgeKernel::new(RobustKernelKind::Huber, 3.0),
             loop_kernel: EdgeKernel::new(RobustKernelKind::Cauchy, 3.0),
             max_loop_error: LoopConfig::default().max_squared_error,
+            retire_covered: false,
             max_iterations: 200,
         }
     }
@@ -191,6 +203,7 @@ pub struct FusionRunner {
     searched: usize,
     /// Metres driven since a loop was closed.
     since_loop: f64,
+    retired: Vec<Retired>,
     /// Stands for the poses since the last correction: the result of a task
     /// fits only the runner and the poses that the task was made from.
     state: Arc<()>,
@@ -228,6 +241,7 @@ impl FusionRunner {
             pose: Pose3d::IDENTITY,
             searched: 0,
             since_loop: f64::INFINITY,
+            retired: Vec::new(),
             state: Arc::new(()),
             config,
         })
@@ -423,6 +437,12 @@ impl FusionRunner {
         &self.graph
     }
 
+    /// The keyframes that the last [`Correction`] took out, see
+    /// [`FusionConfig::retire_covered`].
+    pub fn retired(&self) -> &[Retired] {
+        &self.retired
+    }
+
     /// The search for loops at the keyframes since the last call; `None` when
     /// there is nothing to look for.
     pub fn loop_task(&mut self) -> Option<LoopTask> {
@@ -494,6 +514,18 @@ impl FusionRunner {
         }
         for &id in &solved.dropped {
             graph.remove_edge(id)?;
+        }
+        let covered: Vec<_> = solved.retired.iter().map(|r| r.keyframe).collect();
+        // The correction stands without it: what cannot be taken out stays for a later loop.
+        let gone = graph.remove_keyframes(&covered).unwrap_or_default();
+        let gone: HashSet<_> = gone.into_iter().collect();
+        self.retired = solved.retired;
+        self.retired.retain(|r| gone.contains(&r.keyframe));
+        if !gone.is_empty() {
+            Arc::make_mut(&mut self.scans).retain(|scan| !gone.contains(&scan.id));
+            // They all lie before the map of any scan that was not looked at.
+            self.searched -= gone.len();
+            self.held.iter_mut().for_each(|held| *held -= gone.len());
         }
         let corrected = moved.compose(&self.pose).orthonormalized();
         let step = self.pose.inverse().compose(&corrected);
@@ -594,6 +626,7 @@ struct Solved {
     closed: Option<Edge>,
     /// Loops of the runner's graph that others contradict.
     dropped: Vec<EdgeId>,
+    retired: Vec<Retired>,
     iterations: usize,
 }
 
@@ -606,7 +639,7 @@ impl LoopTask {
         let state = Arc::clone(&self.state);
         let mut searches = Vec::new();
         let mut solved = None;
-        for (at, held) in (self.from..).zip(std::mem::take(&mut self.held)) {
+        for (at, held) in (self.from..).zip(self.held.clone()) {
             let search = self.search(at, held)?;
             searches.push((self.scans[at].id, search));
             if let LoopSearch::Closed(found) = search {
@@ -652,6 +685,13 @@ impl LoopTask {
         Ok(self.closer.search(current, pose, &old, held)?)
     }
 
+    /// The first scan in the map that the front end matched `keyframe` against.
+    fn held_by(&self, keyframe: KeyframeId) -> Option<usize> {
+        let searched = self.scans.get(self.from..)?;
+        let at = searched.iter().position(|scan| scan.id == keyframe)?;
+        self.held.get(at).copied()
+    }
+
     /// The graph with the loop `found`. `None` if it does not keep it and drops
     /// no older one: such a solve would still bend the chain wherever its own
     /// edges disagree, and that is not what a loop showed.
@@ -664,6 +704,7 @@ impl LoopTask {
     /// Solves with the loop `found`, and again without the worst loop for as
     /// long as one is contradicted.
     fn solve(self, found: Edge) -> Result<Solved, FusionError> {
+        let held = self.held_by(found.to);
         let mut graph = Arc::unwrap_or_clone(self.graph);
         let new = graph.add_edge(found, self.config.loop_kernel)?;
         let mut closed = Some(found);
@@ -681,10 +722,17 @@ impl LoopTask {
                 dropped.push(worst);
             }
         }
+        let retired = match (closed, held) {
+            (Some(edge), Some(held)) if self.config.retire_covered => {
+                retire::covered(&graph, &self.scans, held, edge.to, &self.config.planar)?
+            }
+            _ => Vec::new(),
+        };
         Ok(Solved {
             poses: graph.keyframes().to_vec(),
             closed,
             dropped,
+            retired,
             iterations,
         })
     }
