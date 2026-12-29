@@ -14,7 +14,7 @@
 #      CHECK (the scoring script, default check.sh),
 #      RAW=1 (solve on tracks from the raw fisheye images of sd_ref/raw_keyframes.py, made by frontend.py
 #      --raw and sd_ref/npz_extra_tracks.py; revisits and the pose graph stay on the crops).
-# A stage whose output exists is skipped, so an interrupted run resumes; delete OUT/<seq> to start over.
+# A stage whose output exists is skipped, so an interrupted run resumes. Use a separate OUT for each track source.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd); repo=$(cd "$here/../.." && pwd)
 seq=${1:?usage: reproduce.sh <seq>}
@@ -65,14 +65,15 @@ done
 export LAMARIA_REPO=${LAMARIA_REPO:-$LAMARIA_EVAL}
 
 out=${OUT:-$repo/target/lamaria-reproduce}/$seq; mkdir -p "$out/logs"; out=$(cd "$out" && pwd)
-raw_noise=false; if [ "$RAW" = 1 ]; then raw_noise=true; fi
-# raw_mode holds the RAW of the run in this folder; a run from before RAW existed has none and used the crops.
-if [ -e "$out/run.ron" ] && [ "$(cat "$out/raw_mode" 2> /dev/null || echo 0)" != "$RAW" ]; then
-  echo "reproduce.sh: $out holds a run with the other RAW setting; use another OUT" >&2; exit 2
-fi
-# Written once and renamed into place, so an interrupted start never empties it.
-if [ "$(cat "$out/raw_mode" 2> /dev/null)" != "$RAW" ]; then
-  echo "$RAW" > "$out/raw_mode.part"; mv -f "$out/raw_mode.part" "$out/raw_mode"
+# Older scripts used 0 (or no marker) for Python crop tracks. Keep 1 for raw tracks and
+# write sift to the same file so older scripts also refuse to reuse a Rust session.
+track_mode=sift; raw_noise=false
+if [ "$RAW" = 1 ]; then track_mode=1; raw_noise=true; fi
+if [ "$(cat "$out/raw_mode" 2> /dev/null)" != "$track_mode" ]; then
+  if [ -e "$out/run.ron" ] || [ -s "$out/session.cbor" ] || [ -s "$out/kf.txt" ] || [ -s "$out/traj.txt" ]; then
+    echo "reproduce.sh: $out has a different or unknown track source; use another OUT" >&2; exit 2
+  fi
+  echo "$track_mode" > "$out/raw_mode.part"; mv -f "$out/raw_mode.part" "$out/raw_mode"
 fi
 # @RAW@ only in its setting, and @DATA@ last: nothing in a path is replaced.
 sed -e "/^[[:space:]]*raw_fisheye_noise:/s|@RAW@|$raw_noise|" -e "s|@SEQ@|$seq|g" -e "s|@DATA@|$LAMARIA_DATA|g" "$CONFIG" > "$out/run.ron"

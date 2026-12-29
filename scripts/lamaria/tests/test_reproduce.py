@@ -155,6 +155,8 @@ class ReproduceTest(unittest.TestCase):
         tracks = next(c for c in self.calls() if c.startswith('npz_extra_tracks.py'))
         self.assertIn(f'{o}/raw {o}/raw.tracks.txt.part', tracks)
         self.assertIn(f'--extra-tracks {o}/raw.tracks.txt', next(c for c in self.calls() if 'session-build' in c))
+        with open(os.path.join(o, 'raw_mode')) as f:
+            self.assertEqual(f.read(), '1\n')
         self.assertIn(f'{o}/front ', next(c for c in self.calls() if c.startswith('revisit.py')))
         with open(os.path.join(o, 'run.ron')) as f:
             self.assertIn('raw_fisheye_noise: true', f.read())
@@ -168,7 +170,7 @@ class ReproduceTest(unittest.TestCase):
         self.assertIn('raw keyframe images', self.run_sh(RAW='1').stderr)
         r = self.run_sh()
         self.assertEqual(r.returncode, 2)
-        self.assertIn('other RAW setting', r.stderr)
+        self.assertIn('track source', r.stderr)
 
     def test_a_config_whose_noise_does_not_fit_the_tracks_is_refused(self):
         cam = os.path.join(self.data, 'seq_a', 'asl_raw', 'seq_a', 'aria', 'cam1')
@@ -196,7 +198,7 @@ class ReproduceTest(unittest.TestCase):
             else:
                 self.assertEqual(self.run_sh(RAW=raw, CONFIG=config, OUT=out).returncode, 0, (text, raw, 'resume'))
 
-    def test_raw_refuses_a_folder_from_before_the_setting(self):
+    def test_both_modes_refuse_a_folder_from_before_the_setting(self):
         cam = os.path.join(self.data, 'seq_a', 'asl_raw', 'seq_a', 'aria', 'cam1')
         os.makedirs(cam)
         with open(os.path.join(cam, 'data.csv'), 'w') as f:
@@ -205,8 +207,31 @@ class ReproduceTest(unittest.TestCase):
         os.remove(os.path.join(self.out, 'seq_a', 'raw_mode'))
         r = self.run_sh(RAW='1')
         self.assertEqual(r.returncode, 2)
-        self.assertIn('other RAW setting', r.stderr)
+        self.assertIn('track source', r.stderr)
+        self.assertEqual(self.run_sh().returncode, 2)
+
+    def test_crop_refuses_a_session_from_python_tracks_before_scoring(self):
         self.assertEqual(self.run_sh().returncode, 0)
+        os.remove(self.calls_path)
+        mode = os.path.join(self.out, 'seq_a', 'raw_mode')
+        with open(mode, 'w') as f:
+            f.write('0\n')  # The old crop script used --extra-tracks.
+        r = self.run_sh()
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('use another OUT', r.stderr)
+        self.assertEqual(self.calls(), [])
+        with open(mode) as f:
+            self.assertEqual(f.read(), '0\n')
+
+    def test_unmarked_dependent_outputs_are_never_adopted(self):
+        for product in ('session.cbor', 'kf.txt', 'traj.txt'):
+            with self.subTest(product=product):
+                out = tempfile.mkdtemp(dir=self.tmp.name)
+                os.mkdir(os.path.join(out, 'seq_a'))
+                with open(os.path.join(out, 'seq_a', product), 'w') as f:
+                    f.write('old run\n')
+                self.assertEqual(self.run_sh(OUT=out).returncode, 2)
+                self.assertEqual(self.calls(), [])
 
     def test_a_second_run_resumes_from_the_existing_outputs(self):
         self.assertEqual(self.run_sh().returncode, 0)
@@ -219,6 +244,9 @@ class ReproduceTest(unittest.TestCase):
     def test_a_second_run_leaves_the_raw_mode_alone(self):
         self.assertEqual(self.run_sh().returncode, 0)
         mode = os.path.join(self.out, 'seq_a', 'raw_mode')
+        # Older scripts accept 0 for Python crops and 1 for raw tracks.
+        with open(mode) as f:
+            self.assertEqual(f.read(), 'sift\n')
         before = os.stat(mode)
         self.assertEqual(self.run_sh().returncode, 0)
         after = os.stat(mode)
