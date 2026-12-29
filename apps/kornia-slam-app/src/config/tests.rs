@@ -78,7 +78,7 @@ fn a_run_file_selects_the_vio_pipeline() {
             system: (
                 version: 1,
                 sensors: (cameras: Stereo, imu: true),
-                pipeline: Vio((visual_jacobians: BasaltHybrid)),
+                pipeline: Vio((visual_jacobians: BasaltHybrid, initialization: Inertial)),
             ),
         )"#,
     )
@@ -89,6 +89,10 @@ fn a_run_file_selects_the_vio_pipeline() {
     assert_eq!(
         vio.visual_jacobians,
         kornia_slam::odometry::VisualJacobians::BasaltHybrid
+    );
+    assert_eq!(
+        vio.initialization,
+        kornia_slam::odometry::VioInitialization::Inertial
     );
     assert!(matches!(
         parse(r#"(source: Euroc((data: "d")), system: (version: 1, pipeline: Vio(())))"#).err(),
