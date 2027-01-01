@@ -4,17 +4,17 @@
 #   scripts/lamaria/reproduce.sh <seq>
 #
 # Stages: front end (sd_ref/frontend.py), revisits (sd_ref/revisit.py), pose graph (sd_ref/pgo.py),
-# tracks (sd_ref/npz_extra_tracks.py), session-build, offline-ba, densify, check.sh. Prints one line per
-# stage (wall seconds), then check.sh's result line last.
+# session-build (which matches the SIFT tracks, --sift-tracks), offline-ba, densify, check.sh. Prints one
+# line per stage (wall seconds), then check.sh's result line last.
 # Required env: SEED (world_from_imu at every image, `stamp_ns tx ty tz qx qy qz qw`), LAMARIA_DATA,
 #      LAMARIA_EVAL, LAMARIA_PY (as check.sh; LAMARIA_PY also runs pgo.py), CV2_PY (a Python with OpenCV,
-#      for frontend.py, revisit.py and npz_extra_tracks.py). See requirements*.txt.
+#      for frontend.py and revisit.py, and with RAW=1 npz_extra_tracks.py). See requirements*.txt.
 # Optional env: BIN (kornia-slam binary, default target/release/kornia-slam), CPUS (default 0,1),
 #      OUT (default target/lamaria-reproduce), CONFIG (run-file template, default offline-ba.ron.in),
 #      CHECK (the scoring script, default check.sh),
-#      RAW=1 (solve on tracks from the raw fisheye images of sd_ref/raw_keyframes.py; revisits and the pose
-#      graph stay on the crops).
-# A stage whose output exists is skipped, so an interrupted run resumes; delete OUT/<seq> to start over.
+#      RAW=1 (solve on tracks from the raw fisheye images of sd_ref/raw_keyframes.py, made by frontend.py
+#      --raw and sd_ref/npz_extra_tracks.py; revisits and the pose graph stay on the crops).
+# A stage whose output exists is skipped, so an interrupted run resumes. Use a separate OUT for each track source.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd); repo=$(cd "$here/../.." && pwd)
 seq=${1:?usage: reproduce.sh <seq>}
@@ -65,14 +65,15 @@ done
 export LAMARIA_REPO=${LAMARIA_REPO:-$LAMARIA_EVAL}
 
 out=${OUT:-$repo/target/lamaria-reproduce}/$seq; mkdir -p "$out/logs"; out=$(cd "$out" && pwd)
-raw_noise=false; if [ "$RAW" = 1 ]; then raw_noise=true; fi
-# raw_mode holds the RAW of the run in this folder; a run from before RAW existed has none and used the crops.
-if [ -e "$out/run.ron" ] && [ "$(cat "$out/raw_mode" 2> /dev/null || echo 0)" != "$RAW" ]; then
-  echo "reproduce.sh: $out holds a run with the other RAW setting; use another OUT" >&2; exit 2
-fi
-# Written once and renamed into place, so an interrupted start never empties it.
-if [ "$(cat "$out/raw_mode" 2> /dev/null)" != "$RAW" ]; then
-  echo "$RAW" > "$out/raw_mode.part"; mv -f "$out/raw_mode.part" "$out/raw_mode"
+# Older scripts used 0 (or no marker) for Python crop tracks. Keep 1 for raw tracks and
+# write sift to the same file so older scripts also refuse to reuse a Rust session.
+track_mode=sift; raw_noise=false
+if [ "$RAW" = 1 ]; then track_mode=1; raw_noise=true; fi
+if [ "$(cat "$out/raw_mode" 2> /dev/null)" != "$track_mode" ]; then
+  if [ -e "$out/run.ron" ] || [ -s "$out/session.cbor" ] || [ -s "$out/kf.txt" ] || [ -s "$out/traj.txt" ]; then
+    echo "reproduce.sh: $out has a different or unknown track source; use another OUT" >&2; exit 2
+  fi
+  echo "$track_mode" > "$out/raw_mode.part"; mv -f "$out/raw_mode.part" "$out/raw_mode"
 fi
 # @RAW@ only in its setting, and @DATA@ last: nothing in a path is replaced.
 sed -e "/^[[:space:]]*raw_fisheye_noise:/s|@RAW@|$raw_noise|" -e "s|@SEQ@|$seq|g" -e "s|@DATA@|$LAMARIA_DATA|g" "$CONFIG" > "$out/run.ron"
@@ -99,17 +100,17 @@ stage revisit "$out/revisit.npz" "$CV2_PY" -I "$sd/revisit.py" "$SEED" "$out/fro
 finish "$out/revisit.part.npz" "$out/revisit.npz"
 stage pgo "$out/pgo.kf.txt" "$LAMARIA_PY" -I "$sd/pgo.py" "$SEED" "$out/front" "$out/revisit" "$out/pgo.kf.txt.part"
 finish "$out/pgo.kf.txt.part" "$out/pgo.kf.txt"
-# Raw tracks have their own name, so a tracks.txt copied from a crop run is never read as raw.
-front=$out/front; tracks=$out/tracks.txt
+# session-build matches the crops itself. It cannot read the raw images, so their tracks come from the front end.
+track_args=(--sift-tracks)
 if [ "$RAW" = 1 ]; then
-  front=$out/raw; tracks=$out/raw.tracks.txt
+  tracks=$out/raw.tracks.txt; track_args=(--extra-tracks "$tracks")
   stage raw-front "$out/raw.tracks.npz" "$CV2_PY" -I "$sd/frontend.py" "$LAMARIA_DATA" "$seq" "$SEED" "$out/raw.part" --raw
   rm -f "$out/raw.part.desc.npz"; finish "$out/raw.part.tracks.npz" "$out/raw.tracks.npz"
+  stage tracks "$tracks" "$CV2_PY" -I "$sd/npz_extra_tracks.py" "$LAMARIA_DATA" "$seq" "$out/raw" "$tracks.part"
+  finish "$tracks.part" "$tracks"
 fi
-stage tracks "$tracks" "$CV2_PY" -I "$sd/npz_extra_tracks.py" "$LAMARIA_DATA" "$seq" "$front" "$tracks.part"
-finish "$tracks.part" "$tracks"
 stage session "$out/session.cbor" "$BIN" --config "$out/run.ron" session-build --poses "$out/pgo.kf.txt" \
-  --no-orb --extra-tracks "$tracks" --revisit "$out/revisit.npz" --out "$out/session.cbor.part"
+  --no-orb "${track_args[@]}" --revisit "$out/revisit.npz" --out "$out/session.cbor.part"
 finish "$out/session.cbor.part" "$out/session.cbor"
 stage offline-ba "$out/kf.txt" "$BIN" --config "$out/run.ron" offline-ba --session "$out/session.cbor" \
   --trajectory-out "$out/kf.txt.part" --report "$out/report.json"

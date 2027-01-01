@@ -43,8 +43,8 @@ MH_04_difficult = { role = "hard", band = 0.0388, wall_s = 234 }
 V1_03_difficult = { role = "hard", band = 0.0183, wall_s = 432 }
 V2_03_difficult = { role = "hard", band = 0.3331, wall_s = 378, measured_on = "kornia-slam 8240e30 (kornia-rs 4414701b), bin md5 4ec07f61, 6 runs in two series, 2026-12-13" }
 
-# The chain is deterministic, so one run per arm. The Python front stages (front, revisit, pgo,
-# tracks) do not use the binary, so both arms can share them unless scripts/lamaria/sd_ref changed.
+# The chain is deterministic, so one run per arm. The Python front stages (front, revisit, pgo)
+# do not use the binary, so both arms can share them unless scripts/lamaria/sd_ref changed.
 # Wall times cover the binary stages and scoring only.
 [pipelines.lamaria-offline]
 check = "lamaria"
@@ -54,7 +54,7 @@ better = "higher"
 runs = 1
 floor = 0
 bit_identity_sequence = "R_11_5cp"
-note = "run the front stages once and copy front.*, revisit.npz, pgo.kf.txt and tracks.txt into both arms' OUT/<seq>"
+note = "run the front stages once and copy front.*, revisit.npz and pgo.kf.txt into both arms' OUT/<seq>"
 measured_on = "kornia-slam 39f7ae2 (kornia-rs 4414701b), reproduce.sh, 2026-12-13; hard rows: CP spread under small track-set changes"
 
 [pipelines.lamaria-offline.sequences]

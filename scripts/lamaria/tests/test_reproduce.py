@@ -114,12 +114,14 @@ class ReproduceTest(unittest.TestCase):
         subcommands = ('session-build', 'offline-ba', 'densify')
         steps = [next(w for w in c.split() if w in subcommands) if c.startswith('bin') else c.split()[0]
                  for c in self.calls()]
-        self.assertEqual(steps, ['frontend.py', 'revisit.py', 'pgo.py', 'npz_extra_tracks.py',
-                                 'session-build', 'offline-ba', 'densify', 'check'])
+        self.assertEqual(steps, ['frontend.py', 'revisit.py', 'pgo.py', 'session-build', 'offline-ba',
+                                 'densify', 'check'])
         o = os.path.join(self.out, 'seq_a')
         session = next(c for c in self.calls() if 'session-build' in c)
         self.assertIn(f'--revisit {o}/revisit.npz', session)
         self.assertIn(f'--poses {o}/pgo.kf.txt', session)
+        self.assertIn('--no-orb --sift-tracks ', session)
+        self.assertNotIn('--extra-tracks', session)
         densify = next(c for c in self.calls() if ' densify ' in c)
         self.assertIn(f'--frames {self.seed}', densify)
         self.assertIn(f'traj={o}/traj.txt', self.calls()[-1])
@@ -153,6 +155,8 @@ class ReproduceTest(unittest.TestCase):
         tracks = next(c for c in self.calls() if c.startswith('npz_extra_tracks.py'))
         self.assertIn(f'{o}/raw {o}/raw.tracks.txt.part', tracks)
         self.assertIn(f'--extra-tracks {o}/raw.tracks.txt', next(c for c in self.calls() if 'session-build' in c))
+        with open(os.path.join(o, 'raw_mode')) as f:
+            self.assertEqual(f.read(), '1\n')
         self.assertIn(f'{o}/front ', next(c for c in self.calls() if c.startswith('revisit.py')))
         with open(os.path.join(o, 'run.ron')) as f:
             self.assertIn('raw_fisheye_noise: true', f.read())
@@ -166,7 +170,7 @@ class ReproduceTest(unittest.TestCase):
         self.assertIn('raw keyframe images', self.run_sh(RAW='1').stderr)
         r = self.run_sh()
         self.assertEqual(r.returncode, 2)
-        self.assertIn('other RAW setting', r.stderr)
+        self.assertIn('track source', r.stderr)
 
     def test_a_config_whose_noise_does_not_fit_the_tracks_is_refused(self):
         cam = os.path.join(self.data, 'seq_a', 'asl_raw', 'seq_a', 'aria', 'cam1')
@@ -194,7 +198,7 @@ class ReproduceTest(unittest.TestCase):
             else:
                 self.assertEqual(self.run_sh(RAW=raw, CONFIG=config, OUT=out).returncode, 0, (text, raw, 'resume'))
 
-    def test_raw_refuses_a_folder_from_before_the_setting(self):
+    def test_both_modes_refuse_a_folder_from_before_the_setting(self):
         cam = os.path.join(self.data, 'seq_a', 'asl_raw', 'seq_a', 'aria', 'cam1')
         os.makedirs(cam)
         with open(os.path.join(cam, 'data.csv'), 'w') as f:
@@ -203,8 +207,31 @@ class ReproduceTest(unittest.TestCase):
         os.remove(os.path.join(self.out, 'seq_a', 'raw_mode'))
         r = self.run_sh(RAW='1')
         self.assertEqual(r.returncode, 2)
-        self.assertIn('other RAW setting', r.stderr)
+        self.assertIn('track source', r.stderr)
+        self.assertEqual(self.run_sh().returncode, 2)
+
+    def test_crop_refuses_a_session_from_python_tracks_before_scoring(self):
         self.assertEqual(self.run_sh().returncode, 0)
+        os.remove(self.calls_path)
+        mode = os.path.join(self.out, 'seq_a', 'raw_mode')
+        with open(mode, 'w') as f:
+            f.write('0\n')  # The old crop script used --extra-tracks.
+        r = self.run_sh()
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('use another OUT', r.stderr)
+        self.assertEqual(self.calls(), [])
+        with open(mode) as f:
+            self.assertEqual(f.read(), '0\n')
+
+    def test_unmarked_dependent_outputs_are_never_adopted(self):
+        for product in ('session.cbor', 'kf.txt', 'traj.txt'):
+            with self.subTest(product=product):
+                out = tempfile.mkdtemp(dir=self.tmp.name)
+                os.mkdir(os.path.join(out, 'seq_a'))
+                with open(os.path.join(out, 'seq_a', product), 'w') as f:
+                    f.write('old run\n')
+                self.assertEqual(self.run_sh(OUT=out).returncode, 2)
+                self.assertEqual(self.calls(), [])
 
     def test_a_second_run_resumes_from_the_existing_outputs(self):
         self.assertEqual(self.run_sh().returncode, 0)
@@ -212,11 +239,14 @@ class ReproduceTest(unittest.TestCase):
         r = self.run_sh()
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(len([c for c in self.calls() if not c.startswith('check')]), 0)
-        self.assertEqual(r.stdout.count('skipped'), 7)
+        self.assertEqual(r.stdout.count('skipped'), 6)
 
     def test_a_second_run_leaves_the_raw_mode_alone(self):
         self.assertEqual(self.run_sh().returncode, 0)
         mode = os.path.join(self.out, 'seq_a', 'raw_mode')
+        # Older scripts accept 0 for Python crops and 1 for raw tracks.
+        with open(mode) as f:
+            self.assertEqual(f.read(), 'sift\n')
         before = os.stat(mode)
         self.assertEqual(self.run_sh().returncode, 0)
         after = os.stat(mode)
@@ -265,8 +295,7 @@ class ReproduceTest(unittest.TestCase):
 
     def test_an_interrupted_stage_is_rerun(self):
         products = {'frontend.py': 'front.tracks.npz', 'revisit.py': 'revisit.npz', 'pgo.py': 'pgo.kf.txt',
-                    'npz_extra_tracks.py': 'tracks.txt', 'session-build': 'session.cbor', 'offline-ba': 'kf.txt',
-                    'densify': 'traj.txt'}
+                    'session-build': 'session.cbor', 'offline-ba': 'kf.txt', 'densify': 'traj.txt'}
         for stage, product in products.items():
             with self.subTest(stage):
                 out = tempfile.mkdtemp(dir=self.tmp.name)
@@ -293,7 +322,7 @@ class ReproduceTest(unittest.TestCase):
     def test_leftovers_of_a_killed_stage_do_not_replace_finished_files(self):
         self.assertEqual(self.run_sh().returncode, 0)
         o = os.path.join(self.out, 'seq_a')
-        for final, part in (('tracks.txt', 'tracks.txt.part'), ('front.tracks.npz', 'front.part.tracks.npz')):
+        for final, part in (('session.cbor', 'session.cbor.part'), ('front.tracks.npz', 'front.part.tracks.npz')):
             with open(os.path.join(o, part), 'w') as f:
                 f.write('partial')
             self.assertEqual(self.run_sh().returncode, 0)

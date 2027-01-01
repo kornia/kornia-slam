@@ -6,7 +6,8 @@
 //! essential-matrix RANSAC on the rays. The keyframe poses are not read: a match stands on the
 //! images alone, so an error of the seed does not remove it.
 //!
-//! Start at the native image size to avoid building the upsampled octave.
+//! As OpenCV does for `frontend.py`, SIFT first doubles the image: the smallest keypoints come
+//! from that octave.
 
 use std::collections::VecDeque;
 
@@ -45,7 +46,7 @@ fn sift_config() -> SiftConfig {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Keypoint {
     pub(crate) pixel: Vec2F64,
-    /// The ORB pyramid level nearest in scale, so the solve weights both features alike.
+    /// The ORB pyramid level of the SIFT octave, so the solve weights both features alike.
     pub(crate) octave: u8,
 }
 
@@ -128,7 +129,7 @@ fn extract(
         image.width(),
         image.height(),
         &sift_config(),
-        FirstOctave::Native,
+        FirstOctave::Double,
         usize::MAX,
         false,
     )?;
@@ -138,8 +139,9 @@ fn extract(
         .iter()
         .map(|k| Keypoint {
             pixel: Vec2F64::new(f64::from(k.x), f64::from(k.y)),
-            // The octave is the low byte; kornia-rs packs the layer above it.
-            octave: orb_level(k.octave as i8),
+            // The octave is the signed low byte, -1 for the doubled image; kornia-rs packs the
+            // layer above it. The levels count from the doubled octave.
+            octave: orb_level(k.octave as i8 + 1),
         })
         .collect();
     let rays = keypoints
@@ -169,7 +171,7 @@ fn root_sift(descriptors: &mut [f32]) {
     }
 }
 
-/// The ORB pyramid level nearest a SIFT octave.
+/// The ORB pyramid level nearest a SIFT octave, where octave 0 is the doubled image.
 fn orb_level(octave: i8) -> u8 {
     let level = f64::from(octave.max(0)) * 2f64.ln() / ORB_SCALE.ln();
     (level.round() as u8).min(ORB_LEVELS - 1)

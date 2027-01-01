@@ -187,9 +187,7 @@ flowchart LR
     seed --> rev["[Py] sd_ref/revisit.py: revisit edges"]
     sift --> rev
     rev --> pgo["[Py] sd_ref/pgo.py: pose graph on the seed"]
-    sift --> npz["[Py] sd_ref/npz_extra_tracks.py"]
-    pgo -->|"keyframe poses"| sb["session-build (Rust)"]
-    npz -->|"--extra-tracks"| sb
+    pgo -->|"keyframe poses"| sb["session-build --sift-tracks (Rust): SIFT keyframe tracks"]
     rev -->|"--revisit"| sb
     sb -->|"session (CBOR)"| oba["offline-ba: global VI-BA (Rust)"]
     oba -->|"keyframe poses"| den["densify (Rust)"]
@@ -216,7 +214,8 @@ flowchart LR
 | block | module path | replaced by | state it owns | thread |
 |---|---|---|---|---|
 | seed tracker | `pipeline: OrbSlam` with `cameras: Rig`, template [scripts/lamaria/lamaria-rig.ron.in](scripts/lamaria/lamaria-rig.ron.in) | [#290](https://github.com/kornia/kornia-slam/issues/290) (never-reset rig VIO, T2) | see section 3 | main |
-| `[Py]` keyframe tracks | [scripts/lamaria/sd_ref/frontend.py](scripts/lamaria/sd_ref/frontend.py), [sd_ref/npz_extra_tracks.py](scripts/lamaria/sd_ref/npz_extra_tracks.py) | [#306](https://github.com/kornia/kornia-slam/issues/306) | RootSIFT tracks at keyframe lags 1 to 32 and across cameras | separate process |
+| `[Py]` front end | [scripts/lamaria/sd_ref/frontend.py](scripts/lamaria/sd_ref/frontend.py) | [#306](https://github.com/kornia/kornia-slam/issues/306) | RootSIFT tracks and descriptors for the revisit edges and the pose graph | separate process |
+| keyframe tracks | [apps/kornia-slam-app/src/sift_tracks.rs](apps/kornia-slam-app/src/sift_tracks.rs), in `session-build --sift-tracks` | [#306](https://github.com/kornia/kornia-slam/issues/306) | RootSIFT tracks at keyframe lags 1 to 32 and across cameras | main |
 | `[Py]` revisit edges | [scripts/lamaria/sd_ref/revisit.py](scripts/lamaria/sd_ref/revisit.py) | [#307](https://github.com/kornia/kornia-slam/issues/307) | candidate pairs, PnP relative poses | separate process |
 | `[Py]` pose-graph seed | [scripts/lamaria/sd_ref/pgo.py](scripts/lamaria/sd_ref/pgo.py) | [#307](https://github.com/kornia/kornia-slam/issues/307) (Rust PGO needs [#166](https://github.com/kornia/kornia-slam/issues/166)) | keyframe poses | separate process |
 | `[Py]` reference BA | [scripts/lamaria/sd_ref/ba.py](scripts/lamaria/sd_ref/ba.py) | none: the reference we compare with, not part of our chain | pyceres problem | separate process |

@@ -53,29 +53,38 @@ pub(crate) fn blobs(shift: [f64; 2]) -> Image<u8, 1> {
     Image::new([WIDTH, HEIGHT].into(), data).unwrap()
 }
 
-/// An isolated Gaussian blob gives a keypoint at its centre, at the ORB level of its SIFT
-/// octave, with its ray and a descriptor of unit length.
+/// An isolated Gaussian blob gives a keypoint at its centre, with its ray and a descriptor of
+/// unit length. Layers 1 to 3 of SIFT octave `o`, counted from the doubled image, search blob
+/// scales of `0.8 * 2^(o + layer / 3)` input pixels, so blobs of 1.2 and 3 px fall in octaves 0
+/// (doubled) and 1 (native). Their ORB levels, at scale 1.2 per level, are 0 and
+/// `ln 2 / ln 1.2 = 3.8`, so 4; a blob of 8 px is past the last level, 7.
 #[test]
 fn a_blob_gives_its_centre_level_and_ray() {
-    let (u, v, sigma) = (100.0, 80.0, 8.0);
-    let data = (0..WIDTH * HEIGHT)
-        .map(|p| {
-            let (x, y) = ((p % WIDTH) as f64, (p / WIDTH) as f64);
-            let r2 = (x - u).powi(2) + (y - v).powi(2);
-            (128.0 + 100.0 * (-r2 / (2.0 * sigma * sigma)).exp()).round() as u8
-        })
-        .collect();
-    let image = Image::new([WIDTH, HEIGHT].into(), data).unwrap();
-    let (keypoints, described) = extract(&mut SiftWorkspace::default(), &image, &camera()).unwrap();
-    assert!(!keypoints.is_empty());
-    for (i, (keypoint, ray)) in keypoints.iter().zip(&described.rays).enumerate() {
-        let Vec2F64 { x, y } = keypoint.pixel;
-        assert!((x - u).hypot(y - v) < 0.1, "{keypoint:?}");
-        // A blob of 8 px peaks in the last layer of SIFT octave 1, near ORB level 4.
-        assert_eq!(keypoint.octave, 4);
-        assert_eq!(*ray, Vec2F64::new((x - 160.0) / 200.0, (y - 120.0) / 210.0));
-        let norm: f32 = described.descriptor(i).iter().map(|d| d * d).sum();
-        assert!((norm - 1.0).abs() < 1e-5, "{norm}");
+    // Off the half pixel of the doubled image, where the smallest blob has no single peak.
+    let (u, v) = (100.3, 80.3);
+    for (sigma, level) in [(1.2, 0), (3.0, 4), (8.0, 7)] {
+        let data = (0..WIDTH * HEIGHT)
+            .map(|p| {
+                let (x, y) = ((p % WIDTH) as f64, (p / WIDTH) as f64);
+                let r2: f64 = (x - u).powi(2) + (y - v).powi(2);
+                (128.0 + 100.0 * (-r2 / (2.0 * sigma * sigma)).exp()).round() as u8
+            })
+            .collect();
+        let image = Image::new([WIDTH, HEIGHT].into(), data).unwrap();
+        let (keypoints, described) =
+            extract(&mut SiftWorkspace::default(), &image, &camera()).unwrap();
+        assert!(!keypoints.is_empty(), "sigma {sigma}");
+        for (i, (keypoint, ray)) in keypoints.iter().zip(&described.rays).enumerate() {
+            let Vec2F64 { x, y } = keypoint.pixel;
+            // The upsampling samples the image at `x / 2 - 0.25` and a keypoint is at `x / 2`,
+            // as in OpenCV, so positions are 0.25 px past the centre.
+            let off = (x - u - 0.25).hypot(y - v - 0.25);
+            assert!(off < 0.1, "sigma {sigma}: {keypoint:?}");
+            assert_eq!(keypoint.octave, level, "sigma {sigma}");
+            assert_eq!(*ray, Vec2F64::new((x - 160.0) / 200.0, (y - 120.0) / 210.0));
+            let norm: f32 = described.descriptor(i).iter().map(|d| d * d).sum();
+            assert!((norm - 1.0).abs() < 1e-5, "{norm}");
+        }
     }
 }
 
