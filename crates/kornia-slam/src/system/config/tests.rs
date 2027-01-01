@@ -205,6 +205,33 @@ fn a_vio_pipeline_needs_a_rectified_pair_and_takes_an_optional_imu() {
 }
 
 #[test]
+fn the_vio_window_starts_at_rest_by_default_and_from_motion_with_an_imu() {
+    assert_eq!(
+        VioPipeline::default().initialization,
+        VioInitialization::Rest
+    );
+    let inertial = VioPipeline {
+        initialization: VioInitialization::Inertial,
+        ..VioPipeline::default()
+    };
+    let stereo_imu = vio(sensors(CameraSelection::Stereo, true), inertial);
+    assert!(stereo_imu.validate().is_ok());
+    assert_eq!(
+        stereo_imu.to_string(),
+        "Vio pipeline (config version 1)
+  sliding window: rectified stereo pair and IMU, visual Jacobians FirstEstimate, IMU noise from the rig
+  first state: at rest, checked and if wrong solved from the first 10 to 30 frames
+"
+    );
+    assert!(matches!(
+        vio(sensors(CameraSelection::Stereo, false), inertial).validate(),
+        Err(ConfigError::InertialKnobWithoutImu(
+            "pipeline.Vio.initialization"
+        ))
+    ));
+}
+
+#[test]
 fn a_vio_pipeline_names_itself_in_the_header() {
     let text = vio(
         sensors(CameraSelection::Stereo, true),

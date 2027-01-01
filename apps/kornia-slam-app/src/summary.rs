@@ -297,9 +297,16 @@ pub fn pacing(p: &PacingReport) -> String {
 /// pairs the estimator saw and gave no estimate for.
 pub fn format_vio(c: &OdometryCounters, errors: usize) -> String {
     let timing = |t: &TimingStats| format!("mean={:.1} max={:.1}", t.mean_ms(), t.max_ms);
+    let starts = c.last_start.map_or_else(String::new, |_| {
+        format!(
+            " inertial_starts={} inertial_fallbacks={}",
+            c.inertial_starts, c.inertial_fallbacks
+        )
+    });
     format!(
         "[summary] vio frames={} poses={} keyframes={} solves={} solve_failures={} resets={} \
-         imu_gaps={} errors={errors} iterations_mean={:.3} rejected_steps={} landmarks_mean={:.1} \
+         imu_gaps={}{starts} errors={errors} \
+         iterations_mean={:.3} rejected_steps={} landmarks_mean={:.1} \
          rows_left_mean={:.1} rows_right_mean={:.1} stereo_links={} fb_rejects={} \
          row_gate_rejects={} movement_rejects={} landmarks_fixed={} marg_pinv={} \
          marg_indefinite={} imu_chi2_nav={:.4} imu_chi2_marg={:.4} bias_walk_chi2={:.4} \
@@ -346,7 +353,7 @@ mod tests {
     fn the_vio_lines_are_fixed_point_fields() {
         let text = format_vio(&kornia_slam::odometry::OdometryCounters::default(), 0);
         assert!(text.starts_with("[summary] vio frames=0 poses=0"), "{text}");
-        assert!(text.contains(" errors=0 "), "{text}");
+        assert!(text.contains(" imu_gaps=0 errors=0 "), "{text}");
         assert!(text.contains("imu_chi2_marg=0.0000"), "{text}");
         assert!(text.contains("[summary] vio_ms mean=0.0 max=0.0"), "{text}");
         assert!(!text.contains("nullspace"), "{text}");

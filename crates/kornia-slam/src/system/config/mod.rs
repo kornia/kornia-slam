@@ -15,7 +15,7 @@ use crate::mapping::ba::visual_information::VisualInformation;
 use crate::mapping::ba::{LargeWindow, LocalBaParams};
 use crate::mapping::map::LocalBaMerge;
 use crate::mapping::{GrowthNeighbours, KeyframeGrowth, LocalMappingMode};
-use crate::odometry::{OdometryImuNoise, VioPipeline};
+use crate::odometry::{OdometryImuNoise, VioInitialization, VioPipeline};
 pub use crate::tracking::flow_config::{ForwardBackward, GyroGuess, KltRetry, TrackRefill};
 use crate::tracking::optical_flow::LkKernel;
 use crate::tracking::pose_estimation::map_projection::{KeyframeObservations, MapProjectionConfig};
@@ -977,11 +977,20 @@ fn write_vio(f: &mut fmt::Formatter<'_>, config: &SystemConfig, vio: &VioPipelin
         "  sliding window: rectified stereo pair and IMU, visual Jacobians {jacobians:?}, IMU noise "
     )?;
     match vio.imu_noise {
-        OdometryImuNoise::Rig => writeln!(f, "from the rig"),
+        OdometryImuNoise::Rig => writeln!(f, "from the rig")?,
         OdometryImuNoise::Explicit(n) => writeln!(
             f,
             "gyro {} accel {} gyro walk {} accel walk {}",
             n.gyro_noise, n.accel_noise, n.gyro_bias_noise, n.accel_bias_noise
+        )?,
+    }
+    match vio.initialization {
+        VioInitialization::Rest => Ok(()),
+        VioInitialization::Inertial => writeln!(
+            f,
+            "  first state: at rest, checked and if wrong solved from the first {} to {} frames",
+            VioInitialization::START_FRAMES[0],
+            VioInitialization::START_FRAMES[1]
         ),
     }
 }

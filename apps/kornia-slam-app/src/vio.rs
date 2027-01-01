@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use kornia_algebra::Vec3F64;
 use kornia_sensors::SensorRig;
-use kornia_slam::odometry::{OdometryOutput, VioError, VioSystem};
+use kornia_slam::odometry::{OdometryOutput, VioError, VioSystem, WindowStart};
 use kornia_slam::{ProcessError, SystemConfig};
 
 use crate::pace::TimestampPacer;
@@ -204,7 +204,21 @@ fn step(
         }
     };
     report.processed += 1;
-    report.segments = output.segment + 1;
+    if report.segments != output.segment + 1 {
+        report.segments = output.segment + 1;
+        match system.counters().last_start {
+            Some(WindowStart::Inertial { velocity_sigma }) => eprintln!(
+                "[{idx:>5}] Vio window started again from the solved state, velocity uncertainty {velocity_sigma:.3} m/s"
+            ),
+            Some(WindowStart::Confirmed) => {
+                eprintln!("[{idx:>5}] Vio window started at rest, confirmed by the first frames");
+            }
+            Some(WindowStart::Rest(reason)) => {
+                eprintln!("[{idx:>5}] Vio window started at rest, unchecked: {reason}");
+            }
+            _ => {}
+        }
+    }
     eprintln!(
         "[{idx:>5}] Vio segment={} landmarks={:<5} rows={}/{} kf={}",
         output.segment,
@@ -304,7 +318,7 @@ mod tests {
     use kornia_3d::pose::Pose3d;
     use kornia_image::{Image, ImageSize};
     use kornia_sensors::imu::{ImuBias, ImuMeasurement};
-    use kornia_slam::odometry::VioPipeline;
+    use kornia_slam::odometry::{VioInitialization, VioPipeline};
     use kornia_slam::system::PipelineDefinition;
     use kornia_slam::{CameraSelection, SensorSelection};
 
@@ -330,13 +344,16 @@ mod tests {
         SensorRig::rectified_stereo(camera, SIZE, 0.11).with_imu(Pose3d::IDENTITY)
     }
 
-    fn system() -> VioSystem {
+    fn system(initialization: VioInitialization) -> VioSystem {
         let config = SystemConfig {
             sensors: SensorSelection {
                 cameras: CameraSelection::Stereo,
                 imu: true,
             },
-            pipeline: PipelineDefinition::Vio(VioPipeline::default()),
+            pipeline: PipelineDefinition::Vio(VioPipeline {
+                initialization,
+                ..VioPipeline::default()
+            }),
             ..SystemConfig::default()
         };
         VioSystem::build(config, rig()).unwrap()
@@ -408,7 +425,7 @@ mod tests {
             Ok(pair(1, 1.05, 1.0..1.05)),
             Ok(pair(2, 1.70, 1.60..1.70)),
         ]));
-        let mut system = system();
+        let mut system = system(VioInitialization::Rest);
         let mut outputs = VioOutputs {
             trajectory: Some(TrajectoryWriter::create(&path, None).unwrap()),
             states: None,
@@ -429,6 +446,33 @@ mod tests {
         assert!(text.contains("# segment 1\n"), "{text}");
     }
 
+    /// `Inertial` writes no row for the pairs it waits for. Black images give
+    /// no state, so the 30th starts the window at rest.
+    #[test]
+    fn an_inertial_start_gives_its_first_row_after_the_wait() {
+        let path = temp_file("inertial");
+        let mut stream = Stream(
+            (0..31)
+                .map(|k| (k, 1.0 + 0.05 * k as f64))
+                .map(|(k, t)| Ok(pair(k, t, t - 0.05..t)))
+                .collect(),
+        );
+        let mut system = system(VioInitialization::Inertial);
+        let mut outputs = VioOutputs {
+            trajectory: Some(TrajectoryWriter::create(&path, None).unwrap()),
+            states: None,
+        };
+        let report = run_loop(&mut stream, &mut system, &mut outputs, false);
+        outputs.trajectory.take().unwrap().finish().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        assert!(report.error.is_none());
+        assert_eq!((report.processed, report.segments), (2, 1), "{text}");
+        let firsts: Vec<&str> = text.lines().map(|l| l.split(' ').next().unwrap()).collect();
+        assert_eq!(firsts, ["2450000000", "2500000000"], "{text}");
+        assert_eq!(system.counters().inertial_fallbacks, 1);
+    }
+
     /// A source error ends the loop into the report, so the caller still
     /// prints the summary and flushes the writers before returning it.
     #[test]
@@ -442,7 +486,12 @@ mod tests {
             trajectory: None,
             states: None,
         };
-        let report = run_loop(&mut stream, &mut system(), &mut outputs, false);
+        let report = run_loop(
+            &mut stream,
+            &mut system(VioInitialization::Rest),
+            &mut outputs,
+            false,
+        );
         assert_eq!(report.processed, 1);
         assert!(report.error.unwrap().to_string().contains("disk gone"));
     }
