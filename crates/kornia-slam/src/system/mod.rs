@@ -113,7 +113,7 @@ use crate::mapping::session::{
 use crate::mapping::{GrowthNeighbours, KeyframeGrowth, KeyframeJob, LocalMapping};
 use crate::trajectory::{KeyframeAnchoredTrajectory, KeyframePoses, TrajectoryAnchor};
 use build::{FlowSettings, SystemSettings};
-use kornia_3d::camera::PinholeCamera;
+use kornia_3d::camera::{CameraModel, PinholeCamera};
 use kornia_3d::pose::Pose3d;
 use kornia_algebra::{Mat3F64, Mat9F64, SO3F64, Vec3F64};
 use kornia_image::Image;
@@ -1092,7 +1092,7 @@ impl SlamSystem {
                         .get(mp_idx)
                         .filter(|mp| !mp.culled && mp.keyframe_idx == kf_idx)?;
                     let camera = kf.frame.camera_of(desc_idx);
-                    let pixel = *kf.frame.features.keypoints_xy.get(desc_idx)?;
+                    let pixel = *kf.frame.raw_keypoints().get(desc_idx)?;
                     (camera < cameras).then_some((pixel, camera, mp_idx, mp.position))
                 })
                 .collect()
@@ -1127,19 +1127,39 @@ impl SlamSystem {
         pose_world_to_primary: &Pose3d,
         position: &Vec3F64,
     ) -> Option<[f32; 2]> {
-        let (model, pose) = match camera {
-            0 => (&self.camera, *pose_world_to_primary),
-            c => {
-                let view = self.frontend.rig_geometry()?.view(c)?;
-                (view.pinhole, view.pose(pose_world_to_primary))
-            }
-        };
-        let start =
-            crate::tracking::tracker::project_raw(model, &pose.transform_point(position), pixel)
-                .unwrap_or(pixel);
+        let start = self.landmark_start_pixel(camera, pose_world_to_primary, position, pixel)?;
         self.rig_flow
             .as_mut()?
             .adopt(kf_idx as u64, camera, pixel, start)
+    }
+
+    /// Raw image pixel where a carried landmark at `position` (world frame)
+    /// is expected in `camera` at `pose_world_to_primary`, falling back to
+    /// `pixel` if projection fails; `None` when a secondary camera has no rig
+    /// view.
+    fn landmark_start_pixel(
+        &self,
+        camera: usize,
+        pose_world_to_primary: &Pose3d,
+        position: &Vec3F64,
+        pixel: [f32; 2],
+    ) -> Option<[f32; 2]> {
+        if camera == 0 {
+            let p_cam = pose_world_to_primary.transform_point(position);
+            let projected = if self.rig.primary().is_fisheye() {
+                self.rig
+                    .primary()
+                    .model
+                    .project(&p_cam)
+                    .map(|uv| [uv.x as f32, uv.y as f32])
+            } else {
+                crate::tracking::tracker::project_raw(&self.camera, &p_cam, pixel)
+            };
+            return Some(projected.unwrap_or(pixel));
+        }
+        let view = self.frontend.rig_geometry()?.view(camera)?;
+        let p_cam = view.pose(pose_world_to_primary).transform_point(position);
+        Some(crate::tracking::tracker::project_raw(view.pinhole, &p_cam, pixel).unwrap_or(pixel))
     }
 
     fn dbg(&mut self, msg: String) {

@@ -765,9 +765,9 @@ fn default_local_solves_match_their_golden_fingerprints() {
             merged_fingerprint(&inertial, marginal),
         ),
         (
-            0xf7c9_a221_57ea_e496,
-            0x6e56_9e3d_3e79_ff23,
-            0x3665_f99d_e8fc_da1f
+            0x345c_a6a9_6f06_9789,
+            0x2cdf_7e3d_b3f4_cc3f,
+            0x5078_27dd_ceb6_b62b
         )
     );
 }
@@ -908,10 +908,10 @@ fn outlier_erase_off_unlinks_nothing() {
     let off = erase_solve(&map, VisualInformation::Unit, OutlierErase::Off);
     assert!(off.outlier_links.is_empty());
     assert_eq!(off.erase_tested, Default::default());
-    assert_eq!(merged_fingerprint(&map, off), 0x6e56_9e3d_3e79_ff23);
+    assert_eq!(merged_fingerprint(&map, off), 0x2cdf_7e3d_b3f4_cc3f);
     let on = erase_solve(&map, VisualInformation::Unit, chi_square_erase());
     assert!(on.erase_tested.tested > 0);
-    assert_eq!(merged_fingerprint(&map, on), 0x6e56_9e3d_3e79_ff23);
+    assert_eq!(merged_fingerprint(&map, on), 0x2cdf_7e3d_b3f4_cc3f);
 }
 
 /// At the window: 6 px at octave 7 (sigma 1.2^7 = 3.58 px) is an inlier
@@ -1000,7 +1000,7 @@ fn scaled_edge_without_a_prior_is_the_default_solve() {
     merged
         .apply_ba_update(marginal_solve(&map, &marginal_params(3)))
         .unwrap();
-    assert_eq!(merged_fingerprint(&map, update), 0x6e56_9e3d_3e79_ff23);
+    assert_eq!(merged_fingerprint(&map, update), 0x2cdf_7e3d_b3f4_cc3f);
     let stored = merged.full_ba_snapshot();
     let stored = stored.marginal_prior().expect("the merge stores it");
     let kf = merged.get_keyframe(30).unwrap();
@@ -1526,7 +1526,7 @@ fn no_calibration_state_takes_the_plain_solver() {
         (stats.calibration_gated, stats.calibration_columns),
         (false, 0)
     );
-    assert_eq!(merged_fingerprint(&inertial, update), 0x6e56_9e3d_3e79_ff23);
+    assert_eq!(merged_fingerprint(&inertial, update), 0x2cdf_7e3d_b3f4_cc3f);
 
     // And a state on does reach it.
     let params = LocalBaParams {

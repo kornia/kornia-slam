@@ -40,6 +40,11 @@ pub struct Frame<D = RBrief> {
     /// stage that consumes keypoints (tracking, BA gathering, fuse), so it
     /// must not be recomputed per consumer.
     pub keypoints_undist: Vec<[f32; 2]>,
+    /// Raw image pixels per keypoint when `features.keypoints_xy` holds
+    /// virtual-pinhole pixels (a non-rig fisheye primary). Filled only by the
+    /// frontend; empty on constructor-built frames and when
+    /// `features.keypoints_xy` already holds raw pixels.
+    pub(crate) keypoints_raw: Vec<[f32; 2]>,
     /// Per-camera layout of a multi-camera rig frame; empty otherwise.
     pub rig: RigFeatures,
 }
@@ -62,6 +67,42 @@ pub struct RigFeatures {
 }
 
 impl<D> Frame<D> {
+    /// Creates a frame from its extracted `features`, `pose_world_to_cam` and
+    /// `image_size`, with empty optional and rig fields. Constructor-built
+    /// frames leave the raw keypoint cache empty and flow on
+    /// `features.keypoints_xy`; only the frontend fills the raw cache.
+    pub fn new(
+        idx: usize,
+        features: Features<D>,
+        pose_world_to_cam: Pose3d,
+        image_size: ImageSize,
+    ) -> Self {
+        Self {
+            idx,
+            features,
+            pose_world_to_cam,
+            image_size,
+            keypoint_colors: Vec::new(),
+            u_right: Vec::new(),
+            depth: Vec::new(),
+            keypoints_undist: Vec::new(),
+            keypoints_raw: Vec::new(),
+            rig: RigFeatures::default(),
+        }
+    }
+
+    /// Raw image pixel coordinates of the keypoints, parallel to
+    /// `features.keypoints_xy`. Constructor-built frames leave `keypoints_raw`
+    /// empty and flow on `features.keypoints_xy`; only the frontend fills the
+    /// raw cache.
+    pub(crate) fn raw_keypoints(&self) -> &[[f32; 2]] {
+        if self.keypoints_raw.is_empty() {
+            &self.features.keypoints_xy
+        } else {
+            &self.keypoints_raw
+        }
+    }
+
     /// Whether the frame comes from a capture that can supply metric depth:
     /// rectified stereo or a multi-camera rig. A rig frame may still hold no
     /// overlap points; callers needing depth count them.
@@ -255,6 +296,7 @@ mod tests {
             u_right,
             depth,
             keypoints_undist: Vec::new(),
+            keypoints_raw: Vec::new(),
             rig: RigFeatures::default(),
         }
     }
