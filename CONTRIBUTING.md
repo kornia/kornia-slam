@@ -174,7 +174,9 @@ disclosure filled in and, on `risk:high`, the model rule met ([AI_POLICY.md](AI_
 
 A core maintainer's agent goes over open PRs regularly ([AI_POLICY.md](AI_POLICY.md),
 section 3). Its posts end in `Posted on behalf of @<maintainer> by <Agent> (<model>).` It
-reads the diff and never builds or runs your code: CI at your PR's head is the test signal.
+reads the diff, and CI at your PR's head is the test signal. Only when CI lacks the hardware to
+settle a claim or test delicate code, it may run one bench or test of your PR in a sandbox (no
+network, no credentials, writes only to a throwaway directory) and quote the result.
 
 - **Assignment gate.** If your PR was closed with a "Closed automatically" comment, ask on
   the issue to be assigned; the PR reopens when a core maintainer assigns the issue to you,
