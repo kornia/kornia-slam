@@ -10,6 +10,15 @@ written for users of the `kornia-slam` and `kornia-sensors` crates and the
 
 ## [Unreleased]
 
+**Opt-in stereo depth noise from disparity.** New `mapping.local_ba.stereo_depth_sigma` and
+`offline_ba.stereo_depth_sigma`. `Fixed` (the default, unchanged results) keeps the depth weight
+`max(0.05·z, 0.02 m)`. `Disparity(sigma_px: σ_d)` uses `z²·σ_d/(f·b)` from the stereo pair, floored at
+0.02 m: stereo depth noise grows with the square of the depth, so far points are trusted less, and the local
+BA outlier erase tests their depth rows against that sigma. Without a rectified stereo pair it acts as
+`Fixed`. Offline BA can test only the pinholes and the baseline that the session records, not the lens model
+or distortion, so a distorted pair can pass there and use `Disparity`. Sessions from `session-build` carry no
+depth, so their offline BA does not change.
+
 **LaMAria offline chain: new default settings.** `scripts/lamaria/offline-ba.ron.in` now solves in three outlier
 rounds, weights the images by their measured noise in the last one, scales the raw fisheye image with the focal
 state, and holds the accelerometer bias walk at a tenth of the calibration. The mean score of nine local sequences

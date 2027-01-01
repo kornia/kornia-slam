@@ -1157,6 +1157,15 @@ fn local_ba_settings_out_of_range_are_refused_by_name() {
             "mapping.local_ba.initial_lambda"
         );
     }
+    for sigma_px in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        assert_eq!(
+            refused(LocalBaConfig {
+                stereo_depth_sigma: StereoDepthSigma::Disparity { sigma_px },
+                ..default
+            }),
+            "mapping.local_ba.stereo_depth_sigma"
+        );
+    }
     let mut largest = SystemConfig::default();
     orb_mut(&mut largest).mapping.local_ba.active_keyframes = MAX_ACTIVE_KEYFRAMES;
     assert!(largest.validate().is_ok());
@@ -2219,6 +2228,21 @@ mod runtime_settings {
         assert_eq!(close_depth(StereoCloseDepth::Disabled), None);
     }
 
+    /// Without the baseline, `Disparity` would silently act as `Fixed`.
+    #[test]
+    fn stereo_settings_carry_the_baseline_into_local_ba() {
+        let model = StereoDepthSigma::Disparity { sigma_px: 0.5 };
+        let mut config = SystemConfig {
+            sensors: sensors(CameraSelection::Stereo, true),
+            ..SystemConfig::default()
+        };
+        orb_mut(&mut config).mapping.local_ba.stereo_depth_sigma = model;
+        let rig = config.sensors.select_rig(stereo_imu_rig()).unwrap();
+        let local_ba = config.settings(&rig).local_ba;
+        assert_eq!(local_ba.stereo_baseline_m, Some(0.11));
+        assert_eq!(local_ba.stereo_depth_sigma, model);
+    }
+
     /// The selection, not the rig, decides the layout: a rectified pair run as
     /// mono has no baseline and no close depth.
     #[test]
@@ -2889,6 +2913,19 @@ mod ron_files {
         assert_eq!(
             local_ba.max_iterations,
             LocalBaConfig::default().max_iterations
+        );
+        assert_eq!(local_ba.stereo_depth_sigma, StereoDepthSigma::Fixed);
+        let disparity = parse(
+            "(version: 1, pipeline: OrbSlam((mapping: (local_ba: (stereo_depth_sigma: Disparity(sigma_px: 0.5))))))",
+        )
+        .unwrap();
+        assert_eq!(
+            orb(&disparity).mapping.local_ba.stereo_depth_sigma,
+            StereoDepthSigma::Disparity { sigma_px: 0.5 }
+        );
+        assert_eq!(
+            orb(&parse(&ron(&disparity)).unwrap()).mapping,
+            orb(&disparity).mapping
         );
         assert_eq!(
             orb(&parse(&ron(&config)).unwrap()).mapping,

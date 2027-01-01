@@ -379,7 +379,8 @@ fn failed_inertial_solve_still_returns_repropagated_measurements() {
 #[test]
 fn stereo_depth_uses_proportional_sigma_with_floor() {
     let stereo_depth_obs = |kf: &Keyframe, desc_idx: usize| {
-        let observation = with_stereo_depth(BaObservation::default(), kf, desc_idx);
+        let fixed = (StereoDepthSigma::Fixed, None);
+        let observation = with_stereo_depth(BaObservation::default(), kf, desc_idx, fixed);
         (observation.depth_meas, observation.depth_sigma)
     };
     let mut frame = test_frame(0, vec![[0u8; 32], [1u8; 32]]);
@@ -403,6 +404,25 @@ fn stereo_depth_uses_proportional_sigma_with_floor() {
     let kf_near = Keyframe::from_frame(near);
     let (_, s2) = stereo_depth_obs(&kf_near, 0);
     assert!((s2 - STEREO_DEPTH_MIN_SIGMA).abs() < 1e-9);
+}
+
+/// `Disparity` weights the depth row by `z²·σ_d/(f·b)`, and falls back to
+/// the fixed weight without a stereo pair.
+#[test]
+fn stereo_depth_disparity_sigma_grows_with_depth_squared() {
+    let mut frame = test_frame(0, vec![[0u8; 32]]);
+    frame.depth = vec![10.0];
+    frame.u_right = vec![5.0];
+    let kf = Keyframe::from_frame(frame);
+    let disparity = StereoDepthSigma::Disparity { sigma_px: 1.0 };
+
+    // 10² · 1 / 50 = 2 m, where the fixed weight gives 0.5 m.
+    let observation = with_stereo_depth(BaObservation::default(), &kf, 0, (disparity, Some(50.0)));
+    assert_eq!(observation.depth_meas, Some(10.0));
+    assert!((observation.depth_sigma - 2.0).abs() < 1e-6);
+
+    let observation = with_stereo_depth(BaObservation::default(), &kf, 0, (disparity, None));
+    assert!((observation.depth_sigma - 0.5).abs() < 1e-6);
 }
 
 #[test]

@@ -69,6 +69,26 @@ pub struct SessionRig {
     pub imu_noise: [f64; 4],
 }
 
+impl SessionRig {
+    /// Stereo `bf = fx * baseline` (px·m) when the rig is a rectified pair,
+    /// as `SensorRig::stereo_bf`: two cameras with equal intrinsics, the second
+    /// translated along `+x` only. A dump keeps only the pinhole each camera's
+    /// undistorted keypoints are measured in, so the lens model and distortion
+    /// that `SensorRig` also checks are not recorded. `None` otherwise.
+    pub fn stereo_bf(&self) -> Option<f64> {
+        let [left, right] = self.cameras.as_slice() else {
+            return None;
+        };
+        let same = [left.fx, left.fy, left.cx, left.cy] == [right.fx, right.fy, right.cx, right.cy];
+        let SessionPose {
+            rotation_xyzw: [qx, qy, qz, qw],
+            translation: [tx, ty, tz],
+        } = right.primary_from_camera;
+        let rectified = [qx, qy, qz] == [0.0; 3] && qw != 0.0 && tx > 0.0 && [ty, tz] == [0.0; 2];
+        (same && rectified).then_some(left.fx * tx)
+    }
+}
+
 /// One keypoint of a keyframe matched to a landmark.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -300,6 +320,35 @@ fn observations<D>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kornia_3d::camera::PinholeCamera;
+    use kornia_image::ImageSize;
+
+    /// The dump's rectified-pair test gives the rig's `f·b`, and none for a
+    /// single camera.
+    #[test]
+    fn stereo_bf_matches_the_rig() {
+        let camera = PinholeCamera {
+            fx: 435.0,
+            fy: 434.0,
+            cx: 188.0,
+            cy: 120.0,
+            k1: 0.0,
+            k2: 0.0,
+            p1: 0.0,
+            p2: 0.0,
+        };
+        let size = ImageSize {
+            width: 376,
+            height: 240,
+        };
+        let stereo = SensorRig::rectified_stereo(camera.clone(), size, 0.11);
+        assert_eq!(session_rig(&stereo).stereo_bf(), stereo.stereo_bf());
+        assert!(stereo.stereo_bf().is_some());
+        assert_eq!(
+            session_rig(&SensorRig::mono(camera, size)).stereo_bf(),
+            None
+        );
+    }
 
     /// A EuRoC-scale stamp keeps its nearest ns; NaN and an out-of-range
     /// time have none.
