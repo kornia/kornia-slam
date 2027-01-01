@@ -22,7 +22,8 @@ use crate::tracking::pose_estimation::map_projection::{KeyframeObservations, Map
 use crate::tracking::pose_gate::PoseGate;
 use crate::tracking::relocalization::RelocalizationSolver;
 use crate::tracking::{
-    KeyframePolicy, KeyframeRules, KeyframesWhileLost, LocalMapRules, TrackingLossRecoveryPolicy,
+    KeyframeInsertionStrategy, KeyframePolicy, KeyframeRules, KeyframesWhileLost, LocalMapRules,
+    TrackingLossRecoveryPolicy,
 };
 
 use super::recovery::{BridgeBias, RecoveryConfig};
@@ -773,7 +774,10 @@ impl fmt::Display for SystemConfig {
             write!(f, "{}", k.max_frames_between)?;
         }
         write!(f, " frames, ref ratio {}", k.ref_ratio)?;
-        if let Some(px) = k.min_parallax_px {
+        if let KeyframeInsertionStrategy::Parallax {
+            min_parallax_px: px,
+        } = k.insertion
+        {
             write!(f, ", parallax {px} px")?;
         }
         match k.max_interval_sec {
